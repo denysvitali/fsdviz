@@ -267,25 +267,34 @@ pub fn wire(meshes: &mut Meshes, local: &Local, w: &Wire, foot: impl Fn(P) -> f6
     }
 }
 
-/// Whole, by its middle: it may overhang the tile.
+/// Cut at the tile's edge.
 pub fn platform(meshes: &mut Meshes, local: &Local, p: &Platform) {
     let out = mesh(meshes, p.material);
-    let (points, faces) = p.polygon.triangulate();
-    out.edge();
-    for f in faces { out.face(f.map(|i| local.at(points[i as usize], p.top)), p.rgb); }
+    for part in &Shape::from(p.polygon.clone()).and(&local.shape()).0 {
+        let (points, faces) = part.triangulate();
+        out.edge();
+        for f in faces { out.face(f.map(|i| local.at(points[i as usize], p.top)), p.rgb); }
+        for ring in &part.rings {
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                if on_rim(local, a, b) { continue; }
+                out.edge();
+                wall(out, local, [a, b], [p.bottom; 2], [p.top; 2], p.rgb);
+            }
+        }
+    }
+    let Some(foot) = p.piles else { return };
     for ring in &p.polygon.rings {
         let mut left = 0.;
         for i in 0..ring.len() {
             let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            out.edge();
-            wall(out, local, [a, b], [p.bottom; 2], [p.top; 2], p.rgb);
-            let Some(foot) = p.piles else { continue };
             // A pile about every four metres, inside the edge.
             let n = a.distance(b);
             let along = (b - a) / n.max(1e-9);
             while left < n {
                 let middle = a + along * left + along.perp() * 0.2;
                 left += 4.;
+                if !local.owns(middle) { continue; }
                 let (u, v) = (along * 0.11, along.perp() * 0.11);
                 let corners = [middle - u - v, middle + u - v, middle + u + v, middle - u + v];
                 for k in 0..4 {
@@ -569,6 +578,29 @@ mod tests {
             });
             a.dot(b.cross(c)) / 6.
         }).sum::<f64>()).sum()
+    }
+
+    #[test]
+    fn a_long_pier_is_cut_at_the_edge_of_a_tile() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        // From the unit's middle, a corner of four tiles, two tiles far.
+        let pier = Platform { id: Id(1), material: Material::Concrete, rgb: 1, polygon: Polygon::rectangle([P::new(-3., -700.), P::new(5., 20.)]), top: 2., bottom: 1.5, piles: Some(0.) };
+        let mut top = 0.;
+        for tile in frame.tile.descendants(16) {
+            let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0. };
+            let mut meshes = Meshes::new();
+            platform(&mut meshes, &local, &pier);
+            for t in meshes.into_values().map(Builder::finish) {
+                // Only a pile's corner may stand over the edge.
+                assert!(t.vertices.iter().all(|v| v.at[..2].iter().all(|c| (-60..=65536 + 60).contains(c))), "{tile}");
+                top += t.indices.chunks(3).map(|f| {
+                    let [a, b, c] = [f[0], f[1], f[2]].map(|i| t.vertices[i as usize].at.map(f64::from));
+                    if [a, b, c].iter().any(|v| v[2] != 2000.) { return 0.; }
+                    ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.
+                }).sum::<f64>() * (frame.side / 4. / 65536.).powi(2);
+            }
+        }
+        assert!((top - 8. * 720.).abs() < 1., "{top}");
     }
 
     #[test]

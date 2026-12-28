@@ -77,7 +77,7 @@ const SEAM: f64 = 0.5;
 
 /// Strips of bare ground between paved surfaces that are really paved, too.
 fn gaps(paved: &Shape, taken: &Shape) -> Shape {
-    let closed = paved.buffer(GAP / 2.).buffer(-GAP / 2.);
+    let closed = paved.close(GAP);
     let pockets = closed.or(paved).or(taken).0.iter().flat_map(|p| &p.rings[1..]).map(|r| Polygon::new(vec![r.clone()])).filter(|p| p.area() < POCKET).collect();
     closed.or(&Shape(pockets)).minus(paved).minus(taken)
 }
@@ -106,7 +106,7 @@ impl<'a> World<'a> {
             let area: Shape = Polygon::rectangle(inputs.frame.bounds(t)).into();
             let [open, taken, paved, asphalt, land @ ..] = &shapes[..] else { unreachable!() };
             // Joined, or a kerb would stand along every hairline between them.
-            let walks = paved.or(&gaps(&paved.or(asphalt), taken)).buffer(0.03).buffer(-0.03).minus(asphalt).minus(open);
+            let walks = paved.or(&gaps(&paved.or(asphalt), taken)).close(0.06).minus(asphalt).minus(open);
             let kerbs = walks.and(&asphalt.buffer(0.15));
             let within = |area: &Shape| -> Layers {
                 vec![
@@ -127,7 +127,7 @@ impl<'a> World<'a> {
             }
             let mut layers = within(&rest);
             layers.extend(environment.land.iter().rev().zip(land).map(|(l, s)| {
-                let s = if l.0 == Material::Ballast { &s.buffer(TRACKS / 2.).buffer(-TRACKS / 2.) } else { s };
+                let s = if l.0 == Material::Ballast { &s.close(TRACKS) } else { s };
                 (l.0, 0., s.minus(open).and(&rest))
             }));
             (t, Cover { ground: layers, cuts })
@@ -176,7 +176,7 @@ impl<'a> World<'a> {
         }
         for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b); }
         for p in &self.environment.platforms {
-            if local.owns(p.polygon.centroid()) { solid::platform(&mut meshes, &local, p); }
+            if map_core::geom::overlaps(p.polygon.bounds(), local.bounds) { solid::platform(&mut meshes, &local, p); }
         }
         for w in &self.environment.wires {
             if !map_core::geom::overlaps(map_core::geom::bounds(&w.line), local.bounds) { continue; }
