@@ -472,12 +472,22 @@ impl MapRenderer {
         }
     }
 
+    /// The pictures, where they come later than the rest.
+    pub fn dress(&mut self, pictures: impl Iterator<Item = Ready>) {
+        self.textures = Textures::new(&self.device, &self.queue, pictures);
+        self.group();
+    }
+
+    fn group(&mut self) {
+        for pass in &mut self.passes {
+            pass.group = frame_group(&self.device, &self.pipelines.frame, &pass.uniform, &self.textures, &self.samplers, [&self.lamps.view, &self.seen]);
+        }
+    }
+
     /// The host's pictures, whenever they are others.
     pub fn show(&mut self, views: &HostViews) {
-        for pass in &mut self.passes {
-            pass.group = frame_group(&self.device, &self.pipelines.frame, &pass.uniform, &self.textures, &self.samplers, [&self.lamps.view, views.seen]);
-        }
         self.seen = views.seen.clone();
+        self.group();
         self.cast = views.cast.clone();
         self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows, &self.cast);
         self.cascades = [None; CASCADES + 1];

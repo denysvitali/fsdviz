@@ -335,7 +335,7 @@ fn embossed(n: vec3f, rel: vec3f) -> vec3f {
 fn fs_ground(in: TileOut) -> @location(0) vec4f {
     dithered(in.clip);
     let foot = footprint(in.rel);
-    if (frame.cut.x > 0.0 && in_the_way(in.rel, in.clip.xy)) { discard; }
+    if (frame.cut.x > 0.0 && opened(in.rel, 0.001) > grainy(in.clip.xy)) { discard; }
     let n = upright(in);
     across = dpdx(in.site.xz);
     down = dpdy(in.site.xz);
@@ -397,7 +397,8 @@ fn tiles(in: TileOut, n: vec3f, foot: f32) -> vec3f {
 fn fs_built(in: TileOut) -> @location(0) vec4f {
     dithered(in.clip);
     let foot = footprint(in.rel);
-    if (in_the_way(in.rel, in.clip.xy) || driven_through(in.rel)) { discard; }
+    // A wall along the road stays: only what stands right in the line goes.
+    if (opened(in.rel, 0.35 * frame.sight.w) > grainy(in.clip.xy) || driven_through(in.rel)) { discard; }
     let n = upright(in);
     let p = in.site;
     // Walls are textured across and up, the rest from above.

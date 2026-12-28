@@ -13,8 +13,8 @@ const FILES: [(&str, &[u8]); map_render::PICTURES.len()] = built_in!(
     "assets/landscape/facades.webp", "assets/landscape/turf.webp", "assets/landscape/hills.webp"
 );
 
-fn pictures() -> Vec<Ready> {
-    FILES.iter().enumerate().map(|(i, (name, file))| super::ready(i, file).unwrap_or_else(|| panic!("{name} is no picture"))).collect()
+fn pictures() -> impl Iterator<Item = Ready> {
+    FILES.iter().enumerate().map(|(i, (name, file))| super::ready(i, file).unwrap_or_else(|| panic!("{name} is no picture")))
 }
 
 /// Opens the depot of `FSDVIZ_MAPS`, `FSDVIZ_MAPS_URL` and `FSDVIZ_MAPS_CACHE`,
@@ -29,8 +29,13 @@ impl Opening {
         let depot = Depot::open(Config::from_env()).inspect_err(|e| eprintln!("Map: {e}")).ok()?;
         let budget = Budget { gpu: 192 << 20, cpu: 96 << 20, requests: 8 };
         let map = Map::new(Box::new(depot.source()), Select::Channel(CHANNEL.into()), budget, Decoder::threads(1));
-        Some(World::new(r, map, pictures()).fetching(Source(depot)))
+        let mut world = World::new(r, map).fetching(Source(depot));
+        world.dress(pictures());
+        Some(world)
     }
+
+    /// Never late.
+    pub fn dress(&mut self, _: &mut World) {}
 
     pub fn possible() -> bool {
         static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -59,5 +64,5 @@ impl Source {
 #[test]
 fn has_the_pictures_the_map_wants() {
     assert_eq!(FILES.map(|f| f.0), map_render::PICTURES);
-    assert_eq!(pictures().len(), FILES.len());
+    assert_eq!(pictures().count(), FILES.len());
 }

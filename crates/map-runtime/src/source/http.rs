@@ -29,7 +29,8 @@ impl Http {
     }
 }
 
-async fn read(url: String, init: RequestInit, max: u32) -> Result<Fetched, JsValue> {
+/// All of it, or only one byte of what the browser is to `keep`.
+async fn read(url: String, init: RequestInit, max: u32, keep: bool) -> Result<Fetched, JsValue> {
     let response: Response = JsFuture::from(fetch(&url, &init)).await?.dyn_into()?;
     if matches!(response.status(), 403 | 404 | 410) {
         return Ok(Fetched::Missing);
@@ -37,30 +38,38 @@ async fn read(url: String, init: RequestInit, max: u32) -> Result<Fetched, JsVal
     let Some(body) = response.body().filter(|_| response.ok()) else { return Ok(Fetched::Failed) };
     let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into()?;
     let mut bytes = Vec::new();
+    let mut end = 0;
     loop {
         let chunk = JsFuture::from(reader.read()).await?;
         if Reflect::get(&chunk, &"done".into())?.is_truthy() {
             return Ok(Fetched::Bytes(bytes));
         }
         let chunk: Uint8Array = Reflect::get(&chunk, &"value".into())?.dyn_into()?;
-        let at = bytes.len();
-        let end = at + chunk.length() as usize;
+        let at = end;
+        end += chunk.length() as usize;
         if end > max as usize {
             // The caller aborts the rest.
             return Ok(Fetched::Failed);
         }
-        bytes.resize(end, 0);
-        chunk.copy_to(&mut bytes[at..]);
+        if keep {
+            bytes.resize(1, 0);
+        } else {
+            bytes.resize(end, 0);
+            chunk.copy_to(&mut bytes[at..]);
+        }
+        // Else megabytes wait for the garbage collector, where there is a
+        // transfer().
+        let _ = chunk.buffer().transfer_with_length(0);
     }
 }
 
 impl Http {
-    fn ask(&mut self, request: RequestId, path: &str, max: u32, priority: &str) {
+    fn ask(&mut self, request: RequestId, path: &str, max: u32, keep: bool) {
         let init = RequestInit::new();
         // The address of the page is none of the host's business.
         init.set_credentials(RequestCredentials::Omit);
         init.set_referrer_policy(ReferrerPolicy::NoReferrer);
-        let _ = Reflect::set(&init, &"priority".into(), &priority.into());
+        let _ = Reflect::set(&init, &"priority".into(), &if keep { "low" } else { "auto" }.into());
         // Everything but a channel is named by its hash and never changes.
         init.set_cache(if self.damaged.remove(path) {
             RequestCache::Reload
@@ -74,7 +83,7 @@ impl Http {
         let (url, done) = (format!("{}{path}", self.base), self.done.clone());
         let stop = abort.clone();
         spawn_local(async move {
-            let fetched = read(url, init, max).await.unwrap_or(Fetched::Failed);
+            let fetched = read(url, init, max, keep).await.unwrap_or(Fetched::Failed);
             if fetched == Fetched::Failed {
                 if let Some(a) = stop {
                     a.abort();
@@ -88,12 +97,12 @@ impl Http {
 
 impl MapSource for Http {
     fn start(&mut self, request: RequestId, path: &str, max: u32) {
-        self.ask(request, path, max, "auto");
+        self.ask(request, path, max, false);
     }
 
     /// Reading it to the end is what puts it into the browser's cache.
     fn warm(&mut self, request: RequestId, path: &str, max: u32) {
-        self.ask(request, path, max, "low");
+        self.ask(request, path, max, true);
     }
 
     fn cancel(&mut self, request: RequestId) {

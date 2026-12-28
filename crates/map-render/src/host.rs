@@ -56,7 +56,8 @@ pub struct Host {
     /// How far to open what lies above its car, 0 to 1, from which height on, and
     /// how far around, metres of its scene.
     pub cut: [f32; 3],
-    /// The host draws the sky above the horizon.
+    /// The host draws the sky above the horizon, after the map: the land below
+    /// it lies a hair in front of the farthest depth.
     pub sky: bool,
 }
 
@@ -123,7 +124,7 @@ impl Uniform {
         };
         Self {
             scene: h.scene, throws: h.cast.map_or(Mat4::ZERO, |c| c.0 * h.scene), beam: h.beam, seen: h.seen, sight: h.sight.to_array(), cut: [h.cut[0], h.cut[1], h.cut[2], 0.],
-            misc: [h.cast.map_or(0., |c| c.1), h.below, if h.sky { 2. } else { 1. }, depth.far()],
+            misc: [h.cast.map_or(0., |c| c.1), h.below, if h.sky { 2. } else { 1. }, (depth.far() - 1e-6).max(0.)],
         }
     }
 

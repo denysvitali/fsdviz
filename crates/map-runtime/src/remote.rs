@@ -113,7 +113,8 @@ mod page {
             let inbox = Rc::<RefCell<Inbox>>::default();
             let (a, b) = (inbox.clone(), inbox.clone());
             let heard = [
-                Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| a.borrow_mut().answers.push_back(Uint8Array::new(&e.data()))),
+                // Itself: `Uint8Array::new` would copy it.
+                Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| a.borrow_mut().answers.push_back(e.data().dyn_into().unwrap_or_default())),
                 Closure::<dyn FnMut(MessageEvent)>::new(move |_| b.borrow_mut().broken = true),
             ];
             worker.set_onmessage(Some(heard[0].as_ref().unchecked_ref()));

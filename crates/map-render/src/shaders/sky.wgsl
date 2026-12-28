@@ -26,6 +26,8 @@ fn land(d: vec3f) -> vec4f {
     let near = noise4(p / 170.0 + wide.zw, foot / 170.0);
     var c = mix(vec3f(0.135, 0.180, 0.066), vec3f(0.235, 0.235, 0.125), 0.12 + near.x * 0.4 + wide.y * 0.2);
     c = mix(c, vec3f(0.060, 0.100, 0.044), 0.7 * smoothstep(0.55, 0.63, wide.x * 0.6 + near.y * 0.4));
+    // Where the ground opens for the sight of the host's car, there is earth.
+    if (frame.sight.w > 0.0) { c = mix(c, vec3f(0.060, 0.052, 0.044), smoothstep(0.08, 0.16, -d.y)); }
     return vec4f(c * (frame.sunlight.rgb * frame.sun.y + ambient(vec3f(0.0, 1.0, 0.0))), t);
 }
 

@@ -77,32 +77,33 @@ impl Raster {
     /// The highest surface not above `under`, else the lowest.
     fn at(&self, at: [f64; 2], under: f64) -> Option<f64> {
         let under = (under - self.base) as f32;
-        self.pick(at, |[low, high]| if high <= under || high - low < STOREY { high } else { low })
+        self.pick(at, None, |[low, high]| if high <= under || high - low < STOREY { high } else { low })
     }
 
-    /// The surface closest to a height.
+    /// The surface closest to a height. What lies a storey off counts only alone:
+    /// it is behind a wall.
     fn beside(&self, at: [f64; 2], near: f64) -> Option<f64> {
         let near = (near - self.base) as f32;
-        self.pick(at, |[low, high]| if high - low < STOREY || (high - near).abs() < (near - low).abs() { high } else { low })
+        self.pick(at, Some(near), |[low, high]| if high - low < STOREY || (high - near).abs() < (near - low).abs() { high } else { low })
     }
 
     /// The lowest and the highest.
     fn both(&self, at: [f64; 2]) -> Option<[f64; 2]> {
-        Some([self.pick(at, |l| l[0])?, self.pick(at, |l| l[1])?])
+        Some([self.pick(at, None, |l| l[0])?, self.pick(at, None, |l| l[1])?])
     }
 
-    fn pick(&self, [u, v]: [f64; 2], which: impl Fn([f32; 2]) -> f32) -> Option<f64> {
+    fn pick(&self, [u, v]: [f64; 2], near: Option<f32>, which: impl Fn([f32; 2]) -> f32) -> Option<f64> {
         let last = self.nodes - 1;
         let (x, y) = (u.clamp(0., 1.) * last as f64, v.clamp(0., 1.) * last as f64);
         let (i, j) = ((x as usize).min(last - 1), (y as usize).min(last - 1));
         let (fx, fy) = (x - i as f64, y - j as f64);
-        let (mut sum, mut weight) = (0., 0.);
-        for (dx, dy, w) in [(0, 0, (1. - fx) * (1. - fy)), (1, 0, fx * (1. - fy)), (0, 1, (1. - fx) * fy), (1, 1, fx * fy)] {
+        let nodes = [(0, 0, (1. - fx) * (1. - fy)), (1, 0, fx * (1. - fy)), (0, 1, (1. - fx) * fy), (1, 1, fx * fy)].map(|(dx, dy, w)| {
             let layers = self.layers[(j + dy) * self.nodes + i + dx];
-            if layers[0].is_nan() { continue; }
-            sum += f64::from(which(layers)) * (w + 1e-9);
-            weight += w + 1e-9;
-        }
+            (!layers[0].is_nan()).then(|| (which(layers), w + 1e-9))
+        });
+        let ours = |h: f32| near.is_some_and(|near| (h - near).abs() < STOREY);
+        let some = nodes.iter().flatten().any(|n| ours(n.0));
+        let (sum, weight) = nodes.iter().flatten().filter(|n| !some || ours(n.0)).fold((0., 0.), |(s, w), n| (s + f64::from(n.0) * n.1, w + n.1));
         (weight > 0.).then(|| self.base + sum / weight)
     }
 }

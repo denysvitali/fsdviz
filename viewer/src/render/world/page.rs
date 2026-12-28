@@ -17,13 +17,13 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 type Slot<T> = Rc<RefCell<Option<T>>>;
 
-/// Memory for a map only where there is one: pictures, a worker and shaders
-/// wait until the store turns out to cover the car.
+/// Memory for a map only where there is one: pictures, tiles and shaders wait
+/// until the store turns out to cover the car.
 #[derive(Default)]
 pub struct Opening {
-    /// Only asks for the snapshot.
-    probe: Option<Map<Piece>>,
-    pictures: Option<Slot<Vec<Ready>>>,
+    /// Until it covers the car it only asks for the snapshot.
+    map: Option<Map<Piece>>,
+    pictures: Option<Slot<Vec<Uint8Array>>>,
     /// Something is on its way.
     pending: bool,
 }
@@ -54,15 +54,21 @@ fn hook(name: &str) -> Option<(JsValue, Function)> {
     Some((host, call))
 }
 
-async fn pictures() -> Option<Vec<Ready>> {
+async fn pictures() -> Option<Vec<Uint8Array>> {
     let (host, picture) = hook("picture")?;
     let asked: Vec<_> = PICTURES.iter().map(|name| Some(JsFuture::from(Promise::resolve(&picture.call2(&host, &wasm_bindgen::module(), &(*name).into()).ok()?)))).collect::<Option<_>>()?;
     let mut out = vec![];
-    for reply in asked {
-        let bytes: Uint8Array = reply.await.ok()?.dyn_into().ok()?;
-        out.push(Ready::read(&bytes.to_vec())?);
-    }
+    // One that broke is grey.
+    for reply in asked { out.push(reply.await.ok().and_then(|p| p.dyn_into().ok()).unwrap_or_default()); }
     Some(out)
+}
+
+/// One of them, only when its turn comes: this memory never shrinks.
+fn unfold(bytes: Uint8Array) -> Ready {
+    let picture = Ready::read(&bytes.to_vec());
+    // Else tens of megabytes wait for the garbage collector.
+    let _ = bytes.buffer().transfer_with_length(0);
+    picture.unwrap_or_else(|| Ready::new(1, &map_render::Picture { size: [4, 4], rgba: vec![128; 64] }))
 }
 
 impl Opening {
@@ -78,31 +84,40 @@ impl Opening {
     /// Call each frame until there is a world. `car` is in radians.
     pub fn poll(&mut self, r: &Renderer, car: Option<(f64, f64)>) -> Option<World> {
         let base = address()?;
-        let map = |decoder, budget| Map::new(Box::new(map_runtime::Http::new(&base)), Select::Channel(CHANNEL.into()), budget, decoder);
-        let probe = self.probe.get_or_insert_with(|| map(Decoder::inline(1.), Budget::default()));
+        if self.map.is_none() {
+            let (host, worker) = hook("worker")?;
+            // It opens with the first tile.
+            let worker = worker.call1(&host, &wasm_bindgen::module()).ok()?.unchecked_into();
+            // Phones say how little they have. Unpacking may take eight times a
+            // tile's size, and what the streets are a quarter of all: with less, a
+            // dense town never tells.
+            let memory = Reflect::get(&js_sys::global(), &"navigator".into()).and_then(|n| Reflect::get(&n, &"deviceMemory".into())).ok().and_then(|v| v.as_f64());
+            let small = memory.is_some_and(|gb| gb <= 4.) || r.budget().max_texture < 2048;
+            let budget = Budget { gpu: if small { 96 } else { 192 } << 20, cpu: 96 << 20, requests: 3 };
+            self.map = Some(Map::new(Box::new(map_runtime::Http::new(&base)), Select::Channel(CHANNEL.into()), budget, Decoder::worker(worker, true)));
+        }
+        let map = self.map.as_mut()?;
         self.pending = true;
         let (lat, lon) = car?;
-        if probe.snapshot().is_none() {
+        if map.snapshot().is_none() {
             let eye = map_format::geo::ecef(lat, lon, 0.);
-            probe.update(&map_runtime::View::new(eye, eye.normalize()), crate::render::now_ms());
-            self.pending = probe.state() == State::Loading;
+            map.update(&map_runtime::View::new(eye, eye.normalize()), crate::render::now_ms());
+            self.pending = map.state() == State::Loading;
         }
         let here = TileId::containing(lat, lon, map_format::SHARD);
-        let covered = probe.snapshot()?.shards.iter().any(|s| (s.x, s.y) == (here.x, here.y));
+        let covered = map.snapshot()?.shards.iter().any(|s| (s.x, s.y) == (here.x, here.y));
         self.pending = covered;
         if !covered { return None; }
-        let pictures = ask(&mut self.pictures, pictures()).borrow_mut().take()?;
-        let (host, worker) = hook("worker")?;
-        let worker = worker.call1(&host, &wasm_bindgen::module()).ok()?.unchecked_into();
-        // Phones say how little they have. So little for unpacking keeps out the
-        // heaviest coarse tiles, a hundred megabytes at work: their children
-        // show the same town in small pieces.
-        let memory = Reflect::get(&js_sys::global(), &"navigator".into()).and_then(|n| Reflect::get(&n, &"deviceMemory".into())).ok().and_then(|v| v.as_f64());
-        let small = memory.is_some_and(|gb| gb <= 4.) || r.budget().max_texture < 2048;
-        let budget = Budget { gpu: if small { 96 } else { 192 } << 20, cpu: 44 << 20, requests: 4 };
+        ask(&mut self.pictures, pictures());
         self.pending = false;
-        self.probe = None;
-        Some(World::new(r, map(Decoder::worker(worker, true), budget), pictures).fetching(Source(base)))
+        Some(World::new(r, self.map.take()?).fetching(Source(base)))
+    }
+
+    /// Hands over the pictures once they are there.
+    pub fn dress(&mut self, world: &mut World) {
+        if world.dressed { return; }
+        let come = self.pictures.as_ref().and_then(|p| p.borrow_mut().take());
+        if let Some(pictures) = come { world.dress(pictures.into_iter().map(unfold)); }
     }
 }
 

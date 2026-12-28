@@ -21,18 +21,19 @@ const open = (module: WebAssembly.Module) => {
   return made;
 };
 
-/** Bytes unpacked after which a worker has grown for good. */
-const HEAVY = 60 << 20;
+/** Bytes in or out for which a worker has grown a lot, and for good. */
+const HEAVY = [1 << 20, 5 << 20];
 
-/** Looks like one worker that unpacks tiles. Its memory only grows, so an idle
- * one goes, and the next message gets another. */
+/** Looks like one worker that unpacks tiles. Its memory only grows, so it goes
+ * after a heavy tile and when idle, and the next message gets another. */
 class Resting extends EventTarget {
   onmessage: ((event: MessageEvent) => void) | null = null;
   onerror: ((event: Event) => void) | null = null;
   #module: WebAssembly.Module;
   #inner?: Worker;
-  #open = 0;
-  #bytes = 0;
+  #jobs: [Uint8Array, Transferable[]][] = [];
+  #busy = false;
+  #heavy = false;
   #idle?: ReturnType<typeof setTimeout>;
 
   constructor(module: WebAssembly.Module) {
@@ -40,34 +41,49 @@ class Resting extends EventTarget {
     this.#module = module;
   }
 
-  postMessage(message: Uint8Array, transfer: Transferable[]) {
+  postMessage(...job: [Uint8Array, Transferable[]]) {
+    this.#jobs.push(job);
+    this.#next();
+  }
+
+  terminate() {
+    this.#jobs = [];
+    this.#drop();
+  }
+
+  #next() {
+    if (this.#busy) return;
     clearTimeout(this.#idle);
+    const job = this.#jobs.shift();
+    if (!job) {
+      this.#idle = setTimeout(() => this.#drop(), 1500);
+      return;
+    }
     if (!this.#inner) {
       this.#inner = open(this.#module);
       this.#inner.onmessage = (event) => {
-        this.#bytes += event.data?.length ?? 0;
-        if (--this.#open === 0) {
-          // After much work at once, else when nothing comes for a while.
-          if (this.#bytes > HEAVY) this.#drop();
-          else this.#idle = setTimeout(() => this.#drop(), 1500);
-        }
+        const next = () => {
+          this.#busy = false;
+          this.#next();
+        };
+        if (this.#heavy || event.data?.length > HEAVY[1]) {
+          this.#drop();
+          // Two at once would take the memory twice.
+          setTimeout(next, 100);
+        } else next();
         this.onmessage?.(event);
       };
       this.#inner.onerror = (event) => this.onerror?.(event);
     }
-    this.#open++;
-    this.#inner.postMessage(message, transfer);
-  }
-
-  terminate() {
-    clearTimeout(this.#idle);
-    this.#drop();
+    this.#busy = true;
+    this.#heavy = job[0].length > HEAVY[0];
+    this.#inner.postMessage(...job);
   }
 
   #drop() {
+    clearTimeout(this.#idle);
     this.#inner?.terminate();
     this.#inner = undefined;
-    this.#open = this.#bytes = 0;
   }
 }
 

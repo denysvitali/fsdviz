@@ -248,25 +248,33 @@ fn the_map_is_the_world_where_there_is_one() {
     assert!(!stage.scene.renderer().mapped());
 }
 
-/// How well the map lies on the lanes that the demo's car sees, second by
-/// second: `FSDVIZ_MAPS=DIR cargo test --features native lanes_on_the_map --
+/// How the map lies under the demo's car, or that of the recording
+/// `FSDVIZ_FSDLOG`, second by second: `FSDVIZ_MAPS=DIR cargo test --features native lanes_on_the_map --
 /// --ignored --nocapture`.
 #[test]
 #[ignore]
 fn lanes_on_the_map() {
     let folder = std::env::var_os("FSDVIZ_MAPS").expect("FSDVIZ_MAPS");
-    let mut stage = Stage::new(demo(), looks()[0]);
+    let log = std::env::var_os("FSDVIZ_FSDLOG").map_or_else(demo, |path| {
+        let mut b = crate::log::LogBuilder::new();
+        b.push(&std::fs::read(path).expect("FSDVIZ_FSDLOG"));
+        b.finish().unwrap()
+    });
+    let end = log.duration as u32;
+    let mut stage = Stage::new(log, looks()[0]);
     let world = crate::render::world::World::made_up(&stage.scene.renderer(), map_runtime::Folder::new(&folder));
     stage.scene.renderer.borrow_mut().set_world(world);
     stage.rest(2.);
     let mut gaps = vec![];
-    for second in 2..190 {
+    for second in 2..end.saturating_sub(1) {
         for i in 0..12 { stage.frame(f64::from(second) + f64::from(i) / 12., true); }
         let r = stage.scene.renderer();
-        let w = &r.world.as_ref().unwrap().watch;
-        println!("{second:4} s  mapped {}  gap {:?}  off {:?}", r.mapped(), w.gap, w.estimate.map(|e| (e.right, e.yaw, e.confidence)));
+        let world = r.world.as_ref().unwrap();
+        let w = &world.watch;
+        println!("{second:4} s  {}  lanes {:?}  {}", if r.mapped() { "map" } else { "-  " }, w.gap, world.tell());
         gaps.extend(w.gap.filter(|_| r.mapped()));
     }
+    if gaps.is_empty() { return println!("No lanes to compare"); }
     gaps.sort_by(f32::total_cmp);
     let share = |p: f64| gaps[((gaps.len() - 1) as f64 * p) as usize];
     println!("{} seconds with lanes: median {:.2} m, nine in ten {:.2} m", gaps.len(), share(0.5), share(0.9));

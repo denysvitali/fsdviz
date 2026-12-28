@@ -86,7 +86,9 @@ pub struct Ahead<T = Tile> {
     decoding: HashSet<What>,
     /// Most urgent first.
     wants: Vec<What>,
-    running: HashMap<RequestId, (What, f64, f64)>,
+    running: HashMap<RequestId, (What, f64, f64, bool)>,
+    /// The route is known: no need to read where the roads go.
+    guided: bool,
     requests: u64,
     /// Bytes that may be asked for now. Below 0 it has to wait.
     credit: f64,
@@ -109,6 +111,7 @@ impl<T: Build> Ahead<T> {
             decoding: HashSet::new(),
             wants: vec![],
             running: HashMap::new(),
+            guided: false,
             requests: 0,
             credit: limits.rate,
             updated: f64::NEG_INFINITY,
@@ -152,12 +155,12 @@ impl<T: Build> Ahead<T> {
             done.push((request, Fetched::Failed));
         }
         for (request, fetched) in done {
-            let Some((what, _, size)) = self.running.remove(&request) else { continue };
+            let Some((what, _, size, warm)) = self.running.remove(&request) else { continue };
             let load = self.loads.entry(what).or_default();
             match fetched {
                 Fetched::Bytes(bytes) => {
                     load.arrived();
-                    if let What::Render(_) = what {
+                    if warm {
                         self.at_hand.insert(what);
                         if bytes.is_empty() {
                             // It was here all along.
@@ -213,14 +216,16 @@ impl<T: Build> Ahead<T> {
     fn done(&self, what: What) -> bool {
         match what {
             What::Index(id) => self.shards.get(&id).is_none_or(|s| s.tiles.is_some()),
-            What::Semantic(id) => self.ways.contains_key(&id),
+            What::Semantic(id) if !self.guided => self.ways.contains_key(&id),
             _ => self.at_hand.contains(&what),
         }
     }
 
     fn plan(&mut self, trip: &Trip, at: [f64; 2], around: f64) {
         let start = Start { at, heading: trip.heading, speed: trip.speed.max(0.), around };
-        let spots = trip.route.and_then(|r| follow(r, &start, self.limits.coarse)).unwrap_or_else(|| explore(&self.ways, &start, self.limits.coarse));
+        let way = trip.route.and_then(|r| follow(r, &start, self.limits.coarse));
+        self.guided = way.is_some();
+        let spots = way.unwrap_or_else(|| explore(&self.ways, &start, self.limits.coarse));
         let [town, motorway] = self.limits.side;
         let side = town + (motorway - town) * ((trip.speed - 14.) / 16.).clamp(0., 1.);
 
@@ -291,12 +296,18 @@ impl<T: Build> Ahead<T> {
             self.progress.started += 1;
             self.credit -= f64::from(size);
             // Where the roads go has to be known before anything else.
-            match what {
-                What::Render(_) => self.source.warm(self.requests, &path, size),
-                _ => self.source.start(self.requests, &path, size),
+            let warm = match what {
+                What::Render(_) => true,
+                What::Semantic(_) => self.guided,
+                _ => false,
+            };
+            if warm {
+                self.source.warm(self.requests, &path, size);
+            } else {
+                self.source.start(self.requests, &path, size);
             }
             self.loads.entry(what).or_default().request = Some(self.requests);
-            self.running.insert(self.requests, (what, now, size.into()));
+            self.running.insert(self.requests, (what, now, size.into(), warm));
         }
         self.progress.waiting = self.wants.iter().filter(|w| !self.done(**w)).count();
     }

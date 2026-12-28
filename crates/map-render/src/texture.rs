@@ -172,11 +172,11 @@ pub struct Textures {
 }
 
 impl Textures {
-    /// Each picture is let go once the GPU has it.
+    /// Each picture is let go once the GPU has it. Grey for those that lack.
     pub fn new(device: &Device, queue: &Queue, pictures: impl Iterator<Item = Ready>) -> Self {
         let mut out = Self { views: vec![], bytes: 0 };
         out.add(device, queue, "noise", Ready::mipped(Level::noise(), false, 9), false);
-        for (picture, label) in pictures.zip(PICTURES) { out.add(device, queue, label, picture, true); }
+        for (picture, label) in pictures.chain(std::iter::repeat_with(|| Ready { size: [1; 2], mips: vec![vec![128; 4]] })).zip(PICTURES) { out.add(device, queue, label, picture, true); }
         out
     }
 
@@ -196,6 +196,8 @@ impl Textures {
                 extent(mip_level),
             );
         }
+        // Else the copies of all of them wait for the next frame together.
+        queue.submit([]);
         self.views.push(texture.create_view(&Default::default()));
     }
 }

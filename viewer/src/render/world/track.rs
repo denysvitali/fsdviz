@@ -61,6 +61,8 @@ pub struct Roads<'a> {
 struct Spot {
     way: usize,
     at: DVec2,
+    /// Beside it in the middle of the way, the farthest from walls.
+    middle: DVec2,
     cost: f64,
 }
 
@@ -95,7 +97,7 @@ impl<'a> Roads<'a> {
             let miss = (off.abs() - slack).max(0.);
             let cost = miss * miss + 0.02 * off * off + 2. * (1. - turn.abs());
             if cost > LOST { continue; }
-            let spot = Spot { way: p.way, at: at - DVec2::new(along.y, -along.x) * (off - off.clamp(-slack, slack)), cost };
+            let spot = Spot { way: p.way, middle: p.a + p.along * s.clamp(0., p.length), at: at - DVec2::new(along.y, -along.x) * (off - off.clamp(-slack, slack)), cost };
             match out.iter_mut().find(|o| o.way == p.way) {
                 Some(o) if o.cost > cost => *o = spot,
                 Some(_) => {}
@@ -159,9 +161,9 @@ impl<'a> Roads<'a> {
                 (to - q.along * to.dot(q.along).clamp(0., q.length)).length() < 9.
             });
             let mut now: Vec<State> = vec![];
-            let on = spots.iter().map(|s| (Some(s.way), s.at, s.cost)).chain([(None, at, LOST * 0.7)]);
-            for (way, at, cost) in on {
-                let Some([low, high]) = surfaces(at) else { continue };
+            let on = spots.iter().map(|s| (Some(s.way), s.at, s.middle, s.cost)).chain([(None, at, at, LOST * 0.7)]);
+            for (way, at, middle, cost) in on {
+                let Some([low, high]) = surfaces(middle) else { continue };
                 let two = high - low > 2.;
                 let kind = way.map(|w| self.ways[w].kind);
                 for (height, upper) in [(low, false), (high, true)].into_iter().take(1 + usize::from(two)) {

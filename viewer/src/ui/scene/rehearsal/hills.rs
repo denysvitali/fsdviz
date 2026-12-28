@@ -143,6 +143,8 @@ impl Course {
             let miss = DVec2::from(local_position(START, (lat, lon))) - p - DVec2::new(along.y, -along.x) * 1.6;
             let up = height - 400. - (self.road)(t * 10.);
             assert!(up.abs() < 1.2, "{up:.1} m too high at {t} s, {miss:.1} off");
+            let side = r.lift.grade.tilt()[2][1];
+            assert!(side.abs() < 0.15, "leans by {side:.2} at {t} s");
             // Along a straight road nothing says how far.
             let aside = miss.dot(DVec2::new(along.y, -along.x));
             assert!(!settled || aside.abs() < 1.9, "{aside:.1} m to the right at {t} s");

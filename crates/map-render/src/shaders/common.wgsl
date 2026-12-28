@@ -96,17 +96,24 @@ fn seen_at(rel: vec3f) -> vec2f {
 // How far this gives way to the sight of the host's car, 0 to 1: what stands
 // between, and all of what is above it while it is below something.
 fn yields(rel: vec3f) -> f32 {
+    return opened(rel, frame.sight.w);
+}
+
+// The same within `wide` metres of the line.
+fn opened(rel: vec3f, wide: f32) -> f32 {
     if (frame.sight.w <= 0.0) { return 0.0; }
     var share = 0.0;
     let t = dot(rel, frame.sight.xyz) / dot(frame.sight.xyz, frame.sight.xyz);
     if (t < 0.93) {
         let off = length(rel - frame.sight.xyz * max(t, 0.0));
-        share = 1.0 - smoothstep(0.55, 1.0, off / frame.sight.w);
+        share = 1.0 - smoothstep(0.55, 1.0, off / wide);
     }
     if (frame.cut.x > 0.0) {
         let at = (frame.scene * vec4f(rel, 1.0)).xyz;
         let away = length(at.xz);
-        share = max(share, frame.cut.x * smoothstep(0.0, 0.5, at.y - frame.cut.y - 0.12 * away) * (1.0 - smoothstep(0.8, 1.0, away / frame.cut.z)));
+        // Along the road: beside it there is nothing below to see.
+        let over = 1.0 - smoothstep(4.5, 6.0, abs(at.x) - 0.06 * away);
+        share = max(share, over * frame.cut.x * smoothstep(0.0, 0.5, at.y - frame.cut.y - 0.12 * away) * (1.0 - smoothstep(0.8, 1.0, away / frame.cut.z)));
     }
     return share;
 }

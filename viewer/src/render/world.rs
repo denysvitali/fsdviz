@@ -59,6 +59,9 @@ const BELOW: f32 = 0.12;
 /// Places are looked up in Mercator coordinates of this level.
 const LAID: u8 = 16;
 
+/// No road is steeper.
+const STEEP: f32 = 0.3;
+
 /// What a worker makes of a tile.
 pub struct Piece {
     packed: Packed,
@@ -104,13 +107,15 @@ struct Field {
     middle: (f64, f64),
     base: f64,
     heights: Vec<f32>,
+    /// Where it is on its way up or down a wall.
+    walls: Vec<bool>,
     /// Rings done.
     ring: usize,
 }
 
 impl Field {
     fn new(middle: (f64, f64), base: f64) -> Self {
-        Self { middle, base, heights: vec![0.; FIELD * FIELD], ring: 0 }
+        Self { middle, base, heights: vec![0.; FIELD * FIELD], walls: vec![false; FIELD * FIELD], ring: 0 }
     }
 
     /// Lays rings until `more` says no. True once all of them lie.
@@ -129,9 +134,15 @@ impl Field {
             let mut put = |x: i32, y: i32| {
                 // The neighbour one step in.
                 let inner = |v: i32| if v.abs() == r { v - v.signum() } else { v };
-                let near = if r == 0 { 0. } else { self.heights[cell(inner(x), inner(y))] };
+                let from = cell(inner(x), inner(y));
+                let (near, climbing) = if r == 0 { (0., false) } else { (self.heights[from], self.walls[from]) };
                 let p = o + east * f64::from(x) + north * f64::from(y);
-                self.heights[cell(x, y)] = ground.beside([p.x, p.y], LAID, self.base + f64::from(near)).map_or(near, |h| (h - self.base) as f32);
+                let h = ground.beside([p.x, p.y], LAID, self.base + f64::from(near)).map_or(near, |h| (h - self.base) as f32);
+                // Level up to a wall, for who passes close by, and up it in steps.
+                let most = STEEP * SPACING;
+                let wall = (h - near).abs() > most;
+                self.walls[cell(x, y)] = wall;
+                self.heights[cell(x, y)] = if wall && !climbing { near } else { h.clamp(near - 3. * most, near + 3. * most) };
             };
             for x in -r..=r {
                 put(x, -r);
@@ -256,6 +267,8 @@ pub struct World {
     towns: town::Towns,
     matched: Option<Matched>,
     shown: bool,
+    /// Its pictures are there.
+    pub dressed: bool,
     now: f64,
     /// Milliseconds since the frame before.
     passed: f64,
@@ -265,9 +278,9 @@ pub struct World {
 
 impl World {
     /// `source` has a store of the map platform.
-    fn new(r: &Renderer, map: Map<Piece>, pictures: Vec<Ready>) -> Self {
+    fn new(r: &Renderer, map: Map<Piece>) -> Self {
         let target = r.target();
-        let mut renderer = MapRenderer::within(&r.gpu.device, &r.gpu.queue, target.format, target.samples, Depth::Usual, pictures.into_iter());
+        let mut renderer = MapRenderer::within(&r.gpu.device, &r.gpu.queue, target.format, target.samples, Depth::Usual, std::iter::empty());
         // Before any tile, so that no visible frame waits for the driver.
         renderer.warm();
         let seen = r.gpu.device.create_texture(&super::gpu::texture_2d(
@@ -276,7 +289,7 @@ impl World {
         Self {
             watch: Default::default(), estimate: None, seen: (seen.clone(), seen.create_view(&Default::default())), seen_at: [[0.; 4]; 2], stripes: 0,
             map, renderer, ground: Ground::default(), waiting: VecDeque::new(), draw: vec![], field: None, laying: None, stale: false,
-            place: None, source: None, ahead: None, towns: Default::default(), matched: None, shown: false, now: 0., passed: 0., samples: target.samples,
+            place: None, source: None, ahead: None, towns: Default::default(), matched: None, shown: false, dressed: false, now: 0., passed: 0., samples: target.samples,
         }
     }
 
@@ -284,7 +297,16 @@ impl World {
     #[cfg(all(test, feature = "native"))]
     pub fn made_up(r: &Renderer, store: impl map_runtime::MapSource + 'static) -> Self {
         let map = Map::new(Box::new(store), Select::Channel("rolling".into()), Budget::default(), Decoder::inline(1e3));
-        Self::new(r, map, (0..map_render::PICTURES.len()).map(|i| Ready::new(i, &map_render::Picture { size: [4, 4], rgba: vec![99; 64] })).collect())
+        Self { dressed: true, ..Self::new(r, map) }
+    }
+
+    /// What it knows of the car's place, to read.
+    #[cfg(all(test, feature = "native"))]
+    pub fn tell(&self) -> String {
+        let s = self.map.stats();
+        let m = self.matched.as_ref();
+        format!("GPS off {:.1?} m  level {:.1?}  field {}  covered {:.2}  towns {}  waiting {} of {:?}", m.and_then(|m| m.off).map(|o| [o.x, o.y]), m.and_then(|m| m.level),
+            self.field.is_some(), self.enclosed(), self.towns.0.len(), s.waiting, self.draw.iter().map(|t| t.z).max())
     }
 
     /// Where on the map the car stands: radians, and metres above the ellipsoid.
@@ -297,6 +319,12 @@ impl World {
     /// others.
     pub fn show(&mut self, cast: &wgpu::TextureView) {
         self.renderer.show(&HostViews { cast, seen: &self.seen.1 });
+    }
+
+    /// Without its pictures it loads, and waits for them to show.
+    pub fn dress(&mut self, pictures: impl Iterator<Item = Ready>) {
+        self.renderer.dress(pictures);
+        self.dressed = true;
     }
 
     /// Whether it still draws into the scene's pass: a change of quality needs
@@ -345,7 +373,7 @@ impl World {
         let (known, came) = self.towns.follow(car, |id| self.map.semantic(id));
         if known { self.track(&scene, came); }
         self.follow(car);
-        self.shown = known && self.height(geo_frame).is_some() && self.covers(car);
+        self.shown = self.dressed && known && self.height(geo_frame).is_some() && self.covers(car);
         if self.shown {
             let field = self.field.as_ref().expect("covered");
             r.lift.grade.drape(&r.gpu.queue, field.of(), &field.heights);
@@ -411,7 +439,8 @@ impl World {
         let along = places.last().map_or(DVec2::Y, |p| p.along);
         let covered = level.map_or(0, |level| (-4..=4i32).filter(|k| {
             let p = off.unwrap_or(DVec2::ZERO) + along * (f64::from(*k) * 6.);
-            ground.both(at16(p), LAID).is_some_and(|[_, high]| high - level > 2.6 + 1.2 * f64::from(k.abs()))
+            // On the way down or up it is still our road.
+            ground.both(at16(p), LAID).is_some_and(|[low, high]| high - low > 2.4 && (low - level).abs() < 1. + 1.2 * f64::from(k.abs()))
         }).count());
         self.matched = Some(Matched { at: here, time: pose.time, off, level, enclosed: covered as f32 / 9. });
         // The field continues one storey. If that was the wrong one, another
@@ -421,7 +450,7 @@ impl World {
             // high: compare with the one nearest to it.
             let (lat, lon) = scene.geo.car();
             let there = self.ground.beside(geo::mercator(lat, lon, LAID), LAID, level);
-            if there.is_some_and(|there| (held - there).abs() > 1.6) { (self.field, self.laying) = (None, None); }
+            if there.is_some_and(|there| (held - there).abs().min((held - level).abs()) > 1.) { (self.field, self.laying) = (None, None); }
         }
     }
 
@@ -480,7 +509,9 @@ impl World {
             self.draw.contains(&TileId::containing(lat, lon, z))
         };
         if self.shown { return has(0., 0., FINEST) || has(0., 0., UNIT); }
-        [(0., 0.), (AROUND, 0.), (-AROUND, 0.), (0., AROUND), (0., -AROUND)].into_iter().all(|(e, n)| has(e, n, FINEST))
+        // Some may be too heavy for this device, and never come.
+        let done = self.map.state() == State::Ready && !self.busy();
+        [(0., 0.), (AROUND, 0.), (-AROUND, 0.), (0., AROUND), (0., -AROUND)].into_iter().all(|(e, n)| has(e, n, FINEST) || done && has(e, n, UNIT))
     }
 
     /// Whether the map has painted there what the car reports at a scene (x, z).
@@ -550,7 +581,8 @@ impl World {
             let held = self.field.as_ref().map(|f| (from(f).length(), f)).filter(|f| f.0 < SPAN / 3.);
             if held.is_none_or(|(d, _)| d > LEASH) || self.stale {
                 let level = self.matched.as_ref().and_then(|m| m.level);
-                let base = held.map(|(_, f)| f.at(from(f))).or(level).or_else(|| self.ground.top(car.0, car.1));
+                // The road's own height, where the last field took a wall for level.
+                let base = held.map(|(_, f)| f.at(from(f))).filter(|h| level.is_none_or(|l| (h - l).abs() < 0.7)).or(level).or_else(|| self.ground.top(car.0, car.1));
                 self.stale = false;
                 self.laying = base.map(|base| Field::new(car, base));
             }
@@ -570,7 +602,7 @@ impl World {
             "waiting": s.waiting, "requests": s.requests, "indexing": s.indexing, "uploading": self.waiting.len(),
             "tiles": self.draw.iter().map(|t| format!("{}/{}/{}", t.z, t.x, t.y)).collect::<Vec<_>>(),
             "draws": d.draws, "triangles": d.triangles, "gpuMB": s.gpu_bytes >> 20, "cpuMB": s.cpu_bytes >> 20,
-            "off": self.watch.estimate.map(|e| [e.right, e.yaw, e.confidence]), "gap": self.watch.gap, "stripes": self.stripes, "exposure": self.renderer.exposure(),
+            "level": self.matched.as_ref().and_then(|m| m.level), "enclosed": self.enclosed(), "field": self.field.is_some(), "towns": self.towns.0.len(), "off": self.watch.estimate.map(|e| [e.right, e.yaw, e.confidence]), "gap": self.watch.gap, "stripes": self.stripes, "exposure": self.renderer.exposure(),
         }).to_string()
     }
 
@@ -582,7 +614,7 @@ impl World {
     /// Whether more is on its way without anything moving.
     pub fn busy(&self) -> bool {
         let s = self.map.stats();
-        matches!(self.map.state(), State::Loading) || !self.waiting.is_empty() || self.laying.is_some() || self.stale
+        !self.dressed || matches!(self.map.state(), State::Loading) || !self.waiting.is_empty() || self.laying.is_some() || self.stale
             || s.waiting + s.indexing + s.requests > 0
     }
 

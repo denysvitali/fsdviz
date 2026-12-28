@@ -148,8 +148,12 @@ impl Grade {
     /// The rows for the cached image of the car, on the slope below it. In small
     /// steps, so that it lasts.
     pub fn tilt(&self) -> [[f32; 4]; 3] {
-        let slope = |by: Vec2| ((self.at(by) - self.at(-by)) / 4. * 256.).round() / 256.;
-        [[0.; 4], [0.; 4], [0., slope(Vec2::X * 2.), slope(Vec2::Y * 2.), 0.]]
+        let step = |v: f32| (v * 256.).round() / 256.;
+        let [left, right] = [-self.at(-Vec2::X * 2.), self.at(Vec2::X * 2.)].map(|v| v / 2.);
+        // The wheels of one side may stand beside a wall, never on it, and no
+        // road leans more.
+        let side = if (left - right).abs() < 0.1 { (left + right) / 2. } else if left.abs() < right.abs() { left } else { right };
+        [[0.; 4], [0.; 4], [0., step(side.clamp(-0.12, 0.12)), step((self.at(Vec2::Y * 2.) - self.at(-Vec2::Y * 2.)) / 4.), 0.]]
     }
 
     /// The same as a matrix.

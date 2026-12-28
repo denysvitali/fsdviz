@@ -75,6 +75,7 @@ impl SceneLayer for WorldLayer {
             Some("The detailed map was too slow here. Reload the page to try again.")
         } else { None };
         let Some(mut world) = r.world.take() else { return };
+        self.opening.dress(&mut world);
         world.lean(self.patience.level > 0);
         let astray = r.scenery.astray();
         let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray, speed: f.log.speed.sample(f.time).map(|v| f64::from(*v) / 3.6), known: f.seekable && !cfg!(feature = "capture") });
