@@ -1,0 +1,12 @@
+id = "at-bosruck"
+name = "A9 Bosruck"
+country = "AT"
+# Northbound on the bridge approach to the toll plaza and the south portals.
+start = [47.5729508, 14.3138286, 30.7]
+bbox = [14.306, 47.563, 14.3479, 47.591]
+photo = ["austria"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/austria-261226.osm.pbf"
+md5 = "b32658a605695165c4474be9dfe85f95"
