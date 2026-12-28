@@ -23,6 +23,7 @@
 //! `austria`, `slovenia`. Photos (projected GeoTIFF) and surveys (GeoJSON in
 //! degrees with a `surface`) can also be local files.
 mod areas;
+mod border;
 mod cache;
 mod crs;
 mod dem;
@@ -85,6 +86,9 @@ pub struct Region {
     photo: Vec<PhotoSource>,
     survey: Vec<SurveySource>,
     scan: Vec<String>,
+    neighbour: Option<Country>,
+    /// The first is 1, of how many.
+    part: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -137,6 +141,12 @@ struct RegionFile {
     /// Laser scans to find trees in.
     #[serde(default)]
     scan: Vec<String>,
+    /// Whose rules hold across the border. Swiss regions only.
+    #[serde(default)]
+    neighbour: Option<String>,
+    /// Into how many jobs CI cuts it (scripts/maps-plan.mjs).
+    #[serde(default, rename = "parts")]
+    _parts: u32,
 }
 
 fn backdrop() -> f64 {
@@ -155,14 +165,25 @@ impl Region {
         Ok(region)
     }
 
+    /// A share of its units, as a region with a cache of its own.
+    pub fn part(self, i: usize, n: usize) -> Result<Self, Error> {
+        if !(1..=n).contains(&i) { return Err(Error(format!("part {i} of {n}"))); }
+        Ok(Self { id: format!("{}.{i}-{n}", self.id), part: Some((i, n)), ..self })
+    }
+
     fn parse(text: &str, folder: &Path) -> Result<Self, Error> {
         let mut file: RegionFile = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
         let bad = |text: &str| Err(Error(text.into()));
         if file.id.is_empty() || !file.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
             return bad("id: only lower case letters, digits and -");
         }
-        let &[a, b] = file.country.as_bytes() else { return bad("country: two capital letters") };
-        if !a.is_ascii_uppercase() || !b.is_ascii_uppercase() { return bad("country: two capital letters"); }
+        let country = |code: &str| match code.as_bytes() {
+            &[a, b] if a.is_ascii_uppercase() && b.is_ascii_uppercase() => Ok(Country([a, b])),
+            _ => Err(Error("country: two capital letters".into())),
+        };
+        let neighbour = file.neighbour.as_deref().map(country).transpose()?;
+        let country = country(&file.country)?;
+        if neighbour.is_some() && country != Country::CH { return bad("neighbour: only the Swiss border is known"); }
         let [west, south, east, north] = file.bbox;
         if !(-180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.) {
             return bad("bbox: west, south, east, north in degrees");
@@ -170,7 +191,7 @@ impl Region {
         if !(0. ..=60.).contains(&file.backdrop) { return bad("backdrop: 0 to 60 km"); }
         let tile = |lat: f64, lon: f64| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT);
         let (nw, se) = (tile(north, west), tile(south, east));
-        if (se.x - nw.x + 1) * (se.y - nw.y + 1) > 1024 { return bad("bbox: more than 1024 units"); }
+        if (se.x - nw.x + 1) * (se.y - nw.y + 1) > 4096 { return bad("bbox: more than 4096 units"); }
         let mut units: Vec<_> = (nw.x..=se.x).flat_map(|x| (nw.y..=se.y).map(move |y| TileId { z: UNIT, x, y })).collect();
         units.sort();
         if !units.contains(&tile(file.start.0, file.start.1)) { return bad("start: outside the bbox"); }
@@ -186,8 +207,8 @@ impl Region {
         }
         if let Some(id) = file.scan.iter().find(|id| !scan::known(id)) { return bad(&format!("Unknown scan {id}")); }
         Ok(Self {
-            id: file.id, name: file.name, country: Country([a, b]), start: file.start, units,
-            backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey, scan: file.scan,
+            id: file.id, name: file.name, country, start: file.start, units,
+            backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey, scan: file.scan, neighbour, part: None,
         })
     }
 }

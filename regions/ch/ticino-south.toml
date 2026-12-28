@@ -1,0 +1,14 @@
+id = "ch-ticino-south"
+name = "Southern Ticino"
+country = "CH"
+neighbour = "IT"
+parts = 12
+start = [46.00312, 8.95165, 60.0]
+bbox = [8.765, 45.815, 9.095, 46.10]
+photo = ["swissimage"]
+survey = ["av-ti", "gwr-ti"]
+scan = ["swisssurface3d"]
+
+[osm]
+url = "https://download.geofabrik.de/europe/switzerland-261226.osm.pbf"
+md5 = "27e0484df9fb09fd3ff6ebd254851217"

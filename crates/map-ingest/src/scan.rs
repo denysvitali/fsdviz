@@ -80,11 +80,21 @@ pub fn fetch(store: &Store, region: &str, units: &[TileId]) -> Result<SourceInfo
         write(&kept, &raster.png())?;
         let _ = std::fs::remove_file(archive);
     }
-    let loaded = sheets.iter().map(|(cell, sheet)| Ok((*cell, Raster::read(&store.root.join(path(cell, sheet)))?))).collect::<Result<BTreeMap<_, _>, Error>>()?;
-    let mut trees: Vec<Tree> = loaded.keys().flat_map(|&cell| find(&loaded, cell)).collect();
+    // A sheet at a time with those around it: all of a canton's would take
+    // tens of gigabytes.
+    let mut near: BTreeMap<Cell, Raster> = BTreeMap::new();
+    let mut trees: Vec<Tree> = vec![];
+    for &cell in sheets.keys() {
+        let around = |c: &Cell| (c.0 - cell.0).abs() <= 1 && (c.1 - cell.1).abs() <= 1;
+        near.retain(|c, _| around(c));
+        for (c, sheet) in sheets.iter().filter(|s| around(s.0)) {
+            if !near.contains_key(c) { near.insert(*c, Raster::read(&store.root.join(path(c, sheet)))?); }
+        }
+        trees.extend(find(&near, cell));
+    }
     trees.sort_by(|a, b| a.east.total_cmp(&b.east).then(a.north.total_cmp(&b.north)));
     let mut text = String::new();
-    for (e, n) in loaded.keys() { text += &format!("sheet\t{e}\t{n}\n"); }
+    for (e, n) in sheets.keys() { text += &format!("sheet\t{e}\t{n}\n"); }
     for t in &trees { text += &format!("{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.1}\t{:.0}\n", t.east, t.north, t.height, t.width, t.foot, t.shine); }
     write(&store.root.join(list(region)), text.as_bytes())?;
     store.made(&list(region))?;

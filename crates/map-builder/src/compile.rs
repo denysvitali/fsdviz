@@ -112,7 +112,7 @@ impl Job<'_> {
             ids.push(s.id.clone());
         }
         ids.sort();
-        let units: BTreeSet<TileId> = region.units.iter().copied().collect();
+        let units: BTreeSet<TileId> = library.units().iter().copied().collect();
         let mut tasks: Vec<Task> = units.iter().map(|&u| Task::Unit(u)).collect();
         for &far in library.backdrop() {
             tasks.push(Task::Relief(far, DISTANT));
@@ -164,7 +164,7 @@ impl Job<'_> {
         let mut tiles: Vec<TileEntry> = results.into_iter().flat_map(|r| r.0).collect();
         tiles.sort_by_key(|t| (t.z, t.x, t.y));
         println!("{}: {} units, {} terrain tiles, {reused} of {} tasks unchanged", region.id, units.len(), tasks.len() - units.len(), tasks.len());
-        Ok((self.listed(&region.id, &region.name, region.start, tiles)?, ids))
+        Ok((self.listed(region.id.split('.').next().unwrap_or_default(), &region.name, region.start, tiles)?, ids))
     }
 
     pub fn listed(&self, id: &str, name: &str, start: (f64, f64, f32), tiles: Vec<TileEntry>) -> Result<Listed> {

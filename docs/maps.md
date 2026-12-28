@@ -144,10 +144,19 @@ A drive needs only a strip. With one z16 tile on either side of the road that is
 
 ## Releases
 
-[maps.yml](../.github/workflows/maps.yml) checks the crates on every push. A run by hand builds the regions it is given. With **publish** it merges them into the store of the GitHub release `maps`, checks the result, moves the rolling channel and redeploys the site. The weekly run only builds and checks.
+[maps.yml](../.github/workflows/maps.yml) checks the crates when they change. To publish, put a line of its own into the message of any commit on `main`, an empty one too:
 
+```
+Maps: publish ch-ticino-south ch-zurich
+Maps: drop ch-lugano
+Maps: rollback 2a80fc209963c844e354
+```
+
+It builds the regions, joins them with the published ones, checks the result, moves the rolling channel and redeploys the site. A mistake in the line fails the run, and nothing changes. [maps-plan.mjs](../scripts/maps-plan.mjs) reads it. A run by hand does the same. The weekly run only builds and checks.
+
+- `parts = 12` in a region's file cuts it into as many jobs. `map build ch-ticino-south@3/12` builds one of them.
 - Regions that weren't rebuilt keep their objects. The last four snapshots stay.
-- Roll back by running the workflow with the earlier snapshot's id, or `map point ID` in a store.
+- In a store of your own `map point ID` rolls back.
 - GitHub serves release files without CORS, so the site carries a copy of the store in `maps/`. Any static host works. Serve `objects/` and `snapshots/` as immutable, `channels/` revalidated, all without Content-Encoding.
 
 ## Migration

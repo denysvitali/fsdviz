@@ -29,11 +29,13 @@ map-builder upload BUCKET[/PREFIX]       put a channel on an S3-compatible host:
                                          AWS_ENDPOINT_URL, AWS_ACCESS_KEY_ID,
                                          AWS_SECRET_ACCESS_KEY, AWS_REGION
 
-REGION is ch-lugano for regions/ch/lugano.toml, or a path.
+REGION is ch-lugano for regions/ch/lugano.toml, or a path. REGION@2/9 is the
+second of nine parts, which merge joins again.
   --store DIR      the map store, default maps/ in the cache
   --cache DIR      sources and earlier work, default $FSDVIZ_MAP_CACHE or
                    ~/.cache/fsdviz-maps
   --channel NAME   default rolling
+  --drop 'ID ID'   regions that merge leaves out
   --jobs N         threads or connections, default 4
   --area W,S,E,N   degrees, also several times
   --around LAT,LON,KM
@@ -48,10 +50,12 @@ struct Options {
     to: Option<Store>,
     areas: Vec<remote::Area>,
     dry: bool,
+    drop: Vec<String>,
 }
 
 fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
+    let mut drop: Vec<String> = vec![];
     let (mut words, mut store, mut cache, mut channel, mut jobs) = (vec![], None, None, "rolling".to_string(), 4usize);
     let (mut to, mut areas, mut dry) = (None, vec![], false);
     while let Some(arg) = args.next() {
@@ -60,6 +64,7 @@ fn options() -> Result<Options> {
             "--store" => store = Some(PathBuf::from(value()?)),
             "--cache" => cache = Some(PathBuf::from(value()?)),
             "--channel" => channel = value()?,
+            "--drop" => drop = value()?.split_whitespace().map(Into::into).collect(),
             "--jobs" => jobs = value()?.parse()?,
             "--to" => to = Some(Store::new(value()?)),
             "--area" | "--around" => areas.push(remote::Area::parse(&arg, &value()?)?),
@@ -71,17 +76,25 @@ fn options() -> Result<Options> {
     }
     let home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache/fsdviz-maps"));
     let cache = cache.or_else(|| std::env::var_os("FSDVIZ_MAP_CACHE").map(PathBuf::from)).or_else(home).ok_or("no --cache")?;
-    Ok(Options { words, store: Store::new(store.unwrap_or_else(|| cache.join("maps"))), cache, channel, jobs: jobs.max(1), to, areas, dry })
+    Ok(Options { words, store: Store::new(store.unwrap_or_else(|| cache.join("maps"))), cache, channel, jobs: jobs.max(1), to, areas, dry, drop })
 }
 
 fn regions(names: &[String]) -> Result<Vec<Region>> {
     if names.is_empty() { return Err("which region?".into()); }
     names.iter().map(|name| {
+        let (name, part) = match name.rsplit_once('@') {
+            Some((name, part)) => (name, Some(part.split_once('/').and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?))).ok_or("a part is REGION@I/N")?)),
+            None => (name.as_str(), None),
+        };
         let path = match name.split_once('-') {
             Some((country, place)) if !name.contains(['/', '.']) => PathBuf::from(format!("regions/{country}/{place}.toml")),
             _ => PathBuf::from(name),
         };
-        Region::read(&path).map_err(|e| format!("{}: {e}", path.display()).into())
+        let region = Region::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match part {
+            Some((i, n)) => region.part(i, n).map_err(Into::into),
+            None => Ok(region),
+        }
     }).collect()
 }
 
@@ -125,7 +138,7 @@ fn run() -> Result<()> {
         "inspect" => inspect(&o, rest.first())?,
         "merge" => {
             let others: Vec<Store> = rest.iter().map(Store::new).collect();
-            let id = o.store.merge(&o.channel, &others)?;
+            let id = o.store.merge(&o.channel, &others, &o.drop)?;
             println!("{id}");
             // Never point readers at something unchecked.
             let report = validate::check(&o.store, &o.store.snapshot(&id)?)?;

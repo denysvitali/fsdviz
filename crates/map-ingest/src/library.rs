@@ -1,4 +1,5 @@
-use crate::areas::Item;
+use crate::areas::{self, Item};
+use crate::border;
 use crate::cache::{hash, hex, Check, Lock, Store};
 use crate::dem::{self, Layer};
 use crate::osm::{self, Extract};
@@ -14,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// Raise it when an [`Extract`] holds something else than before.
 const EXTRACT: u32 = 1;
 /// The coarsest tiles that viewers draw.
@@ -24,8 +25,8 @@ const CONNECTIONS: usize = 6;
 
 /// Of all that decides which files a region needs.
 fn config(region: &Region) -> String {
-    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan } = region;
-    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?}")))
+    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan, neighbour, part } = region;
+    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?} {neighbour:?} {part:?}")))
 }
 
 /// Downloads what is missing and locks it. Repeating it verifies the files.
@@ -58,9 +59,34 @@ fn restore(lock: &Lock, cache: &Path) -> Result<bool, Error> {
     }).try_reduce(|| true, |a, b| Ok(a && b))
 }
 
+/// The region with those of its units that have a public road at home. The
+/// others are drawn as plain terrain.
+fn settled(region: &Region, items: &[Item]) -> Region {
+    const PUBLIC: [&str; 9] = ["motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street", "road"];
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let areas::Shape::Line(line) = &item.shape else { continue };
+        if !item.tags.get("highway").is_some_and(|h| PUBLIC.contains(&h.trim_end_matches("_link"))) { continue; }
+        seen.extend(line.iter().map(|(_, [lat, lon])| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT)));
+    }
+    let home = |unit: &TileId| {
+        if region.neighbour.is_none() { return true; }
+        let frame = Frame::new(*unit);
+        let own = map_core::Polygon::rectangle(frame.bounds(*unit)).into();
+        border::abroad(&frame).and(&own).area() < 0.98 * frame.side * frame.side
+    };
+    let units: Vec<_> = region.units.iter().filter(|u| seen.contains(u)).filter(|u| home(u)).copied().collect();
+    // By column, so that a part shares its photo and laser sheets.
+    let units = region.part.map_or(units.clone(), |(i, n)| units[units.len() * (i - 1) / n..units.len() * i / n].to_vec());
+    Region { units, ..region.clone() }
+}
+
 fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
     let store = Store::new(cache);
     let extract = fetch_osm(region, &store)?;
+    let (items, _) = extract.items();
+    let config = config(region);
+    let region = &settled(region, &items);
     let mut sources = vec![
         SourceInfo {
             id: "osm".into(), version: region.osm.url.rsplit('/').next().unwrap_or_default().trim_end_matches(".osm.pbf").into(),
@@ -80,7 +106,6 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
     let near: BTreeSet<TileId> = region.units.iter().flat_map(|u| dem::terrain_tiles(*u)).collect();
     Layer::Terrain.fetch(&store, &near.union(&far).copied().collect())?;
     optional("imagery", Layer::Imagery.fetch(&store, &far).map(|()| mapterhorn("imagery", "https://mapterhorn.com/attribution")));
-    let (items, _) = extract.items();
     let units: Vec<_> = region.units.iter().map(|&u| {
         let frame = Frame::new(u);
         let features: Vec<_> = items.iter().filter_map(|i| i.feature(&frame, 0, Evidence::Mapped)).collect();
@@ -114,7 +139,7 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
             source.version = hex(&all.finalize()[..6]);
         }
     }
-    Ok(Lock { config: config(region), sources, files, missing })
+    Ok(Lock { config, sources, files, missing })
 }
 
 fn mapterhorn(id: &str, license: &str) -> SourceInfo {
@@ -219,6 +244,7 @@ impl Library {
         let source = |id: &str| lock.sources.iter().position(|s| s.id == id).map(|i| i as u32);
         let (found, broken) = Extract::read(&cache.join(extract_path(region)))?.items();
         if broken > 0 { eprintln!("{}: {broken} multipolygons aren't closed or reach beyond the extract", region.id); }
+        let region = &settled(region, &found);
         let mut items: Vec<_> = found.into_iter().map(|i| (0, Evidence::Mapped, i)).collect();
         for survey in &region.survey {
             let id = match survey { crate::SurveySource::Named(id) => id.clone(), crate::SurveySource::File(f) => f.id()? };
@@ -237,6 +263,11 @@ impl Library {
             if let Some(source) = source(&id) { photos.push((source, Provider::read(cache, photo)?)); }
         }
         Ok(Self { region: region.clone(), cache: cache.into(), lock, items, photos, backdrop: backdrop(region), distant: distant(region) })
+    }
+
+    /// Those of the region's units that have streets.
+    pub fn units(&self) -> &[TileId] {
+        &self.region.units
     }
 
     /// In the order that [`Inputs::sources`] has.
@@ -260,7 +291,7 @@ impl Library {
         let (frame, features) = self.features(unit)?;
         let photo = photo::load(&self.cache, &self.lock.files, &frame, &photo::roads(&frame, &features), &self.photos)?;
         Ok(Inputs {
-            frame, country: self.region.country, borders: vec![], features, photo,
+            frame, country: self.region.country, borders: self.region.neighbour.map(|n| border::abroad(&frame).0.into_iter().map(|p| (n, p)).collect()).unwrap_or_default(), features, photo,
             terrain: dem::terrain(&self.cache, &self.lock.files, unit)?,
             sources: self.lock.sources.iter().map(|s| s.id.clone()).collect(),
         })

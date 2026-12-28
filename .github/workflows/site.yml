@@ -48,8 +48,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download maps --repo "$GITHUB_REPOSITORY" --pattern maps.tar --dir "$RUNNER_TEMP"; then
-            tar -xf "$RUNNER_TEMP/maps.tar" -C dist
+          if gh release download maps --repo "$GITHUB_REPOSITORY" --pattern site.tar --dir "$RUNNER_TEMP" ||
+             gh release download maps --repo "$GITHUB_REPOSITORY" --pattern maps.tar --output "$RUNNER_TEMP/site.tar"; then
+            tar -xf "$RUNNER_TEMP/site.tar" -C dist
           else
             echo "::warning::No map snapshot published"
           fi

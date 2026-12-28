@@ -155,22 +155,25 @@ impl Store {
     }
 
     /// Takes over the regions of other stores. Those here that they don't
-    /// replace stay. Returns the new snapshot's id, without pointing at it.
-    pub fn merge(&self, channel: &str, others: &[Store]) -> Result<String> {
-        let mut regions = BTreeMap::new();
+    /// replace stay, but for `drop`. Parts of one region join. Returns the new snapshot's id, without pointing at it.
+    pub fn merge(&self, channel: &str, others: &[Store], drop: &[String]) -> Result<String> {
+        let mut regions: BTreeMap<String, Vec<(Region, Vec<String>)>> = BTreeMap::new();
+        let mut fresh = BTreeSet::new();
         let mut sources = BTreeMap::new();
         let current = self.channel(channel)?.map(|c| c.snapshot);
-        let mut take = |snapshot: &Snapshot| -> Result<()> {
+        let mut take = |snapshot: &Snapshot, new: bool| -> Result<()> {
             for region in &snapshot.regions {
                 let used: Vec<_> = region.sources.iter().map(|&i| snapshot.sources.get(i as usize).ok_or("bad source")).collect::<std::result::Result<_, _>>()?;
                 // Two versions of one source may meet until both regions are rebuilt.
                 let ids = used.iter().map(|s| format!("{} {}", s.id, s.version)).collect::<Vec<_>>();
                 sources.extend(ids.iter().cloned().zip(used.into_iter().cloned()));
-                regions.insert(region.id.clone(), (region.clone(), ids));
+                let parts = regions.entry(region.id.clone()).or_default();
+                if new && fresh.insert(region.id.clone()) { parts.clear(); }
+                parts.push((region.clone(), ids));
             }
             Ok(())
         };
-        if let Some(id) = &current { take(&self.snapshot(id)?)?; }
+        if let Some(id) = &current { take(&self.snapshot(id)?, false)?; }
         for other in others {
             let id = other.channel(channel)?.ok_or_else(|| format!("{}: no channel {channel}", other.root.display()))?.snapshot;
             let snapshot = other.snapshot(&id)?;
@@ -180,9 +183,29 @@ impl Store {
                 if map_format::object::hash(&bytes)[..] != object.sha256[..] { return Err(format!("{} is damaged", object.path()).into()); }
                 write(&self.root.join(object.path()), &bytes)?;
             }
-            take(&snapshot)?;
+            take(&snapshot, true)?;
         }
-        self.put_snapshot(&self.assemble(regions.into_values().collect(), &sources)?)
+        regions.retain(|id, _| !drop.contains(id));
+        let whole = regions.into_values().map(|parts| self.join(parts)).collect::<Result<_>>()?;
+        self.put_snapshot(&self.assemble(whole, &sources)?)
+    }
+
+    /// One region from its parts, which overlap in bare terrain only.
+    fn join(&self, mut parts: Vec<(Region, Vec<String>)>) -> Result<(Region, Vec<String>)> {
+        if parts.len() == 1 { return Ok(parts.remove(0)); }
+        let mut tiles: BTreeMap<TileId, TileEntry> = BTreeMap::new();
+        let mut ids = BTreeSet::new();
+        for (region, sources) in &parts {
+            ids.extend(sources.iter().cloned());
+            for entry in self.get::<TileIndex>(region.index.as_ref().ok_or("region without index")?)?.tiles {
+                let id = tile(&entry).ok_or("bad tile")?;
+                if tiles.get(&id).is_none_or(|old| old.semantic.is_none() && entry.semantic.is_some()) { tiles.insert(id, entry); }
+            }
+        }
+        let mut tiles: Vec<TileEntry> = tiles.into_values().collect();
+        tiles.sort_by_key(|t| (t.z, t.x, t.y));
+        let index = Some(self.put(&TileIndex { tiles })?);
+        Ok((Region { index, ..parts.swap_remove(0).0 }, ids.into_iter().collect()))
     }
 
     /// Deletes snapshots that no channel lists among its latest `keep`, and
@@ -248,9 +271,9 @@ mod tests {
         let (main, a, b) = (temp("main"), temp("a"), temp("b"));
         region(&a, "ch-lugano", 8599, 1);
         region(&b, "it-como", 8600, 2);
-        let first = main.merge("rolling", &[Store::new(&a.root)]).unwrap();
+        let first = main.merge("rolling", &[Store::new(&a.root)], &[]).unwrap();
         main.point("rolling", &first).unwrap();
-        let both = main.merge("rolling", &[Store::new(&b.root)]).unwrap();
+        let both = main.merge("rolling", &[Store::new(&b.root)], &[]).unwrap();
         assert_eq!(main.channel("rolling").unwrap().unwrap().snapshot, first, "merging alone changes nothing");
         main.point("rolling", &both).unwrap();
         let snapshot = main.snapshot(&both).unwrap();
@@ -262,7 +285,16 @@ mod tests {
         // Como's streets win over Lugano's bare terrain there.
         assert!(tiles[&TileId { z: 14, x: 8600, y: 5828 }].semantic.is_some());
         // The same regions again give the same snapshot.
-        assert_eq!(main.merge("rolling", &[Store::new(&a.root), Store::new(&b.root)]).unwrap(), both);
+        assert_eq!(main.merge("rolling", &[Store::new(&a.root), Store::new(&b.root)], &[]).unwrap(), both);
+
+        // Parts of a region join, and an old region can go.
+        let part = temp("part");
+        region(&part, "ch-lugano", 8601, 3);
+        let joined = main.merge("rolling", &[Store::new(&a.root), Store::new(&part.root)], &["it-como".into()]).unwrap();
+        let joined = main.snapshot(&joined).unwrap();
+        assert_eq!(joined.regions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["ch-lugano"]);
+        assert_eq!(main.tiles(&joined).unwrap().keys().map(|t| t.x).collect::<Vec<_>>(), [8599, 8600, 8601, 8602]);
+        fs::remove_dir_all(part.root).unwrap();
 
         main.point("rolling", &first).unwrap();
         let channel = main.channel("rolling").unwrap().unwrap();
