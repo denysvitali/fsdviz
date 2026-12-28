@@ -63,6 +63,13 @@ pub fn take_trace() -> String {
     serde_json::json!({ "frames": r.frames, "stages": stages }).to_string()
 }
 
+/// What the map does (render/world.rs `status`), empty without one. Only while
+/// frames are traced.
+#[wasm_bindgen(js_name = mapStatus)]
+pub fn map_status() -> String {
+    crate::render::layers::world::STATUS.with_borrow(Clone::clone)
+}
+
 /// Worker entry point for a single FSDLOG block including its header.
 #[wasm_bindgen(js_name = expandBlock)]
 pub fn expand_block(data: &[u8]) -> Result<Vec<u8>, JsValue> {

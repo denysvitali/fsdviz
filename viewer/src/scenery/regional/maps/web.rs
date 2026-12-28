@@ -12,7 +12,7 @@ const LOADING: usize = 2;
 /// Tiles to remember, most of them missing.
 const TILES: usize = 64;
 
-fn base() -> Option<Rc<str>> {
+pub fn base() -> Option<Rc<str>> {
     thread_local! {
         static BASE: Option<Rc<str>> = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_MAPS__".into()).ok()
             .and_then(|v| v.as_string()).filter(|s| !s.is_empty()).map(|s| format!("{}/", s.trim_end_matches('/')).into());

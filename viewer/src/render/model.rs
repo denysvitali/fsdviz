@@ -73,6 +73,12 @@ impl Resources {
                     multisampled: false,
                 }),
                 layout_entry(2, both, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                // The map's.
+                layout_entry(13, both, wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }),
                 // The street light field. Fast shades vehicles per vertex.
                 layout_entry(5, both, TEXTURE),
                 layout_entry(6, both, SAMPLER),

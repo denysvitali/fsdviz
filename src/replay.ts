@@ -14,6 +14,8 @@ import sunset from "../assets/landscape/sunset.webp?url";
 import turf from "../assets/landscape/turf.webp?url";
 import Decoder from "./block.worker?worker";
 import type { Photo } from "../viewer/pkg/fsd_viewer.js";
+import { storeUrl } from "./explore/store";
+import { map } from "./mapHost";
 import { fileLoader, startViewer } from "./viewer";
 
 // The car's host reads these two from the car instead.
@@ -28,8 +30,12 @@ const take = async (name: Photo) => {
   return bytes ?? photo(name);
 };
 
+const params = new URLSearchParams(location.search);
+// The map (docs/maps.md). Without a store beside the page there is none.
+Object.assign(globalThis, { __FSDVIZ_MAPS__: storeUrl(params.get("maps"), location.href) });
+
 const root = document.getElementById("root")!;
-startViewer(wasm, Decoder, take)
+startViewer(wasm, Decoder, take, map)
   // ?url=<recording> opens one from a server that allows it (CORS).
-  .then((mount) => mount(root, { explorer: true, url: new URLSearchParams(location.search).get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
+  .then((mount) => mount(root, { explorer: true, url: params.get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
   .catch((e) => { root.textContent = `Could not start replay · ${e}`; });

@@ -185,6 +185,8 @@ impl Paint {
 }
 
 impl Painter for Paint {
+    fn scenery(&self) -> bool { true }
+
     #[cfg(feature = "native")]
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         let group = self.group(&self.kit.uniform("street paint", &Uniform::default()));
@@ -236,7 +238,7 @@ impl SceneLayer for StreetPaint {
             self.painter = Some(p);
         }
         let Some(painter) = &self.painter else { return };
-        let on = on && !r.scenery.snap().preparing();
+        let on = on && !r.scenery.snap().preparing() && !r.mapped();
         let geo = f.pose.filter(|p| on && p.heading.is_finite()).and_then(|p| r.scenery.geo(&f.log.route, f.poses, Some(&p), f.time));
         let seen = r.pavement.as_ref().map(|p| (p.lanes.clone(), p.placement));
         let (Some(geo), Some((lanes, placement))) = (geo.filter(|g| g.presence > 0.), seen) else {

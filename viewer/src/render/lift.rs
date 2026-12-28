@@ -11,6 +11,9 @@ use crate::render::gpu::{layout_entry, linear, texture_2d, SAMPLER, TEXTURE};
 use glam::{Mat4, Vec2, Vec3};
 use std::rc::Rc;
 
+/// Heights along an edge of the field of our road's slope.
+pub const FIELD: usize = FINE;
+
 pub struct Lift {
     texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
@@ -36,6 +39,8 @@ pub struct Grade {
     fields: [Rc<Vec<f32>>; 2],
     /// The lowest and the highest of each.
     reach: [f32; 2],
+    /// What was written from the map (render/world.rs).
+    draped: Option<(u64, u64)>,
     /// `FrameUniform::grade`: all zero is level.
     pub rows: [[f32; 4]; 3],
 }
@@ -45,7 +50,12 @@ impl Grade {
     const SPAN: f32 = FINE as f32 * SPACING;
 
     pub fn write(&mut self, queue: &wgpu::Queue, hills: &Hillside) {
-        self.fields = hills.climb.clone();
+        self.draped = None;
+        self.upload(queue, hills.climb.clone());
+    }
+
+    fn upload(&mut self, queue: &wgpu::Queue, fields: [Rc<Vec<f32>>; 2]) {
+        self.fields = fields;
         let at = |field: &[f32], i: usize| half(field.get(i).copied().unwrap_or(0.));
         let texels: Vec<[u16; 2]> = (0..FINE * FINE).map(|i| [at(&self.fields[0], i), at(&self.fields[1], i)]).collect();
         crate::render::texture::write_pixels(queue, &self.texture, bytemuck::cast_slice(&texels));
@@ -66,6 +76,36 @@ impl Grade {
         self.rows[2] = [car, low, high, 0.];
     }
 
+    /// The heights of the map instead of a guess: `of` names them.
+    pub fn drape(&mut self, queue: &wgpu::Queue, of: (u64, u64), heights: &[f32]) {
+        if self.draped == Some(of) { return; }
+        let field = Rc::new(heights.to_vec());
+        self.upload(queue, [field.clone(), field]);
+        self.draped = Some(of);
+    }
+
+    /// Whether the map's heights went where the hills had theirs.
+    pub fn draped(&self) -> bool {
+        self.draped.is_some()
+    }
+
+    /// Lays the map's heights, `span` metres about the origin of `inverse`,
+    /// which takes the scene there.
+    pub fn lie(&mut self, inverse: Mat4, span: f32) {
+        self.rows = [[0.; 4]; 3];
+        for (i, w) in [(0, 1.), (1, 0.)] {
+            self.rows[i] = [inverse.x_axis[i] / span, inverse.z_axis[i] / span, inverse.w_axis[i] / span + 0.5, w];
+        }
+        let car = self.above(Vec2::ZERO);
+        let [low, high] = self.reach.map(|v| v - car);
+        self.rows[2] = [car, low, high, 0.];
+    }
+
+    /// The height of the field at the car.
+    pub fn under(&self) -> f32 {
+        self.rows[2][0]
+    }
+
     pub fn level(&mut self) {
         self.rows = [[0.; 4]; 3];
     }
@@ -76,14 +116,17 @@ impl Grade {
 
     fn above(&self, p: Vec2) -> f32 {
         let [u, v] = [0, 1].map(|i| ((self.rows[i][0] * p.x + self.rows[i][1] * p.y + self.rows[i][2]) * FINE as f32 - 0.5).clamp(0., (FINE - 1) as f32 - 1e-3));
-        let (i, fx, fy) = (v as usize * FINE + u as usize, u.fract(), v.fract());
-        let [before, after] = [0, 1].map(|k| {
-            let field = &self.fields[k];
-            if field.is_empty() { return 0.; }
-            let row = |i: usize| field[i] + (field[i + 1] - field[i]) * fx;
-            row(i) + (row(i + FINE) - row(i)) * fy
-        });
+        let [before, after] = [0, 1].map(|k| Self::sample(&self.fields[k], Vec2::new(u, v)));
         before + (after - before) * self.rows[1][3]
+    }
+
+    /// Between the values of a field, by column and row.
+    pub fn sample(field: &[f32], at: Vec2) -> f32 {
+        if field.is_empty() { return 0.; }
+        let [x, y] = at.to_array().map(|v| v.clamp(0., (FINE - 1) as f32 - 1e-3));
+        let (i, fx, fy) = (y as usize * FINE + x as usize, x.fract(), y.fract());
+        let row = |i: usize| field[i] + (field[i + 1] - field[i]) * fx;
+        row(i) + (row(i + FINE) - row(i)) * fy
     }
 
     /// Metres our road lies higher at a scene (x, z) than at the car: `grade_at`
@@ -136,7 +179,7 @@ impl Lift {
         let bed = field("sunken ground", hollow::SIZE);
         let climb = field("slope of our road", FINE);
         Self {
-            grade: Grade { view: climb.create_view(&Default::default()), texture: climb, fields: Default::default(), reach: [0.; 2], rows: [[0.; 4]; 3] },
+            grade: Grade { view: climb.create_view(&Default::default()), texture: climb, fields: Default::default(), reach: [0.; 2], draped: None, rows: [[0.; 4]; 3] },
             bed_view: bed.create_view(&Default::default()),
             bed,
             hollow: [[0.; 4]; 2],
@@ -219,7 +262,7 @@ impl Lift {
             layout_entry(7, wgpu::ShaderStages::VERTEX, TEXTURE),
             layout_entry(8, wgpu::ShaderStages::VERTEX_FRAGMENT, SAMPLER),
             layout_entry(9, wgpu::ShaderStages::VERTEX_FRAGMENT, TEXTURE),
-            layout_entry(12, wgpu::ShaderStages::VERTEX, TEXTURE),
+            layout_entry(12, wgpu::ShaderStages::VERTEX_FRAGMENT, TEXTURE),
         ]
     }
 }

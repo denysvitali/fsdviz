@@ -38,7 +38,7 @@ impl Maps {
 /// Which shards the open store has, for the drawing thread.
 static SHARDS: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
 
-fn directory() -> Option<&'static Path> {
+pub fn directory() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| std::env::var_os("FSDVIZ_MAPS").filter(|s| !s.is_empty()).map(PathBuf::from)).as_deref()
 }

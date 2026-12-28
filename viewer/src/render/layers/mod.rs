@@ -98,6 +98,8 @@ pub mod signs;
 pub mod traffic;
 pub mod traffic_mesh;
 pub mod traffic_models;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub(crate) mod world;
 
 /// Fresh layers for a newly opened drive.
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -116,6 +118,7 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
     let aerial = aerial_gpu::Aerial::new(photo, grove.clone(), parking.paint.clone());
     let street_paint = street_paint::StreetPaint::new(parking.paint.clone());
     vec![
+        Box::new(world::WorldLayer::default()),
         // Before every layer that draws from `scenery.details`.
         Box::new(street_details::StreetDetails::default()),
         #[cfg(target_arch = "wasm32")]

@@ -83,6 +83,8 @@ struct RoadPainter {
 }
 
 impl Painter for RoadPainter {
+    fn scenery(&self) -> bool { true }
+
     #[cfg(feature = "native")]
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         self.surface.warm_paving(pass);
@@ -126,8 +128,8 @@ struct Inputs {
     /// The walls and the laid road follow them, and they may arrive while
     /// paused.
     around: [u64; 5],
-    /// The map covers what a scan does.
-    covered: bool,
+    /// The map covers what a scan does, or is all there is.
+    covered: [bool; 2],
     hills: [[f32; 4]; 2],
 }
 
@@ -771,13 +773,13 @@ impl SceneLayer for Road {
             && r.scenery.geo(&f.log.route, f.poses, self.pose.as_ref(), f.time).is_some_and(|g| g.presence >= 1.);
         let inputs = Inputs {
             time: f.time, records: f.records, layers: f.layers, quality: f.quality, landscape: env.landscape,
-            around: [r.street_map.revision(), r.street_map.town.version, r.built.version.into(), r.scenery.solutions(), r.hillside.steps], covered, hills: r.lift.placement,
+            around: [r.street_map.revision(), r.street_map.town.version, r.built.version.into(), r.scenery.solutions(), r.hillside.steps], covered: [covered, r.mapped()], hills: r.lift.placement,
         };
         let mut changed = false;
         if self.inputs != Some(inputs) {
             let pose = f.pose;
             // The map draws the laid road, and nothing shows the scan itself.
-            self.unseen = covered && self.seen.is_some_and(|(_, laid)| laid);
+            self.unseen = r.mapped() || covered && self.seen.is_some_and(|(_, laid)| laid);
             let show = !signals_only && image && !raw;
             let pair = Self::surfaces(analysis, &self.timeline, f, pose.as_ref(), show, self.unseen);
             // Recorded scans take priority. A missing lane packet at a
@@ -796,6 +798,11 @@ impl SceneLayer for Road {
                 }
             }
             self.barriers.update(r, f, section);
+            // The map is the road. All else here comes back with the layers.
+            if r.mapped() {
+                (self.inputs, self.seen, self.shown, r.pavement) = (Some(inputs), None, false, None);
+                return;
+            }
             let estimate = section.filter(|_| has(Toggle::Contours));
             analysis.estimate = estimate.map(|s| (s.revision, env.landscape));
             self.shown = (pair.is_some() || analysis.estimate.is_some()) && has(Toggle::Contours);
@@ -884,6 +891,7 @@ impl SceneLayer for Road {
             }
             changed = true;
         }
+        if r.mapped() { return; }
         let Some(analysis) = self.analysis.as_mut() else { return };
         let estimated = analysis.estimate.is_some();
         let scenery = env.landscape;

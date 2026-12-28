@@ -28,6 +28,7 @@ struct Frame {
     hills: array<vec4f, 2>, // scene x,z,1 -> raised ground u, v; strength, eased
     hollow: array<vec4f, 2>, // scene x,z,1 -> sunken ground u, v; strength, turned
     grade: array<vec4f, 3>, // scene x,z,1 -> height of our road u, v; strength, eased; at the car, lowest, highest
+    world: array<vec4f, 9>, // the map's shadows: two matrices from the scene as it is drawn; their texels in metres, -, exposure
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -42,6 +43,7 @@ struct Frame {
 @group(0) @binding(10) var noise_map: texture_2d<f32>;
 @group(0) @binding(11) var wrapped_field_sampler: sampler;
 @group(0) @binding(12) var grade_field: texture_2d<f32>;
+@group(0) @binding(13) var world_shadow: texture_depth_2d;
 
 const PI: f32 = 3.14159265;
 
@@ -178,6 +180,33 @@ const PAINT_ABOVE: f32 = -0.06; // straight strokes on a crest
 const GROUND_BELOW: f32 = 0.07; // aerial.wgsl, below the paint and wear
 const FLOOR_BELOW: f32 = 0.14; // road.wgsl
 const VALLEY_BELOW: f32 = 0.5; // valley.wgsl, the coarsest
+
+// In the shade of the map's houses and trees (render/world.rs), 1 in the sun.
+fn world_sun(world: vec3f, normal: vec3f) -> f32 {
+    if (frame.world[8].x <= 0.) {
+        return 1.;
+    }
+    let at = vec4f(world.x, world.y + grade_at(world.xz), world.z, 1.);
+    let near = mat4x4f(frame.world[0], frame.world[1], frame.world[2], frame.world[3]) * (at + vec4f(normal * frame.world[8].x * 1.6, 0.));
+    if (near.x > 0.004 && near.x < 0.496 && near.y > 0.004 && near.y < 0.996) {
+        return world_penumbra(near.xyz);
+    }
+    let far = mat4x4f(frame.world[4], frame.world[5], frame.world[6], frame.world[7]) * (at + vec4f(normal * frame.world[8].y * 1.6, 0.));
+    if (far.x < 0.504 || far.x > 0.996 || far.y < 0.004 || far.y > 0.996) {
+        return 1.;
+    }
+    return world_penumbra(far.xyz);
+}
+
+fn world_penumbra(q: vec3f) -> f32 {
+    let e = vec2f(0.5, 1.) / f32(textureDimensions(world_shadow).y);
+    var light = 0.;
+    light += textureSampleCompareLevel(world_shadow, shadow_sampler, q.xy + e * vec2f(0.5, -1.4), q.z);
+    light += textureSampleCompareLevel(world_shadow, shadow_sampler, q.xy + e * vec2f(1.4, 0.5), q.z);
+    light += textureSampleCompareLevel(world_shadow, shadow_sampler, q.xy + e * vec2f(-0.5, 1.4), q.z);
+    light += textureSampleCompareLevel(world_shadow, shadow_sampler, q.xy + e * vec2f(-1.4, -0.5), q.z);
+    return light * 0.25;
+}
 
 // Metres our road lies higher there than at the car.
 fn grade_at(p: vec2f) -> f32 {
@@ -324,9 +353,9 @@ fn finish(color: vec3f) -> vec3f {
     var c = min(color, vec3f(1.0));
     if (frame.to_sun.w > 0.5) {
         if (recorded_light()) {
-            c = film(color * exposure());
+            c = film(color * exposure() * max(frame.world[8].w, 1.));
         } else {
-            c = neutral(color);
+            c = neutral(color * max(frame.world[8].w, 1.));
         }
     }
     if (frame.fog.w > 0.5) {
@@ -399,9 +428,9 @@ fn cloud_cover(world: vec3f) -> f32 {
 // 0 = shadowed, 1 = lit.
 fn sun_visibility(world: vec3f, normal: vec3f) -> f32 {
     if (frame.camera.w < 0.5) {
-        return 1.0;
+        return world_sun(world, normal);
     }
-    return sun_shadow(world, normal) * (1.0 - cloud_cover(world));
+    return sun_shadow(world, normal) * world_sun(world, normal) * (1.0 - cloud_cover(world));
 }
 
 fn sun_shadow(world: vec3f, normal: vec3f) -> f32 {

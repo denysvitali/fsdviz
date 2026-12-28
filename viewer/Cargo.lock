@@ -609,6 +609,8 @@ dependencies = [
  "js-sys",
  "leptos",
  "map-format",
+ "map-render",
+ "map-runtime",
  "pollster",
  "raw-window-handle",
  "rustix",
@@ -1475,6 +1477,7 @@ dependencies = [
 name = "map-format"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "prost",
  "prost-build",
@@ -1482,6 +1485,28 @@ dependencies = [
  "ruzstd",
  "sha2",
  "zstd",
+]
+
+[[package]]
+name = "map-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "map-format",
+ "wgpu",
+]
+
+[[package]]
+name = "map-runtime"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "js-sys",
+ "map-format",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

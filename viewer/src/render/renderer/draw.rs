@@ -128,7 +128,7 @@ impl Renderer {
         let budget = self.draw_budget();
         let compact = self.live.is_some_and(|d| d.lighting == LiveLighting::Compact);
         let parked = self.parked.is_some();
-        let uniform = self.frame_uniform(&budget, compact);
+        let mut uniform = self.frame_uniform(&budget, compact);
         let span = trace::span("instances");
         for m in &mut self.models {
             m.sync(&self.gpu.device, &self.res);
@@ -145,6 +145,8 @@ impl Renderer {
         });
         drop(span);
         self.targets();
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.prepare_world(&mut encoder, &mut uniform);
         #[cfg(target_arch = "wasm32")]
         let bloom = self.prepare_post();
         let mut uploaded = uniform;
@@ -163,10 +165,9 @@ impl Renderer {
         }
         drop(span);
         let encoding = trace::span("encode");
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let signals = if !parked && budget.shadow_map == 0 { self.prepare_body(&mut encoder, uniform.for_body(self.lift.grade.tilt())) } else { None };
         let cached = self.body.as_ref().zip(signals);
-        let reuse = self.live.is_some() && budget.shadow_map > 0 && !self.painters.iter().any(|p| p.borrow().casts_shadow());
+        let reuse = self.live.is_some() && budget.shadow_map > 0 && !self.painters().any(|p| p.borrow().casts_shadow());
         if budget.shadow_map > 0 && ShadowView::refresh(&mut self.shadow_at, uniform.shadow, compact, reuse) {
             self.draw_shadows(&mut encoder, budget.shadow_map, compact);
         }
@@ -213,6 +214,32 @@ impl Renderer {
         if present {
             self.gpu.present(frame);
         }
+    }
+
+    /// All but those the map stands in for.
+    fn painters(&self) -> impl Iterator<Item = &super::PainterRef> {
+        let mapped = self.mapped();
+        self.painters.iter().filter(move |p| !(mapped && p.borrow().scenery()))
+    }
+
+    /// The map's own shadows, and what the scene must know of them.
+    fn prepare_world(&mut self, encoder: &mut wgpu::CommandEncoder, uniform: &mut FrameUniform) {
+        if !self.mapped() { return; }
+        let _span = trace::span("map");
+        let eye = self.camera.eye();
+        let seen = crate::render::world::Seen {
+            forward: self.camera.forward(),
+            fov: self.camera.lens().fov_y(),
+            size: [self.draw_size.0, self.draw_size.1],
+            ground: self.lift.grade.at(glam::Vec2::new(eye.x, eye.z)),
+            focus: self.camera.subject().map(|at| (at, 2.6)),
+        };
+        let Some(world) = &mut self.world else { return };
+        world.prepare(encoder, &seen, self.lift.grade.tilt(), uniform);
+        let shadow = world.renderer.shadow_map();
+        if *shadow != self.world_shadow { self.group(); }
+        // Tiles bring their trims over some frames.
+        self.dirty |= self.world.as_ref().is_some_and(|w| w.unfinished());
     }
 
     /// The camera, light and scenery every shader reads.
@@ -299,7 +326,7 @@ impl Renderer {
         for m in self.models.iter().filter(|m| m.visible && !m.instances().is_empty()) {
             m.draw_shadow(&mut pass, &mut bound);
         }
-        for painter in &self.painters {
+        for painter in self.painters() {
             painter.borrow().shadow(&mut pass);
         }
     }
@@ -376,7 +403,13 @@ impl Renderer {
                 }
             }
         }
-        let painters: Vec<_> = self.painters.iter().filter(|_| !parked).map(|p| p.borrow()).collect();
+        // The cars hide parts of it, and it leaves its own bind groups.
+        let mapped = self.mapped();
+        if let Some(world) = self.world.as_ref().filter(|_| mapped) {
+            world.renderer.draw(&mut pass);
+            pass.set_bind_group(0, &self.frame_group, &[]);
+        }
+        let painters: Vec<_> = self.painters().filter(|_| !parked).map(|p| p.borrow()).collect();
         for painter in &painters {
             painter.opaque(&mut pass);
         }
@@ -385,6 +418,7 @@ impl Renderer {
         for painter in &painters {
             drawn |= painter.sky(&mut pass);
         }
+        drawn |= mapped && !recorded;
         if let Some(studio) = &targets.studio {
             pass.set_pipeline(&self.pipelines.studio);
             pass.set_bind_group(1, &studio.reflection.group, &[]);
@@ -445,7 +479,7 @@ impl Renderer {
                 }
             }
         }
-        for painter in self.painters.iter().filter(|_| !parked) {
+        for painter in self.painters().filter(|_| !parked) {
             painter.borrow().overlay(&mut pass);
         }
     }

@@ -139,7 +139,7 @@ fn neutralized(c: Vec3) -> Vec3 {
 }
 
 /// The rig the unlit palettes (road, paint) were chosen under.
-fn midday() -> Lighting {
+pub fn midday() -> Lighting {
     let key = &KEYS[KEYS.len() - 2];
     Lighting {
         sun_color: linear(key.sun.0),

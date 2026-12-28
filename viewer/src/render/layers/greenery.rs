@@ -214,7 +214,8 @@ mod layer {
             let map = r.display_mode.uses_map();
             let pose = f.pose.filter(|_| self.grove.borrow().presence > 0.);
             let geo = pose.and_then(|pose| r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time));
-            let grown = pose.zip(geo);
+            // The map brings its own plants. What the car measured stays.
+            let grown = pose.zip(geo).filter(|_| !r.mapped());
             // What the car measured doesn't wait for the map's plants.
             if grown.is_none() && r.roadside.is_empty() && r.planting.is_empty() {
                 // Prepare the map's pipelines with the other layers. The

@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 #[cfg(feature = "native")]
-pub(super) mod folder;
+pub(in crate::scenery) mod folder;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 

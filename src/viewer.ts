@@ -14,7 +14,7 @@ import suv from "../assets/models/suv.glb?url";
 import sweeper from "../assets/models/sweeper.glb?url";
 import truck from "../assets/models/truck.glb?url";
 import van from "../assets/models/van.glb?url";
-import init, { mount, takeTrace, traceFrames, wasmMemory, type Photo, type TrafficModel } from "../viewer/pkg/fsd_viewer.js";
+import init, { mapStatus, mount, takeTrace, traceFrames, wasmMemory, type Photo, type TrafficModel } from "../viewer/pkg/fsd_viewer.js";
 import { uiBuild } from "./buildInfo";
 import "./replay.css";
 import "./instruments.css";
@@ -36,8 +36,15 @@ const traffic = fileLoader<TrafficModel>({
   ambulance, police, schoolbus, fire, construction, garbage, sweeper,
 });
 
+/** What the new map needs of a page (viewer/src/render/world/page.rs). */
+export interface MapHost {
+  worker(module: WebAssembly.Module): Worker;
+  /** By its path in the repository, through `decodePicture`. */
+  picture(module: WebAssembly.Module, name: string): Promise<Uint8Array | undefined>;
+}
+
 /** `photo` returns the bytes of a photo in assets/landscape by its name. */
-export async function startViewer(wasm: string, Decoder: new () => Worker, photo: (name: Photo) => Promise<ArrayBuffer | undefined>) {
+export async function startViewer(wasm: string, Decoder: new () => Worker, photo: (name: Photo) => Promise<ArrayBuffer | undefined>, map?: MapHost) {
   const tile = decoder(Decoder);
   const readers = [decoder(Decoder), decoder(Decoder)];
   const pool = expandPool(Decoder);
@@ -71,7 +78,8 @@ export async function startViewer(wasm: string, Decoder: new () => Worker, photo
       return (module: WebAssembly.Module, parking: Uint8Array<ArrayBuffer>, bytes: Uint8Array<ArrayBuffer>, width: number, height: number) =>
         run(module, { parking, bytes, width, height });
     },
-    wasmMemory, traceFrames, takeTrace,
+    wasmMemory, traceFrames, takeTrace, mapStatus,
+    ...(map && { __FSDVIZ_MAP__: map }),
   });
   await init({ module_or_path: wasm });
   return mount;

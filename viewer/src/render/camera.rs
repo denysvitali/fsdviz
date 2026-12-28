@@ -92,6 +92,8 @@ pub struct Lens {
 impl Lens {
     pub const NEAR: f32 = 0.2;
     pub const FAR: f32 = 740.0;
+    /// To the hills around the map (render/world.rs).
+    pub const HILLS: f32 = 30_000.0;
 
     fn base_fov(aspect: f32) -> f32 {
         (44.0 / aspect).clamp(44.0, 62.0)
@@ -110,7 +112,11 @@ impl Lens {
 
     /// Right-handed projection with wgpu's 0..1 depth range.
     pub fn projection(&self) -> Mat4 {
-        glam::camera::rh::proj::directx::perspective(self.fov_y(), self.aspect, Lens::NEAR, Lens::FAR)
+        self.reaching(Lens::FAR)
+    }
+
+    fn reaching(&self, far: f32) -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(self.fov_y(), self.aspect, Lens::NEAR, far)
     }
 }
 
@@ -330,6 +336,8 @@ pub struct CameraRig {
     junction: JunctionView,
     /// What is left of the opening glide (1 high above … 0 done).
     glide: f32,
+    /// Nothing farther is drawn.
+    far: f32,
     /// Metres up from the level scene to the slope it is drawn on: what the
     /// camera looks at, and the camera.
     slope: [f32; 2],
@@ -363,6 +371,7 @@ impl CameraRig {
             park: ParkView::default(),
             junction: JunctionView::default(),
             glide: 0.,
+            far: Lens::FAR,
             slope: [0.; 2],
         }
     }
@@ -383,7 +392,7 @@ impl CameraRig {
 
     /// Switches view and resets to its preset, as picking it in the UI does.
     pub fn set_view(&mut self, view: View) {
-        *self = Self { center_z: self.center_z, crop: self.crop, page: self.page, ..Self::new(view, self.lens().aspect) };
+        *self = Self { center_z: self.center_z, crop: self.crop, page: self.page, far: self.far, ..Self::new(view, self.lens().aspect) };
     }
 
     pub fn crop(&self) -> f32 {
@@ -829,8 +838,23 @@ impl CameraRig {
         glam::camera::rh::view::look_at_mat4(self.eye(), self.target(), Vec3::Y)
     }
 
+    /// Unit vector into the picture.
+    pub fn forward(&self) -> Vec3 {
+        (self.target() - self.eye()).normalize_or(Vec3::NEG_Z)
+    }
+
+    /// The vehicle that has to stay in sight. None from within it.
+    pub fn subject(&self) -> Option<Vec3> {
+        self.fixed.is_none().then(|| self.centred(self.orbit.focus))
+    }
+
     pub fn view_projection(&self) -> Mat4 {
-        self.lens().projection() * self.view_matrix()
+        self.lens().reaching(self.far) * self.view_matrix()
+    }
+
+    /// Returns whether that changes the picture.
+    pub fn see(&mut self, far: f32) -> bool {
+        std::mem::replace(&mut self.far, far) != far
     }
 }
 

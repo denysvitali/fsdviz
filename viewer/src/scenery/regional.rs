@@ -26,6 +26,17 @@ pub mod maps;
 #[cfg(feature = "native")]
 mod mirror;
 
+/// Where the map's store is, if there may be one.
+#[cfg(feature = "native")]
+pub fn maps_folder() -> Option<&'static std::path::Path> {
+    maps::folder::directory()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn maps_address() -> Option<std::rc::Rc<str>> {
+    maps::web::base()
+}
+
 pub(super) fn known(id: TileId) -> bool {
     #[cfg(feature = "native")]
     if maps::folder::known(id) || mirror::known(id) {

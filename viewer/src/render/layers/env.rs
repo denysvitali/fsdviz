@@ -34,6 +34,8 @@ struct EnvPainter {
 }
 
 impl Painter for EnvPainter {
+    fn scenery(&self) -> bool { true }
+
     fn casts_shadow(&self) -> bool {
         self.town.casts_shadow()
     }

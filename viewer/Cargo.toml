@@ -24,8 +24,11 @@ earcut = "0.4"
 # Terrain tiles, decoded exactly (scenery/elevation.rs).
 image-webp = { version = "0.2", default-features = false }
 
-# Map stores (scenery/regional/maps.rs). Reads only: neither GIS nor C.
+# The map (render/world.rs, scenery/regional/maps.rs). Reads and draws only:
+# neither GIS nor C.
 map-format = { path = "../crates/map-format" }
+map-render = { path = "../crates/map-render" }
+map-runtime = { path = "../crates/map-runtime" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -72,7 +75,7 @@ web-sys = { version = "0.3", features = [
   "MediaRecorder", "MediaRecorderOptions", "MediaStream", "MediaStreamTrack", "BlobEvent",
   "RecordingState", "RequestInit", "RequestCache", "Headers",
   "Cache", "CacheStorage", "RequestMode", "RequestCredentials", "ReferrerPolicy", "Location", "Navigator",
-  "MessageChannel", "MessagePort", "AbortSignal",
+  "MessageChannel", "MessagePort", "AbortSignal", "Worker",
 ] }
 wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
 leptos = { version = "0.8", features = ["csr"] }
@@ -80,6 +83,7 @@ console_error_panic_hook = "0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 map-format = { path = "../crates/map-format", features = ["write"] }
+map-runtime = { path = "../crates/map-runtime", features = ["fixture"] }
 # A device that checks every call and draws nothing.
 wgpu = { version = "31", default-features = false, features = ["std", "noop"] }
 

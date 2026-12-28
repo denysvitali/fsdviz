@@ -60,6 +60,10 @@ pub struct FrameUniform {
     /// The slope of our road (`Grade` in lift.rs): the same, with the heights
     /// at the car and of the lowest and highest place in metres.
     pub grade: [[f32; 4]; 3],
+    /// The map's shadows (render/world.rs): from the scene, bent to its slope,
+    /// to a near and a far square, then their texels in metres and by how much
+    /// the map brightens the picture. All zero without a map.
+    pub world: [[f32; 4]; 9],
 }
 
 /// The recording car as a light source.
@@ -112,6 +116,7 @@ impl FrameUniform {
             hills: [[0.0; 4]; 2],
             hollow: [[0.0; 4]; 2],
             grade: [[0.0; 4]; 3],
+            world: [[0.0; 4]; 9],
         }
     }
 
@@ -162,6 +167,7 @@ impl FrameUniform {
         self.hills = [[0.; 4]; 2];
         self.hollow = [[0.; 4]; 2];
         self.grade = grade;
+        self.world = [[0.; 4]; 9];
         self
     }
 }
@@ -289,7 +295,7 @@ mod tests {
 
     #[test]
     fn layouts_match_the_shader_inputs() {
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 26 * 16);
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 35 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, scenery), 3 * 64 + 9 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, tint), 3 * 64 + 15 * 16);
         assert_eq!(Instance::SIZE, 96);

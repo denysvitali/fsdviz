@@ -302,6 +302,8 @@ impl AerialPainter {
 }
 
 impl Painter for AerialPainter {
+    fn scenery(&self) -> bool { true }
+
     #[cfg(feature = "native")]
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         let blank = self.blank();

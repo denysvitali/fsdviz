@@ -191,6 +191,93 @@ macro_rules! rehearse {
     };
 }
 
+/// A map of nothing but asphalt, which climbs by one in twenty to the east. It
+/// covers the units around the demo's first streets that `has` lets through.
+fn slope(has: impl Fn(map_format::TileId) -> bool) -> map_runtime::Memory {
+    use map_format::{mesh::{Triangles, Vertex}, proto::{Material, RenderTile, Run}, TileId, RENDER_EXTENT};
+    let top = TileId::containing(47.3665_f64.to_radians(), 8.536_f64.to_radians(), 12);
+    let tile = |id: TileId| {
+        let edge = RENDER_EXTENT as i32;
+        let height = |u: f64| {
+            let (lat, lon) = id.at(u, 0.5);
+            let east = crate::analysis::route::local_position(top.at(0.5, 0.5), (lat, lon)).0;
+            ((400. + east / 20.) * 1000.).round() as i32
+        };
+        let ground = Triangles {
+            vertices: [[0, edge], [edge, edge], [edge, 0], [0, 0]].map(|[x, y]| Vertex { at: [x, y, height(f64::from(x) / f64::from(edge))], uv: [0; 2] }).to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            runs: vec![Run { vertices: 4, ..Default::default() }],
+        };
+        RenderTile { z: id.z.into(), x: id.x, y: id.y, base_cm: 0, meshes: vec![ground.encode(Material::Asphalt)], instances: vec![] }
+    };
+    let units: Vec<TileId> = top.descendants(14).collect();
+    let fine: Vec<TileId> = units.iter().filter(|id| has(**id)).flat_map(|id| id.descendants(16)).collect();
+    map_runtime::fixture::store(std::iter::once(top).chain(units).chain(fine).map(tile), [])
+}
+
+impl Stage {
+    fn lay(&self, store: map_runtime::Memory) {
+        let world = crate::render::world::World::made_up(&self.scene.renderer(), store);
+        self.scene.renderer.borrow_mut().set_world(world);
+    }
+}
+
+#[test]
+fn the_map_is_the_world_where_there_is_one() {
+    let mut stage = Stage::new(demo(), looks()[0]);
+    stage.lay(slope(|_| true));
+    stage.rest(31.);
+    {
+        let mut r = stage.scene.renderer.borrow_mut();
+        assert!(r.mapped() && r.lift.placement[0][3] == 0.);
+        // What stands beside the car stands on the slope.
+        let pose = crate::analysis::pose::pose_at(&stage.drive.log().poses, 31.).unwrap();
+        let geo = r.scenery.geo(&stage.drive.log().route, Poses::Local(&stage.drive.log().poses), Some(&pose), 31.).unwrap();
+        let east = geo.enu_to_scene(geo.car()).transform_point3(glam::Vec3::X * 40.);
+        let up = r.lift.grade.at(glam::Vec2::new(east.x, east.z));
+        assert!((up - 2.).abs() < 0.03 && r.lift.grade.at(glam::Vec2::ZERO).abs() < 1e-3, "{up}");
+    }
+    stage.play(40., 45);
+    assert!(stage.scene.renderer().mapped());
+    stage.rest(23.);
+    stage.layers = stage.layers.show(DisplayMode::Satellite);
+    stage.rest(23.);
+    assert!(!stage.scene.renderer().mapped());
+}
+
+/// How well the map lies on the lanes that the demo's car sees, second by
+/// second: `FSDVIZ_MAPS=DIR cargo test --features native lanes_on_the_map --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn lanes_on_the_map() {
+    let folder = std::env::var_os("FSDVIZ_MAPS").expect("FSDVIZ_MAPS");
+    let mut stage = Stage::new(demo(), looks()[0]);
+    let world = crate::render::world::World::made_up(&stage.scene.renderer(), map_runtime::Folder::new(&folder));
+    stage.scene.renderer.borrow_mut().set_world(world);
+    stage.rest(2.);
+    let mut gaps = vec![];
+    for second in 2..190 {
+        for i in 0..12 { stage.frame(f64::from(second) + f64::from(i) / 12., true); }
+        let r = stage.scene.renderer();
+        let w = &r.world.as_ref().unwrap().watch;
+        println!("{second:4} s  mapped {}  gap {:?}  off {:?}", r.mapped(), w.gap, w.estimate.map(|e| (e.right, e.yaw, e.confidence)));
+        gaps.extend(w.gap.filter(|_| r.mapped()));
+    }
+    gaps.sort_by(f32::total_cmp);
+    let share = |p: f64| gaps[((gaps.len() - 1) as f64 * p) as usize];
+    println!("{} seconds with lanes: median {:.2} m, nine in ten {:.2} m", gaps.len(), share(0.5), share(0.9));
+}
+
+#[test]
+fn a_map_that_ends_hands_over_to_the_layers() {
+    let mut stage = Stage::new(demo(), looks()[0]);
+    // Only terrain here: no streets to stand on.
+    stage.lay(slope(|_| false));
+    stage.rest(31.);
+    assert!(!stage.scene.renderer().mapped());
+}
+
 rehearse! {
     a_paused_replay_comes_to_rest: rests;
     a_paused_replay_takes_in_a_map_that_comes_late: takes_in_a_late_map;

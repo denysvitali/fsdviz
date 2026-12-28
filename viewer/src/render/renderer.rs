@@ -62,6 +62,9 @@ pub trait Painter {
     fn warm_shadow(&mut self, _pass: &mut wgpu::RenderPass<'_>) {}
     /// Geometry outside the model list needs its own shadow draw.
     fn casts_shadow(&self) -> bool { false }
+    /// It draws what the map has as well: ground, streets, houses, trees. It
+    /// rests while that is the world (render/world.rs).
+    fn scenery(&self) -> bool { false }
     /// Depth from the sun (Full only).
     fn shadow(&self, _pass: &mut wgpu::RenderPass<'_>) {}
     /// Opaque geometry, after the models'.
@@ -207,6 +210,10 @@ pub struct Renderer {
     pub street_map: crate::render::layers::street_map::StreetMap,
     /// Real scenery drawn near the car opens the haze; layers report.
     pub scenery_haze: crate::render::haze::SceneryHaze,
+    /// The map, once there is one.
+    pub world: Option<crate::render::world::World>,
+    /// The map's shadows, as `frame_group` has them.
+    world_shadow: wgpu::TextureView,
     /// How far inside a mapped tunnel the car is, 0 to 1.
     pub enclosed: f32,
     /// The pose's east, north and heading: pins procedural materials.
@@ -236,7 +243,8 @@ impl Renderer {
         let street_light = StreetLight::new(&gpu.device);
         let lift = Lift::new(&gpu.device);
         let noise = Noise::new(&gpu.device, &gpu.queue);
-        let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light, &lift, &noise);
+        let world_shadow = shadow_map(&gpu.device, 1);
+        let frame_group = frame_group(&gpu.device, &res, &frame_buffer, [&shadow_view, &world_shadow], &street_light, &lift, &noise);
         let [hills, sampler, bed, climb] = lift.entries();
         let [grain, grain_sampler] = noise.entries();
         let shadow_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -313,6 +321,8 @@ impl Renderer {
             draped: false,
             street_map: Default::default(),
             scenery_haze: Default::default(),
+            world: None,
+            world_shadow,
             enclosed: 0.,
             anchor: [0.; 3],
         }
@@ -349,7 +359,7 @@ impl Renderer {
         if old.shadow_map != self.budget.shadow_map {
             self.shadow_at = None;
             self.shadow_view = shadow_map(&self.gpu.device, self.budget.shadow_map);
-            self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, &self.shadow_view, &self.street_light, &self.lift, &self.noise);
+            self.group();
         }
         self.refit();
         self.dirty = true;
@@ -527,6 +537,27 @@ impl Renderer {
         let target = Rc::as_ptr(painter).cast::<()>();
         self.painters.retain(|p| Rc::as_ptr(p).cast::<()>() != target);
         self.dirty = true;
+    }
+
+    /// Whether the map is the world this frame.
+    pub fn mapped(&self) -> bool {
+        self.parked.is_none() && self.world.as_ref().is_some_and(|w| w.shown())
+    }
+
+    /// Shows the map's world from now on.
+    pub fn set_world(&mut self, world: crate::render::world::World) {
+        self.world = Some(world);
+        self.group();
+        self.dirty = true;
+    }
+
+    /// Group 0, whenever a shadow map is another one.
+    fn group(&mut self) {
+        if let Some(world) = &mut self.world {
+            world.show(&self.shadow_view, &self.street_light.view);
+            self.world_shadow = world.renderer.shadow_map().clone();
+        }
+        self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, [&self.shadow_view, &self.world_shadow], &self.street_light, &self.lift, &self.noise);
     }
 
     /// Layouts and samplers shared with the models.
@@ -749,7 +780,7 @@ fn effective(gpu: &Gpu, quality: Quality) -> Budget {
     budget
 }
 
-fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, shadow: &wgpu::TextureView, street: &StreetLight, lift: &Lift, noise: &Noise) -> wgpu::BindGroup {
+fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, [shadow, world]: [&wgpu::TextureView; 2], street: &StreetLight, lift: &Lift, noise: &Noise) -> wgpu::BindGroup {
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         compare: Some(wgpu::CompareFunction::LessEqual),
         ..linear("shadow")
@@ -763,6 +794,7 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
             wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(world) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&street.view) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&street.sampler) },
             hills,

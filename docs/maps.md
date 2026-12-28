@@ -117,6 +117,16 @@ The goal is a photo, not a model. The reference is the [waterfront pilot](surfac
 - **Light**: the host fills [`Light`](../crates/map-render/src/light.rs): sun or moon, sky, haze, exposure and lit lamps, for the day and the night. Two squares of sun shadows and one seen from straight above, which tells how much of the sky a place sees. The shaders map the tones themselves, so no pass follows.
 - **Shaders** must also compile in Chrome, which is stricter than naga. Compile and draw every pipeline in `warm`.
 
+## In the replay and the car
+
+[world.rs](../viewer/src/render/world.rs) draws the map in the viewer's own pass, as soon as it has the ground around the car. Then it is the world: painters of the same things (`Painter::scenery`) rest. Outside the map, and in Satellite and Signals only, everything stays as without one.
+
+- **Camera and depth**: the viewer hands over its own matrix and depth ([host.rs](../crates/map-render/src/host.rs)). [`GeoFrame`](../viewer/src/analysis/geo.rs) says where the scene lies on the ellipsoid.
+- **Ground**: a field of the map's heights around the car, 336 m wide, takes the place of the guessed slope (`Grade` in [lift.rs](../viewer/src/render/lift.rs)). So all that the car reports stands on the map without knowing of it. The field grows outward from the car's storey: below a bridge it stays below. The map's ground lies 12 cm deeper in the depth buffer, for ribbons and decals to stay in sight.
+- **Light**: the viewer's sun, sky, haze and lamps. Each side has its own shadow map and looks into the other's.
+- **The car knows better**: [live.rs](../viewer/src/render/world/live.rs) lays the map's lane lines onto those the car sees, by a shift and a turn. A line it sees where the map has none is painted, and a mapped line beside it that it doesn't see goes. Nothing mapped stands where the car drove.
+- **In the way**: what hides the car from the camera leaves pixel by pixel.
+
 ## Levels
 
 | Level | Edge at 46° N | Holds |

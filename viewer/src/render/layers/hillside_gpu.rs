@@ -343,6 +343,13 @@ impl SceneLayer for Ground {
             && r.scenery_detail() != SceneryDetail::Off && r.parked.is_none();
         let old = r.lift.placement;
         r.lift.placement = [[0.; 4]; 2];
+        if r.mapped() {
+            // The map's own ground bends the scene.
+            let grade = &r.lift.grade;
+            if r.camera.climb(|p| grade.at(p)) || old != r.lift.placement { r.request_redraw(); }
+            return;
+        }
+        let draped = r.lift.grade.draped();
         r.lift.grade.level();
         let geo = if on || !r.hillside.flat() { r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) } else { None };
         if let Some(geo) = geo {
@@ -351,7 +358,7 @@ impl SceneLayer for Ground {
             // Paused, show the result and not the way there.
             let passed = (f.playing || !f.seekable).then_some(passed);
             let another = r.hillside.fields != fields;
-            if another {
+            if another || draped {
                 r.lift.write(&r.gpu.queue, &r.hillside.before, &r.hillside.field.lift);
                 r.lift.grade.write(&r.gpu.queue, &r.hillside);
             }

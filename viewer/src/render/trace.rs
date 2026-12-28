@@ -118,6 +118,12 @@ pub fn take() -> Report {
 #[must_use]
 pub struct Span(Option<(&'static str, f64)>);
 
+/// Whether anyone reads it.
+#[cfg(target_arch = "wasm32")]
+pub fn on() -> bool {
+    ON.get() != 0
+}
+
 pub fn span(name: &'static str) -> Span {
     if ON.get() == 0 { return Span(None); }
     TRACE.with_borrow_mut(|t| t.open.push(0.));

@@ -44,7 +44,8 @@ unavailable or corrupt tile falls back to the embedded coverage.
 
 `FSDVIZ_MAPS=/srv/maps` points `fsd-apviz` at a store of the [map platform](maps.md).
 It reads the semantic tiles of channel `stable`, or `rolling` without one, and
-pins the snapshot until it restarts. Where that has no readable tile,
+pins the snapshot until it restarts. On the 3D map the pane also
+[draws the map itself](maps.md#in-the-replay-and-the-car), with channel `rolling`. Where that has no readable tile,
 `FSDVIZ_STREETS` and then the embedded coverage take over. This is scenery:
 what the car sees still comes first.
 
@@ -64,6 +65,7 @@ Change these together with the controller. Cars run any release of their contrac
 - `globalThis.__FSDVIZ_USB__` lists TeslaCam events for Time Machine. Optional.
 - `globalThis.__FSDVIZ_GOOGLE_KEY__` is a Map Tiles API key. Set it before `start()`. Optional.
 - `globalThis.__FSDVIZ_MAPS__` is the address of a map store, e.g. `./maps`, used like `FSDVIZ_MAPS` above. Set it before `start()`. The CSP must allow it. Optional.
+- `globalThis.__FSDVIZ_MAP__` lends a worker and pictures to draw that map with, `MapHost` in [`viewer.ts`](../src/viewer.ts). Optional: without it the map only informs the streets.
 - The dashboard's CSP blocks inline `style` attributes. Use Leptos `style:property=` or a class.
 - `fsd-apviz` still reads the five traffic models on stdin, but draws its own. Send them empty (length 0) to save the time.
 - `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs), [`native/input.rs`](../viewer/src/ui/native/input.rs) and [the tile and background records](scenery.md#native-protocol).

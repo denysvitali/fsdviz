@@ -47,6 +47,8 @@ mod pages;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod renderer;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub mod world;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod shader;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod lift;

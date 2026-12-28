@@ -100,6 +100,8 @@ impl Masts {
 }
 
 impl Painter for Masts {
+    fn scenery(&self) -> bool { true }
+
     fn casts_shadow(&self) -> bool {
         self.shown
     }
