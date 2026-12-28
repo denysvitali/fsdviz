@@ -162,7 +162,7 @@ Measured in December 2026 with full detail (photo, laser scan, survey), 4 cores:
 | Village | 32 | 3.8 | 240 | 49 |
 | Lugano | 42 | 6.6 | 410 | 60 |
 
-A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store: [hosting.md](hosting.md).
+Of central Zurich all render tiles take 3.5 MB per km², z14 alone 0.35, and of Lugano 3.0 and 0.26. A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store: [hosting.md](hosting.md).
 
 A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time. [Measured drives](hosting.md#measured) add the coarse tiles around it.
 
