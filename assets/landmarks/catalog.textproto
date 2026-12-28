@@ -24,7 +24,11 @@ poi {
   building { obj: "ch-ti/lac.obj" altitude: 273 credit: "swissbuildings3d" paved: true }
 }
 poi {
-  name: "Lido di Lugano · pool house" lat: 46.00411824 lon: 8.96158963 way: 1417665702
+  name: "Lido di Lugano · Via Lido entrance and pavilion" lat: 46.00504513 lon: 8.96357361 way: 38301818
+  building { obj: "ch-ti/pavilion.obj" ground_height: 8.45 paved: true }
+}
+poi {
+  name: "Lido di Lugano · Via Foce pool entrance" lat: 46.00411824 lon: 8.96158963 way: 1417665702
   building { obj: "ch-ti/pool-house.obj" ground_height: 6.7 }
 }
 poi {

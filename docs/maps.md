@@ -115,6 +115,7 @@ For a straight pool specify the number of lanes. For an irregular one set `edge_
 | Region | Site and reference | Treatment |
 | --- | --- | --- |
 | ch-ticino-south | [Lido di Lugano](https://www.lugano.ch/vivere-lugano/cultura-e-tempo-libero/lidi-e-piscine/lido-lugano/) | Summer layout with the seasonal dome off, Olympic lanes, stepped stand, teaching and children's pools, diving boards at 1, 3, 5 and 10 m |
+| ch-ticino-south | [Via Lido pavilion](https://www.badi-info.ch/fotos/Ticino/Lido-Lido-Pavillon_84p.htm) and [Via Foce entrance](https://www.badi-info.ch/fotos/Ticino/Lugano-Lido-Entrata.htm) | Red arcade and roof lettering facing the beach. The street-side gates are an interpretation. The pool house has a separate passage, flags and an abstract wave mural. |
 | ch-ticino-south | [Lido Comunale Bissone](https://bissone.ch/lido-comunale/) | Seven lanes beside a small polygonal children's pool |
 | ch-zurich-area | [Freibad Letzigraben](https://www.stadt-zuerich.ch/de/stadtleben/sport-und-erholung/sport-und-badeanlagen/sommerbaeder/letzigraben.html) | Four lanes along the straight edge of the L, wave pool and two shallow basins |
 | ch-zurich-area | [Dolder](https://www.openstreetmap.org/way/37380208) | Candidate. Check the tapered swimming basin and separate paddling pools |
