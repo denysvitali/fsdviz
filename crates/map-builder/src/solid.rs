@@ -503,7 +503,10 @@ fn rim(deck: &Deck) -> impl Iterator<Item = ([P; 2], bool)> + '_ {
     deck.outline.0.iter().flat_map(|p| &p.rings).flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]])).map(move |[a, b]| {
         let (s, _) = geom::project(&deck.line, (a + b) / 2.);
         let along = geom::at(&deck.line, s).map_or(P::X, |a| a.1);
-        ([a, b], (s < 0.3 || s > total - 0.3) && (b - a).normalize_or_zero().dot(along).abs() <= 0.7)
+        // Adjoining spans can end at staggered stations. Where they
+        // share a median, its transverse return is still an open end.
+        let cap = if deck.structure == Structure::Bridge { 2_f64.min(total / 4.) } else { 0.3 };
+        ([a, b], (s < cap || s > total - cap) && (b - a).normalize_or_zero().dot(along).abs() <= 0.7)
     })
 }
 
@@ -590,7 +593,7 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     }
 }
 
-pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, decks: &[Deck]) {
+pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, decks: &[Deck], approach: &Shape) {
     let tile = local.shape();
     let outline = deck.outline.and(&tile);
     if outline.is_empty() { return; }
@@ -645,6 +648,13 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
         if beside(a, b).is_some() { return; }
         let line = offset(&[a, b], 0.12);
         if let [a, b] = line[..] {
+            // Boolean joins may leave a sliver beside an abutment. A
+            // railing needs the deck beneath its centre, even on a merge.
+            let p = (a + b) / 2.;
+            if !deck.outline.contains(p) || deck.asphalt.contains(p) { return; }
+            // At the bank a short return can fall on the paved approach.
+            // A road underneath at another level is independent.
+            if (surface.ground.floor(p) - deck.height(p)).abs() < 1.5 && approach.contains(p) { return; }
             let h = [a, b].map(|p| deck.height(p));
             // A gap below, so that it reads as a railing.
             block(rail, local, [a, b], (b - a).normalize().perp() * 0.04, h.map(|h| h + 0.85), h.map(|h| h + 1.05));
@@ -718,6 +728,42 @@ mod tests {
     }
 
     #[test]
+    fn a_staggered_median_does_not_put_a_rail_across_the_approach() {
+        let line = vec![P::ZERO, P::new(40., 0.)];
+        let asphalt = geom::stroke(&line, 10., geom::Cap::Butt);
+        let median = Polygon::rectangle([P::new(0.65, 4.9), P::new(39.35, 6.)]);
+        let outline = asphalt.or(&median.into());
+        let bridge = Deck { structure: Structure::Bridge, layer: 1, heights: vec![2.; 2], asphalt, outline, line, roads: vec![], bore: Bore::STREET };
+        let mut ends = 0;
+        for ([a, b], end) in rim(&bridge) {
+            assert_eq!(end, (b.y - a.y).abs() > 0.1);
+            ends += usize::from(end);
+        }
+        assert_eq!(ends, 4);
+    }
+
+    #[test]
+    fn bridge_rails_keep_clear_of_level_pavement() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        let ground = Ground::new(&frame, &Terrain { origin: P::splat(-2000.), step: 4000., columns: 2, heights: vec![0.; 4] });
+        let surface = Surface { ground: &ground, stride: 1 };
+        let bounds = [P::ZERO, P::splat(64.)];
+        let local = Local { tile: frame.tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let line = vec![P::new(5., 32.), P::new(60., 32.)];
+        let asphalt = geom::stroke(&line, 10., geom::Cap::Butt);
+        let outline = geom::stroke(&line, 11., geom::Cap::Butt);
+        let pavement = Shape::from(Polygon::rectangle([P::new(0., 32.), P::splat(64.)]));
+        for height in [0., 6.] {
+            let bridge = Deck { structure: Structure::Bridge, layer: 1, heights: vec![height; 2], asphalt: asphalt.clone(), outline: outline.clone(), line: line.clone(), roads: vec![], bore: Bore::STREET };
+            let mut meshes = Meshes::new();
+            deck(&mut meshes, &local, &surface, &bridge, &Shape::default(), &[], &pavement);
+            let rail = meshes.remove(&(Material::Metal as i32)).unwrap().finish();
+            assert!(rail.vertices.iter().any(|v| v.at[1] > 32768));
+            assert_eq!(rail.vertices.iter().any(|v| v.at[1] < 32768), height > 0.);
+        }
+    }
+
+    #[test]
     fn the_abutment_stops_at_the_bridge_surface() {
         let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
         let mut ground = Ground::new(&frame, &Terrain::default());
@@ -757,7 +803,7 @@ mod tests {
         let crossing = Deck { line: lower, heights: vec![-10.; 2], asphalt: outline.clone(), outline, ..tunnel.clone() };
         let decks = [tunnel, crossing];
         let mut meshes = Meshes::new();
-        deck(&mut meshes, &local, &surface, &decks[0], &hood(&decks[0], &surface), &decks);
+        deck(&mut meshes, &local, &surface, &decks[0], &hood(&decks[0], &surface), &decks, &Shape::default());
         let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         for x in [0, 65536] {
             assert!(concrete.vertices.iter().any(|v| (v.at[0] - x).abs() < 40 && (v.at[1] - 32768).abs() < 6000 && v.at[2] == 4300), "no face at {x}");
@@ -787,7 +833,7 @@ mod tests {
             assert!(p.x < 40. || p.y < 32. || !open.contains(p), "{p}");
         }
         let mut meshes = Meshes::new();
-        deck(&mut meshes, &local, &surface, &tunnel, &open, std::slice::from_ref(&tunnel));
+        deck(&mut meshes, &local, &surface, &tunnel, &open, std::slice::from_ref(&tunnel), &Shape::default());
         let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         let scale = (local.bounds[1].x - local.bounds[0].x) / 65536.;
         for v in &concrete.vertices {

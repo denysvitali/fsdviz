@@ -177,7 +177,7 @@ impl<'a> World<'a> {
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, |p| if walks.contains(p) { RAISED } else { 0. });
         for (deck, open) in self.roads.decks.iter().zip(&self.hoods) {
-            solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks);
+            solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks, &self.roads.asphalt);
         }
         let area = local.shape();
         for paint in &self.markings.paint {
