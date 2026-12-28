@@ -66,6 +66,12 @@ pub fn metres(value: &str, low: f64, high: f64) -> Option<f64> {
     (low..=high).contains(&width).then_some(width)
 }
 
+// A partial list must never shrink the road to just the measured lanes.
+fn lane_width_sum(list: &str, lanes: u32) -> Option<f64> {
+    if list.split('|').count() != lanes as usize { return None; }
+    list.split('|').map(|s| metres(s, 1.8, 6.)).sum()
+}
+
 fn speed(tags: &Tags, country: Country) -> u32 {
     let Some(text) = ["maxspeed", "maxspeed:forward", "maxspeed:backward", "zone:maxspeed", "maxspeed:type", "zone:traffic"].iter().find_map(|k| tags.get(*k)) else { return 0 };
     if let Some(mph) = text.strip_suffix("mph") {
@@ -103,18 +109,38 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
     let link = class.ends_with("_link");
     let get = |key: &str| tags.get(key).map_or("", String::as_str);
     let roundabout = matches!(get("junction"), "roundabout" | "circular");
-    let direction = match get("oneway") { "" if kind == "motorway" || roundabout => "yes", d => d };
+    // Wide toll plazas can exceed ten lanes. Keep even a 20-lane approach
+    // within the tile validator's 80 m limit at the usual motorway width.
+    let motorway_or_toll_link = kind == "motorway" || link && set(tags, "toll");
+    let (max_lanes, max_width) = if motorway_or_toll_link { (20, 80.) } else { (10, 45.) };
+    let count = |key: &str| get(key).trim().parse::<u32>().ok().filter(|n| (1..=max_lanes).contains(n)).unwrap_or(0);
+    let direction = match get("oneway").trim() {
+        "" if roundabout => "yes",
+        // Directional counts on an undivided approach outweigh the motorway default.
+        "" if kind == "motorway" => {
+            let back = count("lanes:backward");
+            if back == 0 {
+                "yes"
+            } else if get("lanes:forward").trim() == "0" || count("lanes:forward") == 0 && back == count("lanes") {
+                "-1"
+            } else {
+                "no"
+            }
+        }
+        d => d,
+    };
     let reverse = matches!(direction, "-1" | "reverse");
     let oneway = reverse || matches!(direction, "yes" | "true" | "1");
     let sides = if reverse { ["right", "left"] } else { ["left", "right"] };
     let [along, against] = if reverse { ["backward", "forward"] } else { ["forward", "backward"] };
 
     let side = |key: &str, name: &str| tags.get(&format!("{key}:{name}")).or_else(|| tags.get(&format!("{key}:both"))).map(String::as_str);
-    let columns = |key: &str, heading: &str| -> Vec<String> {
-        let value = tags.get(&format!("{key}:lanes:{heading}")).or_else(|| tags.get(&format!("{key}:lanes")).filter(|_| oneway && heading == along));
-        value.map(|v| v.split('|').map(|s| if s == "none" { String::new() } else { s.to_owned() }).collect()).unwrap_or_default()
+    let lane_list = |key: &str, heading: &str| {
+        tags.get(&format!("{key}:lanes:{heading}")).or_else(|| tags.get(&format!("{key}:lanes")).filter(|_| oneway && heading == along))
     };
-    let count = |key: &str| get(key).parse::<u32>().ok().filter(|n| (1..=10).contains(n)).unwrap_or(0);
+    let columns = |key: &str, heading: &str| -> Vec<String> {
+        lane_list(key, heading).map(|v| v.split('|').map(|s| if s == "none" { String::new() } else { s.to_owned() }).collect()).unwrap_or_default()
+    };
 
     let structure = structure(tags);
     let unpaved = unpaved(tags);
@@ -188,14 +214,34 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
 
     let turns = columns("turn", along);
     let turns_back = if oneway { vec![] } else { columns("turn", against) };
-    let some = |n: u32, turns: &[String]| if n > 0 { n } else { turns.len().min(10) as u32 };
-    let mut forward = some(count(&format!("lanes:{along}")), &turns);
-    let backward = if oneway { 0 } else { some(count(&format!("lanes:{against}")), &turns_back) };
-    let shared = count("lanes:both_ways");
     let mut lanes = count("lanes");
-    let lanes_known = lanes > 0 || forward + backward > 0 || ["width:carriageway", "width"].iter().any(|k| tags.contains_key(*k));
-    let tagged = ["width:carriageway", "width"].iter().find_map(|k| metres(get(k), 1.8, 45.));
-    let mut width = tagged.or_else(|| metres(get("est_width"), 1.8, 45.));
+    let directional = |heading: &str, turns: &[String]| {
+        if oneway && lanes > 0 { return lanes; }
+        let n = count(&format!("lanes:{heading}"));
+        if n > 0 { return n; }
+        if !turns.is_empty() { return turns.len().min(max_lanes as usize) as u32; }
+        if !motorway_or_toll_link { return 0; }
+        // Empty columns still occupy lanes. Semicolons separate destinations within one lane.
+        ["width", "destination", "destination:ref", "change", "toll"].into_iter().find_map(|key| {
+            let list = lane_list(key, heading)?;
+            let n = list.split('|').count() as u32;
+            ((2..=max_lanes).contains(&n) || key == "width" && lane_width_sum(list, 1).is_some()).then_some(n)
+        }).unwrap_or(0)
+    };
+    let mut forward = directional(along, &turns);
+    let backward = if oneway { 0 } else { directional(against, &turns_back) };
+    let shared = count("lanes:both_ways");
+    let tagged = ["width:carriageway", "width"].iter().find_map(|k| metres(get(k), 1.8, max_width));
+    let strips: f64 = parking.iter().chain(&cycle).sum();
+    let tagged = tagged.or_else(|| {
+        if !motorway_or_toll_link || shared > 0 || forward + backward > max_lanes { return None; }
+        let sum = |heading: &str, n| lane_width_sum(lane_list("width", heading)?, n);
+        if lanes > 0 && forward + backward != lanes { return None; }
+        let w = sum(along, forward)? + if oneway { 0. } else { sum(against, backward)? };
+        (w + strips <= max_width).then_some(w + strips)
+    });
+    let lanes_known = lanes > 0 || forward + backward > 0 || tagged.is_some();
+    let mut width = tagged.or_else(|| metres(get("est_width"), 1.8, max_width));
     if lanes == 0 {
         lanes = if oneway { forward } else { forward + backward + shared };
         if lanes == 0 {
@@ -205,7 +251,7 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
             lanes += 1;
         }
     }
-    lanes = lanes.min(10);
+    lanes = lanes.min(max_lanes);
     if forward == 0 && 0 < backward && backward + shared < lanes { forward = lanes - backward - shared; }
     // Older French tags leave a pair of bus corridors out of the lane count.
     let corridors = country == Country::FR && !oneway && lanes == 2 && forward == 0 && backward == 0 && !reserved
@@ -215,7 +261,6 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
         (lanes, forward) = (4, 2);
         width = width.or(Some(12.));
     }
-    let strips: f64 = parking.iter().chain(&cycle).sum();
     let width = match width {
         // Don't park across the lane of a narrow street. Keep the tagged width.
         Some(w) => {
@@ -282,6 +327,43 @@ mod tests {
         assert_eq!([Country::IT, Country::CH].map(|c| read("highway=tertiary lanes=2", c).width), [7., 6.]);
         assert_eq!(read("highway=primary maxspeed=DE:rural", Country::DE).speed, 100);
         assert!(section(&tags("highway=footway"), Country::CH).is_none());
+    }
+
+    #[test]
+    fn toll_approaches_can_exceed_ten_lanes() {
+        let r = read("highway=motorway_link toll=yes lanes=12 width=48", Country::IT);
+        assert_eq!((r.lanes, r.forward, r.width, r.width_evidence), (12, 12, 48., Evidence::Mapped));
+        let r = read("highway=motorway_link toll=yes lanes=900 width=900", Country::IT);
+        assert_eq!((r.lanes, r.width), (1, 4.));
+        let r = read("highway=trunk_link toll=yes oneway=yes toll:lanes=yes|yes|no", Country::IT);
+        assert_eq!((r.lanes, r.forward), (3, 3));
+    }
+
+    #[test]
+    fn directional_lanes_override_only_the_implied_oneway() {
+        let way = "highway=motorway_link toll=yes lanes:forward=2 lanes:backward=1 width:lanes:forward=3,5|3 width:lanes:backward=4";
+        let r = read(way, Country::SI);
+        assert_eq!((r.oneway, r.lanes, r.forward, r.width, r.width_evidence), (false, 3, 2, 10.5, Evidence::Mapped));
+        let r = section(&tags(&format!("{way} oneway=-1")), Country::SI).unwrap();
+        assert!(r.reverse && r.road.oneway);
+        assert_eq!((r.road.lanes, r.road.width), (1, 4.));
+        let r = section(&tags("highway=motorway_link lanes=2 lanes:backward=2 width:lanes:backward=3|3.5"), Country::SI).unwrap();
+        assert!(r.reverse && r.road.oneway);
+        assert_eq!((r.road.forward, r.road.width), (2, 6.5));
+    }
+
+    #[test]
+    fn motorway_lane_lists_fill_gaps_without_overriding_totals() {
+        let r = read("highway=motorway destination:lanes=A;B||C", Country::AT);
+        assert_eq!((r.lanes, r.forward, r.width), (3, 3, 11.25));
+        let r = read("highway=motorway width:lanes=3.5|3.25m est_width=8", Country::AT);
+        assert_eq!((r.lanes, r.width, r.width_evidence), (2, 6.75, Evidence::Mapped));
+        let r = read("highway=motorway lanes=3 width:lanes=3|3 change:lanes=no|yes", Country::AT);
+        assert_eq!((r.lanes, r.width, r.width_evidence), (3, 11.25, Evidence::Inferred));
+        let r = read("highway=motorway lanes=3 width:lanes=3||3", Country::AT);
+        assert_eq!((r.width, r.width_evidence), (11.25, Evidence::Inferred));
+        let r = read("highway=motorway lanes=3 width:lanes=3|3|3 width=12", Country::AT);
+        assert_eq!((r.lanes, r.width), (3, 12.));
     }
 
     #[test]
