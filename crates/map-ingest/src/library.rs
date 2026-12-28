@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 /// Raise it when an [`Extract`] holds something else than before.
 const EXTRACT: u32 = 1;
 /// The coarsest tiles that viewers draw.
@@ -67,7 +67,28 @@ fn settled(region: &Region, items: &[Item]) -> Region {
     for item in items {
         let areas::Shape::Line(line) = &item.shape else { continue };
         if !item.tags.get("highway").is_some_and(|h| PUBLIC.contains(&h.trim_end_matches("_link"))) { continue; }
-        seen.extend(line.iter().map(|(_, [lat, lon])| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT)));
+        // Long bridges and tunnels can cross a whole unit without a node.
+        // Even a short segment can clip the corner of a third unit.
+        let mut previous: Option<(TileId, P)> = None;
+        for &(_, [lat, lon]) in line {
+            let p = P::from(geo::mercator(lat.to_radians(), lon.to_radians(), UNIT));
+            let tile = TileId { z: UNIT, x: p.x as u32, y: p.y as u32 };
+            if let Some((old, q)) = previous {
+                if tile != old {
+                    for x in old.x.min(tile.x)..=old.x.max(tile.x) {
+                        for y in old.y.min(tile.y)..=old.y.max(tile.y) {
+                            let centre = P::new(f64::from(x), f64::from(y)) + 0.5;
+                            if areas::crosses(q - centre, p - centre, 0.5) {
+                                seen.insert(TileId { z: UNIT, x, y });
+                            }
+                        }
+                    }
+                }
+            } else {
+                seen.insert(tile);
+            }
+            previous = Some((tile, p));
+        }
     }
     let home = |unit: &TileId| {
         if region.neighbour.is_none() { return true; }
@@ -446,6 +467,25 @@ mod tests {
         };
         assert_eq!(add(TileId { z: 12, x: 0, y: 0 }), before);
         assert_ne!(add(unit.ancestor(12)), before);
+    }
+
+    #[test]
+    fn sparse_motorways_keep_the_units_between_nodes_in_both_directions() {
+        let mut region = Region::parse(crate::tests::REGION, Path::new("")).unwrap();
+        let origin = region.units[0];
+        let tile = |x, y| TileId { x: origin.x + x, y: origin.y + y, ..origin };
+        region.units = (0..4).flat_map(|x| (0..2).map(move |y| tile(x, y))).collect();
+        let point = |x, y| {
+            let (lat, lon) = origin.at(x, y);
+            [lat.to_degrees(), lon.to_degrees()]
+        };
+        let mut nodes = vec![(1, point(0.2, 0.3)), (2, point(3.8, 1.5))];
+        for class in ["motorway", "motorway_link"] {
+            let tags = [("highway".into(), class.into()), ("tunnel".into(), "yes".into())].into();
+            let way = Item::way(1, tags, nodes.clone()).unwrap();
+            assert_eq!(settled(&region, &[way]).units, [tile(0, 0), tile(1, 0), tile(2, 0), tile(2, 1), tile(3, 1)]);
+            nodes.reverse();
+        }
     }
 
     #[test]

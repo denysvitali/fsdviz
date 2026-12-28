@@ -119,7 +119,7 @@ impl Item {
 }
 
 /// Whether a segment touches the square within `reach` of the origin.
-fn crosses(a: P, b: P, reach: f64) -> bool {
+pub(crate) fn crosses(a: P, b: P, reach: f64) -> bool {
     let (mut from, mut to) = (0_f64, 1_f64);
     for (a, d) in [(a.x, b.x - a.x), (a.y, b.y - a.y)] {
         if d == 0. {
