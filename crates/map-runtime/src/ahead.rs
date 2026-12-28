@@ -15,7 +15,7 @@ const JUMP: f64 = 150.;
 /// there: coarse tiles come first and reach farther.
 const HASTE: [f64; 3] = [0.15, 0.4, 1.];
 /// Metres to the sides for the two coarse levels.
-const AROUND: [f64; 2] = [4000., 1000.];
+const AROUND: [f64; 2] = [4000., 500.];
 /// Below this only the coarsest tiles are fetched, and full detail only for
 /// what is more likely than the second.
 const CHANCE: f64 = 0.1;

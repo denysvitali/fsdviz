@@ -102,15 +102,15 @@ The browser unpacks tiles in a Web Worker ([decoder.ts](../src/explore/decoder.t
 
 | | ch-zurich | ch-lugano |
 | --- | --- | --- |
-| Update, ms | 0.14 / 0.22 / 0.35 | 0.12 / 0.18 / 0.39 |
-| Upload, ms | 0 / 1.6 / 7.4 | 0 / 0 / 4.3 |
-| Encode, ms | 0.44 / 0.76 / 1.0 | 0.29 / 0.50 / 0.71 |
-| All, ms | 0.61 / 2.0 / 8.0 | 0.43 / 0.83 / 4.7 |
-| Draw calls | 84 / 126 / 130 | 45 / 89 / 93 |
-| Triangles, millions | 2.1 / 3.9 / 4.6 | 0.6 / 1.7 / 1.9 |
-| Tiles on the GPU, MB | 164 | 61 |
+| Update, ms | 0.18 / 0.24 / 0.30 | 0.13 / 0.18 / 0.22 |
+| Upload, ms | 0 / 0 / 9.6 | 0 / 0 / 1.5 |
+| Encode, ms | 1.1 / 3.0 / 3.7 | 0.37 / 0.74 / 2.9 |
+| All, ms | 1.3 / 3.6 / 10.7 | 0.52 / 1.6 / 3.2 |
+| Draw calls | 110 / 216 / 251 | 91 / 92 / 215 |
+| Triangles, millions | 2.6 / 5.5 / 7.0 | 1.3 / 1.3 / 3.3 |
+| Tiles on the GPU, MB | 81 | 47 |
 
-Fixed buffers and targets take another 51 MB. The upload peaks (up to 30 ms) come from the stand-in, which clears each new buffer. Writing a part takes about 0.1 ms.
+Fixed buffers and targets take another 70 MB. The upload peaks (up to 15 ms) come from the stand-in, which clears each new buffer. Writing a part takes about 0.1 ms.
 
 ## How it is drawn
 
@@ -160,7 +160,7 @@ Measured in December 2026 with full detail (photo, laser scan, survey), 4 cores:
 | Alpine valley | 13 | 1.9 | 118 | 16 |
 | Motorway in the country | 19 | 2.6 | 160 | 30 |
 | Village | 32 | 3.8 | 240 | 49 |
-| Lugano | 42 | 4.7 | 290 | 60 |
+| Lugano | 42 | 6.6 | 410 | 60 |
 
 A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store: [hosting.md](hosting.md).
 

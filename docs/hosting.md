@@ -87,28 +87,30 @@ The cache tells whoever can read the disk where the car has been, so only its ow
 
 ## Measured
 
-`cargo run --release -p map-runtime --features net,fixture --example drives -- 240` drives in real time over a made-up map on a straight road, from a server with 80 ms latency and 10 Mbit/s that loses one request in 50. The sizes of the tiles are those of [Scale](maps.md#scale) for a town and a motorway, and those of central Zurich as published in December 2026: 500 KB at z16, 2.9 MB at z14, 900 KB of semantics. Four minutes each, 3.4 km in town and 8.6 km on the motorway:
+`cargo run --release -p map-runtime --features net,fixture --example drives -- 240` drives in real time over a made-up map on a straight road, from a server with 80 ms latency and 10 Mbit/s that loses one request in 50. The sizes of the tiles: for a city those of central Zurich as built in December 2026, 1000 KB at z14 and 500 KB at z16. For a town 750 KB as in Lugano, with 290 KB at z16, now 410 there. The motorway's are from before z14 got lighter. Full detail reaches 300 m, on the motorway 150. Four minutes each, 3.4 km in town and 8.6 km on the motorway:
 
-| Drive | MB | MB/km after a third | Full detail | Cache hits | First picture | Full detail after | Update p50 / p99 / max, ms | Peak memory, MB |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| town, 14 m/s | 50.5 | 2.5 | 100 % | 36 % | 0.8 s | 16.2 s | 0.1 / 0.4 / 7 | 38 |
-| town, no look-ahead | 28.3 | 2.1 | 100 % | 0 % | 0.7 s | 15.8 s | 0.1 / 0.2 / 4 | 19 |
-| town, teleport of 13 km | 90.4 | 20.4 | 93 % | 35 % | 0.7 s | 16.3 s | 0.1 / 0.4 / 6 | 40 |
-| town, second time | 0.0 | 0.0 | 100 % | 100 % | 0.3 s | 0.7 s | 0.1 / 0.4 / 4 | 54 |
-| city as published, 14 m/s | 129.7 | 26.7 | 100 % | 36 % | 0.7 s | 44.8 s | 0.1 / 0.4 / 6 | 82 |
-| city as published, no look-ahead | 69.9 | 3.5 | 100 % | 0 % | 0.7 s | 43.9 s | 0.1 / 0.2 / 8 | 68 |
-| motorway, 36 m/s | 52.8 | 2.6 | 100 % | 36 % | 0.7 s | 8.1 s | 0.1 / 0.8 / 7 | 34 |
-| motorway, no look-ahead | 28.2 | 2.4 | 100 % | 0 % | 0.7 s | 7.8 s | 0.1 / 0.3 / 3 | 15 |
-| motorway, 1 Mbit/s | 29.4 | 3.6 | 48 % | 37 % | 2.6 s | 111.7 s | 0.1 / 0.5 / 5 | 24 |
-| motorway, 1 Mbit/s, no look-ahead | 24.7 | 2.7 | 33 % | 0 % | 2.5 s | 109.0 s | 0.1 / 0.3 / 4 | 13 |
-| motorway, tunnel | 52.8 | 2.6 | 100 % | 36 % | 0.7 s | 8.1 s | 0.1 / 0.8 / 4 | 32 |
-| motorway, tunnel, no look-ahead | 25.7 | 2.0 | 69 % | 0 % | 0.7 s | 7.8 s | 0.1 / 0.3 / 4 | 15 |
-| motorway, second time | 0.0 | 0.0 | 100 % | 100 % | 0.3 s | 0.5 s | 0.1 / 0.8 / 5 | 35 |
-| motorway, second time, offline | 0.0 | 0.0 | 100 % | 100 % | 0.3 s | 0.5 s | 0.1 / 0.6 / 3 | 34 |
+| Drive | MB | MB/km after a third | Full detail | Cache hits | First picture | Full detail after | MB by then | Update p50 / p99 / max, ms | Peak memory, MB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| town, 14 m/s | 22.5 | 2.9 | 100 % | 31 % | 0.7 s | 2.0 s | 1.7 | 0.1 / 0.3 / 2 | 24 |
+| town, no look-ahead | 14.9 | 2.3 | 100 % | 0 % | 0.6 s | 1.6 s | 1.1 | 0.1 / 0.2 / 2 | 20 |
+| town, teleport of 13 km | 39.2 | 10.3 | 99 % | 25 % | 0.7 s | 2.0 s | 1.7 | 0.1 / 0.3 / 3 | 29 |
+| town, second time | 0.0 | 0.0 | 100 % | 100 % | 0.3 s | 0.4 s | 0.0 | 0.1 / 0.3 / 4 | 30 |
+| city, 14 m/s | 34.7 | 4.9 | 100 % | 32 % | 0.6 s | 2.7 s | 2.5 | 0.1 / 0.3 / 3 | 31 |
+| city, no look-ahead | 22.0 | 3.5 | 100 % | 0 % | 0.6 s | 2.0 s | 1.6 | 0.1 / 0.2 / 3 | 26 |
+| city, 36 m/s | 60.5 | 3.4 | 100 % | 35 % | 0.6 s | 2.6 s | 2.5 | 0.1 / 0.3 / 2 | 33 |
+| motorway, 36 m/s | 26.3 | 1.7 | 100 % | 31 % | 0.6 s | 1.4 s | 1.0 | 0.1 / 0.4 / 2 | 18 |
+| motorway, no look-ahead | 15.9 | 1.6 | 100 % | 0 % | 0.6 s | 1.3 s | 0.7 | 0.1 / 0.2 / 2 | 13 |
+| motorway, 1 Mbit/s | 25.2 | 2.7 | 93 % | 28 % | 1.8 s | 8.4 s | 1.0 | 0.1 / 0.4 / 2 | 17 |
+| motorway, 1 Mbit/s, no look-ahead | 14.8 | 1.5 | 96 % | 0 % | 1.3 s | 6.0 s | 0.7 | 0.1 / 0.2 / 2 | 14 |
+| motorway, tunnel | 26.3 | 1.7 | 100 % | 30 % | 0.6 s | 1.4 s | 1.0 | 0.1 / 0.4 / 2 | 18 |
+| motorway, tunnel, no look-ahead | 13.7 | 1.2 | 64 % | 0 % | 0.6 s | 1.3 s | 0.7 | 0.1 / 0.3 / 2 | 13 |
+| motorway, second time | 0.3 | 0.1 | 100 % | 99 % | 0.3 s | 0.4 s | 0.0 | 0.1 / 0.4 / 3 | 15 |
+| motorway, second time, offline | 0.0 | 0.0 | 100 % | 100 % | 0.3 s | 0.4 s | 0.0 | 0.1 / 0.3 / 2 | 15 |
 
 - **Full detail** is the share of the time with z16 tiles below the car, from when they were first there.
 - No drive ever had a hole, and none fell back to a coarser tile in one place.
 - MB includes what the look-ahead fetched for the way not driven yet. A tunnel takes 80 s, 2.9 km.
 - The memory is without tiles on the GPU, which this only counts.
 - At 1 Mbit/s a motorway with these tiles takes more than the connection gives. The look-ahead helps, but can't make up for it.
-- The published city takes 44 s until full detail at 10 Mbit/s: before the first z16 tile can show, all 16 z14 tiles of the z12 tile have to be there, 46 MB. Lighter z14 tiles would help most. The look-ahead then loads the next 46 MB whenever another z12 tile comes within 5 minutes.
+- Before each tile came for itself, and with z14 three to four times as large, the city took 44 s and 46 MB until full detail and 26.7 MB/km with the look-ahead.
+- In Chromium at 10 Mbit/s the explorer has central Zurich's first street after 5 s, of which 1.5 s go to the index, and 1.7 MB.
