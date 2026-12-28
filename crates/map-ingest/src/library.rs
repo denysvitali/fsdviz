@@ -291,7 +291,7 @@ impl Library {
         let (frame, features) = self.features(unit)?;
         let photo = photo::load(&self.cache, &self.lock.files, &frame, &photo::roads(&frame, &features), &self.photos)?;
         Ok(Inputs {
-            frame, country: self.region.country, borders: self.region.neighbour.map(|n| border::abroad(&frame).0.into_iter().map(|p| (n, p)).collect()).unwrap_or_default(), features, photo,
+            frame, country: self.region.country, borders: self.region.neighbour.map(|n| (n, border::outside(&frame))).into_iter().collect(), features, photo,
             terrain: dem::terrain(&self.cache, &self.lock.files, unit)?,
             sources: self.lock.sources.iter().map(|s| s.id.clone()).collect(),
         })

@@ -31,6 +31,15 @@ fn cut(mut ring: Vec<P>, half: f64) -> Vec<P> {
     ring
 }
 
+/// All that is abroad, for asking about places anywhere: a road belongs where
+/// its middle is, which may be far beyond a unit that knows its end.
+pub fn outside(frame: &Frame) -> Polygon {
+    // More than the country is wide. Every ring turns home into abroad or back.
+    let far = P::splat(1e6);
+    let rings = rings().into_iter().map(|r| r.iter().map(|p| frame.project(p[0], p[1])).collect());
+    Polygon::new(std::iter::once(Polygon::rectangle([-far, far]).rings.remove(0)).chain(rings).collect())
+}
+
 /// What is abroad of a unit and its margin.
 pub fn abroad(frame: &Frame) -> Shape {
     let reach = P::splat(frame.side / 2. + MARGIN);
@@ -52,6 +61,17 @@ pub fn abroad(frame: &Frame) -> Shape {
 mod tests {
     use super::*;
     use map_format::TileId;
+
+    #[test]
+    fn units_agree_on_the_country_of_places_far_away() {
+        for (lat, lon, is) in [(46.948, 7.447, false), (46.005, 8.952, false), (45.9698, 8.9716, true), (46.0885, 8.8187, true), (46.0960, 8.8246, false)] {
+            for (dx, dy) in [(0, 0), (0, 1), (0, -1), (7, 3)] {
+                let t = TileId::containing(f64::to_radians(lat), f64::to_radians(lon), 14);
+                let frame = Frame::new(TileId { x: t.x.strict_add_signed(dx), y: t.y.strict_add_signed(dy), ..t });
+                assert_eq!(outside(&frame).contains(frame.project(lat, lon)), is, "{lat} {lon} from {}", frame.tile);
+            }
+        }
+    }
 
     #[test]
     fn knows_both_sides_and_the_enclave() {
