@@ -331,7 +331,7 @@ impl Strip {
         out.append(&mut open);
         out = out.iter().flat_map(Mark::sharpen).collect();
         out.retain(|m| m.length() > 0.7 && m.points.len() as f64 * ROW > 0.75 * m.length());
-        out.retain(|m| m.length() < 2. || m.slope().0.abs() < 0.13);
+        out.retain(|m| m.length() < 2. || m.slope().0.abs() < 0.24);
         out.sort_by(|a, b| a.from().total_cmp(&b.from()));
         out
     }

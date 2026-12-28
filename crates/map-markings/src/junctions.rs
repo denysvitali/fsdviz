@@ -42,8 +42,13 @@ impl Junctions {
                 for (b, &(j, j_start)) in node.iter().enumerate().skip(a + 1) {
                     let (Some(p), Some(q), true) = (&ways[a], &ways[b], i != j) else { continue };
                     let (r, s) = (&roads[i], &roads[j]);
-                    let straight = p.along(4.).dot(q.along(4.)) < -0.9;
-                    if straight || r.roundabout && s.roundabout || rules::access(r) != rules::access(s) || r.layer != s.layer { continue; }
+                    let dot = p.along(4.).dot(q.along(4.));
+                    let straight = dot < -0.9;
+                    // One-way lanes diverging or merging at a split/merge node
+                    // carry lane lines through instead of a crossing box.
+                    let fork = r.oneway && s.oneway && dot > 0.48;
+                    let merge = (r.oneway || s.oneway) && dot < if r.oneway && s.oneway && i_start != j_start { -0.68 } else if r.oneway != s.oneway { -0.75 } else { -1. };
+                    if straight || fork || merge || r.roundabout && s.roundabout || rules::access(r) != rules::access(s) || r.layer != s.layer { continue; }
                     // From the node's far side, for the whole width of the other.
                     let strip = |t: &Track, own: &Road, other: &Road| Shape::from(t.ribbon(-other.width / 2., t.length(), own.width, &|_| 0.));
                     let zone = strip(p, r, s).and(&strip(q, s, r));
@@ -78,5 +83,35 @@ mod tests {
         for (is, should) in cuts(&roads).iter().flatten().zip([0., 2.5, 2.5, 0., 3.25, 0., 0., 0.]) { assert!((is - should).abs() < 0.2, "{is} {should}"); }
         roads[2].class = "service".into();
         assert_eq!(cuts(&roads), [[0.; 2]; 4]);
+    }
+
+    #[test]
+    fn one_way_splits_and_merges_do_not_block_lane_lines() {
+        let mut trunk = road(&[[0., 0.], [0., -60.]]);
+        trunk.width = 16.;
+        trunk.lanes = 5;
+        let mut sb = road(&[[-12., 45.], [0., 0.]]);
+        sb.oneway = true;
+        let mut nb = road(&[[0., 0.], [2., 45.]]);
+        nb.oneway = true;
+        let mut right = road(&[[0., 0.], [18., 45.]]);
+        right.oneway = true;
+        right.width = 3.4;
+        right.lanes = 1;
+        // A crossing street meets `nb` at a right angle at its far end.
+        let mut cross = road(&[[-30., 45.], [2., 45.]]);
+        cross.oneway = true;
+        let mut onward = road(&[[2., 45.], [30., 45.]]);
+        onward.oneway = true;
+        let roads = vec![trunk, sb, nb, right, cross, onward];
+        let tracks: Vec<_> = roads.iter().map(|r| Track::new(&r.line)).collect();
+        let j = Junctions::new(&roads, &tracks);
+        // Split at (0, 0): no branch is cut or blocked.
+        assert_eq!(j.cuts[0], [0., 0.]);
+        assert_eq!(j.cuts[1][1], 0.);
+        assert_eq!(j.cuts[2][0], 0.);
+        assert_eq!(j.cuts[3][0], 0.);
+        // Crossing at (2, 45): still blocked.
+        assert!(j.cuts[2][1] > 2. && j.cuts[4][1] > 2., "{:?}", j.cuts);
     }
 }

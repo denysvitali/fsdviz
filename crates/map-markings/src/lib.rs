@@ -116,21 +116,25 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
     stops::roundabouts(&scene, &mut canvas);
     stops::mapped(&scene, &mut canvas, &mut stops);
     hatching::paint(&scene, &mut canvas);
-    for (i, crossings) in on.iter().enumerate() { stops::arrows(&scene, &mut canvas, i, crossings); }
+    let sights: Vec<Option<lines::Sight>> = roads.roads.iter().enumerate().map(|(i, road)| {
+        let track = scene.tracks[i].as_ref()?;
+        geom::overlaps(geom::bounds(&road.line), scene.within).then(|| lines::look(&scene, &canvas, i, track, &on[i])).flatten()
+    }).collect();
+    for (i, crossings) in on.iter().enumerate() { stops::arrows(&scene, &mut canvas, i, crossings, &sights); }
     for (roads, zone) in &scene.junctions.zones {
         for deck in [scene.decks[roads[0]], scene.decks[roads[1]]] { canvas.block(deck, zone.clone()); }
     }
     for (i, road) in roads.roads.iter().enumerate() {
         let Some(track) = &scene.tracks[i] else { continue };
         if !geom::overlaps(geom::bounds(&road.line), scene.within) { continue; }
-        let sight = lines::look(&scene, &canvas, i, track, &on[i]);
-        if let Some(sight) = &sight { lines::paint_seen(&mut canvas, &scene, i, track, sight); }
+        let sight = sights[i].as_ref();
+        if let Some(sight) = sight { lines::paint_seen(&mut canvas, &scene, i, track, sight); }
         for line in lines::expected(scene.countries[i], road) {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);
-            let path = sight.as_ref().map_or(vec![], |s| s.like(&line));
+            let path = sight.map_or(vec![], |s| s.like(&line));
             let left = |s: f64| lines::between(&path, s).unwrap_or(line.left);
-            if let Some(sight) = &sight { runs = sight.open(&line, track.length(), runs, &left); }
+            if let Some(sight) = sight { runs = sight.open(&line, track.length(), runs, &left); }
             lines::paint(&mut canvas, &scene, i, track, &line, &runs, &left);
         }
         lines::bays(&mut canvas, &scene, i, track, &on[i]);

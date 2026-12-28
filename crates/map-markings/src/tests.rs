@@ -165,3 +165,52 @@ fn separate_bus_and_turn_lanes_before_a_signal() {
         }
     }
 }
+
+#[test]
+fn arrows_align_with_detected_lane_lines() {
+    // 4-lane one-way road whose painted lanes sit shifted +2.5 m left of the OSM
+    // centerline (with a bus bay on the right from -3.7 m to -6.5 m).
+    let mut r = road(&[[0., 0.], [40., 0.]]);
+    r.oneway = true;
+    r.lanes = 4;
+    r.forward = 4;
+    r.width = 14.8;
+    r.turns = ["left", "left", "through", "through"].map(Into::into).to_vec();
+    let mut next = road(&[[40., 0.], [80., 0.]]);
+    next.oneway = true;
+    next.lanes = 2;
+    next.forward = 2;
+    next.width = 6.4;
+    // Asphalt covers the 4 real lanes [-3.7, +8.7] plus the bus bay [-6.5, -3.7] on [0, 38],
+    // narrowing back to [-3.7, +8.7] past the bus bay.
+    let asphalt = Shape::union([
+        Polygon::rectangle([P::new(-5., -6.5), P::new(38., 9.0)]),
+        Polygon::rectangle([P::new(38., -3.7), P::new(85., 9.0)]),
+    ]);
+    let roads = Roads { asphalt, roads: vec![r, next], ..Default::default() };
+    // Synthetic aerial photo (0.1 m/px) covering [-5..85] x [-12..12]:
+    // solid divider at y = +2.5 (between left and through) and dashed at y = -0.6 (between through lanes).
+    let (res, n) = (0.1_f64, 900usize);
+    let mut pixels = vec![[104u8, 106, 108]; n * n];
+    for row in 0..n {
+        let y = 45. - (row as f64 + 0.5) * res;
+        for col in 0..n {
+            let x = (col as f64 + 0.5) * res - 5.;
+            let solid = (y - 2.5).abs() < 0.09 && (2. ..78.).contains(&x);
+            let dashed = (y + 0.6).abs() < 0.09 && (2. ..78.).contains(&x) && x.rem_euclid(6.) < 3.;
+            if solid || dashed { pixels[row * n + col] = [225, 225, 222]; }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(1. / res, -1. / res));
+    let photo = map_core::Photo::new(n, &pixels, P::new(50., 450.), matrix, res, 0);
+    let inp = Inputs { photo: Some(photo), ..inputs(Country::CH) };
+    let m = build(&inp, &roads);
+    check(&m, &roads);
+    let mut ys: Vec<f64> = of(&m, Marking::Arrow).iter().map(|p| p.polygon.centroid().y).collect();
+    ys.sort_by(f64::total_cmp);
+    // Expected centers: ~ -2.15, +0.95, +4.05, +7.15 (none in the bus bay < -3.7 or on +2.5 / -0.6).
+    assert_eq!(ys.len(), 4, "{ys:?}");
+    for (got, want) in ys.iter().zip([-2.15, 0.95, 4.05, 7.15]) {
+        assert!((got - want).abs() < 0.45, "got {ys:?}, want ~{want}");
+    }
+}

@@ -423,3 +423,12 @@ fn a_solid_line_goes_on_where_it_is_hidden() {
         assert!(open <= most && (dash.is_none() || open > 35.), "{dash:?}: {open} {lines:?}");
     }
 }
+
+#[test]
+fn drifting_lane_lines_are_detected() {
+    let mut dice = Dice(61);
+    let line = Stroke { yellow: false, left: 0., drift: 0.17, dash: None };
+    let (_, lines) = drive(&[line], 0.1, &mut dice, |_, _, c| c);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!((lines[0].left(40.) - 0.).abs() < 0.15 && (lines[0].left(60.) - 3.4).abs() < 0.35, "{:?}", lines[0].path);
+}

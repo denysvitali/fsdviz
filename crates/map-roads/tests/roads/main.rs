@@ -673,3 +673,21 @@ fn a_crossing_confirms_the_extra_lane_on_a_short_bridge() {
     assert!((bridge.width - 11.8).abs() < 0.01);
     assert!(roads.decks[0].asphalt.contains(P::new(-8., 5.5)));
 }
+
+#[test]
+fn a_multi_lane_split_tapers_and_fills_its_gores() {
+    let mut place = Place::new(flat);
+    // 5-lane trunk splitting into 3 one-way branches (2 + 2 + 1 lanes), like an arterial approach.
+    place.way("highway=primary lanes=5 lanes:forward=2 lanes:backward=3 width=16 sidewalk=both name=Quai", &[[0., 0.], [0., -80.]])
+        .way("highway=primary oneway=yes lanes=2 sidewalk:left=no sidewalk:right=separate name=Quai", &[[-12., 45.], [0., 0.]])
+        .way("highway=secondary_link oneway=yes lanes=2 sidewalk:left=no sidewalk:right=separate name=Quai", &[[0., 0.], [2., 45.]])
+        .way("highway=primary oneway=yes lanes=1 sidewalk:left=no sidewalk:right=separate name=Quai", &[[0., 0.], [18., 45.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    // Smooth outer transitions on both sides of the split (no cliff pinch).
+    assert!(roads.asphalt.contains(P::new(-6.5, 4.)) && roads.asphalt.contains(P::new(7.2, 4.)));
+    // Acute gores between the diverging branches stay asphalt up to the splitter noses.
+    assert!(roads.asphalt.contains(P::new(-1.5, 10.)) && roads.asphalt.contains(P::new(2.5, 10.)));
+    // Farther out, where the carriageways have separated, space between them is open.
+    assert!(!roads.asphalt.contains(P::new(10., 40.)));
+}

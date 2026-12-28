@@ -115,16 +115,24 @@ struct Corner {
 
 /// One corner of a junction: `a` is the arm clockwise of it, `b` the other.
 /// Lines run away from the node. Widths are half the road's and the sidewalk's.
-fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64, m: f64) -> Option<Corner> {
+fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64, gap: f64, m: f64) -> Option<Corner> {
     let short = |line: &[P]| geom::slice(line, 0., 45. * m);
     let (a, b) = (short(a), short(b));
-    let mut r = radius * m;
+    // Acute forks between diverging carriageways meet at a narrow splitter nose
+    // rather than an 8 m street corner, and their kerbs separate farther out.
+    let mut r = if gap < 0.85 {
+        let t = ((gap - 0.5) / 0.35).clamp(0., 1.);
+        (1.0 + (radius - 1.0) * t * t) * m
+    } else {
+        radius * m
+    };
     while r > 0.6 * m {
         let (u, v) = (offset(&a, ha + r), offset(&b, -hb - r));
         let hit = u.windows(2).find_map(|p| v.windows(2).find_map(|q| cross([p[0], p[1]], [q[0], q[1]]).map(|(s, _)| p[0].lerp(p[1], s))));
         if let Some(o) = hit {
             let ((sa, _), (sb, _)) = (geom::project(&a, o), geom::project(&b, o));
-            let reach = |line: &[P], half: f64| (half + RETURN * m).min(geom::length(line) * 0.95);
+            let gore = if gap < 0.85 { ((ha + hb + 2. * r) / gap.sin().max(0.22) + 4. * m).min(36. * m) } else { 0. };
+            let reach = |line: &[P], half: f64| (half + RETURN * m).max(gore).min(geom::length(line) * 0.95);
             if sa < reach(&a, hb) && sb < reach(&b, ha) {
                 let (foot, other) = (at(&a, sa)?.0, at(&b, sb)?.0);
                 let ring = |r: f64| {
@@ -135,13 +143,71 @@ fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64,
                     ring.extend(geom::slice(&a, 0., sa));
                     Polygon::new(vec![ring])
                 };
-                let walk = if wa > 0. && wb > 0. { vec![ring((r - wa.min(wb)).max(0.2))] } else { vec![] };
+                let walk = if wa > 0. && wb > 0. && gap >= 0.7 { vec![ring((r - wa.min(wb)).max(0.2))] } else { vec![] };
                 return Some(Corner { asphalt: vec![ring(r)], sidewalk: walk });
             }
         }
         r *= 0.75;
     }
     None
+}
+
+/// Extends an arm past short split nodes along a straight continuation of the
+/// same carriageway, up to `limit` metres, so a kerb return or taper isn't cut
+/// off by a crossing node a few metres from a fork.
+fn outward(net: &Network, arm: Arm, limit: f64, m: f64) -> Vec<P> {
+    let mut line = net.outward(arm);
+    let mut cur = arm;
+    let mut seen = vec![arm.road];
+    while geom::length(&line) < limit {
+        let r = &net.roads[cur.road];
+        let node = if cur.start { r.to } else { r.from };
+        let Some(arms) = net.arms.get(&node) else { break };
+        let end_dir = line.windows(2).rev().find_map(|w| (w[1] - w[0]).try_normalize()).unwrap_or(P::ZERO);
+        let mut next = arms.iter().filter(|a| {
+            let o = &net.roads[a.road];
+            a.road != cur.road && !seen.contains(&a.road) && o.structure == Structure::Ground
+                && o.oneway == r.oneway && (o.width - r.width).abs() < 0.5 * m && end_dir.dot(a.away) > 0.92
+        });
+        let (Some(&go), None) = (next.next(), next.next()) else { break };
+        seen.push(go.road);
+        line.extend(net.outward(go).into_iter().skip(1));
+        cur = go;
+    }
+    geom::slice(&line, 0., limit)
+}
+
+/// Smooth outer transition from a wider trunk's edge at a multi-arm split or
+/// merge to an outer branch's edge.
+fn split_taper(narrow: &[P], wide: &[P], narrow_sign: f64, narrow_half: f64, wide_half: f64, m: f64) -> Option<Polygon> {
+    let len = geom::length(narrow);
+    let n = ((wide_half - narrow_half) * 5.).clamp(6. * m, 22. * m).min(len * 0.85);
+    if wide_half - narrow_half < 0.1 || n < 0.5 * m { return None; }
+    let run = geom::slice(narrow, 0., n);
+    let node = run[0];
+    // Match `Cap::Butt`'s exact end tangent on the wider road so no wedge opens at `node`.
+    let wide_dir = wide.windows(2).find_map(|w| (w[1] - w[0]).try_normalize())?;
+    let p0 = node + wide_dir.perp() * (-narrow_sign * wide_half);
+    let t0 = -wide_dir;
+    let (end_pt, end_dir) = at(&run, geom::length(&run))?;
+    let p1 = end_pt + end_dir.perp() * (narrow_sign * narrow_half);
+    let start_dir = (run[1] - run[0]).try_normalize()?;
+    if (p0 - node).dot(start_dir.perp() * narrow_sign) < 0.2 * narrow_half || (p1 - p0).dot(t0) < 0.5 * m { return None; }
+    let span = p0.distance(p1);
+    let h = (span * 0.4).min(n * 0.45);
+    let (m0, m1) = (t0 * h, end_dir * h);
+    let steps = (span / (1.5 * m)).ceil().clamp(6., 24.) as usize;
+    let curve = (0..=steps).map(|k| {
+        let t = k as f64 / steps as f64;
+        let (t2, t3) = (t * t, t * t * t);
+        p0 * (2. * t3 - 3. * t2 + 1.) + m0 * (t3 - 2. * t2 + t) + p1 * (-2. * t3 + 3. * t2) + m1 * (t3 - t2)
+    });
+    let lap = wide_dir * (0.15 * m);
+    let mut ring = vec![node + lap];
+    ring.extend(run);
+    ring.extend(curve.rev());
+    ring.push(p0 + lap);
+    Some(Polygon::new(vec![ring]))
 }
 
 fn radius(class: &str) -> f64 {
@@ -157,7 +223,12 @@ fn radius(class: &str) -> f64 {
 /// Kerb returns, the outside of bends, and tapers where a width changes.
 fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
     let mut arms: Vec<(f64, Arm, Vec<P>)> = arms.iter().filter(|a| net.roads[a.road].structure == Structure::Ground)
-        .map(|&a| (a.away.to_angle(), a, net.outward(a))).collect();
+        .map(|&a| {
+            let r = &net.roads[a.road];
+            let node = if a.start { r.line[0] } else { r.line[r.line.len() - 1] };
+            let m = net.frame.metre(node);
+            (a.away.to_angle(), a, outward(net, a, 45. * m, m))
+        }).collect();
     if arms.len() < 2 { return; }
     arms.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.road.cmp(&b.1.road)));
     for i in 0..arms.len() {
@@ -170,11 +241,15 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
         let walks = [if a.1.start { ra.left } else { ra.right }.sidewalk, if b.1.start { rb.right } else { rb.left }.sidewalk];
         let both = walks[0] > 0. && walks[1] > 0.;
         let node = a.2[0];
+        let m = net.frame.metre(node);
         let straight = (gap - PI).abs() < 0.3;
+        let mut filled = false;
         if gap < PI - 0.12 && !(straight && arms.len() == 2) {
-            let Some(c) = corner(&a.2, &b.2, half, walks, radius(&ra.class).min(radius(&rb.class)), net.frame.metre(node)) else { continue };
-            out.asphalt.extend(c.asphalt);
-            out.sidewalk.extend(c.sidewalk);
+            if let Some(c) = corner(&a.2, &b.2, half, walks, radius(&ra.class).min(radius(&rb.class)), gap, m) {
+                out.asphalt.extend(c.asphalt);
+                out.sidewalk.extend(c.sidewalk);
+                filled = true;
+            }
         } else if gap > PI + 0.02 {
             let pie = |r: f64| {
                 let from = node + P::from_angle(a.0 + PI / 2.) * r;
@@ -191,7 +266,7 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
                 // Along the narrower road, on its side of the corner.
                 let (line, sign) = if from < to { (&a.2, 1.) } else { (&b.2, -1.) };
                 let (narrow, wide) = (from.min(to), from.max(to));
-                let n = ((wide - narrow) * 8.).min(16.).min(geom::length(line) * 0.8);
+                let n = ((wide - narrow) * 8.).min(16. * m).min(geom::length(line) * 0.8);
                 if wide - narrow < 0.1 || n < 0.5 { return; }
                 let run = geom::slice(line, 0., n);
                 let mut along = 0.;
@@ -205,6 +280,17 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
             };
             taper(half[0], half[1], &mut out.asphalt);
             if both { taper(half[0] + walks[0], half[1] + walks[1], &mut out.sidewalk); }
+        } else if !filled && (gap - PI).abs() < 0.75 && (half[0] - half[1]).abs() > 0.1 {
+            let (narrow, wide, sign, nh, wh) = if half[0] < half[1] {
+                (&a.2, &b.2, 1., half[0], half[1])
+            } else {
+                (&b.2, &a.2, -1., half[1], half[0])
+            };
+            if let Some(p) = split_taper(narrow, wide, sign, nh, wh, m) { out.asphalt.push(p); }
+            if both {
+                let (nw, ww) = if half[0] < half[1] { (nh + walks[0], wh + walks[1]) } else { (nh + walks[1], wh + walks[0]) };
+                if let Some(p) = split_taper(narrow, wide, sign, nw, ww, m) { out.sidewalk.push(p); }
+            }
         }
     }
 }
