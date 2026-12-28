@@ -22,6 +22,15 @@ struct Placed {
     geometry: obj::Geometry,
 }
 
+impl Placed {
+    fn foot(&self, surface: &Surface, buildings: &[Building]) -> f64 {
+        match self.building.anchor.unwrap() {
+            Anchor::Altitude(h) => h,
+            Anchor::Canopy(_) | Anchor::GroundHeight(_) => buildings[self.first].polygon.rings[0].iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min),
+        }
+    }
+}
+
 pub struct Landmarks(Vec<Placed>);
 
 fn buildings() -> impl Iterator<Item = (&'static Site, &'static catalog::Building)> {
@@ -91,14 +100,34 @@ impl Landmarks {
         paved
     }
 
+    // Unlike meshes, instances must live in the tile containing their foot.
+    pub fn lamps(&self, local: &Local, surface: &Surface, buildings: &[Building]) -> Vec<map_format::mesh::Copy> {
+        let mut copies = vec![];
+        for l in &self.0 {
+            if local.part(l.centre) != 0 || l.building.ceiling_lamp.is_empty() { continue; }
+            let foot = l.foot(surface, buildings);
+            for lamp in &l.building.ceiling_lamp {
+                let at = l.centre + P::new(lamp.x, lamp.y);
+                if !local.owns(at) { continue; }
+                copies.push(map_format::mesh::Copy {
+                    at: local.at(at, foot),
+                    yaw: (lamp.degrees.to_radians() * 1000.).round() as i32,
+                    height: (lamp.z * 1000.).round() as i32, width: 700, crown: 0,
+                });
+            }
+        }
+        copies
+    }
+
     pub fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, buildings: &[Building]) {
         for l in &self.0 {
             if !local.owns(l.centre) { continue; }
-            let foot = match l.building.anchor.unwrap() {
-                Anchor::Altitude(h) => h,
-                Anchor::Canopy(_) | Anchor::GroundHeight(_) => buildings[l.first].polygon.rings[0].iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min),
+            let foot = l.foot(surface, buildings);
+            let height = match l.building.anchor {
+                Some(Anchor::GroundHeight(h)) => Some(h),
+                _ => None,
             };
-            l.geometry.draw(&mut Model { meshes, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot });
+            l.geometry.draw(&mut Model { meshes, height, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot });
         }
     }
 }
@@ -110,6 +139,7 @@ struct Model<'a> {
     centre: P,
     along: P,
     foot: f64,
+    height: Option<f64>,
 }
 
 impl Model<'_> {
@@ -152,7 +182,10 @@ impl Model<'_> {
     }
 
     fn face<const N: usize>(&mut self, (material, rgb, finish): Paint, points: [V; N]) {
-        let v = points.map(|p| map_format::mesh::Vertex { at: self.at(p), uv: [0; 2] });
+        let v = points.map(|p| map_format::mesh::Vertex { at: self.at(p), uv: match (material, self.height) {
+            (Material::Wall, Some(h)) => [(p.z * 100.).round() as i32, (h * 100.).round() as i32],
+            _ => [0; 2],
+        } });
         let out = mesh(self.meshes, material);
         out.part(self.part);
         out.edge();
@@ -197,10 +230,15 @@ mod tests {
             assert_eq!(placed.names().collect::<Vec<_>>(), [site.poi.name.as_str()]);
             assert!(buildings.iter().all(|b| placed.replaces(b)));
             assert!(!placed.replaces(&house(Roof::Flat)));
-            let render = |tile| {
+            let mut count = 0;
+            let mut render = |tile| {
                 let bounds = frame.bounds(tile);
                 let local = Local { tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
                 let mut meshes = Meshes::new();
+                let lamps = placed.lamps(&local, &surface, &buildings);
+                count += lamps.len();
+                assert!(lamps.iter().all(|lamp| lamp.height >= 1800 && lamp.width > 0
+                    && lamp.at[..2].iter().all(|&v| (0..=65536).contains(&v))));
                 placed.draw(&mut meshes, &local, &surface, &buildings);
                 meshes.into_values().map(|out| {
                     let triangles = out.finish();
@@ -210,6 +248,7 @@ mod tests {
             };
             let overview = render(frame.tile);
             let detail: Vec<_> = frame.tile.descendants(16).map(render).filter(|&n| n > 0).collect();
+            assert_eq!(count, model.ceiling_lamp.len());
             assert_eq!(detail.len(), 1);
             assert!(overview > 0 && detail[0] >= overview);
             if matches!(model.anchor, Some(Anchor::Canopy(_))) {
@@ -242,7 +281,7 @@ mod tests {
     fn adjoining_faces_with_one_tint_keep_their_own_finishes() {
         use proto::Finish::*;
         let mut text = String::from("v 0 0 0\nv 1 0 0\nv 1 0 1\n");
-        for name in ["ashlar", "glass", "marble", "frosted", "wall"] {
+        for name in ["ashlar", "glass", "marble", "frosted", "timber", "formwork", "lamp", "wall"] {
             text.push_str(&format!("usemtl {name}_abcded\nf 1 2 3\n"));
         }
         let tile = TileId::containing(0., 0., UNIT);
@@ -250,10 +289,11 @@ mod tests {
         let local = Local { tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
         let mut meshes = Meshes::new();
         obj::Geometry::read(&text).unwrap().draw(&mut Model {
-            meshes: &mut meshes, local: &local, part: 0, centre: P::ZERO, along: P::X, foot: 0.,
+            meshes: &mut meshes, local: &local, part: 0, centre: P::ZERO, along: P::X, foot: 0., height: Some(3.),
         });
         let wall = meshes.remove(&(Material::Wall as i32)).unwrap().finish();
-        assert_eq!(wall.runs.iter().map(|r| r.finish()).collect::<Vec<_>>(), [Ashlar, Glass, Marble, Frosted, Unspecified]);
+        assert_eq!(wall.runs.iter().map(|r| r.finish()).collect::<Vec<_>>(), [Ashlar, Glass, Marble, Frosted, Timber, BoardFormed, Luminaire, Unspecified]);
+        assert_eq!(wall.vertices[2].uv, [100, 300]);
         assert!(wall.runs.iter().all(|r| r.vertices == 3 && r.rgb == 0xabcded));
     }
 

@@ -25,11 +25,24 @@ poi {
 }
 poi {
   name: "Lido di Lugano · Via Lido entrance and pavilion" lat: 46.00504513 lon: 8.96357361 way: 38301818
-  building { obj: "ch-ti/pavilion.obj" ground_height: 8.45 paved: true }
+  building {
+    obj: "ch-ti/pavilion.obj" ground_height: 8.45 paved: true
+    ceiling_lamp { x: -4.54 y: 13.96 z: 3.31 degrees: -9 }
+    ceiling_lamp { x: -3.85 y: 9.62 z: 3.31 degrees: -9 }
+    ceiling_lamp { x: -3.20 y: 5.48 z: 3.31 degrees: -9 }
+    ceiling_lamp { x: 0.00 y: 14.68 z: 3.31 degrees: -9 }
+    ceiling_lamp { x: 0.69 y: 10.34 z: 3.31 degrees: -9 }
+    ceiling_lamp { x: 1.35 y: 6.20 z: 3.31 degrees: -9 }
+  }
 }
 poi {
   name: "Lido di Lugano · Via Foce pool entrance" lat: 46.00411824 lon: 8.96158963 way: 1417665702
-  building { obj: "ch-ti/pool-house.obj" ground_height: 6.7 }
+  building {
+    obj: "ch-ti/pool-house.obj" ground_height: 6.7
+    ceiling_lamp { x: -0.60 y: -11.76 z: 3.32 degrees: -18 }
+    ceiling_lamp { x: 2.16 y: -10.86 z: 3.32 degrees: -18 }
+    ceiling_lamp { x: 4.92 y: -9.97 z: 3.32 degrees: -18 }
+  }
 }
 poi {
   name: "Lido di Lugano · changing cabins" lat: 46.00498448 lon: 8.96281265 way: 1420101422

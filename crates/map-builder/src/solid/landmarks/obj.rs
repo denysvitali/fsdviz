@@ -31,6 +31,9 @@ impl Geometry {
                 "usemtl" => {
                     let (name, rgb) = next()?.split_once('_').ok_or(n)?;
                     let (kind, surface) = match name {
+                        "timber" => (Material::Wall, Finish::Timber),
+                        "formwork" => (Material::Wall, Finish::BoardFormed),
+                        "lamp" => (Material::Wall, Finish::Luminaire),
                         "wall" => (Material::Wall, Finish::Unspecified),
                         "roof" => (Material::RoofFlat, Finish::Unspecified),
                         "metal" => (Material::Metal, Finish::Unspecified),

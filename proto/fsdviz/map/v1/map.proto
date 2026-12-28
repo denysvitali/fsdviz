@@ -124,8 +124,9 @@ message Mesh {
   repeated sint32 indices = 5;
   // Consecutive vertices of one feature. They cover all vertices.
   repeated Run runs = 6;
-  // Facades only, in centimetres, also differences: metres along the wall and
-  // above its foot.
+  // Centimetres, also differences. Facades use distance along and above
+  // the wall base. Modelled walls optionally carry height above ground
+  // and total building height (zero if unknown) for contact shading.
   repeated sint32 u = 7;
   repeated sint32 v = 8;
 }
@@ -157,6 +158,9 @@ enum Finish {
   FINISH_GLASS = 2;
   FINISH_MARBLE = 3;
   FINISH_FROSTED = 4;
+  FINISH_TIMBER = 5;
+  FINISH_BOARD_FORMED = 6;
+  FINISH_LUMINAIRE = 7;
 }
 
 enum GroundFloor {

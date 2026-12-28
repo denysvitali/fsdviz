@@ -417,6 +417,8 @@ impl<'a> World<'a> {
                 height: (p.height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32, crown: (p.crown * 1000.).round() as i32,
             });
         }
+        let lamps = self.landmarks.lamps(local, surface, &self.environment.buildings);
+        if !lamps.is_empty() { copies.entry(Model::LampSuspended as i32).or_default().extend(lamps); }
         pack(local, meshes, copies)
     }
 

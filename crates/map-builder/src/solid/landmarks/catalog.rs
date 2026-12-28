@@ -53,6 +53,8 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 building::Anchor::GroundHeight(h) => (0.1..=250.).contains(&h),
                 building::Anchor::Canopy(c) => c.height > c.clearance && c.clearance > 0. && c.min_area < c.max_area,
             })
+                && b.ceiling_lamp.iter().all(|lamp| matches!(b.anchor, Some(building::Anchor::GroundHeight(h)) if lamp.z >= 1.8 && lamp.z <= h)
+                    && lamp.x.abs() <= 125. && lamp.y.abs() <= 125. && lamp.degrees.is_finite())
                 && (b.credit.is_empty() || catalog.credit.iter().any(|c| c.id == b.credit)),
             Some(poi::Feature::Pool(p)) => poi.way.len() == 1 && parts.len() == 1 && p.area > 0. && (0. ..=20.).contains(&p.deck)
                 && (p.apron.is_empty() || matches!(&p.apron[..], [a,b,c,d] if a < c && b < d && p.apron.iter().all(|n| n.abs() < 100.)))

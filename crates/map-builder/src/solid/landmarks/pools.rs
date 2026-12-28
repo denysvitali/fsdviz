@@ -92,7 +92,7 @@ impl Pools {
             let (centre, along, mut half) = axes(ring);
             if !local.owns(centre) { continue; }
             let part = local.part(centre);
-            let mut m = Model { meshes, local, centre, along, part, foot: *foot };
+            let mut m = Model { meshes, local, centre, along, part, height: None, foot: *foot };
             m.coping(basin);
             if let Some(shape) = &b.shape {
                 let x = match shape.origin() { catalog::shape::Origin::Centre => 0., catalog::shape::Origin::End => -half.x };
@@ -103,7 +103,7 @@ impl Pools {
                     let origin = centre + along * at.x + along.perp() * at.y;
                     let direction = along.rotate(P::from_angle(at.degrees.to_radians()));
                     model.draw_scaled(&mut Model { meshes: m.meshes, local, centre: origin, along: direction,
-                        foot: *foot + at.z, part }, at.scale.unwrap_or(1.));
+                        height: None, foot: *foot + at.z, part }, at.scale.unwrap_or(1.));
                 }
             }
             if let Some(lanes) = b.pool.lanes {

@@ -31,7 +31,8 @@ impl Line {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vertex {
     pub at: [i32; 3],
-    /// Centimetres along and up a facade, else 0.
+    /// Centimetres along and up a facade, or above the foot and total
+    /// height for a modelled wall. Zeroes when unused.
     pub uv: [i32; 2],
 }
 
@@ -46,7 +47,8 @@ pub struct Triangles {
 impl Triangles {
     pub fn encode(&self, material: Material) -> Mesh {
         let column = |f: fn(&Vertex) -> i32| differences(self.vertices.iter().map(f));
-        let facade = material == Material::Facade;
+        let mapped = material == Material::Facade
+            || material == Material::Wall && self.vertices.iter().any(|v| v.uv[1] != 0);
         Mesh {
             material: material as i32,
             x: column(|v| v.at[0]),
@@ -54,8 +56,8 @@ impl Triangles {
             h: column(|v| v.at[2]),
             indices: differences(self.indices.iter().map(|&i| i as i32)),
             runs: self.runs.clone(),
-            u: if facade { column(|v| v.uv[0]) } else { vec![] },
-            v: if facade { column(|v| v.uv[1]) } else { vec![] },
+            u: if mapped { column(|v| v.uv[0]) } else { vec![] },
+            v: if mapped { column(|v| v.uv[1]) } else { vec![] },
         }
     }
 }
@@ -144,6 +146,7 @@ mod tests {
     #[test]
     fn meshes_round_trip() {
         assert_eq!(quad().encode(Material::Facade).decode(), Ok(quad()));
+        assert_eq!(quad().encode(Material::Wall).decode(), Ok(quad()));
         let plain = quad().encode(Material::Asphalt);
         assert!(plain.u.is_empty());
         assert_eq!(plain.decode().unwrap().vertices[2].at, [300, 12, 9000]);

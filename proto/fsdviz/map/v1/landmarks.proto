@@ -37,6 +37,15 @@ message Building {
     // Height of a ground-based model above its footprint.
     double ground_height = 6;
   }
+  repeated CeilingLamp ceiling_lamp = 7;
+}
+
+// Local east, north, mounting height (metres) and clockwise from north.
+message CeilingLamp {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+  double degrees = 4;
 }
 
 message Canopy {

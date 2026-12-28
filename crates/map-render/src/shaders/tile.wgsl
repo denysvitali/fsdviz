@@ -25,6 +25,7 @@ struct TileOut {
     // The way of the street, for paving and kerbs.
     @location(5) @interpolate(flat) lane: vec2f,
     // Metres to the kerb, and for paving and kerbs those along it.
+    // Walls reuse the pair for total height and height above the foot.
     @location(6) aside: f32,
     @location(7) along: f32,
 }
@@ -58,6 +59,9 @@ const ASHLAR = 1u;
 const GLASS = 2u;
 const MARBLE = 3u;
 const FROSTED = 4u;
+const TIMBER = 5u;
+const BOARD_FORMED = 6u;
+const LUMINAIRE = 7u;
 
 // As TileId::place in map-format.
 fn place(a: vec4u) -> vec3f {
@@ -105,7 +109,8 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     out.normal = unpack_normal(a.z);
     out.rgb = unpack_rgb(a.w);
     let way = f32(a.w >> 24u) / 256.0 * PI;
-    out.along = f32(b & 0xffffu) * 0.02;
+    let along = f32(b & 0xffffu);
+    out.along = select(along * 0.02, along * 0.01 - 10.0, material == WALL);
     out.lane = vec2f(cos(way), sin(way));
     out.aside = f32(b >> 16u) * 0.01;
     out.kind = vec3u(material, select(0u, 1u, (a.w & 0xffffffu) != 0u && material != FACADE), a.w >> 24u);
@@ -510,7 +515,29 @@ fn fs_built(in: TileOut) -> @location(0) vec4f {
     var out = Front(vec3f(0.5), vec3f(0.0));
     var open = 1.0;
     var gloss = 0.0;
-    if (finish == ASHLAR) {
+    if (finish == TIMBER || finish == BOARD_FORMED) {
+        // Both sawn boards and concrete cast against them carry the grain.
+        // Use the wall base so the courses continue around corners.
+        let timber = finish == TIMBER;
+        let pitch = select(0.225, 0.158, timber);
+        let course = select(uv.y, in.along, in.aside > 0.0) / pitch;
+        let row = floor(course);
+        let t = fract(course);
+        let edge = min(t, 1.0 - t) * pitch;
+        let joint = (1.0 - smoothstep(0.0, 0.009 + foot, edge)) * min(1.0, 0.013 / foot);
+        let visible = 1.0 - smoothstep(0.025, 0.14, foot);
+        let board = hash(vec2f(row, 31.0)) - 0.5;
+        let warp = patches(uv, 0.64, foot);
+        let fibres = patches(vec2f(uv.x * 0.052, uv.y + warp * 0.035), 0.023, foot);
+        let tooth = grain(uv, 2.1) - 0.04;
+        relief = tooth * select(1.0, 0.43, timber) + visible * (0.06 * t - joint * 0.24 + fibres * 0.045);
+        let sawn = visible * (0.36 * board - 0.66 * joint) + 0.42 * fibres;
+        let weather = 0.32 * streak + 0.28 * warp + 0.23 * patches(uv, 3.5, foot);
+        out.albedo = tint(in, vec3f(0.28)) * max(0.15, 0.96 + weather + sawn * select(0.55, 1.0, timber) + 2.4 * tooth);
+    } else if (finish == LUMINAIRE) {
+        out.albedo = tint(in, vec3f(0.85));
+        out.glow = out.albedo * frame.sunlight.w * 2.2;
+    } else if (finish == ASHLAR) {
         let block = slabs(uv, vec2f(1.10, 0.48), foot);
         let flecks = grain(uv, 2.6) - 0.04;
         relief = 0.7 * flecks - 0.32 * block.x;
@@ -553,6 +580,16 @@ fn fs_built(in: TileOut) -> @location(0) vec4f {
                 out.albedo = tint(in, vec3f(0.52, 0.48, 0.42)) * (0.94 + 2.4 * relief + 0.22 * streak + 0.14 * patches(uv, 0.8, foot));
             }
         }
+    }
+    if (in.kind.x == WALL && in.aside > 0.0) {
+        // Fill in the last few centimetres the overhead depth map cannot
+        // resolve. The foot gathers dirt and receives less bounced light.
+        let vertical = 1.0 - abs(n.y);
+        let base = max(0.0, in.along);
+        let grime = exp(-base * (2.9 + 2.6 * streak));
+        out.albedo *= 1.0 - vertical * grime * vec3f(0.27, 0.29, 0.32);
+        let ceiling = max(0.0, in.aside - in.along);
+        open *= 1.0 - vertical * (0.52 * exp(-base * 7.0) + 0.46 * exp(-ceiling * 2.8));
     }
     var c = lit(out.albedo, embossed(n, in.rel), in.rel, open) + out.glow;
     if (gloss > 0.0) {
