@@ -64,6 +64,20 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     let t_paint = lap();
     let mut environment = map_environment::build(inputs, &roads, &mut ground);
     let t_env = lap();
+    // A barrier node lies in a lane, the cabin beside it. Count the
+    // source id just once even though the cabin consists of several solids.
+    let mut booths = 0;
+    let mut placed = 0;
+    for f in inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")) {
+        let map_core::Geometry::Point(p) = f.geometry else { continue };
+        if !inputs.frame.fraction(p).iter().all(|v| (0. ..1.).contains(v)) { continue; }
+        booths += 1;
+        if environment.platforms.iter().any(|part| part.id == f.id) {
+            placed += 1;
+        } else {
+            eprintln!("{}: no cabin placed at {}", inputs.frame.tile, f.id.describe());
+        }
+    }
     let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
     for name in world.landmarks.names().chain(world.pools.names()) { eprintln!("{}: {name}", inputs.frame.tile); }
     let entry = |tile: RenderTile| -> Result<TileEntry> {
@@ -82,7 +96,7 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     (out[0].semantic, out[0].debug) = (Some(store.put(&world.semantic())?), Some(store.put(&world.debug(dataset, &flaws))?));
     let [measured, zebras] = world.zebras();
     let report = format!(
-        "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props, {} roads without headroom · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
+        "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props, {placed}/{booths} toll nodes with cabins, {} road surface or headroom issues · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
         roads.roads.len(), world.marks(Marking::Lane), world.environment.buildings.len(), world.environment.props.len(), flaws.len(), lap(),
     );
     Ok((out, report))

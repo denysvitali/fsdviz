@@ -594,3 +594,21 @@ fn toll_payment_alone_and_unattached_or_hidden_nodes_make_no_cabin() {
     let (roads, mut ground) = map_roads::build(&inputs);
     assert!(build(&inputs, &roads, &mut ground).platforms.is_empty());
 }
+
+#[test]
+fn a_single_covered_toll_node_serves_a_bank_of_lanes() {
+    let mut inputs = plaza(6.);
+    inputs.features.retain(|f| f.id.number() == 20);
+    let way = inputs.features.iter_mut().find(|f| f.tag("highway").is_some()).unwrap();
+    way.tags = [("highway", "motorway"), ("covered", "yes"), ("lanes", "11"), ("maxspeed", "60")]
+        .map(|(k, v)| (k.into(), v.into())).into();
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = build(&inputs, &roads, &mut ground);
+    let road = &roads.roads[0];
+    assert_eq!(env.platforms.len(), 11 * 8);
+    for i in 0..11 {
+        let y = road.width * (0.5 - (f64::from(i) + 0.5) / 11.);
+        let lane = Shape::from(Polygon::rectangle([P::new(-4., y - 1.45), P::new(4., y + 1.45)]));
+        assert!(env.platforms.iter().all(|p| lane.and(&Shape::from(p.polygon.clone())).is_empty()));
+    }
+}
