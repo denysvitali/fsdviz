@@ -539,7 +539,11 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     run(sides, &mut |a, b| {
         if joined(a, b) { return; }
         lining.edge();
-        wall(lining, local, [b, a], [deck.height(b), deck.height(a)], [ceiling(b), ceiling(a)], 0);
+        // One two-sided wall down to the ground, even on the exposed
+        // side of a hillside gallery. Extend to the top of the slab so
+        // differently tessellated ceiling edges cannot expose a gap.
+        let foot = |p| deck.height(p).min(surface.at(p) - 0.1);
+        wall(lining, local, [b, a], [foot(b), foot(a)], [top(b), top(a)], 0);
     });
     lining.edge();
     cells(outline, local.rim, surface.step(), &mut |piece| lining.fan(false, piece, |p| local.at(p, ceiling(p))));
@@ -571,9 +575,12 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
                 // Leave the same opening in the outer shell as in the lining.
                 if joined(w[0], w[1]) { continue; }
                 out.edge();
-                // Up to the ground, where that takes over.
-                let foot = |p: P| surface.at(p).min(top(p)) - 0.1;
-                wall(out, local, [w[0], w[1]], [foot(w[0]), foot(w[1])], [w[0], w[1]].map(|p| top(p).max(surface.at(p))), 0);
+                // Never overlap the lining with coplanar concrete, or
+                // its triangles flicker through the inside of the bore.
+                let ends = [w[0], w[1]];
+                let low = ends.map(top);
+                let high = ends.map(|p| top(p).max(surface.at(p)));
+                if high != low { wall(out, local, ends, low, high, 0); }
             }
         }
     }
