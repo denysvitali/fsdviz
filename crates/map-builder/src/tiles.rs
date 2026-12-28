@@ -103,6 +103,52 @@ fn planted(inputs: &Inputs, roads: &Roads) -> Shape {
     roads.island.buffer(-KERB).and(&beds)
 }
 
+/// Surveyed approach pavement can continue beyond a mapped abutment.
+/// Let the deck own that overlap, otherwise a rising bank hides its paint.
+/// Keep the pavement of roads passing underneath.
+fn approach_overlap(asphalt: &Shape, decks: &[map_core::Deck], ground: &Ground) -> Shape {
+    let bounds = asphalt.bounds();
+    let mut overlaps = vec![];
+    for deck in decks.iter().filter(|d| d.structure == Structure::Bridge && map_core::geom::overlaps(bounds, d.asphalt.bounds())) {
+        let length = map_core::geom::length(&deck.line);
+        for piece in asphalt.and(&deck.asphalt).0 {
+            let station = map_core::geom::project(&deck.line, piece.centroid()).0;
+            if station.min(length - station) > 12. { continue; }
+            if piece.rings[0].iter().all(|&p| (ground.floor(p) - deck.height(p)).abs() < 1.5) {
+                overlaps.push(piece);
+            }
+        }
+    }
+    Shape::union(overlaps)
+}
+
+/// Join the two levels across the width of the abutment. A bank can
+/// stand slightly above the deck on one side and below it on the other.
+fn join_bank(out: &mut Builder, local: &Local, surface: &Surface, deck: &map_core::Deck, part: &Shape, approach: &Rows, paint: bool) {
+    for ring in part.0.iter().flat_map(|p| &p.rings) {
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let middle = (a + b) / 2.;
+            let inside = (b - a).normalize_or_zero().perp();
+            // Only an actual transition from the deck to paved ground,
+            // never a tile cut or an edge along the side of the road.
+            if !approach.contains(middle - inside * 0.03) || deck.asphalt.contains(middle - inside * 0.03)
+                || !deck.asphalt.contains(middle + inside * 0.03) { continue; }
+            let station = map_core::geom::project(&deck.line, middle).0;
+            if station.min(map_core::geom::length(&deck.line) - station) > 0.3 { continue; }
+            if (surface.at(middle) - deck.height(middle)).abs() >= 1.5 { continue; }
+            for edge in crate::drape::stations(surface, a, b).windows(2) {
+                let span = [edge[0], edge[1]];
+                let bank = span.map(|p| surface.at(p));
+                let top = span.map(|p| deck.height(p));
+                // Offset paint towards the exposed face of the joint.
+                let shift = if paint { inside * (bank[0] + bank[1] - top[0] - top[1]).signum() * PAINT } else { P::ZERO };
+                let lift = if paint { PAINT } else { 0. };
+                solid::wall(out, local, span.map(|p| p + shift), bank.map(|h| h + lift), top.map(|h| h + lift), 0);
+            }
+        }
+    }
+}
+
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
         let pools = Pools::place(inputs, environment);
@@ -176,14 +222,23 @@ impl<'a> World<'a> {
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, |p| if walks.contains(p) { RAISED } else { 0. });
+        let approach = Rows::new(&cover.ground[1].2);
+        let area = local.shape();
         for (deck, open) in self.roads.decks.iter().zip(&self.hoods) {
             solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks, &self.roads.asphalt);
+            if deck.structure == Structure::Bridge && map_core::geom::overlaps(deck.asphalt.bounds(), local.bounds) {
+                join_bank(mesh(&mut meshes, Material::Asphalt), &local, &surface, deck, &area.and(&deck.asphalt), &approach, false);
+            }
         }
-        let area = local.shape();
         for paint in &self.markings.paint {
             if !map_core::geom::overlaps(paint.polygon.bounds(), local.bounds) { continue; }
             let part = area.and(&paint.polygon.clone().into());
-            self.lay(mesh(&mut meshes, paint.material), &local, &surface, paint.deck.and_then(|d| self.roads.decks.get(d)), &part);
+            let deck = paint.deck.and_then(|d| self.roads.decks.get(d));
+            let out = mesh(&mut meshes, paint.material);
+            self.lay(out, &local, &surface, deck, &part);
+            if let Some(deck) = deck.filter(|d| d.structure == Structure::Bridge) {
+                join_bank(out, &local, &surface, deck, &part, &approach, true);
+            }
         }
         for tram in &self.trams {
             let out = mesh(&mut meshes, Material::Rail);
@@ -316,6 +371,10 @@ impl<'a> World<'a> {
         }
         let layers = &cover.ground;
         let mut rest = cover.cuts.iter().fold(local.shape(), |rest, c| rest.minus(&c.1[c.1.len() - 1].2));
+        if close && !layers[1].2.is_empty() {
+            let overlap = approach_overlap(&layers[1].2, &self.roads.decks, self.ground);
+            if !overlap.is_empty() { rest = rest.minus(&overlap); }
+        }
         // Asphalt shares the terrain triangles with its paint.
         for (material, raise, shape) in &layers[..2] {
             spread(meshes, local, surface, &mut rest, *material, *raise, shape, &|p| surface.at(p));
@@ -669,17 +728,18 @@ mod tests {
         let markings = map_markings::build(inputs, &roads);
         let mut environment = map_environment::build(inputs, &roads, &mut ground);
         let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
-        let tiles = inputs.frame.tile.descendants(16).map(|id| {
-            let (tile, [lo, hi]) = (world.detail(id), inputs.frame.bounds(id));
-            let scale = (hi.x - lo.x) / map_format::RENDER_EXTENT;
-            let faces = tile.meshes.iter().flat_map(|m| {
-                let t = m.decode().unwrap();
-                let at = |i: u32| { let [x, y, h] = t.vertices[i as usize].at.map(f64::from); DVec3::new(lo.x + x * scale, hi.y - y * scale, h / 1000. + f64::from(tile.base_cm) / 100.) };
-                t.indices.chunks(3).map(|f| (m.kind(), [at(f[0]), at(f[1]), at(f[2])])).collect::<Vec<_>>()
-            }).collect();
-            (id, faces)
-        }).collect();
+        let tiles = inputs.frame.tile.descendants(16).map(|id| (id, faces(&world, id))).collect();
         (roads, ground, environment, tiles)
+    }
+
+    fn faces(world: &World, id: TileId) -> Faces {
+        let (tile, [lo, hi]) = (world.detail(id), world.inputs.frame.bounds(id));
+        let scale = (hi.x - lo.x) / map_format::RENDER_EXTENT;
+        tile.meshes.iter().flat_map(|m| {
+            let t = m.decode().unwrap();
+            let at = |i: u32| { let [x, y, h] = t.vertices[i as usize].at.map(f64::from); DVec3::new(lo.x + x * scale, hi.y - y * scale, h / 1000. + f64::from(tile.base_cm) / 100.) };
+            t.indices.chunks(3).map(|f| (m.kind(), [at(f[0]), at(f[1]), at(f[2])])).collect::<Vec<_>>()
+        }).collect()
     }
 
     fn hit(a: DVec3, b: DVec3, [p, q, r]: [DVec3; 3]) -> bool {
@@ -691,6 +751,51 @@ mod tests {
         let c = a + d * t - p;
         let (s, w) = (c.cross(v).dot(n) / n.length_squared(), u.cross(c).dot(n) / n.length_squared());
         (0. ..=1.).contains(&t) && s >= 0. && w >= 0. && s + w <= 1.
+    }
+
+    #[test]
+    fn approach_asphalt_cannot_cover_an_arrow_on_the_deck() {
+        let town = map_core::fixture::town();
+        let mut ground = Ground::new(&town.frame, &map_core::Terrain::default());
+        ground.heights.fill(0.035);
+        let strip = |a, b, half| Shape::from(Polygon::rectangle([P::new(a, 30. - half), P::new(b, 30. + half)]));
+        let deck = map_core::Deck {
+            structure: Structure::Bridge, layer: 1, line: vec![P::new(60., 30.), P::new(80., 30.)],
+            heights: vec![0.; 2], asphalt: strip(60., 80., 5.), outline: strip(60., 80., 6.),
+            roads: vec![], bore: map_core::Bore::STREET,
+        };
+        let roads = Roads { asphalt: strip(40., 62., 5.), decks: vec![deck], ..Default::default() };
+        // A six-metre shaft split at the abutment. The surveyed bank
+        // extends two metres into the span, higher than the paint.
+        let mut markings = Markings::default();
+        for (deck, a, b) in [(None, 59., 60.), (Some(0), 60., 65.)] {
+            markings.paint.push(map_core::Paint {
+                deck, material: Material::PaintWhite, kind: Marking::Arrow, evidence: Evidence::Detected,
+                confidence: 1., polygon: strip(a, b, 0.09).0.remove(0),
+            });
+        }
+        let mut environment = Environment::default();
+        let world = World::new(&town, &roads, &ground, &markings, &mut environment);
+        let id = town.frame.tile.descendants(16).find(|&id| {
+            let [lo, hi] = town.frame.bounds(id);
+            lo.x == 0. && lo.y == 0. && hi.x > 80.
+        }).unwrap();
+        let triangles = faces(&world, id);
+        for i in 0..60 {
+            let x = 59.05 + i as f64 * 0.1;
+            let z = if x < 60. { 0.035 } else { 0. };
+            let ray = |h| DVec3::new(x, 30., h);
+            let visible = |kind| triangles.iter().any(|(m, f)| *m == kind && hit(ray(1.), ray(z + 0.005), *f));
+            assert!(visible(Material::PaintWhite) && !visible(Material::Asphalt), "shaft at {x}");
+        }
+        // From the deck the exposed lip must also be closed, including
+        // the face of the white stripe where it crosses the joint.
+        for (material, y) in [(Material::Asphalt, 31.), (Material::PaintWhite, 30.)] {
+            let ray = |x| DVec3::new(x, y, 0.023);
+            assert!(triangles.iter().any(|(m, f)| *m == material && hit(ray(60.1), ray(59.9), *f)));
+        }
+        ground.heights.fill(-5.);
+        assert!(approach_overlap(&roads.asphalt, &roads.decks, &ground).is_empty());
     }
 
     #[test]
