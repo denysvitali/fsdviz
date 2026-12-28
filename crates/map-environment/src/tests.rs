@@ -243,6 +243,38 @@ fn a_lake_is_level_and_a_river_steps_down() {
     for (x, h) in [-800., -400., 0., 400., 800.].into_iter().zip(river) { assert!((h - (410. + 0.01 * x)).abs() < 0.5, "{x} {h}"); }
 }
 
+/// Whichever part of it a unit sees: terrain models are a little higher at
+/// one end of a lake than at the other.
+#[test]
+fn a_lake_is_as_high_in_the_next_unit() {
+    let mut inputs = fixture::town();
+    let (n, half) = (inputs.terrain.columns, inputs.frame.side / 2.);
+    add(&mut inputs, 1, &[("natural", "water"), ("water", "lake")], area(-3000., -3000., 5900., 5400.));
+    let tilt = |t: &mut Terrain, there: &dyn Fn(P) -> P| for (i, h) in t.heights.iter_mut().enumerate() {
+        let p = there(t.origin + P::new((i % n) as f64, (i / n) as f64) * t.step);
+        *h = (400. + 0.00005 * p.y + 0.00003 * p.x) as f32;
+    };
+    let home = inputs.frame;
+    tilt(&mut inputs.terrain, &|p| p);
+    let own = land::water(&inputs, &Ground::new(&home, &inputs.terrain));
+    let level = |water: &[(Shape, f64)], p: P| water.iter().find(|w| w.0.contains(p)).map(|w| w.1).unwrap();
+    for (dx, dy, edge) in [(0, 1, P::new(0., -half)), (1, 0, P::new(half, 0.))] {
+        let mut other = seen_from(&inputs, next(&home, dx, dy));
+        let there = |p: P| { let (lat, lon) = home.unproject(p); other.frame.project(lat, lon) };
+        let back = |p: P| { let (lat, lon) = next(&home, dx, dy).unproject(p); home.project(lat, lon) };
+        tilt(&mut other.terrain, &back);
+        let theirs = land::water(&other, &Ground::new(&other.frame, &other.terrain));
+        for i in 0..160 {
+            let along = -half + 7. + (2. * half - 14.) * f64::from(i) / 160.;
+            let p = if dx == 0 { edge + P::new(along, 0.1) } else { edge + P::new(0.1, along) };
+            assert_eq!(level(&own, p), level(&theirs, there(p)), "{p}");
+        }
+    }
+    // And level enough: 9 cm from end to end here.
+    let levels: Vec<f64> = own.iter().map(|w| w.1).collect();
+    assert!(levels.iter().fold(0f64, |a, h| a.max((h - 400.).abs())) < 0.12);
+}
+
 #[test]
 fn a_promenade_ends_in_a_quay_with_a_railing() {
     let mut inputs = fixture::town();

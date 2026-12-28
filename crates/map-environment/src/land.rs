@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Cells of the river surface along a unit's edge, about 13 m each.
 const RIVER: i64 = 128;
+/// Squares of one level in a lake along a unit's edge, some 425 m each. The
+/// outermost lie half in the next unit, no deeper than the margin.
+const SQUARES: i64 = 4;
 /// Steps of a sloped river's surface, metres.
 const STEP: f64 = 0.3;
 
@@ -267,16 +270,33 @@ pub fn water(inputs: &Inputs, ground: &Ground) -> Vec<(Shape, f64)> {
         let shape = Shape(vec![polygon.clone()]).and(&window);
         if shape.is_empty() { continue; }
         // A fountain's basin stands on the ground.
-        if still { lakes.push((polygon.area(), f.id, shape, if f.is("amenity", "fountain") { 0.38 } else { 0. })); } else { rivers.extend(shape.0); }
+        if still { lakes.push((polygon, f.id, shape, if f.is("amenity", "fountain") { 0.38 } else { 0. })); } else { rivers.extend(shape.0); }
     }
-    lakes.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    lakes.sort_by(|a, b| b.0.area().total_cmp(&a.0.area()).then(a.1.cmp(&b.1)));
     let mut out: Vec<(Shape, f64)> = vec![];
     let mut taken = Shape::default();
-    for (_, _, shape, raised) in lakes {
+    let squares = Lattice { frame: inputs.frame, n: SQUARES };
+    for (whole, _, shape, raised) in lakes {
         let shape = shape.minus(&taken);
         if shape.is_empty() { continue; }
-        out.push((shape.clone(), level(inputs, &shape, height) + raised));
         taken = taken.or(&shape);
+        let [lo, hi] = whole.bounds();
+        if (hi - lo).max_element() < MARGIN * 0.7 {
+            out.push((shape.clone(), level(inputs, &shape, height) + raised));
+            continue;
+        }
+        // No unit sees all of a lake, and terrain models aren't quite level
+        // from one end to the other. So by squares about fixed places, which
+        // everyone who draws a part of one knows in full.
+        let mut parts: BTreeMap<i64, Vec<Polygon>> = BTreeMap::new();
+        for (x, y) in squares.cells([lo - squares.step(), hi + squares.step()], MARGIN) {
+            let around = squares.middle(x, y) - squares.step() / 2.;
+            let within = |r: f64| shape.and(&Polygon::rectangle([around - r, around + r]).into());
+            let part = within(squares.step() / 2.);
+            if part.is_empty() { continue; }
+            parts.entry((level(inputs, &within(MARGIN * 0.98), height) * 100.).round() as i64).or_default().extend(part.0);
+        }
+        for (cm, part) in parts { out.push((Shape::union(part), cm as f64 / 100.)); }
     }
     let rivers = Shape::union(rivers).minus(&taken);
     if rivers.is_empty() { return out; }

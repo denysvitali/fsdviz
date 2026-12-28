@@ -79,15 +79,17 @@ fn steps(site: &Site, out: &mut Vec<Platform>) {
         if !(0.6..=200.).contains(&total) || line.iter().all(|p| p.abs().max_element() > site.half + 30.) { continue; }
         let height = |s: f64| at(&line, s).map_or(0., |a| site.ground.at(a.0));
         // By stretches: a landing or a slope between two flights has no steps.
-        let parts = (total / 4.).ceil();
+        let m = site.inputs.frame.metre(line[0]);
+        let parts = (total / m / 4.).ceil();
         for k in 0..parts as u32 {
             let [from, to] = [0., 1.].map(|i| (f64::from(k) + i) / parts * total);
             let rise = (height(to) - height(from)).abs();
-            let n = (rise / 0.16).round().min((to - from) / 0.26);
+            let n = (rise / 0.16).round().min((to - from) / m / 0.26);
             for i in 0..n as u32 {
                 let [a, b] = [0., 1.].map(|j| from + (to - from) * (f64::from(i) + j) / n);
                 let Some((p, along)) = at(&line, (a + b) / 2.) else { continue };
-                if !site.owns(p) || site.asphalt.within(p, 0.3) || site.wet.contains(p) || site.built(p, 0., 2.) { continue; }
+                // Tiles cut them, so those on an edge belong to both units.
+                if p.abs().max_element() > site.half + width || site.asphalt.within(p, 0.3) || site.wet.contains(p) || site.built(p, 0., 2.) { continue; }
                 let (u, v) = (along * (b - a) / 2., along.perp() * width / 2.);
                 let corners = [p - u - v, p + u - v, p + u + v, p - u + v];
                 let ground = corners.map(|q| site.ground.at(q));
