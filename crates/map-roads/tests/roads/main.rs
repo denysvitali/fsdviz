@@ -818,3 +818,62 @@ fn a_reversed_duplicate_cannot_hide_a_motorway_bridge() {
     assert_eq!(roads.roads[0].class, "motorway");
     assert_eq!(roads.decks.len(), 1);
 }
+
+#[test]
+fn bridge_edges_follow_both_surveyed_banks_independently() {
+    let mut place = Place::new(flat);
+    let route = "highway=motorway lanes=2 oneway=yes";
+    place.way(route, &[[-70., 0.], [-40., 0.]])
+        .way(&format!("{route} bridge=yes layer=1"), &[[-40., 0.], [0., 0.], [40., 0.]])
+        .way(route, &[[40., 0.], [70., 0.]])
+        .area("survey:surface=road", &[[-70., -7.], [-35., -7.], [-35., 4.], [-70., 4.]]);
+    // A single flared approach does not establish the width of a span.
+    let first = place.build().0;
+    assert!(!first.decks[0].asphalt.contains(P::new(0., -5.)));
+    place.area("survey:surface=road", &[[35., -6.], [70., -6.], [70., 4.5], [35., 4.5]]);
+    let (roads, _) = place.build();
+    let deck = &roads.decks[0];
+    for x in [-39., 0., 39.] {
+        let t = (x + 40.) / 80.;
+        for (border, sign) in [(-7. + t, -1.), (4. + t / 2., 1.)] {
+            assert!(deck.asphalt.contains(P::new(x, border - 0.1 * sign)));
+            assert!(!deck.asphalt.contains(P::new(x, border + 0.1 * sign)));
+            assert!(deck.outline.contains(P::new(x, border + 0.1 * sign)));
+        }
+    }
+}
+
+#[test]
+fn the_footway_stays_outside_the_bridge_carriageway() {
+    let mut place = Place::new(flat);
+    let route = "highway=primary lanes=2 cycleway=lane";
+    place.way(route, &[[-70., 0.], [-40., 0.]])
+        .way(&format!("{route} bridge=yes"), &[[40., 0.], [-40., 0.]])
+        .way(route, &[[40., 0.], [70., 0.]]);
+    for [a, b] in [[-70., -35.], [35., 70.]] {
+        place.area("survey:surface=road", &[[a, -3.6], [b, -3.6], [b, 3.9], [a, 3.9]])
+            .area("survey:surface=walk", &[[a, -6.1], [b, -6.1], [b, -3.6], [a, -3.6]]);
+    }
+    let (roads, _) = place.build();
+    let deck = &roads.decks[0];
+    assert!(deck.asphalt.contains(P::new(0., -3.5)));
+    assert!(!deck.asphalt.contains(P::new(0., -3.7)));
+    assert!(deck.outline.contains(P::new(0., -6.)));
+    assert!(!deck.outline.contains(P::new(0., 5.)));
+}
+
+#[test]
+fn unequal_parallel_bridges_close_the_median_once() {
+    let mut place = Place::new(flat);
+    for (y, width) in [(0., 6.), (10., 10.)] {
+        for (a, b, kind) in [(-90., -30., ""), (-30., 30., "bridge=yes"), (30., 90., "")] {
+            place.way(&format!("highway=primary width={width} sidewalk=no {kind}"), &[[a, y], [b, y]]);
+        }
+    }
+    let (roads, _) = place.build();
+    let [a, b] = &roads.decks[..] else { panic!() };
+    let median = P::new(0., 4.);
+    assert!(a.outline.contains(median) || b.outline.contains(median));
+    assert!(!a.asphalt.contains(median) && !b.asphalt.contains(median));
+    assert!(a.outline.and(&b.outline).area() < 0.1);
+}

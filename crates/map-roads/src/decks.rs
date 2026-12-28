@@ -548,11 +548,12 @@ impl<'a> Decks<'a> {
             let [lo, hi] = shapes[c][0].bounds();
             let near: Vec<usize> = bridges.iter().copied().filter(|&o| o != c && geom::overlaps(shapes[o][0].bounds(), [lo - 30., hi + 30.])).collect();
             let level = |o: usize, p: P| (height(o, p) - height(c, p)).abs() < 1.5;
-            let mut more = vec![];
+            let mut slots = vec![];
             for &o in near.iter().filter(|o| bridges[..k].contains(o)) {
                 let both = shapes[c][0].or(&shapes[o][0]);
-                more.extend(both.close(SLOT).minus(&both).0.into_iter().filter(|p| level(o, p.centroid())));
+                slots.extend(both.close(SLOT).minus(&both).0.into_iter().filter(|p| level(o, p.centroid())));
             }
+            let mut more = vec![];
             let line = &self.chains[c].line;
             for area in mapped.iter().filter(|a| geom::overlaps(a.bounds(), [lo, hi])) {
                 let whole = Shape::from((*area).clone());
@@ -560,7 +561,7 @@ impl<'a> Decks<'a> {
                 if inside < geom::length(line) * 0.5 { continue; }
                 more.extend(whole.0);
             }
-            if more.is_empty() { continue; }
+            if more.is_empty() && slots.is_empty() { continue; }
             let taken = Shape::union(near.iter().flat_map(|&o| shapes[o][0].0.iter().cloned()));
             let mut part = Shape::union(more).and(&along(c)).minus(&shapes[c][0]).minus(&taken);
             // Each piece to the nearest deck, the first of two as near.
@@ -569,14 +570,82 @@ impl<'a> Decks<'a> {
                 let off = |c: usize| geom::project(&self.chains[c].line, q).1;
                 !near.iter().any(|&o| level(o, q) && off(o) < off(c) - 0.01) && p.area() > 0.05
             });
+            // Each narrow slot is visited only by the later deck. A nearer
+            // neighbour has already had its turn and cannot claim it.
+            if !slots.is_empty() {
+                let fill = Shape::union(slots).and(&along(c)).minus(&taken);
+                part = part.or(&fill);
+            }
             shapes[c][0] = shapes[c][0].or(&part);
         }
+    }
+
+    /// The survey commonly ends a few metres onto each bank of a bridge.
+    /// Its road axis need not bisect the pavement (a merging lane or a
+    /// shoulder can occupy a whole extra lane on one side). Carry each
+    /// measured edge separately across a short, uninterrupted span.
+    fn surveyed(&self, chain: &Chain, kerbs: &[([P; 2], &Polygon)], walks: &[([P; 2], &Polygon)]) -> Option<[Shape; 2]> {
+        let road = &self.net.roads[chain.roads[0].0];
+        let length = *chain.stations.last()?;
+        let m = self.net.frame.metre(chain.line[0]);
+        if kerbs.is_empty() || road.structure != Structure::Bridge || road.class.ends_with("_link")
+            || !(12. ..=160.).contains(&(length / m)) || !self.heads.contains(&chain.from) || !self.heads.contains(&chain.to)
+            || chain.roads.iter().any(|&(i, _)| {
+                let r = &self.net.roads[i];
+                r.width_evidence != map_core::Evidence::Inferred || r.class != road.class || r.lanes != road.lanes
+                    || (r.width - road.width).abs() > 0.25 * m
+            }) { return None; }
+        let width = road.width / m;
+        let axis = (*chain.line.last()? - chain.line[0]).normalize_or_zero();
+        if chain.line.windows(2).any(|w| (w[1] - w[0]).normalize_or_zero().dot(axis) < 0.9) { return None; }
+        let measure = |s| {
+            let (p, along) = geom::at(&chain.line, s)?;
+            let sides = crate::graph::clearance(kerbs, p, along, m)?;
+            let total = sides[0] + sides[1];
+            (total >= 0.78 * width && total <= width + 4.5 && sides.iter().all(|&w| w >= 0.28 * width)).then_some(sides)
+        };
+        // Both banks must confirm the section. Reject flares and crossings
+        // under the span that only coincide with an end at one station.
+        let end = |start: bool| {
+            let at = |d| measure(if start { d * m } else { length - d * m });
+            let (a, b) = (at(0.5)?, at(2.5)?);
+            (0..2).all(|k| (a[k] - b[k]).abs() < 1.).then_some(a)
+        };
+        let (a, b) = (end(true)?, end(false)?);
+        if (0..2).any(|k| (a[k] - b[k]).abs() > 2.) { return None; }
+        // Only carry a surveyed footway if it abuts the same kerb at both ends.
+        let footway = |s, sides: [f64; 2], k: usize| {
+            let (p, along) = geom::at(&chain.line, s)?;
+            let sign = if k == 0 { -1. } else { 1. };
+            let probe = p + along.perp() * (sides[k] + 0.2) * sign * m;
+            let widths = crate::graph::clearance(walks, probe, along, m)?;
+            (widths[1 - k] < 0.4 && widths[k] < 5.).then_some((widths[k] + 0.2) * m)
+        };
+        let margin = [0, 1].map(|k| {
+            let tagged = if (k == 0) == chain.roads[0].1 { road.right.sidewalk } else { road.left.sidewalk };
+            footway(0.5 * m, a, k).zip(footway(length - 0.5 * m, b, k))
+                .map_or(tagged + EDGE, |(start, end)| (start + end) / 2.)
+        });
+        let normals = geom::offset(&chain.line, 1.);
+        if normals.len() != chain.line.len() { return None; }
+        let normals = normals.as_slice();
+        let ribbon = |extra: [f64; 2]| {
+            let side = |k: usize| chain.line.iter().enumerate().map(move |(i, &p)| {
+                let width = (a[k] + (b[k] - a[k]) * chain.stations[i] / length) * m + extra[k];
+                p + (normals[i] - p) * if k == 0 { -width } else { width }
+            });
+            Shape::from(Polygon::new(vec![side(0).chain(side(1).rev()).collect()]))
+        };
+        Some([ribbon(margin), ribbon([0.; 2])])
     }
 
     /// Outline and asphalt of each deck. Where one joins another its share
     /// ends at the other's edge.
     fn shapes(&self) -> Vec<[Shape; 2]> {
+        let kerbs = crate::graph::surveyed_kerbs(self.inputs, "road");
+        let walks = crate::graph::surveyed_kerbs(self.inputs, "walk");
         let whole: Vec<[Shape; 2]> = self.chains.iter().zip(&self.bores).map(|(chain, bore)| {
+            if let Some(measured) = self.surveyed(chain, &kerbs, &walks) { return measured; }
             let mut all = [vec![], vec![]];
             // The way it runs, then what is beside it on the left and right.
             let runs: Vec<_> = chain.roads.iter().map(|&(r, forward)| {

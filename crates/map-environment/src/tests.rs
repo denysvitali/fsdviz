@@ -515,6 +515,28 @@ fn two_tracks_share_one_railway_span_over_water() {
 }
 
 #[test]
+fn a_separate_footbridge_needs_a_matching_span_over_water() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    inputs.terrain.heights.fill(401.);
+    add(&mut inputs, 1, &[("natural", "water"), ("water", "river")], area(-30., -90., 60., 180.));
+    add(&mut inputs, 2, &[("man_made", "bridge"), ("layer", "1")], area(-47., -1.1, 94., 2.2));
+    let walk = |half: f64, y: f64| Geometry::Line(vec![(1, P::new(-half, y)), (2, P::new(0., y)), (3, P::new(half, y))]);
+    let tags = [("highway", "footway"), ("bridge", "yes"), ("layer", "1")];
+    add(&mut inputs, 3, &tags, walk(47., 3.));
+    add(&mut inputs, 4, &tags, walk(8., 0.));
+    add(&mut inputs, 5, &[("highway", "footway"), ("bridge", "yes"), ("layer", "2")], walk(47., 0.));
+    assert!(build_town(&inputs, 0.).1.platforms.is_empty());
+    add(&mut inputs, 6, &tags, walk(47., 0.3));
+    let (_, env) = build_town(&inputs, 0.);
+    assert_eq!(env.platforms.len(), 1);
+    let deck = &env.platforms[0];
+    assert_eq!(deck.material, Material::Paving);
+    assert!(deck.polygon.contains(P::new(0., -1.)));
+    assert!(!deck.polygon.contains(P::new(0., 1.2)));
+}
+
+#[test]
 fn motorway_rails_leave_the_ramp_open() {
     let mut inputs = fixture::town();
     inputs.features.clear();

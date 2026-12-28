@@ -558,7 +558,7 @@ fn a_measured_edge_survives_a_deck_inferred_from_lane_widths() {
         structure: Structure::Bridge, layer: 1, line: r.line.clone(), heights: vec![5., 5.],
         outline: asphalt.clone(), asphalt, roads: vec![0], bore: map_core::Bore::STREET,
     };
-    let roads = Roads { roads: vec![r], decks: vec![deck], ..Default::default() };
+    let mut roads = Roads { roads: vec![r], decks: vec![deck], ..Default::default() };
     let image: Vec<_> = (0..400 * 400).map(|i| {
         let left = (199.5 - f64::from(i / 400)) * 0.1;
         [if (left - 3.8).abs() < 0.11 { 240 } else { 120 }; 3]
@@ -570,6 +570,13 @@ fn a_measured_edge_survives_a_deck_inferred_from_lane_widths() {
     let edges = of(&m, Marking::Edge);
     assert!(edges.iter().all(|p| p.evidence == Evidence::Inferred && p.deck == Some(0)));
     assert!((edges.iter().map(|p| p.polygon.area()).sum::<f64>() - 6.).abs() < 0.1);
+
+    roads.decks[0].asphalt = geom::stroke(&roads.roads[0].line, 9., geom::Cap::Butt);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let edges = of(&m, Marking::Edge);
+    assert!(!edges.is_empty());
+    assert!(edges.iter().all(|p| p.evidence == Evidence::Detected && (p.polygon.centroid().y - 3.8).abs() < 0.05));
 }
 
 #[test]
@@ -733,4 +740,14 @@ fn individually_mapped_toll_lanes_keep_both_edges_on_shared_asphalt() {
         }
     }
     assert!(of(&m, Marking::Lane).is_empty());
+}
+
+#[test]
+fn an_arrow_beyond_a_split_is_still_on_the_same_stripe() {
+    let track = track::Track::new(&[P::new(-3., -4.), P::new(3., 4.)]).unwrap();
+    for s in [-2., 12.] {
+        let at = track.at(s, -3.8);
+        let (station, left) = track.locate_extended(at);
+        assert!((station - s).abs() < 1e-6 && (left + 3.8).abs() < 1e-6);
+    }
 }

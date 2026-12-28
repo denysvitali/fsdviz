@@ -301,7 +301,11 @@ pub fn platform(meshes: &mut Meshes, local: &Local, p: &Platform) {
     for part in &Shape::from(p.polygon.clone()).and(&local.shape()).0 {
         let (points, faces) = part.triangulate();
         out.edge();
-        for f in faces { out.face(f.map(|i| local.at(points[i as usize], p.top)), p.rgb); }
+        // A long, thin triangle along a curved span can flip when snapped
+        // to tile coordinates. Apply the same winding check as road decks.
+        for f in faces {
+            out.tinted_fan(true, &f.map(|i| points[i as usize]), |q| local.at(q, p.top), p.rgb);
+        }
         for ring in &part.rings {
             for i in 0..ring.len() {
                 let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
@@ -672,6 +676,22 @@ mod tests {
             });
             a.dot(b.cross(c)) / 6.
         }).sum::<f64>()).sum()
+    }
+
+    #[test]
+    fn platform_slivers_cannot_flip_after_rounding() {
+        let tile = TileId { z: 14, x: 8580, y: 5737 };
+        let bounds = [P::ZERO, P::splat(65536.)];
+        let local = Local { tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let mut meshes = Meshes::new();
+        // The first triangle turns clockwise after rounding to whole units.
+        for y in [110.6, 108.] {
+            let polygon = Polygon::new(vec![vec![P::splat(100.), P::new(110.4, y), P::new(119.6, 121.4)]]);
+            platform(&mut meshes, &local, &Platform { id: Id(1), material: Material::Ballast, rgb: 0, polygon, top: 2., bottom: 1., piles: None });
+        }
+        let t = meshes.into_values().next().unwrap().finish();
+        let tops = t.indices.chunks_exact(3).filter(|f| f.iter().all(|&i| t.vertices[i as usize].at[2] == 2000));
+        assert_eq!(tops.count(), 1);
     }
 
     #[test]

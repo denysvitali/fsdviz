@@ -283,8 +283,16 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
         // Never drag paint in from a neighbouring carriageway.
         let width = rules::line_width(road);
         let limit = (road.width - width).max(0.) / 2.;
+        // A measured deck can include the shoulder even when the tagged
+        // width only counts the lanes. Respect its actual paved extent.
+        let room = || line.pieces.iter().any(|p| {
+            let (a, b) = (p.from.max(0.), p.to.min(track.length()));
+            let s = (a + b) / 2.;
+            let l = line.left(s);
+            b > a && l.abs() > limit && canvas.paved(scene.decks[index], track.at(s, l + l.signum() * width / 2.))
+        });
         let fit = kind == Marking::Edge && rules::fast(road) && road.structure == Structure::Bridge
-            && road.width_evidence == Evidence::Inferred && line.path.iter().all(|p| p[1].abs() < road.width / 2. + 0.3);
+            && road.width_evidence == Evidence::Inferred && line.path.iter().all(|p| p[1].abs() < road.width / 2. + 0.3) && !room();
         let offset = |s| if fit { line.left(s).clamp(-limit, limit) } else { line.left(s) };
         let ink = |seen: bool| Ink {
             material: if line.yellow { Material::PaintYellow } else { Material::PaintWhite }, kind, deck: scene.decks[index],

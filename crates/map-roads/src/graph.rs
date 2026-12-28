@@ -378,8 +378,15 @@ fn extra_lane(inputs: &Inputs, road: &Road, forward: u32, width: f64) -> bool {
     paired >= 10 && outer >= 6
 }
 
+pub(crate) fn surveyed_kerbs<'a>(inputs: &'a Inputs, kind: &str) -> Vec<([P; 2], &'a Polygon)> {
+    inputs.features.iter().filter_map(|f| match &f.geometry {
+        Geometry::Area(p) if f.is("survey:surface", kind) => Some((p.bounds(), p)),
+        _ => None,
+    }).collect()
+}
+
 /// Distance in metres to each surveyed kerb.
-fn clearance(kerbs: &[([P; 2], &Polygon)], p: P, along: P, m: f64) -> Option<[f64; 2]> {
+pub(crate) fn clearance(kerbs: &[([P; 2], &Polygon)], p: P, along: P, m: f64) -> Option<[f64; 2]> {
     let (_, polygon) = kerbs.iter().find(|(b, s)| geom::overlaps(*b, [p, p]) && s.contains(p))?;
     let ray = [p - along.perp() * 20., p + along.perp() * 20.];
     let mut sides = [f64::INFINITY; 2];
@@ -442,10 +449,7 @@ fn bus_approaches(net: &mut Network, kerbs: &[([P; 2], &Polygon)]) {
 /// Untagged widths from surveyed kerbs. Only for roads that
 /// are known [`WHOLE`] in every unit.
 fn survey(inputs: &Inputs, net: &mut Network) {
-    let kerbs: Vec<([P; 2], &Polygon)> = inputs.features.iter().filter_map(|f| match &f.geometry {
-        Geometry::Area(p) if f.is("survey:surface", "road") => Some((p.bounds(), p)),
-        _ => None,
-    }).collect();
+    let kerbs = surveyed_kerbs(inputs, "road");
     if kerbs.is_empty() { return; }
     bus_approaches(net, &kerbs);
     let mut wide = vec![];

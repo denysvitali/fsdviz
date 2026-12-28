@@ -179,6 +179,15 @@ look regions/ch/ticino-south.toml "$cache" /tmp/bridges at \
 
 Check that diagonal bars meet both borders, gaps stay open through way splits, refuges stay clear of zebra stripes and each entry gets just one row of teeth. Inspect the same locations in Explore from both directions. For a wider sample replace `at` and the triples with `roads 0 24` for straightened streets around the region start, `sites` for crossings or `decoys` for possible false positives.
 
+For Melide, check the actual tile meshes as well. The motorway shoulder should continue over both abutments, the median should stay closed and the railway and footbridge should have their own spans. Look for paint crossing the kerb, duplicate edge stripes and arrows at way splits. Run against a rebuilt store containing southern Ticino.
+
+```sh
+mise exec -- cargo run --release -p map-explorer --bin map-shot -- --maps "$STORE" \
+  --at 45.9534620,8.9593534,361.0,276.5,-38.0 \
+  --at 45.953499,8.959336,280.8,276,-12 \
+  --at 45.953695,8.957443,280.8,99,-12 --out /tmp/causeway.png
+```
+
 ### Controls
 
 | | Keys and mouse | Touch |

@@ -191,7 +191,7 @@ fn measured_arrows(
             d.dot(along).abs() < 5.5 && d.perp_dot(along).abs() < 1.6
         }) { continue; }
         // Never place a detected arrow directly on top of a detected lane divider or tram rail.
-        let (s, off) = track.locate(at);
+        let (s, off) = track.locate_extended(at);
         if let Some(sight) = sights.and_then(|all| all[road].as_ref()) {
             if sight.lines.iter().any(|l| {
                 l.path[0][0] <= s + 2. && l.path[l.path.len() - 1][0] >= s - 2. && (l.left(s) - off).abs() < 0.45

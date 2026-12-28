@@ -66,6 +66,16 @@ impl Track {
         (station, off.copysign(self.along(station).perp_dot(p - self.at(station, 0.))))
     }
 
+    /// The photo search extends past both ends. Keep the longitudinal
+    /// distance beyond an endpoint out of the lateral offset.
+    pub fn locate_extended(&self, p: P) -> (f64, f64) {
+        let (s, off) = self.locate(p);
+        if s > 0. && s < self.length() { return (s, off); }
+        let d = p - self.at(s, 0.);
+        let along = self.along(s);
+        (s + d.dot(along), along.perp_dot(d))
+    }
+
     /// A painted line whose offset may change on the way.
     pub fn ribbon(&self, from: f64, to: f64, width: f64, left: &dyn Fn(f64) -> f64) -> Polygon {
         let mut stops = vec![from];

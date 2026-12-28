@@ -468,3 +468,16 @@ fn motorway_dashes_survive_specks_and_a_concrete_median() {
     }
     assert!(lines.iter().any(|l| (l.left(10.) - 3.8).abs() < 0.1));
 }
+
+#[test]
+fn motorway_guardrail_casts_a_thin_shadow_beside_the_glint() {
+    let strip = ridges::Strip::new(0., 40., 8., Some([6., 12.]), |_, left| {
+        let v = if (left + 3.8).abs() < 0.11 || (left + 7.).abs() < 0.11 {
+            225.
+        } else if (left + 6.7).abs() < 0.08 { 52. } else { 120. };
+        Some([v; 3])
+    });
+    let lines = strip.lines(&|_, _, _| false, &|_| false, &|_, _, _| false);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!((lines[0].left(20.) + 3.8).abs() < 0.1);
+}

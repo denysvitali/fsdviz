@@ -443,10 +443,22 @@ impl Strip {
         // Require sustained paint where the lane layout supports it. Yellow
         // uses a colour score, often weaker than white on faded bus lanes.
         let contrast = median(&mut sides).abs();
-        // A steel barrier can produce two more ridges outside the edge
-        // stripe. Look for sustained contrast against the traffic side.
-        let edge = self.gauge.is_some() && !yellow && points[points.len() / 2][1].abs() > 2.5;
+        // Barriers throw a narrow shadow beside a glint. A stripe can run
+        // through shade too, but then the entire profile gets darker.
+        // On a motorway the real stripe can have a rail immediately
+        // outside it. Search farther on the traffic side.
+        let edge = !yellow && points[points.len() / 2][1].abs() > 2.5;
         if edge {
+            let shadow = points.iter().filter(|p| self.cell(p[0], p[1]).is_some_and(|(r, c)| {
+                let threshold = (0.7 * self.lit[r]).min(0.5 * self.light.at(r, c));
+                let outside = if self.gauge.is_some() { 2 } else { FLANK };
+                let (a, b) = if p[1] > 0. { (8, outside) } else { (outside, 8) };
+                self.light.row(r)[c.saturating_sub(a)..=(c + b).min(self.light.cols - 1)].iter().any(|&v| v < threshold)
+            })).count();
+            if shadow * 2 > points.len() { return None; }
+        }
+        // Require sustained contrast against the traffic side.
+        if self.gauge.is_some() && edge {
             let bright = points.iter().filter(|p| self.cell(p[0], p[1]).is_some_and(|(r, c)| {
                 let inside = if p[1] > 0. { c - FLANK } else { c + FLANK };
                 self.light.at(r, c) > 1.4 * self.light.at(r, inside)
