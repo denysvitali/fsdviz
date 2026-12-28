@@ -290,10 +290,26 @@ impl<'a> World<'a> {
         }
         let layers = &cover.ground;
         let mut rest = cover.cuts.iter().fold(local.shape(), |rest, c| rest.minus(&c.1[c.1.len() - 1].2));
-        let height = |p: P| surface.at(p);
+        // Asphalt shares the terrain triangles with its paint.
+        for (material, raise, shape) in &layers[..2] {
+            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &|p| surface.at(p));
+        }
+        // A coarse river bank can poke through the deck at either end.
+        // Keep the land and its edge together, below the running surface.
+        let bridges: Vec<_> = self.roads.decks.iter().filter(|d| d.structure == Structure::Bridge)
+            .map(|d| (d.outline.bounds(), d)).filter(|(b, _)| map_core::geom::overlaps(*b, local.rim)).collect();
+        let height = |p: P| {
+            let mut h = surface.at(p);
+            for &(bounds, deck) in &bridges {
+                if map_core::geom::overlaps(bounds, [p, p]) && deck.outline.contains(p) {
+                    h = h.min(deck.height(p) - RAISED - 0.03);
+                }
+            }
+            h
+        };
         let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, raise, shape, &height);
         // Water lies under roads but over any land.
-        for (material, raise, shape) in &layers[..4] { lay(meshes, *material, *raise, shape); }
+        for (material, raise, shape) in &layers[2..4] { lay(meshes, *material, *raise, shape); }
         let mut wet = vec![];
         for (shape, level) in &self.environment.water {
             let part = lay(meshes, Material::Unspecified, 0., shape);
@@ -308,7 +324,7 @@ impl<'a> World<'a> {
                 for f in faces { out.fan(true, &f.map(|i| points[i as usize]), |p| local.at(p, *level)); }
             }
         }
-        solid::shore(meshes, local, surface, &wet, &self.environment.water);
+        solid::shore(meshes, local, surface, &wet, &self.environment.water, &height);
         let cuts: Vec<_> = cover.cuts.iter().map(|c| &self.ground.cuts[c.0].rows).collect();
         if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| !cuts.iter().any(|c| c.contains(p)), &height); }
     }

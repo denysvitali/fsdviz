@@ -27,16 +27,70 @@ pub struct Layout {
     pub skew: f64,
 }
 
+/// A crossing at a bridge end can lie partly on the approach. Only join
+/// surfaces connected at that node, never a street below the bridge.
+pub struct Surface {
+    deck: Option<usize>,
+    split: Option<Shape>,
+}
+
+impl Surface {
+    pub fn new(scene: &Scene, site: &Site, length: f64) -> Self {
+        let i = site.road;
+        let road = &scene.roads.roads[i];
+        for (node, distance) in [(road.from, site.station), (road.to, length - site.station)] {
+            if distance > HALF + 1. { continue; }
+            for &(j, _) in &scene.junctions.arms[&node] {
+                use map_core::Structure::{Bridge, Ground};
+                let bridge = match (road.structure, scene.roads.roads[j].structure) {
+                    (Bridge, Ground) => i,
+                    (Ground, Bridge) => j,
+                    _ => continue,
+                };
+                if let Some(d) = scene.decks[bridge] {
+                    // Split at the end face, not along the kerbs. Outside
+                    // a narrow deck the ground may be another street.
+                    let line = &scene.roads.roads[bridge].line;
+                    let n = line.len();
+                    let (at, next) = if scene.roads.roads[bridge].from == node {
+                        (line[0], line[1])
+                    } else {
+                        (line[n - 1], line[n - 2])
+                    };
+                    let face = Spot { at, along: (next - at).normalize_or_zero() };
+                    let split = face.rectangle([0., 40.], [-40., 40.]).into();
+                    return Self { deck: Some(d), split: Some(split) };
+                }
+            }
+        }
+        Self { deck: scene.decks[i], split: None }
+    }
+
+    fn at(&self, p: P) -> Option<usize> {
+        self.deck.filter(|_| self.split.as_ref().is_none_or(|outline| outline.contains(p)))
+    }
+
+    fn put(&self, canvas: &mut Canvas, ink: Ink, polygon: Polygon, least: f64) -> bool {
+        let Some(outline) = &self.split else { return canvas.put(ink, polygon, least) };
+        let shape = Shape::from(polygon);
+        let mut painted = false;
+        for (deck, part) in [(self.deck, shape.and(outline)), (None, shape.minus(outline))] {
+            for piece in part.0 { painted |= canvas.put(Ink { deck, ..ink }, piece, least); }
+        }
+        painted
+    }
+}
+
 /// Where the asphalt lies across a road, as offsets to the left. Only what is
 /// paved over a crossing's whole depth.
-pub fn spans(canvas: &Canvas, deck: Option<usize>, spot: Spot, reach: f64) -> Vec<[f64; 2]> {
+pub fn spans(canvas: &Canvas, surface: &Surface, spot: Spot, reach: f64) -> Vec<[f64; 2]> {
     const STEP: f64 = 0.05;
     let mut out: Vec<[f64; 2]> = vec![];
     let n = (reach / STEP) as i32;
     let mut open = false;
     for i in -n..=n {
         let left = f64::from(i) * STEP;
-        let paved = [-1., 0., 1.].iter().all(|&d| canvas.paved(deck, spot.point(d, left)));
+        let paved = [-1., 0., 1.].iter().all(|&d| { let p = spot.point(d, left); canvas.paved(surface.at(p), p) });
         match out.last_mut() {
             Some(last) if paved && open => last[1] = left,
             _ if paved => out.push([left; 2]),
@@ -155,8 +209,8 @@ pub fn measure(scene: &Scene, site: &Site, spot: Spot, spans: &[[f64; 2]], rule:
 }
 
 /// Paints a layout and says how many of its bars fit.
-pub fn paint(scene: &Scene, canvas: &mut Canvas, site: &Site, layout: &Layout) -> usize {
-    let deck = scene.decks[site.road];
+pub fn paint(surface: &Surface, canvas: &mut Canvas, layout: &Layout) -> usize {
+    let deck = surface.deck;
     let c = &layout.crossing;
     let ink = Ink {
         material: if c.yellow && c.zebra { Material::PaintYellow } else { Material::PaintWhite }, kind: Marking::Zebra,
@@ -164,12 +218,16 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas, site: &Site, layout: &Layout) -
     };
     let count = layout.bars.iter().filter(|(bar, confidence)| {
         let evidence = if *confidence == 0. && c.evidence == Evidence::Detected { Evidence::Inferred } else { c.evidence };
-        canvas.put(Ink { evidence, confidence: *confidence, ..ink }, bar.clone(), 0.5)
+        surface.put(canvas, Ink { evidence, confidence: *confidence, ..ink }, bar.clone(), 0.5)
     }).count();
     if let Some(red) = &layout.red {
-        canvas.put(Ink { material: Material::PaintRed, kind: Marking::Background, ..ink }, red.clone(), 0.);
+        surface.put(canvas, Ink { material: Material::PaintRed, kind: Marking::Background, ..ink }, red.clone(), 0.);
     }
-    if count > 0 { canvas.block(deck, Shape::from(layout.slot.clone())); }
+    if count > 0 {
+        let slot = Shape::from(layout.slot.clone());
+        if let Some(outline) = &surface.split { canvas.block(None, slot.minus(outline)); }
+        canvas.block(deck, slot);
+    }
     count
 }
 

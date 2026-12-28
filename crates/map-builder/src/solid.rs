@@ -387,6 +387,8 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     let decks: Vec<&Deck> = roads.decks.iter().filter(|d| geom::overlaps(d.outline.bounds(), area)).collect();
     let cuts: Vec<&Cut> = ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, area)).collect();
     let tunnels: Vec<(&Deck, Vec<[P; 2]>)> = decks.iter().filter(|d| d.structure == Structure::Tunnel).map(|d| (*d, ends_of(d).collect())).collect();
+    let bridges: Vec<_> = decks.iter().filter(|d| d.structure == Structure::Bridge)
+        .flat_map(|d| ends_of(d).map(move |end| (*d, end))).collect();
     for cut in &cuts {
         for ring in cut.shape.and(&local.shape()).0.iter().flat_map(|p| &p.rings) {
             for i in 0..ring.len() {
@@ -414,7 +416,13 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     if step.abs() + mine + theirs < 0.02 { continue; }
                     // Whoever walks or drives above a wall is kept from falling.
                     // It rises with the drop.
-                    let lip = [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET);
+                    // The approach can itself be a raised cut. Keep its
+                    // abutment, but leave the way onto the bridge open.
+                    let landing = bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3
+                        && (cut.at(ground, middle).max(bank(middle)) - d.height(middle)).abs() < 1.);
+                    let lip = if landing { [0.; 2] } else {
+                        [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET)
+                    };
                     let some = lip[0] + lip[1] > 0.02;
                     let concrete = mesh(meshes, Material::Concrete);
                     if step > 0. {
@@ -453,7 +461,7 @@ fn coping(out: &mut Builder, local: &Local, [a, b]: [P; 2], away: P, foot: [f64;
 }
 
 /// Banks around water, seen from it, and the steps between a river's levels.
-pub fn shore(meshes: &mut Meshes, local: &Local, surface: &Surface, wet: &[(Shape, f64)], water: &[(Shape, f64)]) {
+pub fn shore(meshes: &mut Meshes, local: &Local, surface: &Surface, wet: &[(Shape, f64)], water: &[(Shape, f64)], bank: &dyn Fn(P) -> f64) {
     let water: Vec<_> = water.iter().filter(|w| geom::overlaps(w.0.bounds(), local.rim)).collect();
     for (shape, level) in wet {
         for ring in shape.0.iter().flat_map(|p| &p.rings) {
@@ -475,7 +483,7 @@ pub fn shore(meshes: &mut Meshes, local: &Local, surface: &Surface, wet: &[(Shap
                 let out = mesh(meshes, Material::Concrete);
                 out.edge();
                 for w in stations(surface, a, b).windows(2) {
-                    let high = [w[1], w[0]].map(|p| surface.at(p).max(level - 0.3));
+                    let high = [w[1], w[0]].map(|p| bank(p).max(level - 0.3));
                     if high.iter().any(|&h| h > level - 0.3) { wall(out, local, [w[1], w[0]], [level - 0.3; 2], high, 0); }
                 }
             }
@@ -578,7 +586,10 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     let walk = outline.minus(&asphalt);
     flat(mesh(meshes, Material::Asphalt), &asphalt, 0., true);
     flat(mesh(meshes, Material::Paving), &walk, KERB, true);
-    curtain(mesh(meshes, Material::Kerb), local, surface, &walk, |_, _| true, |p| [deck.height(p), deck.height(p) + KERB]);
+    // Tiny differences between the two end caps can leave a sliver
+    // across the lanes. Only a real strip of sidewalk has a kerb.
+    let sidewalk = |a: P, b: P| walk.contains((a + b) / 2. + (b - a).normalize_or_zero().perp() * 0.03);
+    curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [deck.height(p), deck.height(p) + KERB]);
     // The ends stay open for traffic.
     let sides: Vec<[P; 2]> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
     let run = |emit: &mut dyn FnMut(P, P)| {
@@ -669,6 +680,30 @@ mod tests {
             }
         }
         assert!((top - 8. * 720.).abs() < 1., "{top}");
+    }
+
+    #[test]
+    fn the_abutment_stops_at_the_bridge_surface() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        let mut ground = Ground::new(&frame, &Terrain::default());
+        let approach = Polygon::rectangle([P::new(60., 24.), P::new(90., 36.)]);
+        ground.cuts.push(Cut::new(0, approach.into(), (0..ground.heights.len()).map(|i| (i, 2.)).collect()));
+        let surface = Surface { ground: &ground, stride: 1 };
+        let bounds = [P::new(50., 20.), P::new(70., 40.)];
+        let local = Local { tile: frame.tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let line = vec![P::new(20., 30.), P::new(60., 30.)];
+        let outline = geom::stroke(&line, 12., geom::Cap::Butt);
+        let deck = Deck { structure: Structure::Bridge, layer: 1, heights: vec![2.; 2], asphalt: outline.clone(), outline, line, roads: vec![], bore: Bore::STREET };
+        let roads = Roads { decks: vec![deck], ..Default::default() };
+        let mut meshes = Meshes::new();
+        retain(&mut meshes, &local, &surface, &roads, |_| 0.);
+        let wall = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
+        // Across the road there is only the supporting wall. The side
+        // parapets still rise above the approach.
+        let middle = |v: &&Vertex| (v.at[1] - 32768).abs() < 15000;
+        assert!(wall.vertices.iter().filter(middle).any(|v| v.at[2] == 2000));
+        assert!(wall.vertices.iter().filter(middle).all(|v| v.at[2] <= 2000));
+        assert!(wall.vertices.iter().any(|v| v.at[2] > 2500));
     }
 
     #[test]

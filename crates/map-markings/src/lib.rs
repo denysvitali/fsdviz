@@ -5,6 +5,7 @@
 //! keep out of crossings and junctions.
 mod canvas;
 mod crossings;
+mod hatching;
 mod junctions;
 mod lines;
 mod photo;
@@ -114,6 +115,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
     }
     stops::roundabouts(&scene, &mut canvas);
     stops::mapped(&scene, &mut canvas, &mut stops);
+    hatching::paint(&scene, &mut canvas);
     for (i, crossings) in on.iter().enumerate() { stops::arrows(&scene, &mut canvas, i, crossings); }
     for (roads, zone) in &scene.junctions.zones {
         for deck in [scene.decks[roads[0]], scene.decks[roads[1]]] { canvas.block(deck, zone.clone()); }
@@ -145,10 +147,10 @@ fn sites(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, notes: &m
             continue;
         };
         let road = &scene.roads.roads[site.road];
-        let deck = scene.decks[site.road];
+        let surface = crossings::Surface::new(scene, site, track.length());
         let spot = Spot { at: track.at(site.station, 0.), along: track.along(site.station) };
         let (middle, half) = crossings::width(scene, site);
-        let spans = if scene.near(spot.at) { crossings::spans(canvas, deck, spot, road.width / 2. + 0.5) } else { vec![] };
+        let spans = if scene.near(spot.at) { crossings::spans(canvas, &surface, spot, road.width / 2. + 0.5) } else { vec![] };
         let spans = crossings::divided(crossings::clip(spans, middle, half + 0.5), site);
         let mut layout = crossings::layout(scene, site, spot, &spans);
         if !spans.is_empty() {
@@ -159,7 +161,7 @@ fn sites(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, notes: &m
             }
         }
         if scene.near(spot.at) && !layout.bars.is_empty() && !crossings::repeats(&done, layout.crossing.at) {
-            if crossings::paint(scene, canvas, site, &layout) == 0 {
+            if crossings::paint(&surface, canvas, &layout) == 0 {
                 notes.push(Note { at: spot.at, stage: "markings", text: format!("no room for the bars of {}", site.id.describe()) });
             }
             done.push((spot, layout.crossing.at));

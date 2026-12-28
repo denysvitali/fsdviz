@@ -175,7 +175,10 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
             if oneway && values.len() > 1 { bus[0] |= only(&values[0]); }
         }
         if !mapped {
+            // The entire direction may be reserved, even without per-lane tags.
+            let restricted = ["vehicle", "motor_vehicle"].iter().any(|k| get(&format!("{k}:{heading}")) == "no");
             for vehicle in ["bus", "psv"] {
+                bus[i] |= restricted && get(&format!("{vehicle}:{heading}")) == "designated";
                 bus[i] |= count(&format!("lanes:{vehicle}:{heading}")) > 0 || count(&format!("lanes:{vehicle}")) >= if oneway { 1 } else { 2 };
             }
         }
@@ -298,6 +301,8 @@ mod tests {
         assert_eq!(read("highway=residential parking:left=lane parking:left:orientation=diagonal", Country::CH).left.parking, 0.);
         let r = read("highway=primary oneway=yes lanes=3 bus:lanes=no|no|designated", Country::IT);
         assert_eq!((r.left.bus, r.right.bus), (false, true));
+        let r = read("highway=secondary lanes=3 lanes:forward=2 motor_vehicle:backward=no bus:backward=designated", Country::CH);
+        assert!(r.left.bus && !r.right.bus);
         let bus = "highway=primary lanes=2 busway=lane cycleway:both=share_busway";
         assert_eq!((read(bus, Country::FR).lanes, read(bus, Country::DE).lanes), (4, 2));
     }

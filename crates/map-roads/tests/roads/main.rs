@@ -659,3 +659,17 @@ fn steep_ground_is_the_same_north_and_south_of_an_edge() {
         assert!((widths[0] - widths[1]).abs() < 1e-3 && r.width_evidence == s.width_evidence, "{}: {widths:?}", r.name);
     }
 }
+
+#[test]
+fn a_crossing_confirms_the_extra_lane_on_a_short_bridge() {
+    let mut place = Place::new(flat);
+    place.way("highway=secondary lanes=2 bridge=yes", &[[-16., 0.], [-0.6, 0.], [0., 0.]])
+        .way("highway=secondary lanes=3 lanes:backward=2", &[[50., 0.], [0., 0.]]);
+    assert_eq!(place.build().0.roads[0].lanes, 2);
+    place.way("highway=footway footway=crossing bridge=yes", &[[-1., 6.], [-0.6, 0.], [0., -5.8]]);
+    let (roads, _) = place.build();
+    let bridge = &roads.roads[0];
+    assert_eq!((bridge.lanes, bridge.forward), (3, 2));
+    assert!((bridge.width - 11.8).abs() < 0.01);
+    assert!(roads.decks[0].asphalt.contains(P::new(-8., 5.5)));
+}

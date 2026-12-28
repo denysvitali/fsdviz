@@ -147,6 +147,7 @@ pub fn build(inputs: &Inputs) -> Network {
         }
     }
     bores(&mut net, &known);
+    bridge_crossings(inputs, &mut net);
     survey(inputs, &mut net);
     room(inputs, &mut net);
     dual(&mut net, &assumed);
@@ -176,6 +177,48 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         if !seen.insert(ids) { return None; }
         Some(Cut { road: Road { id: f.id, ..section.road }, nodes, walks_known: section.walks_known, lanes_known: section.lanes_known })
     }).collect()
+}
+
+/// On a short bridge the turn lane can start before the lane count changes.
+/// A mapped kerb-to-kerb crossing gives the width independently of the tags.
+/// Require a wider continuation as well, so a long path across a median or
+/// the sidewalks alone cannot add a lane.
+fn bridge_crossings(inputs: &Inputs, net: &mut Network) {
+    let mut crossings = HashMap::new();
+    for f in &inputs.features {
+        let Geometry::Line(nodes) = &f.geometry else { continue };
+        if !f.is("footway", "crossing") || nodes.len() != 3 { continue; }
+        crossings.insert(nodes[1].0, [nodes[0].1, nodes[2].1]);
+    }
+    for i in 0..net.roads.len() {
+        let road = &net.roads[i];
+        if road.structure != Structure::Bridge || road.width_evidence != Evidence::Inferred { continue; }
+        let m = net.frame.metre(road.line[0]);
+        if geom::length(&road.line) > 40. * m { continue; }
+        let Some(width) = net.nodes[i].iter().find_map(|(node, s)| {
+            let ends = crossings.get(node)?;
+            let (p, along) = geom::at(&road.line, *s)?;
+            let [a, b] = ends.map(|q| (q - p).dot(along.perp()));
+            let width = (a - b).abs();
+            (a * b < 0. && (a + b).abs() < 1.5 * m && width > road.width + 1.8 * m
+                && (ends[1] - ends[0]).length() < width * 1.1).then_some(width)
+        }) else { continue };
+        let other = [road.from, road.to].into_iter().find_map(|node| {
+            let arms = &net.arms[&node];
+            if arms.len() != 2 || arms[0].away.dot(arms[1].away) > -0.94 { return None; }
+            let next = arms.iter().find(|a| a.road != i)?;
+            let r = &net.roads[next.road];
+            (r.structure == Structure::Ground && r.class == road.class && r.oneway == road.oneway
+                && r.lanes == road.lanes + 1 && (width - r.width).abs() < 3. * m)
+                .then_some(if next.start == (node == road.to) { r.forward } else { r.lanes - r.forward })
+        });
+        if let Some(forward) = other {
+            let road = &mut net.roads[i];
+            road.width = width;
+            road.lanes += 1;
+            road.forward = forward;
+        }
+    }
 }
 
 /// A tunnel or bridge without a word about its lanes has room for those of the

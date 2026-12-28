@@ -95,8 +95,10 @@ pub fn mapped(scene: &Scene, canvas: &mut Canvas, stops: &mut Stops) {
         let (Some(kind), Geometry::Point(at)) = (kind, &f.geometry) else { continue };
         if !scene.near(*at) { continue; }
         for (road, sign, station) in facing(scene, f, kind, *at) {
-            // One line per approach, whatever number of things it is for.
-            let near = |s: &(usize, f64, f64)| s.0 == road && s.1 == sign && (s.2 - station).abs() < 20.;
+            // A give-way line can follow a signal-controlled crossing.
+            // Only merge those at the same place.
+            let distance = if kind == "give_way" { 3. } else { 20. };
+            let near = |s: &(usize, f64, f64)| s.0 == road && s.1 == sign && (s.2 - station).abs() < distance;
             if stops.iter().any(near) { continue; }
             stops.push((road, sign, station));
             if kind == "give_way" {

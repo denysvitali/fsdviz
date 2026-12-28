@@ -89,3 +89,48 @@ fn the_town_is_painted_without_overlaps() {
     assert_eq!(m.crossings.len(), roads.sites.len());
     check(&m, &roads);
 }
+
+#[test]
+fn a_zebra_straddles_a_bridge_end_but_never_the_road_below() {
+    let bridge = Road { structure: Structure::Bridge, layer: 1, ..road(&[[-20., 0.], [0., 0.]]) };
+    let approach = road(&[[0., 0.], [30., 0.]]);
+    let deck = geom::stroke(&bridge.line, bridge.width, geom::Cap::Butt);
+    let mut roads = Roads {
+        roads: vec![bridge, approach],
+        decks: vec![map_core::Deck {
+            structure: Structure::Bridge, layer: 1, line: vec![P::new(-20., 0.), P::ZERO], heights: vec![5., 0.],
+            outline: deck.clone(), asphalt: deck, roads: vec![0], bore: map_core::Bore::STREET,
+        }],
+        // Ground asphalt also runs under the bridge.
+        asphalt: Polygon::rectangle([P::new(-20., -4.), P::new(30., 4.)]).into(),
+        ..Default::default()
+    };
+    for (i, s, x) in [(0, 19.5, -0.5), (1, 0.5, 0.5)] {
+        roads.sites = vec![site(i, s)];
+        let m = build(&inputs(Country::CH), &roads);
+        check(&m, &roads);
+        assert_eq!(m.crossings[0].stripes, 6);
+        let bars = of(&m, Marking::Zebra);
+        assert_eq!(bars.len(), 12);
+        for bar in bars {
+            let [lo, hi] = bar.polygon.bounds();
+            let (a, b) = if bar.deck.is_some() { (x - 2., 0.) } else { (0., x + 2.) };
+            assert!((lo.x - a).abs() < 0.01 && (hi.x - b).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn a_signal_before_a_crossing_does_not_cancel_the_give_way_after_it() {
+    let mut inputs = inputs(Country::CH);
+    inputs.features.push(Feature {
+        id: Id::new(Kind::OsmNode, 2), source: 0, evidence: Evidence::Mapped,
+        geometry: Geometry::Point(P::new(7., 0.)), tags: [("highway".into(), "give_way".into())].into(),
+    });
+    let street = Road { oneway: true, forward: 2, ..road(&[[-40., 0.], [12., 0.]]) };
+    let roads = town(vec![street], vec![Site { signals: true, ..site(0, 40.) }]);
+    let m = build(&inputs, &roads);
+    check(&m, &roads);
+    assert_eq!(of(&m, Marking::Stop).len(), 1);
+    assert!(!of(&m, Marking::GiveWay).is_empty());
+}
