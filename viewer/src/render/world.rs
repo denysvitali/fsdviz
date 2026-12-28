@@ -213,6 +213,8 @@ struct Matched {
     /// Metres above the ellipsoid.
     level: Option<f64>,
     enclosed: f32,
+    /// Nothing to drive on ([`track::lost`]).
+    lost: bool,
 }
 
 /// The way here, [`track::STEP`] apart, without what came before a gap.
@@ -373,7 +375,9 @@ impl World {
         let (known, came) = self.towns.follow(car, |id| self.map.semantic(id));
         if known { self.track(&scene, came); }
         self.follow(car);
-        self.shown = self.dressed && known && self.height(geo_frame).is_some() && self.covers(car);
+        // Better the older look than a car in the meadow above its road.
+        let lost = self.matched.as_ref().is_some_and(|m| m.lost);
+        self.shown = self.dressed && known && !lost && self.height(geo_frame).is_some() && self.covers(car);
         if self.shown {
             let field = self.field.as_ref().expect("covered");
             r.lift.grade.drape(&r.gpu.queue, field.of(), &field.heights);
@@ -442,7 +446,8 @@ impl World {
             // On the way down or up it is still our road.
             ground.both(at16(p), LAID).is_some_and(|[low, high]| high - low > 2.4 && (low - level).abs() < 1. + 1.2 * f64::from(k.abs()))
         }).count());
-        self.matched = Some(Matched { at: here, time: pose.time, off, level, enclosed: covered as f32 / 9. });
+        let lost = track::lost(&roads, &places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID), |p| ground.paved(at16(p), LAID));
+        self.matched = Some(Matched { lost, at: here, time: pose.time, off, level, enclosed: covered as f32 / 9. });
         // The field continues one storey. If that was the wrong one, another
         // is due before anyone sees it.
         if let (Some(level), Some(held)) = (level, self.height(scene.geo)) {
@@ -602,7 +607,7 @@ impl World {
             "waiting": s.waiting, "requests": s.requests, "indexing": s.indexing, "uploading": self.waiting.len(),
             "tiles": self.draw.iter().map(|t| format!("{}/{}/{}", t.z, t.x, t.y)).collect::<Vec<_>>(),
             "draws": d.draws, "triangles": d.triangles, "gpuMB": s.gpu_bytes >> 20, "cpuMB": s.cpu_bytes >> 20,
-            "level": self.matched.as_ref().and_then(|m| m.level), "enclosed": self.enclosed(), "field": self.field.is_some(), "towns": self.towns.0.len(), "off": self.watch.estimate.map(|e| [e.right, e.yaw, e.confidence]), "gap": self.watch.gap, "stripes": self.stripes, "exposure": self.renderer.exposure(),
+            "lost": self.matched.as_ref().is_some_and(|m| m.lost), "level": self.matched.as_ref().and_then(|m| m.level), "enclosed": self.enclosed(), "field": self.field.is_some(), "towns": self.towns.0.len(), "off": self.watch.estimate.map(|e| [e.right, e.yaw, e.confidence]), "gap": self.watch.gap, "stripes": self.stripes, "exposure": self.renderer.exposure(),
         }).to_string()
     }
 

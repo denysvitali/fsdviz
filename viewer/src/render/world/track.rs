@@ -197,5 +197,25 @@ impl<'a> Roads<'a> {
     }
 }
 
+/// Whether the map lacks the road that the car just came along: nothing to
+/// drive on, or a hill where the road is in a tunnel. Then it may be missing, or
+/// the car is elsewhere.
+pub fn lost(roads: &Roads, places: &[Place], by: DVec2, surfaces: impl Fn(DVec2) -> Option<[f64; 2]>, paved: impl Fn(DVec2) -> Option<bool>) -> bool {
+    /// About as far as a car goes in two seconds.
+    const LAST: usize = 10;
+    /// Metres beside the car where a road still counts.
+    const ASIDE: f64 = 3.;
+    let last = &places[places.len().saturating_sub(LAST)..];
+    let mut spots = vec![];
+    let bad = last.iter().filter(|p| {
+        let at = p.at + by;
+        let across = DVec2::new(p.along.y, -p.along.x) * ASIDE;
+        if [at, at - across, at + across].into_iter().all(|q| paved(q) == Some(false)) { return true; }
+        roads.spots(at, p.along, &mut spots);
+        !spots.is_empty() && spots.iter().all(|s| roads.ways[s.way].kind == Kind::Tunnel && surfaces(s.middle).is_some_and(|[low, high]| high - low < 2.))
+    }).count();
+    last.len() >= LAST / 2 && bad * 5 > last.len() * 4
+}
+
 #[cfg(test)]
 mod tests;

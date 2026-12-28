@@ -8,6 +8,7 @@ use map_format::{mesh::{Triangles, Vertex}, TileId, RENDER_EXTENT, SEMANTIC_EXTE
 
 const START: (f64, f64) = (0.826_69, 0.148_94);
 const HALF: f64 = 3.2;
+const NONE: (f64, f64) = (0., 0.);
 
 /// A stretch of the way with a second surface: metres from and to, and how
 /// much higher or, for a bridge, lower that one is.
@@ -21,6 +22,8 @@ struct Course {
     land: fn(f64) -> f64,
     storeys: Vec<Storey>,
     structure: Structure,
+    /// Metres from and to where the map has only the land.
+    gap: (f64, f64),
 }
 
 impl Course {
@@ -54,6 +57,7 @@ impl Course {
     /// The surface that is everywhere, and another one some places have.
     fn surfaces(&self, p: DVec2) -> (f64, Option<f64>) {
         let (s, away) = self.nearest(p);
+        if (self.gap.0..self.gap.1).contains(&s) { return ((self.land)(s), None); }
         let second = self.storeys.iter().find(|x| (x.0..x.1).contains(&s) && away < 40.).map(|x| (self.road)(s) + x.2);
         (if away < HALF + 1.5 { (self.road)(s) } else { (self.land)(s) }, second)
     }
@@ -66,9 +70,12 @@ impl Course {
             let near = self.line.windows(2).any(|w| { let m = (w[0] + w[1]) / 2.; m.distance(middle) < w[0].distance(w[1]) / 2. + 330. });
             let n = if id.z == 16 && near { 160 } else { 1 };
             let mut meshes = vec![];
-            for second in [false, true] {
+            for (second, material) in [(false, Material::Asphalt), (true, Material::Asphalt), (false, Material::Grass)] {
                 let mut t = Triangles { vertices: vec![], indices: vec![], runs: vec![] };
                 for (i, j) in (0..n).flat_map(|j| (0..n).map(move |i| (i, j))) {
+                    let (s, away) = self.nearest(place(id, (f64::from(i) + 0.5) / f64::from(n), (f64::from(j) + 0.5) / f64::from(n)));
+                    let paved = away < HALF + 1.5 && !(self.gap.0..self.gap.1).contains(&s);
+                    if !second && paved != (material == Material::Asphalt) { continue; }
                     let corners = [(i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j)].map(|(i, j)| {
                         let (u, v) = (f64::from(i) / f64::from(n), f64::from(j) / f64::from(n));
                         let (first, other) = self.surfaces(place(id, u, v));
@@ -82,7 +89,7 @@ impl Course {
                 }
                 if t.vertices.is_empty() { continue; }
                 t.runs = vec![Run { vertices: t.vertices.len() as u32, ..Default::default() }];
-                meshes.push(t.encode(Material::Asphalt));
+                meshes.push(t.encode(material));
             }
             RenderTile { z: id.z.into(), x: id.x, y: id.y, base_cm: 0, meshes, instances: vec![] }
         };
@@ -174,7 +181,7 @@ fn straight(length: f64) -> Vec<DVec2> {
 
 #[test]
 fn up_a_steep_road() {
-    Course { line: straight(420.), road: |s| 0.14 * (s - 60.).clamp(0., 260.), land: |s| 0.14 * (s - 60.).clamp(0., 260.) + 0.3, storeys: vec![], structure: Structure::Ground }
+    Course { line: straight(420.), road: |s| 0.14 * (s - 60.).clamp(0., 260.), land: |s| 0.14 * (s - 60.).clamp(0., 260.) + 0.3, storeys: vec![], structure: Structure::Ground, gap: NONE }
         .check(DVec2::new(3., -4.), &[25.]);
 }
 
@@ -183,25 +190,25 @@ fn below_the_railway() {
     fn ramp(s: f64) -> f64 { -5.6 * (1. - ((s - 200.).abs() - 18.).max(0.) / 60.).max(0.) }
     // Mapped as a tunnel, or only the tracks as a bridge.
     for structure in [Structure::Tunnel, Structure::Ground] {
-        Course { line: straight(420.), road: ramp, land: |_| 0., storeys: vec![(185., 215., 5.6)], structure }.check(DVec2::new(-3., 3.5), &[20., 8., 19.]);
+        Course { line: straight(420.), road: ramp, land: |_| 0., storeys: vec![(185., 215., 5.6)], structure, gap: NONE }.check(DVec2::new(-3., 3.5), &[20., 8., 19.]);
     }
 }
 
 #[test]
 fn beside_a_ramp_by_gps_alone() {
     // Up on the street, by GPS, while the road goes down.
-    Course { line: straight(420.), road: |s| -0.09 * (s - 80.).clamp(0., 80.), land: |_| 0., storeys: vec![], structure: Structure::Ground }
+    Course { line: straight(420.), road: |s| -0.09 * (s - 80.).clamp(0., 80.), land: |_| 0., storeys: vec![], structure: Structure::Ground, gap: NONE }
         .check(DVec2::new(6., -2.8), &[15., 22.]);
 }
 
 #[test]
 fn over_a_street_on_a_bridge() {
-    Course { line: straight(420.), road: |_| 0., land: |_| 0., storeys: vec![(190., 214., -6.)], structure: Structure::Bridge }.check(DVec2::new(4., 2.), &[20.2]);
+    Course { line: straight(420.), road: |_| 0., land: |_| 0., storeys: vec![(190., 214., -6.)], structure: Structure::Bridge, gap: NONE }.check(DVec2::new(4., 2.), &[20.2]);
 }
 
 #[test]
 fn through_a_long_tunnel() {
-    Course { line: straight(720.), road: |s| 0.03 * s, land: |s| 0.03 * s + 0.2, storeys: vec![(150., 560., 24.)], structure: Structure::Tunnel }.check(DVec2::new(2., -3.), &[40., 30.]);
+    Course { line: straight(720.), road: |s| 0.03 * s, land: |s| 0.03 * s + 0.2, storeys: vec![(150., 560., 24.)], structure: Structure::Tunnel, gap: NONE }.check(DVec2::new(2., -3.), &[40., 30.]);
 }
 
 #[test]
@@ -210,5 +217,29 @@ fn around_a_roundabout() {
     let mut line = vec![DVec2::ZERO, DVec2::new(0., 150.), ring(-68)];
     line.extend((-4..=9).map(|k| ring(k * 15)));
     line.extend([DVec2::new(-30., 238.), DVec2::new(-160., 330.)]);
-    Course { line, road: |s| 0.04 * s, land: |s| 0.04 * s, storeys: vec![], structure: Structure::Ground }.check(DVec2::new(3., 3.), &[]);
+    Course { line, road: |s| 0.04 * s, land: |s| 0.04 * s, storeys: vec![], structure: Structure::Ground, gap: NONE }.check(DVec2::new(3., 3.), &[]);
+}
+
+#[test]
+fn a_road_that_the_map_lacks_belongs_to_the_older_look() {
+    // Under a hill whose tunnel nobody dug, then just a meadow.
+    for structure in [Structure::Tunnel, Structure::Ground] {
+        let course = Course {
+            line: straight(520.), road: |_| 0., land: |s| if (150. ..350.).contains(&s) { 12. } else { 0.1 },
+            storeys: if structure == Structure::Tunnel { vec![(150., 350., 12.)] } else { vec![] }, structure, gap: (150., 350.),
+        };
+        let mut stage = Stage::new(course.log(DVec2::new(2., 1.)), looks()[0]);
+        stage.lay(course.store());
+        stage.rest(8.);
+        assert!(stage.scene.renderer().mapped());
+        for i in 8 * 12..46 * 12 {
+            stage.frame(f64::from(i) / 12., true);
+            let (s, mapped) = (f64::from(i) / 1.2, stage.scene.renderer().mapped());
+            assert!(mapped || s > 150., "went at {s} m");
+            assert!(!mapped || !(190. ..345.).contains(&s), "in the meadow at {s} m");
+            assert!(mapped || s < 400., "not back at {s} m");
+        }
+        stage.rest(27.);
+        assert!(!stage.scene.renderer().mapped());
+    }
 }

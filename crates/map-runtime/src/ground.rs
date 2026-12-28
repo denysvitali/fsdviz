@@ -15,6 +15,8 @@ pub struct Raster {
     base: f64,
     /// Lowest and highest, metres above `base`. NaN where nothing was drawn.
     layers: Arc<[[f32; 2]]>,
+    /// Whether one of them is made to drive on.
+    paved: Arc<[u8]>,
 }
 
 /// A step down of this much is another storey.
@@ -25,12 +27,18 @@ fn solid(material: Material) -> bool {
     matches!(material, Land | Grass | Woodland | Farmland | Sand | Rock | Water | Asphalt | Paving | Gravel | Ballast | Pitch)
 }
 
+fn drivable(material: Material) -> bool {
+    use Material::*;
+    matches!(material, Asphalt | Paving | Gravel | Ballast)
+}
+
 impl Raster {
     pub fn new(tile: &Tile) -> Self {
         let nodes = if tile.id.z >= 16 { 193 } else { 129 };
         let mut layers = vec![[f32::NAN; 2]; nodes * nodes];
+        let mut paved = vec![0; nodes * nodes];
         let scale = (nodes - 1) as f64 / RENDER_EXTENT;
-        for (_, mesh) in tile.meshes.iter().filter(|m| solid(m.0)) {
+        for (material, mesh) in tile.meshes.iter().filter(|m| solid(m.0)) {
             for t in mesh.indices.chunks_exact(3) {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
                     let at = mesh.vertices[i as usize].at;
@@ -51,27 +59,30 @@ impl Raster {
                         let h = (a[2] * wa + b[2] * wb + c[2] * wc) as f32;
                         let l = &mut layers[y * nodes + x];
                         *l = [l[0].min(h), l[1].max(h)];
+                        paved[y * nodes + x] |= u8::from(drivable(*material));
                     }
                 }
             }
         }
-        Self { nodes, base: f64::from(tile.base_cm) * 0.01, layers: layers.into() }
+        Self { nodes, base: f64::from(tile.base_cm) * 0.01, layers: layers.into(), paved: paved.into() }
     }
 
     pub fn bytes(&self) -> u64 {
-        size_of_val(&self.layers[..]) as u64
+        (size_of_val(&self.layers[..]) + self.paved.len()) as u64
     }
 
     /// For [`Self::read`], in another memory of the same program.
     pub fn write(&self, out: &mut Vec<u8>) {
         put(out, &[self.nodes as f64, self.base]);
         put(out, &self.layers);
+        put(out, &self.paved);
     }
 
     pub fn read(bytes: &mut &[u8]) -> Option<Self> {
         let [nodes, base]: [f64; 2] = take(bytes)?.try_into().ok()?;
         let layers: Arc<[_]> = take(bytes)?.into();
-        (layers.len() == (nodes * nodes) as usize).then_some(Self { nodes: nodes as usize, base, layers })
+        let paved: Arc<[_]> = take(bytes)?.into();
+        (layers.len() == (nodes * nodes) as usize && paved.len() == layers.len()).then_some(Self { nodes: nodes as usize, base, layers, paved })
     }
 
     /// The highest surface not above `under`, else the lowest.
@@ -90,6 +101,12 @@ impl Raster {
     /// The lowest and the highest.
     fn both(&self, at: [f64; 2]) -> Option<[f64; 2]> {
         Some([self.pick(at, None, |l| l[0])?, self.pick(at, None, |l| l[1])?])
+    }
+
+    fn paved(&self, at: [f64; 2]) -> Option<bool> {
+        let [x, y] = at.map(|v| (v.clamp(0., 1.) * (self.nodes - 1) as f64).round() as usize);
+        let i = y * self.nodes + x;
+        (!self.layers[i][0].is_nan()).then(|| self.paved[i] != 0)
     }
 
     fn pick(&self, [u, v]: [f64; 2], near: Option<f32>, which: impl Fn([f32; 2]) -> f32) -> Option<f64> {
@@ -141,6 +158,11 @@ impl Ground {
     /// The lowest and the highest surface at such a place.
     pub fn both(&self, at: [f64; 2], z: u8) -> Option<[f64; 2]> {
         self.finest(at, z, Raster::both)
+    }
+
+    /// Whether there is anything to drive on, on whichever storey.
+    pub fn paved(&self, at: [f64; 2], z: u8) -> Option<bool> {
+        self.finest(at, z, Raster::paved)
     }
 
     fn finest<T>(&self, at: [f64; 2], z: u8, read: impl Fn(&Raster, [f64; 2]) -> Option<T>) -> Option<T> {
