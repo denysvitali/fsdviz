@@ -33,10 +33,16 @@ export function plan({ messages = [], regions = [], publish = false, rollback = 
   return { jobs, drop: [...new Set(out.drop)], publish: Boolean(out.publish || out.rollback), rollback: out.rollback };
 }
 
-const partsOf = (name) => {
+const read = (name) => {
   const [country, ...place] = name.split("-");
-  return Number(/^parts *= *(\d+)/m.exec(readFileSync(`regions/${country}/${place.join("-")}.toml`, "utf8"))?.[1] ?? 1);
+  return readFileSync(`regions/${country}/${place.join("-")}.toml`, "utf8");
 };
+const partsOf = (name) => Number(/^parts *= *(\d+)/m.exec(read(name))?.[1] ?? 1);
+/** The big extracts the jobs share, for `curl` and `md5sum`. */
+const extracts = (jobs) => [...new Set(jobs.map((job) => {
+  const text = read(job.split("@")[0]);
+  return `${/^md5 *= *"([0-9a-f]{32})"/m.exec(text)[1]} ${/^url *= *"(https:\/\/[\w./-]+\.osm\.pbf)"/m.exec(text)[1]}`;
+}))].sort();
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const { GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: path, GITHUB_OUTPUT: output, GITHUB_REF: ref } = process.env;
@@ -47,5 +53,5 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     : event === "push" && ref === "refs/heads/main" ? { messages: payload.commits.map((c) => c.message) } : {};
   const result = plan(wish, partsOf);
   console.log(result);
-  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\n`);
+  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${extracts(result.jobs).join(";")}\n`);
 }
