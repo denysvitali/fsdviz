@@ -513,3 +513,62 @@ fn motorway_rails_leave_the_ramp_open() {
         }
     }
 }
+
+/// Parallel one-way toll lanes. Each node sits on its own centre line.
+fn plaza(spacing: f64) -> Inputs {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    inputs.country = map_core::Country::IT;
+    for i in 1..=3 {
+        let p = P::new(0., (i as f64 - 2.) * spacing);
+        let id = 10 * i;
+        add(&mut inputs, id, &[("highway", "motorway_link"), ("oneway", "yes"), ("width", "4")],
+            Geometry::Line(vec![(id - 1, p - P::X * 50.), (id, p), (id + 1, p + P::X * 50.)]));
+        inputs.features.push(Feature {
+            id: Id::new(Kind::OsmNode, id), source: 0, evidence: Evidence::Mapped, geometry: Geometry::Point(p),
+            tags: [("barrier".into(), "toll_booth".into())].into(),
+        });
+    }
+    inputs.features.sort_by_key(|f| f.id);
+    inputs
+}
+
+#[test]
+fn toll_cabins_face_each_lane_and_leave_the_road_open() {
+    for (country, spacing) in [(map_core::Country::IT, 6.), (map_core::Country::CH, 5.)] {
+        let mut inputs = plaza(spacing);
+        inputs.country = country;
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let env = build(&inputs, &roads, &mut ground);
+        for f in inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")) {
+            let Geometry::Point(p) = f.geometry else { unreachable!() };
+            let parts: Vec<_> = env.platforms.iter().filter(|b| b.id == f.id).collect();
+            let island = parts[0];
+            let offset = island.polygon.centroid() - p;
+            assert!(offset.x.abs() < 0.02 && (2.5..2.8).contains(&offset.y));
+            assert!(parts.iter().any(|b| b.top > island.top + 2. && b.bottom > island.top));
+            assert!(parts.iter().all(|b| b.top > b.bottom && b.rgb != 0 && roads.asphalt.and(&Shape::from(b.polygon.clone())).is_empty()));
+        }
+    }
+}
+
+#[test]
+fn cramped_toll_lanes_use_only_the_outer_verges() {
+    let inputs = plaza(4.5);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = build(&inputs, &roads, &mut ground);
+    for id in [10, 30] {
+        assert!(env.platforms.iter().any(|p| p.id == Id::new(Kind::OsmNode, id)));
+    }
+    assert!(env.platforms.iter().all(|p| p.polygon.centroid().y.abs() > 6.5));
+}
+
+#[test]
+fn toll_payment_alone_and_unattached_or_hidden_nodes_make_no_cabin() {
+    let mut inputs = plaza(6.);
+    inputs.features[0].tags = [("toll".into(), "yes".into())].into();
+    inputs.features[1].geometry = Geometry::Point(P::new(0., 30.));
+    inputs.features[2].tags.insert("location".into(), "underground".into());
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert!(build(&inputs, &roads, &mut ground).platforms.is_empty());
+}

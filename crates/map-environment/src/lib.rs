@@ -16,6 +16,7 @@ mod plants;
 mod street;
 mod tags;
 mod terraces;
+mod tolls;
 mod wires;
 
 use crowd::Crowd;
@@ -41,7 +42,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
     let land = land::land(inputs, roads);
     let mut solids = Segments::new(frame);
     for (i, b) in buildings.iter().enumerate() { solids.area(&b.polygon.rings, i as u32); }
-    let site = Site {
+    let mut site = Site {
         wet: land::wet(frame, &water, &land),
         keep: keep_free(frame, roads),
         lines: road_lines(frame, roads),
@@ -52,10 +53,12 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
         roofs: buildings.iter().map(|b| if b.min_height > 0. { b.min_height } else { 0. }).collect(),
         half: frame.side / 2. + reach,
     };
+    let booths = tolls::build(&mut site);
     let mut props = street::props(&site);
     let mut overhead = lamps::build(&site, &mut props);
     let mut barriers = street::barriers(&site, &mut props);
-    let (platforms, strips) = edges::build(&site, &mut props, &mut barriers);
+    let (mut platforms, strips) = edges::build(&site, &mut props, &mut barriers);
+    platforms.extend(booths);
     let mut crowd = Crowd::new(props);
     fixtures::mapped(&site, &mut crowd);
     let mut props = crowd.all;
