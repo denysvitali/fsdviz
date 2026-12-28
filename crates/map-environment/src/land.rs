@@ -108,6 +108,11 @@ pub fn is_track(f: &Feature) -> bool {
     one_of(f, "railway", &["rail", "light_rail", "narrow_gauge", "funicular"]) && !hidden(f) && !yes(f, "bridge") && !yes(f, "tunnel")
 }
 
+pub fn rails(f: &Feature, line: &[P]) -> [Shape; 2] {
+    let gauge = length(f, "gauge").map_or(1.435, |g| g / 1000.).clamp(0.6, 1.7);
+    [-0.5, 0.5].map(|side| stroke(&offset(line, gauge * side), 0.09, Cap::Butt))
+}
+
 struct Item {
     rank: u8,
     material: Material,
@@ -150,8 +155,7 @@ pub fn land(inputs: &Inputs, roads: &Roads) -> Land {
                 let Some(line) = line_of(f) else { continue };
                 if is_track(f) {
                     add(7, Material::Ballast, 0., f, stroke(&line, 4.4, Cap::Butt));
-                    let gauge = length(f, "gauge").map_or(1.435, |g| g / 1000.).clamp(0.6, 1.7);
-                    for side in [-0.5, 0.5] { add(8, Material::Rail, 0., f, stroke(&offset(&line, gauge * side), 0.09, Cap::Butt)); }
+                    for rail in rails(f, &line) { add(8, Material::Rail, 0., f, rail); }
                 } else if let Some((material, width)) = path(f).filter(|_| !known.contains(&f.id)) {
                     add(6, material, 0., f, stroke(&line, width, Cap::Round));
                 } else if let Some(width) = stream(f) {

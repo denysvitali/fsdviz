@@ -9,7 +9,7 @@
 //! look REGION.toml CACHE OUT roads SKIP COUNT    100 m of random roads, straightened
 //! ```
 //! Writes OUT.0.png and on.
-use map_core::{geom, Evidence, Frame, Id, Inputs, Marking, Markings, Material, Roads, Site, P};
+use map_core::{geom, Evidence, Id, Inputs, Marking, Markings, Material, Roads, Site, P};
 use map_format::TileId;
 use std::error::Error;
 
@@ -156,25 +156,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     let region = map_ingest::Region::read(region.as_ref())?;
     let library = map_ingest::Library::open(&region, cache.as_ref())?;
     let number = |i: usize| rest.get(i).map(|v| v.parse::<f64>()).transpose();
-    let place = if mode == "at" { number(0)?.zip(number(1)?) } else { None };
-    let (lat, lon) = place.unwrap_or((region.start.0, region.start.1));
-    let unit = TileId::containing(lat.to_radians(), lon.to_radians(), 14);
+    if mode == "at" {
+        if rest.is_empty() || !rest.len().is_multiple_of(3) { return Err("expected LAT LON METRES triples".into()); }
+        // Each unit has its own frame and photo. Keep only one in memory.
+        let mut places = std::collections::BTreeMap::new();
+        for (k, place) in rest.chunks_exact(3).enumerate() {
+            let [lat, lon, side] = [0, 1, 2].map(|i| place[i].parse::<f64>());
+            let (lat, lon, side) = (lat?, lon?, side?);
+            if !(-85. ..=85.).contains(&lat) || !(-180. ..=180.).contains(&lon) || !side.is_finite() || side <= 0. {
+                return Err("invalid coordinates or side length".into());
+            }
+            let unit = TileId::containing(lat.to_radians(), lon.to_radians(), 14);
+            places.entry(unit).or_insert_with(Vec::new).push((k, lat, lon, side));
+        }
+        for (unit, views) in places {
+            let inputs = library.inputs(unit)?;
+            let (roads, _) = map_roads::build(&inputs);
+            let m = map_markings::build(&inputs, &roads);
+            for (k, lat, lon, side) in views {
+                let at = inputs.frame.project(lat, lon);
+                let mut image = Image::new(1610, 800);
+                square(&mut image, [[0, 0], [810, 0]], 800, &inputs, &roads, &m, [at, P::Y], side);
+                image.save(&format!("{out}.{k}.png"))?;
+            }
+        }
+        return Ok(());
+    }
+    let unit = TileId::containing(region.start.0.to_radians(), region.start.1.to_radians(), 14);
     let inputs = library.inputs(unit)?;
     let (mut roads, _) = map_roads::build(&inputs);
     if mode == "decoys" { decoys(&mut roads); }
     let clock = std::time::Instant::now();
     let m = map_markings::build(&inputs, &roads);
     println!("{unit}: {} roads, {} sites, {} polygons in {:.1?}", roads.roads.len(), roads.sites.len(), m.paint.len(), clock.elapsed());
-    if mode == "at" {
-        for (k, place) in rest.chunks_exact(3).enumerate() {
-            let [lat, lon, side] = [0, 1, 2].map(|i| place[i].parse::<f64>());
-            let at = Frame::new(unit).project(lat?, lon?);
-            let mut image = Image::new(1610, 800);
-            square(&mut image, [[0, 0], [810, 0]], 800, &inputs, &roads, &m, [at, P::Y], side?);
-            image.save(&format!("{out}.{k}.png"))?;
-        }
-        return Ok(());
-    }
     if mode == "roads" { return straightened(out, &inputs, &roads, &m, [number(0)?.unwrap_or(0.) as usize, number(1)?.unwrap_or(24.) as usize]); }
     if mode == "stops" {
         let stops: Vec<_> = m.paint.iter().filter(|p| p.kind == Marking::Stop && p.evidence == Evidence::Detected).collect();

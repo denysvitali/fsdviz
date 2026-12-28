@@ -79,6 +79,17 @@ pub fn seen(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, spot: Sp
 fn give_way(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, station: f64, evidence: Evidence) {
     let (Some(track), Some([a, b])) = (&scene.tracks[road], scene.approach(road, sign)) else { return };
     let spot = Spot { at: track.at(station, 0.), along: track.along(station) * sign };
+    let half = (a - b).abs() / 2.;
+    let centre = Spot { at: track.at(station, (a + b) / 2.), ..spot };
+    // A crossing may already have supplied the row, or the mapped sign
+    // may stand several metres back from the inferred edge of a roundabout.
+    // Test the whole approach before drawing any more individual triangles.
+    let existing = canvas.paint.iter().filter(|p| {
+        if p.kind != Marking::GiveWay || p.deck != scene.decks[road] { return false; }
+        let offset = p.polygon.centroid() - centre.at;
+        offset.dot(spot.along).abs() < 5. && offset.perp_dot(spot.along).abs() < half
+    });
+    if existing.take(2).count() == 2 || crate::islands::give_way(scene, canvas, road, centre, half) { return; }
     for t in symbols::give_way(scene.countries[road], spot, [a * sign, b * sign]) {
         canvas.put(ink(scene, road, Marking::GiveWay, evidence), t, 0.7);
     }
@@ -481,6 +492,8 @@ pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64
             if !scene.near(track.at(station, 0.)) || track.at(station - 3., 0.).distance(track.at(station + 3., 0.)) < 5.9 { continue; }
             let borders = aligned_borders(scene, canvas, road, sign, station, turns, sights);
             for (j, text) in turns.iter().enumerate() {
+                // A lane ending in a merge is not a turn at a junction.
+                if matches!(text.as_str(), "merge_to_left" | "merge_to_right") { continue; }
                 // Reverse tags run from the opposite kerb.
                 let i = if sign > 0. { lanes - turns.len() + j } else { turns.len() - 1 - j };
                 if i == 0 && r.left.bus || i == lanes - 1 && r.right.bus { continue; }

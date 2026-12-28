@@ -1,8 +1,29 @@
-//! White diagonal bars where a two-way street divides into two carriageways.
+//! White diagonal bars in a painted median or where the carriageways split.
 use crate::canvas::{Canvas, Ink};
-use crate::photo::{Patch, STEP};
+use crate::photo::{metres, Patch, STEP};
 use crate::{track::Spot, Scene};
 use map_core::{geom, Evidence, Marking, Material, Structure, P};
+
+const REACH: f64 = 17.;
+
+/// Every bar must cross the middle. Read this single column before
+/// sampling the full width along kilometres of ordinary road.
+fn candidates(photo: &map_core::Photo, frame: Spot) -> bool {
+    const ROWS: usize = 2 * (REACH / STEP) as usize + 1;
+    let light = |i| photo.at(frame.point(metres(i, ROWS), 0.)).map_or(0., |[r, g, b]| r.min(g).min(b));
+    let mut next = 20;
+    let mut count = 0;
+    for row in 20..ROWS - 20 {
+        if row < next { continue; }
+        let base = light(row - 11).max(light(row + 11));
+        if base >= 60. && light(row) - base >= 38. {
+            count += 1;
+            if count == 4 { return true; }
+            next = row + 18;
+        }
+    }
+    false
+}
 
 /// Ends of parallel bars in a patch centred on the median, in metres.
 fn bars(patch: &Patch) -> Vec<[P; 2]> {
@@ -70,6 +91,7 @@ fn bars(patch: &Patch) -> Vec<[P; 2]> {
 
 pub fn paint(scene: &Scene, canvas: &mut Canvas) {
     let Some(photo) = &scene.inputs.photo else { return };
+    let mut medians = vec![];
     for arms in scene.junctions.arms.values().filter(|a| a.len() >= 3) {
         let candidates = |out| arms.iter().filter_map(move |&(i, start)| {
             let r = &scene.roads.roads[i];
@@ -85,19 +107,52 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let along = ((a + b) / 2. - origin).normalize_or_zero();
                 let frame = Spot { at: origin + along * 8., along };
                 let patch = Patch::of(photo, frame, [11., 3.]);
-                let lines = bars(&patch);
-                if lines.is_empty() { continue; }
-                let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: 0.8 };
-                let draw = |canvas: &mut Canvas, line: [P; 2], width| {
-                    let path = line.map(|p| frame.point(p.x, p.y));
-                    for p in geom::stroke(&path, width, geom::Cap::Butt).0 { canvas.put(ink, p, 0.65); }
-                };
-                for &line in &lines { draw(canvas, line, 0.5); }
-                for (&first, last) in lines[0].iter().zip(lines[lines.len() - 1]) {
-                    draw(canvas, [first, last], 0.14);
-                }
+                draw(canvas, &mut medians, frame, &bars(&patch));
             }
         }
+    }
+    // A painted median need not split the road graph. Follow the border
+    // between directions, looking past way ends so short ways can share
+    // evidence. Away from a fork require at least four regular bars.
+    for (i, road) in scene.roads.roads.iter().enumerate() {
+        if road.structure != Structure::Ground || road.roundabout || road.unpaved || crate::rules::access(road) { continue; }
+        let (Some(track), Some(divider)) = (&scene.tracks[i], crate::lines::middle(road)) else { continue };
+        let left = crate::lines::borders(road)[divider as usize];
+        let count = (track.length() / 18.).ceil();
+        for k in 0..count as usize {
+            let station = (k as f64 + 0.5) * track.length() / count;
+            let frame = Spot { at: track.at(station, left), along: track.along(station) };
+            if !scene.near(frame.at) || !candidates(photo, frame) { continue; }
+            let patch = Patch::of(photo, frame, [REACH, 3.]);
+            let lines = bars(&patch);
+            if lines.len() >= 4 { draw(canvas, &mut medians, frame, &lines); }
+        }
+    }
+    // Overlapping windows must finish the borders before we reserve
+    // space for the fit error against the longitudinal ridge detector.
+    for median in medians { canvas.block(None, median.buffer(0.35)); }
+}
+
+fn draw(canvas: &mut Canvas, medians: &mut Vec<map_core::Shape>, frame: Spot, lines: &[[P; 2]]) {
+    let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: 0.8 };
+    let stroke = |canvas: &mut Canvas, path: [P; 2], width| {
+        for p in geom::stroke(&path, width, geom::Cap::Butt).0 { canvas.put(ink, p, 0.65); }
+    };
+    let path = |line: &[P; 2]| line.map(|p| frame.point(p.x, p.y));
+    for line in lines { stroke(canvas, path(line), 0.5); }
+    // The road's ordinary divider must not run through the open gaps.
+    for pair in lines.windows(2) {
+        let [a, b] = path(&pair[0]);
+        let [c, d] = path(&pair[1]);
+        stroke(canvas, [a, c], 0.14);
+        stroke(canvas, [b, d], 0.14);
+    }
+    if let (Some(first), Some(last)) = (lines.first(), lines.last()) {
+        let [a, b] = path(first);
+        let [c, d] = path(last);
+        let median = map_core::Shape::from(map_core::Polygon::new(vec![vec![a, b, d, c]]));
+        canvas.block(None, median.clone());
+        medians.push(median);
     }
 }
 

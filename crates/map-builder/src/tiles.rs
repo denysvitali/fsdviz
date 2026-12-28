@@ -16,7 +16,9 @@ const PAINT: f64 = 0.012;
 /// once each has given way to those before it.
 type Layers = Vec<(Material, f64, Shape)>;
 /// Among them all that is raised by a kerb.
-const WALKS: usize = 3;
+const WALKS: usize = 4;
+/// Width of the visible stone edge, including around planted islands.
+const KERB: f64 = 0.15;
 /// Steeper than soil or paving lies, height over distance.
 const STEEP: f64 = 1.1;
 
@@ -58,6 +60,7 @@ pub struct World<'a> {
     /// For each z16 tile.
     covers: BTreeMap<TileId, Cover>,
     hoods: Vec<Shape>,
+    planted: Shape,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
     pub landmarks: Landmarks,
@@ -87,6 +90,18 @@ fn gaps(paved: &Shape, taken: &Shape) -> Shape {
     closed.or(&Shape(pockets)).minus(paved).minus(taken)
 }
 
+/// The survey gives a traffic island its height and kerb. Only an explicit
+/// planting footprint can replace its paving, even in the middle of a park.
+fn planted(inputs: &Inputs, roads: &Roads) -> Shape {
+    if roads.island.is_empty() { return Shape::default(); }
+    let beds = Shape::union(inputs.features.iter().filter_map(|f| {
+        let Geometry::Area(p) = &f.geometry else { return None };
+        (f.evidence == Evidence::Mapped && matches!(f.tag("landuse"), Some("grass" | "flowerbed" | "greenery"))).then(|| p.clone())
+    }));
+    if beds.is_empty() { return beds; }
+    roads.island.buffer(-KERB).and(&beds)
+}
+
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
         let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
@@ -97,7 +112,8 @@ impl<'a> World<'a> {
         let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
         let paved = landmarks.paving(paved, &environment.buildings);
-        let whole: Vec<Shape> = [open, taken, paved, roads.asphalt.clone()].into_iter().chain(environment.land.iter().rev().map(|l| l.1.clone())).collect();
+        let planted = planted(inputs, roads);
+        let whole: Vec<Shape> = [open, taken, paved, roads.asphalt.clone(), planted.clone()].into_iter().chain(environment.land.iter().rev().map(|l| l.1.clone())).collect();
         // By quarters, and only then anything slow: overlays and buffers take
         // much longer the more there is.
         let mut parts = vec![(inputs.frame.tile, whole)];
@@ -111,16 +127,17 @@ impl<'a> World<'a> {
         }
         let covers = parts.into_par_iter().map(|(t, shapes)| {
             let area: Shape = Polygon::rectangle(inputs.frame.bounds(t)).into();
-            let [open, taken, paved, asphalt, land @ ..] = &shapes[..] else { unreachable!() };
+            let [open, taken, paved, asphalt, beds, land @ ..] = &shapes[..] else { unreachable!() };
             // Joined, or a kerb would stand along every hairline between them.
             let walks = paved.or(&gaps(&paved.or(asphalt), taken)).close(0.06).minus(asphalt).minus(open);
-            let kerbs = walks.and(&asphalt.buffer(0.15));
+            let kerbs = walks.and(&asphalt.buffer(KERB));
             let within = |area: &Shape| -> Layers {
                 vec![
                     // The hoods themselves: nothing, so that the tunnel shows.
                     (Material::Unspecified, 0., open.and(area)),
                     (Material::Asphalt, 0., asphalt.minus(open).and(area)),
                     (Material::Kerb, RAISED, kerbs.and(area)),
+                    (Material::Grass, RAISED, beds.and(area)),
                     (Material::Paving, RAISED, walks.and(area)),
                 ]
             };
@@ -139,7 +156,7 @@ impl<'a> World<'a> {
             }));
             (t, Cover { ground: layers, cuts })
         }).collect();
-        Self { inputs, roads, ground, markings, environment, covers, hoods, landmarks, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, planted, landmarks, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -256,9 +273,9 @@ impl<'a> World<'a> {
             .flat_map(|l| &l[which.clone()]).flat_map(|l| l.2.0.iter().cloned()));
         // A cutting is open only where its road shows, and whatever else a cut
         // holds is paved.
-        let walks = Shape::union(all(2..4).0.into_iter().chain(cover.cuts.iter().flat_map(|c| c.1[4].2.0.iter().cloned())));
-        let mut layers: Layers = [(Material::Asphalt, 0., all(0..2)), (Material::Paving, 0., walks)].into_iter()
-            .chain(cover.ground[4..].iter().filter(|l| l.0 != Material::Rail).cloned()).collect();
+        let walks = Shape::union(all(WALKS..WALKS + 1).0.into_iter().chain(cover.cuts.iter().flat_map(|c| c.1[WALKS + 1].2.0.iter().cloned())));
+        let mut layers: Layers = [(Material::Asphalt, 0., all(0..2)), (Material::Grass, 0., all(3..WALKS)), (Material::Paving, 0., walks)].into_iter()
+            .chain(cover.ground[WALKS + 1..].iter().filter(|l| l.0 != Material::Rail).cloned()).collect();
         let rows: Vec<Rows> = layers.iter().map(|l| Rows::new(&l.2)).collect();
         for b in self.environment.buildings.iter().filter(|b| b.min_height < 0.5 && map_core::geom::overlaps(b.polygon.bounds(), local.rim)) {
             let ring = &b.polygon.rings[0];
@@ -314,13 +331,13 @@ impl<'a> World<'a> {
         };
         let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, raise, shape, &height);
         // Water lies under roads but over any land.
-        for (material, raise, shape) in &layers[2..4] { lay(meshes, *material, *raise, shape); }
+        for (material, raise, shape) in &layers[2..=WALKS] { lay(meshes, *material, *raise, shape); }
         let mut wet = vec![];
         for (shape, level) in &self.environment.water {
             let part = lay(meshes, Material::Unspecified, 0., shape);
             if !part.is_empty() { wet.push((part, *level)); }
         }
-        for (material, raise, shape) in &layers[4..] { lay(meshes, *material, *raise, shape); }
+        for (material, raise, shape) in &layers[WALKS + 1..] { lay(meshes, *material, *raise, shape); }
         lay(meshes, Material::Land, 0., &local.shape());
         for (part, level) in &wet {
             let out = mesh(meshes, Material::Water);
@@ -436,7 +453,7 @@ impl<'a> World<'a> {
         let piers = Shape::union(self.environment.platforms.iter().filter(|p| p.piles.is_some()).map(|p| p.polygon.clone()));
         let land = self.environment.land.iter().map(|(m, s)| (*m, s)).chain(self.environment.water.iter().map(|w| (Material::Water, &w.0)))
             .chain([(Material::Paving, &piers)]);
-        let paved = [(Material::Paving, &self.roads.sidewalk), (Material::Kerb, &self.roads.island), (Material::Asphalt, &self.roads.asphalt)];
+        let paved = [(Material::Paving, &self.roads.sidewalk), (Material::Kerb, &self.roads.island), (Material::Grass, &self.planted), (Material::Asphalt, &self.roads.asphalt)];
         for (material, shape) in land.chain(paved) {
             out.areas.extend(polygons(&simplified(&shape.and(&area), 0.05)).into_iter().map(|p| proto::Area { material: material as i32, polygon: Some(p) }));
         }
@@ -758,6 +775,31 @@ mod tests {
         // Houses say which sixteenth they go with.
         let runs = far.meshes.iter().filter(|m| matches!(m.kind(), Material::Facade | Material::RoofTile | Material::RoofFlat)).flat_map(|m| &m.runs);
         assert!(runs.clone().count() > 3 && runs.clone().all(|r| (1..=16).contains(&r.part)));
+    }
+
+    #[test]
+    fn mapped_planting_keeps_the_island_height_and_kerb() {
+        let mut town = map_core::fixture::town();
+        let centre = P::new(40., 40.);
+        let square = |half: f64| Polygon::rectangle([centre - half, centre + half]);
+        let island = Shape::from(square(5.));
+        let roads = Roads { asphalt: Shape::from(square(12.)).minus(&island), island, ..Roads::default() };
+        let mut environment = Environment { land: vec![(Material::Grass, square(20.).into())], ..Environment::default() };
+        town.features.clear();
+        assert!(planted(&town, &roads).is_empty());
+        town.features.push(map_core::Feature {
+            id: map_core::Id::new(map_core::Kind::OsmWay, 1), source: 0, evidence: Evidence::Inferred,
+            tags: [("landuse".into(), "grass".into())].into(), geometry: Geometry::Area(square(6.)),
+        });
+        assert!(planted(&town, &roads).is_empty());
+        town.features[0].evidence = Evidence::Mapped;
+        let ground = Ground::new(&town.frame, &town.terrain);
+        let markings = Markings::default();
+        let world = World::new(&town, &roads, &ground, &markings, &mut environment);
+        let at = |p: P| world.covers.values().flat_map(|c| &c.ground).find(|l| l.2.contains(p)).map(|l| (l.0, l.1));
+        assert_eq!(at(centre), Some((Material::Grass, RAISED)));
+        assert_eq!(at(centre + P::X * 4.95), Some((Material::Kerb, RAISED)));
+        assert_eq!(at(centre + P::X * 5.2), Some((Material::Asphalt, 0.)));
     }
 
     #[test]

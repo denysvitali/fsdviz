@@ -136,6 +136,44 @@ fn a_signal_before_a_crossing_does_not_cancel_the_give_way_after_it() {
 }
 
 #[test]
+fn a_roundabout_uses_one_oblique_row_even_without_a_zebra() {
+    let circle = |line: &[[f64; 2]]| Road { roundabout: true, oneway: true, lanes: 1, ..road(line) };
+    let roads = town(vec![
+        road(&[[-30., 0.], [0., 0.]]),
+        circle(&[[0., -20.], [0., 0.]]),
+        circle(&[[0., 0.], [0., 20.]]),
+    ], vec![]);
+    let mut input = inputs(Country::CH);
+    let fallback = build(&input, &roads);
+    assert_eq!(of(&fallback, Marking::GiveWay).len(), 4);
+    input.features.push(Feature {
+        id: Id::new(Kind::OsmNode, 2), source: 0, evidence: Evidence::Mapped,
+        geometry: Geometry::Point(P::new(-7.5, 0.)), tags: [("highway".into(), "give_way".into())].into(),
+    });
+    let mapped = build(&input, &roads);
+    let row = of(&mapped, Marking::GiveWay);
+    assert_eq!(row.len(), 4);
+    assert!(row.iter().all(|p| p.evidence == Evidence::Mapped));
+    let along = P::from_angle(0.3);
+    let at = P::new(-5.5, -1.6);
+    for (paint, material) in [([235; 3], Material::PaintWhite), ([218, 201, 130], Material::PaintYellow)] {
+        let image: Vec<_> = (0..400 * 400).map(|i| {
+            let p = P::new(f64::from(i % 400) - 199.5, 199.5 - f64::from(i / 400)) * 0.1 - at;
+            let (x, y) = (p.dot(along), p.dot(along.perp()));
+            let tooth = (-0.7..=0.).contains(&x) && [-1.125, -0.375, 0.375, 1.125].iter().any(|c| (c - y).abs() < 0.3 * (1. + x / 0.7));
+            if tooth { paint } else { [110; 3] }
+        }).collect();
+        input.photo = Some(map_core::Photo::new(400, &image, P::splat(200.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+        let m = build(&input, &roads);
+        check(&m, &roads);
+        let row = of(&m, Marking::GiveWay);
+        assert_eq!(row.len(), 4);
+        assert!(row.iter().all(|p| p.material == material && p.evidence == Evidence::Detected && ((p.polygon.centroid() - at).dot(along) + 0.23).abs() < 0.2));
+        input.features.clear();
+    }
+}
+
+#[test]
 fn a_splitter_and_teeth_after_a_zebra_leave_the_approach_intact() {
     let street = Road { width: 11., lanes: 3, forward: 2, ..road(&[[-30., 0.], [15., 0.]]) };
     let roads = town(vec![street], vec![site(0, 30.)]);
@@ -408,6 +446,142 @@ fn bus_arrow_follows_the_outer_kerb_on_a_wide_approach() {
     assert_eq!(arrows.len(), 1, "{arrows:?}");
     assert_eq!(arrows[0].material, Material::PaintYellow);
     assert!((arrows[0].polygon.centroid().y - 6.2).abs() < 0.25);
+}
+
+/// A 70 m aerial strip sampled at the same resolution as the Swiss survey.
+fn strip(colour: impl Fn(f64, f64) -> [u8; 3]) -> Inputs {
+    let pixels: Vec<_> = (0..700 * 700).map(|i| {
+        let x = (f64::from(i % 700) + 0.5) / 10.;
+        let y = 35. - (f64::from(i / 700) + 0.5) / 10.;
+        colour(x, y)
+    }).collect();
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    let photo = map_core::Photo::new(700, &pixels, P::new(0., 350.), matrix, 0.1, 0);
+    Inputs { photo: Some(photo), ..inputs(Country::CH) }
+}
+
+#[test]
+fn a_long_painted_median_continues_across_way_splits_without_a_centre_line() {
+    let image = strip(|x, y| {
+        let bars = (0..18).any(|i| (x + y - 12. - 2.4 * f64::from(i)).abs() < 0.35);
+        if y.abs() < 1. && bars || (y.abs() - 1.).abs() < 0.1 && (9. ..56.).contains(&x) { [220; 3] } else { [130; 3] }
+    });
+    for split in [20., 41.] {
+        let roads = town(vec![road(&[[0., 0.], [split, 0.]]), road(&[[split, 0.], [70., 0.]])], vec![]);
+        let marks = build(&image, &roads);
+        check(&marks, &roads);
+        for i in 0..18 {
+            let x = 12. + 2.4 * f64::from(i);
+            assert!(of(&marks, Marking::Hatch).iter().any(|p| p.polygon.contains(P::new(x, 0.))), "missing at {x}");
+            if i < 17 { assert!(!marks.paint.iter().any(|p| p.polygon.contains(P::new(x + 1.2, 0.)))); }
+        }
+    }
+}
+
+#[test]
+fn a_dash_before_a_hidden_crossing_does_not_grow_into_a_solid() {
+    let image = strip(|x, y| {
+        if (34. ..45.).contains(&x) && y.abs() < 3. { [245; 3] }
+        else if (4. ..34.).contains(&x) && (x - 4.) % 9. < 3. && (y - 1.4).abs() < 0.1 { [225; 3] }
+        else { [115; 3] }
+    });
+    let roads = town(vec![road(&[[0., 0.], [70., 0.]])], vec![site(0, 47.)]);
+    let marks = build(&image, &roads);
+    let along = |x| marks.paint.iter().any(|p| p.polygon.contains(P::new(x, 1.4)));
+    assert!(along(32.));
+    assert!(!along(40.));
+}
+
+#[test]
+fn a_shared_zebra_rhythm_does_not_paint_a_mapped_refuge() {
+    let image = strip(|x, y| {
+        if (x - 35.).abs() < 2. && (1. ..4.5).contains(&y.abs()) && (y - y.round()).abs() < 0.25 {
+            [240, 195, 45]
+        } else { [115; 3] }
+    });
+    let roads = town(vec![Road { width: 9.5, ..road(&[[0., 0.], [70., 0.]]) }], vec![Site { island: true, ..site(0, 35.) }]);
+    let marks = build(&image, &roads);
+    assert_eq!(marks.crossings[0].evidence, Evidence::Detected);
+    assert!(!of(&marks, Marking::Zebra).iter().any(|p| p.polygon.contains(P::new(35., 0.))));
+}
+
+#[test]
+fn a_broken_roundabout_rim_stops_at_the_unpainted_entry() {
+    let centre = P::new(35., 0.);
+    let ring = |r| (0..=80).map(|k| centre + P::from_angle(f64::from(k) * std::f64::consts::TAU / 80.) * r).collect::<Vec<_>>();
+    let island = Shape::from(Polygon::new(vec![ring(5.)]));
+    let asphalt = Shape::from(Polygon::new(vec![ring(16.)])).minus(&island);
+    let circle = Road { roundabout: true, oneway: true, lanes: 1, line: ring(10.), ..road(&[[0., 0.], [1., 0.]]) };
+    let roads = Roads { roads: vec![circle], asphalt, island, ..Roads::default() };
+    for dashed in [true, false] {
+        let image = strip(|x, y| {
+            let p = P::new(x, y) - centre;
+            let arc = p.to_angle().abs() * 13.;
+            if (p.length() - 13.).abs() < 0.12 && (!dashed || arc > 5. && arc % 1. < 0.5) { [235; 3] } else { [120; 3] }
+        });
+        let marks = build(&image, &roads);
+        let edge = of(&marks, Marking::Edge);
+        if dashed {
+            assert!(edge.len() > 40, "only {} dashes", edge.len());
+            assert!(edge.iter().all(|p| p.polygon.centroid().x < 47.2));
+        } else {
+            assert!(edge.is_empty(), "a bright continuous kerb is not a dashed rim");
+        }
+    }
+}
+
+#[test]
+fn a_motorway_merge_does_not_add_two_edges_or_a_turn_arrow() {
+    let ramp = Road {
+        class: "motorway_link".into(), oneway: true, lanes: 1, width: 4., turns: vec!["merge_to_left".into()],
+        ..road(&[[-15., 0.], [15., 0.]])
+    };
+    let roads = town(vec![ramp], vec![]);
+    let mut input = inputs(Country::CH);
+    let fallback = build(&input, &roads);
+    assert!(!of(&fallback, Marking::Edge).is_empty());
+    assert!(of(&fallback, Marking::Arrow).is_empty());
+    let image = vec![[120; 3]; 400 * 400];
+    input.photo = Some(map_core::Photo::new(400, &image, P::splat(200.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+    let m = build(&input, &roads);
+    assert!(m.paint.is_empty(), "{:?}", m.paint);
+}
+
+#[test]
+fn a_measured_edge_survives_a_deck_inferred_from_lane_widths() {
+    let r = Road {
+        class: "motorway".into(), width: 7.5, oneway: true, forward: 2, structure: Structure::Bridge,
+        ..road(&[[-15., 0.], [15., 0.]])
+    };
+    let asphalt = geom::stroke(&r.line, r.width, geom::Cap::Butt);
+    let deck = map_core::Deck {
+        structure: Structure::Bridge, layer: 1, line: r.line.clone(), heights: vec![5., 5.],
+        outline: asphalt.clone(), asphalt, roads: vec![0], bore: map_core::Bore::STREET,
+    };
+    let roads = Roads { roads: vec![r], decks: vec![deck], ..Default::default() };
+    let image: Vec<_> = (0..400 * 400).map(|i| {
+        let left = (199.5 - f64::from(i / 400)) * 0.1;
+        [if (left - 3.8).abs() < 0.11 { 240 } else { 120 }; 3]
+    }).collect();
+    let mut input = inputs(Country::CH);
+    input.photo = Some(map_core::Photo::new(400, &image, P::splat(200.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let edges = of(&m, Marking::Edge);
+    assert!(edges.iter().all(|p| p.evidence == Evidence::Inferred && p.deck == Some(0)));
+    assert!((edges.iter().map(|p| p.polygon.area()).sum::<f64>() - 6.).abs() < 0.1);
+}
+
+#[test]
+fn overlapping_motorway_ramps_have_only_outside_fallback_edges() {
+    let lane = |y| Road { class: "motorway_link".into(), oneway: true, lanes: 1, width: 4., ..road(&[[-36., y], [36., y]]) };
+    let roads = town(vec![lane(0.), lane(3.5)], vec![]);
+    let m = build(&inputs(Country::CH), &roads);
+    let edges = of(&m, Marking::Edge);
+    assert!(edges.iter().all(|e| !(0. ..=3.5).contains(&e.polygon.centroid().y)));
+    for side in [-1., 1.] {
+        assert!(edges.iter().any(|e| e.polygon.centroid().y * side > 1.));
+    }
 }
 
 fn motorway(line: &[[f64; 2]], link: bool) -> Road {

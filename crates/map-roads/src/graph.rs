@@ -378,6 +378,67 @@ fn extra_lane(inputs: &Inputs, road: &Road, forward: u32, width: f64) -> bool {
     paired >= 10 && outer >= 6
 }
 
+/// Distance in metres to each surveyed kerb.
+fn clearance(kerbs: &[([P; 2], &Polygon)], p: P, along: P, m: f64) -> Option<[f64; 2]> {
+    let (_, polygon) = kerbs.iter().find(|(b, s)| geom::overlaps(*b, [p, p]) && s.contains(p))?;
+    let ray = [p - along.perp() * 20., p + along.perp() * 20.];
+    let mut sides = [f64::INFINITY; 2];
+    for ring in &polygon.rings {
+        for (i, &a) in ring.iter().enumerate() {
+            let Some((s, _)) = crate::index::cross(ray, [a, ring[(i + 1) % ring.len()]]) else { continue };
+            let d = (s * 40. - 20.) / m;
+            sides[usize::from(d > 0.)] = sides[usize::from(d > 0.)].min(d.abs());
+        }
+    }
+    sides.iter().all(|d| d.is_finite()).then_some(sides)
+}
+
+/// A bridge can have two general lanes and a bus lane against them. Its
+/// short approach may be split again at each change of tagging. Keep the
+/// deck's split as far as the first junction, only while the same bus lane
+/// continues and both surveyed kerbs leave room for all three lanes.
+fn bus_approaches(net: &mut Network, kerbs: &[([P; 2], &Polygon)]) {
+    for i in 0..net.roads.len() {
+        let deck = &net.roads[i];
+        if deck.structure != Structure::Bridge || deck.oneway || deck.lanes != 3
+            || !matches!((deck.forward, deck.left.bus, deck.right.bus), (2, true, false) | (1, false, true)) { continue; }
+        for start in [false, true] {
+            let (mut previous, mut at_start, mut distance) = (i, start, 0.);
+            loop {
+                let last = &net.roads[previous];
+                let node = if at_start { last.from } else { last.to };
+                let arms = &net.arms[&node];
+                if arms.len() != 2 || arms[0].away.dot(arms[1].away) > -0.94 { break; }
+                let Some(arm) = arms.iter().find(|a| a.road != previous) else { break };
+                let road = &net.roads[arm.road];
+                let deck = &net.roads[i];
+                let bus_left = deck.left.bus ^ (arm.start == start);
+                if road.structure != Structure::Ground || road.oneway || road.roundabout || road.unpaved || road.lanes != 2
+                    || road.name != deck.name || road.class != deck.class || road.width_evidence != Evidence::Inferred
+                    || road.left.bus != bus_left || road.right.bus == bus_left || !road.turns.is_empty() || !road.turns_back.is_empty()
+                    || [road.left, road.right].iter().any(|s| s.parking > 0. || s.cycle > 0.) { break; }
+                let m = net.frame.metre(road.line[0]);
+                let n = geom::length(&road.line);
+                distance += n / m;
+                if distance > 20. { break; }
+                // A side street may widen one side. Limit the width by the
+                // nearer kerb, and never exceed the actual bridge width.
+                let Some(width) = [0.2, 0.5, 0.8].into_iter().try_fold(deck.width / m, |width, fraction| {
+                    let (p, along) = geom::at(&road.line, n * fraction)?;
+                    let [a, b] = clearance(kerbs, p, along, m)?;
+                    Some(width.min(2. * a.min(b)))
+                }) else { break };
+                if width < 9. || width < deck.width / m - 2. { break; }
+                let link = &mut net.roads[arm.road];
+                link.width = width * m;
+                link.lanes = 3;
+                link.forward = if bus_left { 2 } else { 1 };
+                (previous, at_start) = (arm.road, !arm.start);
+            }
+        }
+    }
+}
+
 /// Untagged widths from surveyed kerbs. Only for roads that
 /// are known [`WHOLE`] in every unit.
 fn survey(inputs: &Inputs, net: &mut Network) {
@@ -386,6 +447,7 @@ fn survey(inputs: &Inputs, net: &mut Network) {
         _ => None,
     }).collect();
     if kerbs.is_empty() { return; }
+    bus_approaches(net, &kerbs);
     let mut wide = vec![];
     for (i, road) in net.roads.iter_mut().enumerate() {
         let m = inputs.frame.metre(road.line[0]);
@@ -395,16 +457,7 @@ fn survey(inputs: &Inputs, net: &mut Network) {
         let mut widths = vec![];
         for k in 0..=count {
             let Some((p, along)) = geom::at(&road.line, (7. + (n - 14.) * k as f64 / count.max(1) as f64) * m) else { continue };
-            let Some((_, polygon)) = kerbs.iter().find(|(b, s)| geom::overlaps(*b, [p, p]) && s.contains(p)) else { continue };
-            let ray = [p - along.perp() * 20., p + along.perp() * 20.];
-            let mut sides = [f64::INFINITY; 2];
-            for ring in &polygon.rings {
-                for (i, &a) in ring.iter().enumerate() {
-                    let Some((s, _)) = crate::index::cross(ray, [a, ring[(i + 1) % ring.len()]]) else { continue };
-                    let d = (s * 40. - 20.) / m;
-                    sides[usize::from(d > 0.)] = sides[usize::from(d > 0.)].min(d.abs());
-                }
-            }
+            let Some(sides) = clearance(&kerbs, p, along, m) else { continue };
             // The line should run near the middle, or it isn't this road's.
             if sides[0] + sides[1] < 30. && (sides[0] - sides[1]).abs() < 3. { widths.push(sides[0] + sides[1]); }
         }

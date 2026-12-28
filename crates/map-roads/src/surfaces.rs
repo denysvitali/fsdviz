@@ -233,7 +233,12 @@ fn radius(class: &str) -> f64 {
 
 /// Kerb returns, the outside of bends, and tapers where a width changes.
 fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
-    let mut arms: Vec<(f64, Arm, Vec<P>)> = arms.iter().filter(|a| net.roads[a.road].structure == Structure::Ground)
+    // At a straight abutment use the deck width as a target for the
+    // approach. Only the ground side can receive a taper.
+    let structure = |a: &Arm| net.roads[a.road].structure;
+    let abutment = arms.len() == 2 && arms.iter().any(|a| structure(a) == Structure::Bridge)
+        && arms.iter().any(|a| structure(a) == Structure::Ground);
+    let mut arms: Vec<(f64, Arm, Vec<P>)> = arms.iter().filter(|a| abutment || structure(a) == Structure::Ground)
         .map(|&a| {
             let r = &net.roads[a.road];
             let node = if a.start { r.line[0] } else { r.line[r.line.len() - 1] };
@@ -257,6 +262,7 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
         let node = a.2[0];
         let m = net.frame.metre(node);
         let straight = (gap - PI).abs() < 0.3;
+        if abutment && !straight { return; }
         let mut filled = false;
         if gap < PI - 0.12 && !(straight && arms.len() == 2) {
             if let Some(c) = corner(&a.2, &b.2, half, walks, radius(&ra.class).min(radius(&rb.class)), gap, m) {
@@ -264,7 +270,7 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
                 out.sidewalk.extend(c.sidewalk);
                 filled = true;
             }
-        } else if gap > PI + 0.02 {
+        } else if !abutment && gap > PI + 0.02 {
             let pie = |r: f64| {
                 let from = node + P::from_angle(a.0 + PI / 2.) * r;
                 let n = ((gap - PI) / 0.16).ceil() as i32;
@@ -278,7 +284,9 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
         if arms.len() == 2 && straight {
             let taper = |from: f64, to: f64, list: &mut Vec<Polygon>| {
                 // Along the narrower road, on its side of the corner.
-                let (line, sign) = if from < to { (&a.2, 1.) } else { (&b.2, -1.) };
+                let (arm, sign) = if from < to { (a, 1.) } else { (b, -1.) };
+                if structure(&arm.1) != Structure::Ground { return; }
+                let line = &arm.2;
                 let (narrow, wide) = (from.min(to), from.max(to));
                 let n = ((wide - narrow) * 12.).min(24. * m).min(geom::length(line) * 0.8);
                 if wide - narrow < 0.1 || n < 0.5 { return; }

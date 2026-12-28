@@ -47,6 +47,8 @@ pub struct Line {
 
 /// A road's asphalt straightened out: rows along it, columns to the left.
 pub struct Strip {
+    /// Expected motorway dash and gap. A ramp can share the main carriageway.
+    gauge: Option<[f64; 2]>,
     first: i64,
     light: Grid,
     white: Grid,
@@ -61,7 +63,7 @@ pub struct Strip {
 
 impl Strip {
     /// `half` metres to both sides. `colour` takes a station and an offset.
-    pub fn new(from: f64, to: f64, half: f64, colour: impl Fn(f64, f64) -> Option<[f32; 3]>) -> Self {
+    pub fn new(from: f64, to: f64, half: f64, gauge: Option<[f64; 2]>, colour: impl Fn(f64, f64) -> Option<[f32; 3]>) -> Self {
         let first = (from / ROW).ceil() as i64;
         let rows = ((to / ROW).floor() as i64 - first).max(0) as usize;
         let cols = 2 * (half / STEP).round() as usize + 1 + 2 * FLANK;
@@ -78,12 +80,17 @@ impl Strip {
         let lit = lit(&light);
         // Noise first: what is cut off at 0 below wouldn't cancel out.
         let [light, white, yellow, warm, green] = [light, white, yellow, warm, green].map(|g| g.smooth_along(3));
-        let mut out = Self { first, white: blank(), yellow: blank(), light, warm, green, lit };
+        let mut out = Self { first, gauge, white: blank(), yellow: blank(), light, warm, green, lit };
         for r in 0..rows {
             for c in FLANK..cols - FLANK {
                 let i = r * cols + c;
                 let (a, b) = (out.light.v[i - FLANK], out.light.v[i + FLANK]);
                 let (low, high, lit) = (a.min(b), a.max(b), out.lit[r]);
+                // Next to a motorway median the outside may be pale concrete.
+                // A bright white stripe can still stand out against both.
+                if gauge.is_some() && low > 65. && white.v[i] > 1.5 * low && white.v[i] > 1.2 * high {
+                    out.white.v[i] = 1.;
+                }
                 // The same asphalt on both sides, and no sun shining through.
                 if low < 9. || high > 1.3 * lit || high - low > 4. + 0.2 * high { continue; }
                 if high < 0.6 * lit && out.light.v[i - 2..=i + 2].iter().any(|v| *v > 0.75 * lit) { continue; }
@@ -356,6 +363,19 @@ impl Strip {
                 _ => spans.push([m.from() - ROW / 2., m.to() + ROW / 2.]),
             }
         }
+        // A bridge or a short way can show just two motorway dashes. They
+        // are farther apart than town arrows. Flecks between them should
+        // neither invalidate the entire row nor turn into short dashes.
+        let motorway = self.gauge.is_some_and(|[on, gap]| {
+            let mut dashes = spans.iter().filter(|s| (s[1] - s[0] - on).abs() < 0.6);
+            let Some(mut prev) = dashes.next() else { return false };
+            !yellow && on >= 4.5 && dashes.any(|next| {
+                let fits = (next[0] - prev[0] - on - gap).abs() < 0.7 && bare(prev[1], next[0]) > 0.6 * gap;
+                prev = next;
+                fits
+            })
+        });
+        if motorway { spans.retain(|s| s[1] - s[0] > 2.5); }
         let joints = self.joints(&spans, dark, yellow, &left);
         let mut whole: Vec<&[[f64; 2]]> = vec![];
         let mut start = 0;
@@ -366,7 +386,7 @@ impl Strip {
         let long = |s: &&[[f64; 2]]| sum(s) >= LONG && sum(s) > 0.4 * (s[s.len() - 1][1] - s[0][0]);
         let strength = points.iter().map(|p| p[2].min(1.)).sum::<f64>() / points.len() as f64;
         let mut pieces: Vec<Piece> = vec![];
-        let mut sure = false;
+        let mut sure = motorway && strength > 0.8;
         for group in whole.chunk_by(|a, b| long(a) == long(b)) {
             if long(&group[0]) {
                 sure |= group.iter().map(|s| sum(s)).sum::<f64>() >= 9. || strength > 0.8;
@@ -423,7 +443,16 @@ impl Strip {
         // Require sustained paint where the lane layout supports it. Yellow
         // uses a colour score, often weaker than white on faded bus lanes.
         let contrast = median(&mut sides).abs();
-        if contrast > 0.11 {
+        // A steel barrier can produce two more ridges outside the edge
+        // stripe. Look for sustained contrast against the traffic side.
+        let edge = self.gauge.is_some() && !yellow && points[points.len() / 2][1].abs() > 2.5;
+        if edge {
+            let bright = points.iter().filter(|p| self.cell(p[0], p[1]).is_some_and(|(r, c)| {
+                let inside = if p[1] > 0. { c - FLANK } else { c + FLANK };
+                self.light.at(r, c) > 1.4 * self.light.at(r, inside)
+            })).count();
+            if bright * 2 < points.len() { return None; }
+        } else if contrast > 0.11 {
             let (minimum, metres) = if yellow { (0.45, 12.) } else { (0.9, 15.) };
             if contrast > 0.18 || !sure || strength < minimum { return None; }
             let supported = points.iter().filter(|p| expected(p[0], p[1], yellow)).count();
@@ -444,7 +473,7 @@ impl Line {
 }
 
 /// The metres seen of the solid line that comes first.
-fn solid<'a>(pieces: impl Iterator<Item = &'a Piece>) -> f64 {
+pub(crate) fn solid<'a>(pieces: impl Iterator<Item = &'a Piece>) -> f64 {
     let mut last: Option<&Piece> = None;
     pieces.take_while(|p| {
         let touches = last.is_none_or(|l| (p.from - l.to).abs().min((l.from - p.to).abs()) < 0.1);

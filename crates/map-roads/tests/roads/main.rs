@@ -718,12 +718,60 @@ fn a_crossing_confirms_the_extra_lane_on_a_short_bridge() {
     place.way("highway=secondary lanes=2 bridge=yes", &[[-16., 0.], [-0.6, 0.], [0., 0.]])
         .way("highway=secondary lanes=3 lanes:backward=2", &[[50., 0.], [0., 0.]]);
     assert_eq!(place.build().0.roads[0].lanes, 2);
+    place.way("highway=secondary lanes=2", &[[-60., 0.], [-16., 0.]]);
     place.way("highway=footway footway=crossing bridge=yes", &[[-1., 6.], [-0.6, 0.], [0., -5.8]]);
     let (roads, _) = place.build();
     let bridge = &roads.roads[0];
     assert_eq!((bridge.lanes, bridge.forward), (3, 2));
     assert!((bridge.width - 11.8).abs() < 0.01);
     assert!(roads.decks[0].asphalt.contains(P::new(-8., 5.5)));
+    for y in [-5.5, 5.5] {
+        assert!(roads.asphalt.contains(P::new(-17., y)));
+        assert!(roads.asphalt.contains(P::new(1., y)));
+        assert!(!roads.asphalt.contains(P::new(-42., y)));
+    }
+    assert!(roads.asphalt.and(&roads.decks[0].asphalt).area() < 0.01);
+}
+
+#[test]
+fn a_narrow_bridge_does_not_put_ground_under_the_span() {
+    let mut place = Place::new(flat);
+    place.way("highway=primary width=7 bridge=yes", &[[0., 0.], [40., 0.]])
+        .way("highway=primary width=10", &[[0., 0.], [-40., 0.]]);
+    let (roads, _) = place.build();
+    assert!(!roads.asphalt.contains(P::new(1., 0.)));
+    assert!(!roads.decks[0].asphalt.contains(P::new(1., 4.)));
+}
+
+#[test]
+fn a_bridges_bus_lane_keeps_its_side_through_short_surveyed_links() {
+    let build = |half: f64, reverse: bool, bus: bool| {
+        let mut place = Place::new(flat);
+        let west = "bus:backward=designated motor_vehicle:backward=no";
+        let east = "bus:forward=designated motor_vehicle:forward=no";
+        let mut approach = [[-24., 0.], [-16., 0.]];
+        if reverse { approach.reverse(); }
+        let tags = if !bus { "" } else if reverse { east } else { west };
+        place.way(&format!("highway=secondary lanes=2 bridge=yes {west}"), &[[-16., 0.], [-1., 0.], [0., 0.]])
+            .way(&format!("highway=secondary lanes=3 lanes:forward=2 {west}"), &[[0., 0.], [20., 0.]])
+            .way("highway=footway footway=crossing bridge=yes", &[[-1., 5.5], [-1., 0.], [-1., -5.5]])
+            .way(&format!("highway=secondary lanes=2 {tags}"), &approach)
+            .way(&format!("highway=secondary lanes=2 {west}"), &[[-28., 0.], [-24., 0.]])
+            .way(&format!("highway=secondary lanes=2 {west}"), &[[-32., 0.], [-28., 0.]])
+            .way("highway=residential", &[[-28., 0.], [-28., 20.]])
+            .area("survey:surface=road", &[[-35., -half], [-16., -half], [-16., half], [-35., half]]);
+        place.build().0.roads
+    };
+    for reverse in [false, true] {
+        let roads = build(5.2, reverse, true);
+        assert_eq!((roads[0].lanes, roads[0].forward), (3, 2));
+        assert_eq!((roads[2].lanes, roads[2].forward), (3, if reverse { 1 } else { 2 }));
+        assert_eq!((roads[3].lanes, roads[3].forward), (3, 2));
+        assert!((roads[2].width - 10.4).abs() < 0.01);
+        assert_eq!(roads[4].lanes, 2, "stop at a junction");
+    }
+    assert_eq!(build(3.5, false, true)[2].lanes, 2);
+    assert_eq!(build(5.2, false, false)[2].lanes, 2);
 }
 
 #[test]

@@ -71,6 +71,45 @@ fn piers(site: &Site) -> Vec<(Platform, Shape)> {
     out
 }
 
+/// Separate, nearly level railway spans over water. Use the mapped outline
+/// once even for two tracks. A mixed road and rail bridge needs a road deck.
+fn rail_bridges(site: &Site, out: &mut Vec<Platform>) {
+    let tracks: Vec<_> = site.inputs.features.iter().filter(|f| f.is("railway", "rail") && yes(f, "bridge") && !hidden(f))
+        .filter_map(|f| Some((f, line_of(f)?))).filter(|(_, line)| line.len() >= 2).collect();
+    if tracks.is_empty() { return; }
+    for f in site.inputs.features.iter().filter(|f| f.is("man_made", "bridge")) {
+        let Geometry::Area(span) = &f.geometry else { continue };
+        let [lo, hi] = span.bounds();
+        if (hi - lo).length() > 180. || !site.wet.contains(span.centroid()) { continue; }
+        let mut shape = Shape::from(span.clone());
+        let on: Vec<_> = tracks.iter().filter(|(_, line)| {
+            let n = map_core::geom::length(line);
+            n > 3. && n < 180. && shape.clip(line, true).iter().map(|l| map_core::geom::length(l)).sum::<f64>() > n * 0.8
+        }).collect();
+        if on.is_empty() || site.roads.roads.iter().any(|r| {
+            map_core::geom::overlaps([lo, hi], map_core::geom::bounds(&r.line)) && !shape.clip(&r.line, true).is_empty()
+        }) { continue; }
+        let heights = on.iter().flat_map(|(_, line)| [line[0], line[line.len() - 1]]).map(|p| site.ground.at(p));
+        let low = heights.clone().fold(f64::INFINITY, f64::min);
+        let top = heights.fold(f64::NEG_INFINITY, f64::max) + 0.04;
+        if top - low > 1. { continue; }
+        // The neighbouring road deck can extend a little beyond its survey.
+        for d in &site.roads.decks {
+            if map_core::geom::overlaps([lo, hi], d.outline.bounds()) { shape = shape.minus(&d.outline); }
+        }
+        for polygon in &shape.0 {
+            out.push(Platform { id: f.id, material: Material::Ballast, rgb: 0, polygon: polygon.clone(), top, bottom: top - 0.8, piles: None });
+        }
+        for (track, line) in on {
+            for rail in crate::land::rails(track, line) {
+                for polygon in rail.and(&shape).0 {
+                    out.push(Platform { id: track.id, material: Material::Rail, rgb: 0, polygon, top: top + 0.08, bottom: top, piles: None });
+                }
+            }
+        }
+    }
+}
+
 /// Each step of a flight on the ground, as deep as the terrain has it rise.
 fn steps(site: &Site, out: &mut Vec<Platform>) {
     for f in site.inputs.features.iter().filter(|f| f.is("highway", "steps") && !yes(f, "conveying")) {
@@ -153,6 +192,7 @@ pub fn build(site: &Site, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>) ->
     slopes(site, &openings, props, barriers);
     motorway_rails(site, &openings, barriers);
     let mut out: Vec<Platform> = piers.into_iter().map(|p| p.0).collect();
+    rail_bridges(site, &mut out);
     steps(site, &mut out);
     (out, Shape::union(strips))
 }

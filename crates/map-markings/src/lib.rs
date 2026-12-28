@@ -117,8 +117,9 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         let station = scene.tracks[site.road].as_ref().map_or(site.station, |t| t.locate(c.at).0);
         if c.zebra || site.signals || site.island { on[site.road].push((station, site.signals)); }
     }
-    stops::roundabouts(&scene, &mut canvas);
     stops::mapped(&scene, &mut canvas, &mut stops);
+    stops::roundabouts(&scene, &mut canvas);
+    islands::rims(&scene, &mut canvas);
     hatching::paint(&scene, &mut canvas);
     let sights: Vec<Option<lines::Sight>> = roads.roads.iter().enumerate().map(|(i, road)| {
         let track = scene.tracks[i].as_ref()?;

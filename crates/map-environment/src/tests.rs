@@ -493,6 +493,28 @@ fn lamps_stand_on_bridges_and_hang_in_tunnels() {
 }
 
 #[test]
+fn two_tracks_share_one_railway_span_over_water() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    inputs.terrain.heights.fill(401.);
+    add(&mut inputs, 1, &[("natural", "water"), ("water", "river")], area(-30., -90., 60., 180.));
+    add(&mut inputs, 2, &[("man_made", "bridge")], area(-40., -4., 80., 8.));
+    for (id, y) in [(3, -1.8), (4, 1.8)] {
+        let line = Geometry::Line(vec![(1, P::new(-40., y)), (2, P::new(40., y))]);
+        add(&mut inputs, id, &[("railway", "rail"), ("bridge", "yes"), ("gauge", "1000")], line);
+    }
+    let (_, env) = build_town(&inputs, 0.);
+    let deck = env.platforms.iter().find(|p| p.material == Material::Ballast).unwrap();
+    assert_eq!(env.platforms.len(), 5);
+    for y in [-2.3, -1.3, 1.3, 2.3] {
+        assert!(env.platforms.iter().any(|p| p.material == Material::Rail && p.bottom == deck.top && p.polygon.contains(P::new(0., y))));
+    }
+    let road = Geometry::Line(vec![(1, P::new(-40., 0.)), (2, P::new(40., 0.))]);
+    add(&mut inputs, 5, &[("highway", "primary"), ("bridge", "yes")], road);
+    assert!(build_town(&inputs, 0.).1.platforms.is_empty());
+}
+
+#[test]
 fn motorway_rails_leave_the_ramp_open() {
     let mut inputs = fixture::town();
     inputs.features.clear();

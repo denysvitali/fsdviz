@@ -111,6 +111,44 @@ fn hatches(white: &Grid) -> Vec<Polygon> {
     out
 }
 
+fn paint_row(canvas: &mut Canvas, photo: &map_core::Photo, spot: Spot, row: Spot, count: usize, pitch: f64) -> bool {
+    let frame = Spot { at: spot.point(row.at.x, row.at.y), along: spot.along.rotate(row.along) };
+    // Bus lanes can have yellow teeth. Check the colour down the row,
+    // so a shadow or a single faded tooth cannot change it.
+    let offsets = (0..count).map(|i| (i as f64 - (count - 1) as f64 / 2.) * pitch);
+    let yellow = offsets.clone().filter_map(|y| photo.at(frame.point(-0.25, y)))
+        .filter(|&[r, g, b]| r.min(g) - b > 10. + 0.05 * g).count();
+    let material = if yellow * 2 > count { Material::PaintYellow } else { Material::PaintWhite };
+    let ink = Ink { deck: None, material, kind: Marking::GiveWay, evidence: Evidence::Detected, confidence: 0.8 };
+    let mut placed = false;
+    for y in offsets {
+        placed |= canvas.put(ink, crate::symbols::tooth(frame, y), 0.8);
+    }
+    if placed {
+        let w = count as f64 * pitch / 2.;
+        canvas.block(None, frame.rectangle([-0.8, 0.1], [-w, w]).into());
+    }
+    placed
+}
+
+/// Even without a zebra, a mapped sign or a roundabout tells us where to
+/// look. The row follows the edge of the roundabout, often obliquely.
+pub fn give_way(scene: &Scene, canvas: &mut Canvas, road: usize, centre: Spot, half: f64) -> bool {
+    let Some(photo) = scene.inputs.photo.as_ref() else { return false };
+    if scene.countries[road] != Country::CH || scene.roads.roads[road].structure != Structure::Ground { return false; }
+    // Recover the contrast of yellow against pale asphalt.
+    let paint = Patch::of(photo, centre, [8., half + 4.]).map(contrast);
+    teeth(&paint).into_iter().any(|(row, count, pitch)| {
+        row.along.x > 0.5 && row.at.x.abs() < 5. && row.at.y.abs() < half + 0.5
+            && paint_row(canvas, photo, centre, row, count, pitch)
+    })
+}
+
+fn contrast([r, g, b]: [f32; 3]) -> f32 {
+    let light = r.min(g);
+    (light + 1.5 * (light - b)).clamp(0., 255.)
+}
+
 pub fn paint(scene: &Scene, canvas: &mut Canvas, road: usize, spot: Spot) {
     let Some(photo) = scene.inputs.photo.as_ref() else { return };
     let r = &scene.roads.roads[road];
@@ -118,28 +156,60 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas, road: usize, spot: Spot) {
     // A curved slip lane can yield well beyond the approach kerb.
     let patch = Patch::of(photo, spot, [16., r.width / 2. + 15.]);
     let white = patch.map(|[r, g, b]| r.min(g).min(b));
-    let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::GiveWay, evidence: Evidence::Detected, confidence: 0.8 };
+    for (row, count, pitch) in teeth(&patch.map(contrast)) { paint_row(canvas, photo, spot, row, count, pitch); }
+    let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: 0.8 };
     let point = |p: P| spot.point(p.x, p.y);
-    for (row, count, pitch) in teeth(&white) {
-        let frame = Spot { at: point(row.at), along: spot.along.rotate(row.along) };
-        let mut placed = 0;
-        for i in 0..count {
-            let y = (i as f64 - (count - 1) as f64 / 2.) * pitch;
-            let tooth = crate::symbols::tooth(frame, y);
-            if canvas.put(ink, tooth, 0.8) { placed += 1; }
-        }
-        if placed > 0 {
-            let w = count as f64 * pitch / 2.;
-            canvas.block(None, frame.rectangle([-0.8, 0.1], [-w, w]).into());
-        }
-    }
     for hatch in hatches(&white) {
         let polygon = Polygon::new(hatch.rings.into_iter().map(|r| r.into_iter().map(point).collect()).collect());
         let outline = Polygon::new(vec![polygon.rings[0].clone()]);
-        if canvas.put(Ink { kind: Marking::Hatch, ..ink }, polygon, 0.8) {
+        if canvas.put(ink, polygon, 0.8) {
             canvas.block(None, Shape::from(outline).buffer(0.2));
         }
     }
+}
+
+/// On a circular roundabout the outside line is concentric with the
+/// surveyed island. Use the repeated short dashes to distinguish it from
+/// a kerb and keep only the sections visible in the photograph.
+pub fn rims(scene: &Scene, canvas: &mut Canvas) {
+    let Some(photo) = &scene.inputs.photo else { return };
+    for island in &scene.roads.island.0 {
+        let centre = island.centroid();
+        if !scene.near(centre) { continue; }
+        let radius = (island.area() / std::f64::consts::PI).sqrt();
+        if !(2. ..=20.).contains(&radius) || island.rings[0].iter().any(|p| (p.distance(centre) - radius).abs() > 0.5) { continue; }
+        if !scene.roads.roads.iter().enumerate().any(|(i, r)| r.roundabout && r.structure == Structure::Ground
+            && scene.countries[i] == Country::CH && geom::project(&r.line, centre).1 < radius + 9.) { continue; }
+        let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::Edge, evidence: Evidence::Detected, confidence: 0.8 };
+        for line in arcs(centre, radius, photo) {
+            for polygon in geom::stroke(&line, 0.18, geom::Cap::Butt).0 { canvas.put(ink, polygon, 0.8); }
+        }
+    }
+}
+
+fn arcs(centre: P, island: f64, photo: &map_core::Photo) -> Vec<Vec<P>> {
+    let circumference = std::f64::consts::TAU * (island + 8.);
+    let count = (circumference / STEP).ceil() as usize;
+    let point = |i: usize, r| centre + P::from_angle(std::f64::consts::TAU * i as f64 / count as f64) * r;
+    let bright = |i, r| {
+        let light = |r| photo.at(point(i, r)).map_or(0., |[r, g, b]| r.min(g).min(b));
+        let v = light(r);
+        v > 155. && v - light(r - 0.35).max(light(r + 0.35)) > 32.
+    };
+    let radius = (45..=115).map(|k| island + f64::from(k) * STEP)
+        .max_by_key(|&r| (0..count).step_by(2).filter(|&i| bright(i, r)).count()).unwrap();
+    let visible: Vec<_> = (0..count).map(|i| [0., -0.1, 0.1].iter().any(|d| bright(i, radius + d))).collect();
+    let Some(start) = visible.iter().position(|v| !v) else { return vec![] };
+    let samples: Vec<_> = (start..start + count).collect();
+    let length = std::f64::consts::TAU * radius / count as f64;
+    let runs: Vec<_> = samples.split(|i| !visible[i % count]).filter(|run| run.len() as f64 * length >= 0.25).collect();
+    let dashes = runs.iter().filter(|run| run.len() as f64 * length < 0.8).count();
+    if dashes < 6 || runs.iter().map(|r| r.len()).sum::<usize>() < count / 8 { return vec![]; }
+    runs.into_iter().map(|run| {
+        let mut path: Vec<_> = run.iter().step_by(4).map(|&i| point(i, radius)).collect();
+        path.push(point(run[0] + run.len(), radius));
+        path
+    }).collect()
 }
 
 #[cfg(test)]

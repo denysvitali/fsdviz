@@ -195,6 +195,15 @@ pub fn measure(scene: &Scene, site: &Site, spot: Spot, spans: &[[f64; 2]], rule:
             }
         }
     }
+    // The detector bridges missing stripes under vehicles. Where the two
+    // sides keep the same rhythm it can also bridge a mapped refuge.
+    if let (true, [right, left]) = (site.island, spans) {
+        bars.retain(|(bar, _)| {
+            let across = spot.along.perp_dot(bar.centroid() - spot.at);
+            across <= right[1] || across >= left[0]
+        });
+        if bars.is_empty() { return None; }
+    }
     let offset = spot.along.perp_dot(frame.at - spot.at);
     let ends = [z.first - BAR / 2., z.first + (z.count - 1) as f64 * z.spacing + BAR / 2.];
     let at = if parts.len() == 1 { frame.point(z.along, z.middle()) } else { spot.point((frame.at - spot.at).dot(spot.along) + z.along, 0.) };

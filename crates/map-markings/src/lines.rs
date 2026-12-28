@@ -129,7 +129,9 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
     const BEYOND: f64 = 15.;
     let photo = scene.inputs.photo.as_ref()?;
     let road = &scene.roads.roads[index];
-    if road.structure == Structure::Tunnel || road.roundabout || road.unpaved || rules::access(road) || road.width < 4.5 { return None; }
+    // A single motorway ramp can be narrower than a town street but its
+    // paint often continues alongside the main lanes through the merge.
+    if road.structure == Structure::Tunnel || road.roundabout || road.unpaved || rules::access(road) || road.width < 4.5 && !rules::fast(road) { return None; }
     let length = track.length();
     let near = |s: f64| scene.near(track.at(s, 0.));
     let all = (length / 10.) as i64;
@@ -141,7 +143,8 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
     let wide = (1..=8).map(|i| half + 0.5 * f64::from(i)).take_while(|left| {
         (first..=last).filter(|&k| [-left, *left].iter().any(|l| paved(k as f64 * 10., *l))).count() as i64 * 4 > last - first
     }).last().unwrap_or(half);
-    let strip = Strip::new(from, to, wide, |s, left| photo.at(track.at(s, left)));
+    let gauge = rules::fast(road).then(|| rules::dash(scene.countries[index], road));
+    let strip = Strip::new(from, to, wide, gauge, |s, left| photo.at(track.at(s, left)));
     let rails = scene.rails(track);
     let ignore = |s: f64| crossings.iter().any(|c| (c.0 - s).abs() < 3.4);
     // Light stones along the edge are no line. A motorway has none.
@@ -165,10 +168,10 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
     // A solid lane line hidden just before a crossing (e.g. by a tent, tree or
     // waiting queue) continues up to the crossing rather than stopping dead.
     for l in &mut lines {
-        if l.temporary { continue; }
+        if l.temporary || !l.pieces.iter().any(|p| p.seen && p.to > 0. && p.from < length) { continue; }
         if let Some(last) = l.pieces.last() {
             let end = last.to;
-            if end - l.pieces[0].from >= 6. && last.to - last.from >= 2. {
+            if ridges::solid(l.pieces.iter().rev()) >= 6. {
                 if let Some(&(cx, _)) = crossings.iter().find(|&&(cx, _)| cx > end + 2.5 && cx - end < 16.) {
                     let to = cx - 2.2;
                     let left = l.left(end);
@@ -180,7 +183,7 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
         }
         if let Some(first) = l.pieces.first() {
             let start = first.from;
-            if l.pieces[l.pieces.len() - 1].to - start >= 6. && first.to - first.from >= 2. {
+            if ridges::solid(l.pieces.iter()) >= 6. {
                 if let Some(&(cx, _)) = crossings.iter().find(|&&(cx, _)| start > cx + 2.5 && start - cx < 16.) {
                     let from = cx + 2.2;
                     let left = l.left(start);
@@ -205,8 +208,7 @@ enum Answer {
 }
 
 impl Sight {
-    fn answer(&self, line: &Line, hop: usize, left: f64) -> Answer {
-        let (from, to) = (hop as f64 * HOP, (hop + 1) as f64 * HOP);
+    fn answer(&self, line: &Line, from: f64, to: f64, left: f64) -> Answer {
         let yellow = line.material == Material::PaintYellow;
         let near = |l: &&ridges::Line| l.covers((from + to) / 2.);
         if self.lines.iter().filter(near).any(|l| l.yellow == yellow && (l.left((from + to) / 2.) - left).abs() < ALIKE) { return Answer::Like; }
@@ -229,7 +231,12 @@ impl Sight {
     /// The parts of expected runs that the photo leaves open: out of view,
     /// and with nothing in view nearby that speaks against the line.
     pub fn open(&self, line: &Line, length: f64, runs: Vec<Run>, left: &dyn Fn(f64) -> f64) -> Vec<Run> {
-        let answers: Vec<Answer> = (0..(length / HOP).ceil() as usize).map(|k| self.answer(line, k, left((k as f64 + 0.5) * HOP))).collect();
+        let answers: Vec<Answer> = (0..(length / HOP).ceil() as usize).map(|k| {
+            // Even a very short approach must be judged on its own asphalt.
+            let from = k as f64 * HOP;
+            let to = (from + HOP).min(length);
+            self.answer(line, from, to, left((from + to) / 2.))
+        }).collect();
         let nearest = |hops: &mut dyn Iterator<Item = &Answer>| hops.take(FAR).find(|a| **a != Answer::Unknown).copied();
         let open = |k: usize| answers[k] == Answer::Unknown
             && nearest(&mut answers[..k].iter().rev()) != Some(Answer::None) && nearest(&mut answers[k..].iter()) != Some(Answer::None);
@@ -266,6 +273,14 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
             let inner = (road.left.inner_bus || road.right.inner_bus) && left.abs() < road.width / 2. - 2.;
             if inner || road.left.bus || road.right.bus { Marking::Bus } else { Marking::Cycle }
         } else if left.abs() > road.width / 2. - 1.2 { Marking::Edge } else { Marking::Lane };
+        // A deck inferred from lane widths often ends on the stripe itself.
+        // Keep the whole stripe just inside it when it follows that edge.
+        // Never drag paint in from a neighbouring carriageway.
+        let width = rules::line_width(road);
+        let limit = (road.width - width).max(0.) / 2.;
+        let fit = kind == Marking::Edge && rules::fast(road) && road.structure == Structure::Bridge
+            && road.width_evidence == Evidence::Inferred && line.path.iter().all(|p| p[1].abs() < road.width / 2. + 0.3);
+        let offset = |s| if fit { line.left(s).clamp(-limit, limit) } else { line.left(s) };
         let ink = |seen: bool| Ink {
             material: if line.yellow { Material::PaintYellow } else { Material::PaintWhite }, kind, deck: scene.decks[index],
             evidence: if seen { Evidence::Detected } else { Evidence::Inferred }, confidence: line.confidence * if seen { 1. } else { 0.5 },
@@ -276,7 +291,8 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
                 let (a, b) = ((k as f64 * PIECE).max(from), ((k + 1) as f64 * PIECE).min(to));
                 if b - a < 0.3 || !scene.near(track.at((a + b) / 2., 0.)) { continue; }
                 // Two roads side by side may both have seen it.
-                canvas.put(ink(p.seen), track.ribbon(a, b, rules::line_width(road), &|s| line.left(s)), 0.6);
+                let shifted = fit && [a, b].iter().any(|&s| line.left(s).abs() > limit);
+                canvas.put(ink(p.seen && !shifted), track.ribbon(a, b, width, &offset), 0.6);
             }
         }
     }
@@ -309,6 +325,13 @@ pub fn paint(canvas: &mut Canvas, scene: &Scene, road: usize, track: &Track, lin
                 (start.max(run.from), (start + piece).min(run.to))
             };
             if to - from < minimum || !scene.near(track.at((from + to) / 2., 0.)) { continue; }
+            // A ramp and a through road can share asphalt for tens of
+            // metres. Their nominal edges can even cross. Where a lane
+            // continues outside this edge, leave it to measured paint.
+            if line.kind == Marking::Edge && scene.roads.roads[road].class == "motorway_link" && scene.roads.roads[road].oneway {
+                let outside = |s| track.at(s, line.left.signum() * (scene.roads.roads[road].width / 2. + 1.));
+                if [0.2, 0.5, 0.8].iter().all(|t| canvas.paved(ink.deck, outside(from + t * (to - from)))) { continue; }
+            }
             let least = if run.dash.is_some() { 0.35 } else { 0. };
             canvas.put(ink, track.ribbon(from, to, line.width, left), least);
         }

@@ -282,7 +282,7 @@ fn drive(strokes: &[Stroke], resolution: f64, dice: &mut Dice, over: impl Fn(f64
         }
         over(a, l, c)
     });
-    let strip = ridges::Strip::new(0., 80., 6.3, |s, l| photo.at(spot.point(s - 40., l)));
+    let strip = ridges::Strip::new(0., 80., 6.3, None, |s, l| photo.at(spot.point(s - 40., l)));
     let lines = strip.lines(&|_, _, _| false, &|_| false, &|_, _, _| false);
     (strip, lines)
 }
@@ -435,7 +435,7 @@ fn drifting_lane_lines_are_detected() {
 
 #[test]
 fn centre_line_between_differently_surfaced_lanes() {
-    let strip = ridges::Strip::new(0., 40., 6., |_, left| {
+    let strip = ridges::Strip::new(0., 40., 6., None, |_, left| {
         let v = if (left + 1.5).abs() < 0.09 { 215. } else if left < -1.5 { 104. } else { 120. };
         Some([v; 3])
     });
@@ -445,4 +445,26 @@ fn centre_line_between_differently_surfaced_lanes() {
     let found = lines(Some(-1.5));
     assert_eq!(found.len(), 1);
     assert!(found[0].covers(20.));
+}
+
+#[test]
+fn motorway_dashes_survive_specks_and_a_concrete_median() {
+    let strip = ridges::Strip::new(0., 40., 6., Some([6., 12.]), |s, left| {
+        let dash = (s - 3.).rem_euclid(18.) < 6.;
+        let fleck = (s - 14.).abs() < 0.8;
+        let v = if left.abs() < 0.11 && (dash || fleck) || (left - 3.8).abs() < 0.11 {
+            235.
+        } else if (left - 4.6).abs() < 0.11 {
+            205. // The rail shines against the concrete.
+        } else if left > 3.8 { 165. } else { 120. };
+        Some([v; 3])
+    });
+    let lines = strip.lines(&|_, _, _| false, &|_| false, &|_, _, _| false);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let centre = lines.iter().find(|l| l.left(10.).abs() < 0.1).unwrap();
+    assert_eq!(centre.pieces.len(), 2);
+    for (dash, start) in centre.pieces.iter().zip([3., 21.]) {
+        assert!(dash.seen && (dash.from - start).abs() < 0.4 && (dash.to - start - 6.).abs() < 0.4);
+    }
+    assert!(lines.iter().any(|l| (l.left(10.) - 3.8).abs() < 0.1));
 }
