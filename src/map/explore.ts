@@ -7,7 +7,7 @@ import { trees } from "./trees";
 import { MercatorCoordinate, LngLat, Map as MapView, NavigationControl, ScaleControl, addProtocol, setWorkerUrl } from "maplibre-gl";
 import worker from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { coordinates, flight, places, viewpoint } from "./camera";
+import { coordinates, keyboardControls, places, viewpoint } from "./camera";
 import { buildings, labels, landscape, surveyLayers } from "./style";
 import { loadCatalog, readSurface } from "./surfaces";
 import { coverage, covers, explorerLink, toEye } from "../explore/coverage";
@@ -35,7 +35,6 @@ root.innerHTML = `
   </section>
   <div class="actions glass">
     <button id="street" title="Open a street" aria-expanded="false" aria-controls="streets">Street</button>
-    <button id="fly" aria-pressed="false">Fly</button>
     <button id="layers" aria-label="Layers" aria-expanded="false" aria-controls="options">${icon("m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5")}</button>
     <button id="help" aria-label="Controls" aria-expanded="false" aria-controls="guide">${icon("M22 12a10 10 0 11-20 0 10 10 0 0120 0M9 9a3 3 0 116 0c0 2-3 2-3 5m0 3v.1")}</button>
   </div>
@@ -67,7 +66,7 @@ root.innerHTML = `
     <h2>Explore the map</h2>
     <p>Drag to move. Scroll or pinch to zoom. Right-drag or use two fingers to tilt and rotate.</p>
     <p><b>Street</b> opens a connected road network. Pick a city or choose a blue road on the map. Zoom in for individual streets.</p>
-    <p><b>Fly</b> moves forward. Drag or press Escape to stop.</p>
+    <p>Zoom in over a covered area to return to Explore.</p>
     <dl><dt>W / S</dt><dd>Forward / reverse</dd><dt>A / D</dt><dd>Turn</dd><dt>Q / E</dt><dd>Tilt</dd></dl>
     <small>Share the current viewpoint by copying the address bar. Map providers see the area in view.</small>
   </section>
@@ -101,9 +100,9 @@ tilt.classList.add("maplibregl-ctrl");
 map.addControl({ onAdd: () => tilt, onRemove: () => tilt.remove() }, "bottom-right");
 map.addControl(new ScaleControl({ maxWidth: 100 }));
 let streets: City[] = [];
-// Where the new map covers a place, it draws both the street and the flight.
+// Where the new map covers a place, it draws the street.
 let published = new Set<string>();
-void coverage().then(units => { published = units; });
+const ready = coverage().then(units => { published = units; });
 function opened(city: City) {
   const [lat, lon, heading] = starts[city.id] ?? [city.lat, city.lon, 0];
   return covers(published, lat, lon) ? explorerLink({ lat, lon, heading }) : link(city.id);
@@ -113,11 +112,29 @@ function takeOver(street: boolean) {
   const { lat, lng: lon } = map.getCenter().wrap();
   if (!covers(published, lat, lon)) return false;
   const eye = toEye({ lat, lon, zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() }, map.getContainer().clientHeight);
-  const ground = map.queryTerrainElevation([lon, lat]);
+  if (!street && (eye.above > 1200 || !covers(published, eye.lat, eye.lon))) return false;
+  const ground = map.queryTerrainElevation([eye.lon, eye.lat]);
   // The map's own terrain is as high as the ground. Without it, on the street.
-  location.assign(explorerLink(eye, ground ?? undefined, street));
+  const url = explorerLink(eye, ground ?? undefined, street);
+  if (street) location.assign(url);
+  else location.replace(url);
   return true;
 }
+// Only switch on a deliberate zoom in. Leave shared views, the street picker
+// and animated jumps to places alone.
+let startZoom = map.getZoom();
+let userZoom = false;
+for (const type of ["wheel", "touchstart", "dblclick", "keydown", "click"]) {
+  map.getContainer().addEventListener(type, () => { userZoom = true; }, { passive: true });
+}
+map.on("moveend", async () => {
+  const closer = userZoom && map.getZoom() > startZoom;
+  userZoom = false;
+  startZoom = map.getZoom();
+  if (!closer || !el("picking").hidden) return;
+  await ready;
+  if (!map.isMoving() && el("picking").hidden) takeOver(false);
+});
 let pick: ReturnType<typeof streetPicker> | undefined;
 const styleReady = map.once("style.load");
 void districts().then(list=>{
@@ -139,11 +156,7 @@ void districts().then(list=>{
     if(new URLSearchParams(location.search).has("pick")) button.click();
   });
 }).catch(()=>{el("streets-info").textContent="Street coverage could not be loaded. The waterfront survey is still available.";});
-const stop = flight(map, el("fly"));
-el("fly").addEventListener("click", e => {
-  pick?.(false);
-  if (takeOver(false)) e.stopImmediatePropagation();
-}, { capture: true });
+const stop = keyboardControls(map);
 const menus = ["places", "street", "layers", "help"].map(id => {
   const button = el(id);
   const panel = el(button.getAttribute("aria-controls")!);
@@ -177,6 +190,7 @@ function visit(camera: ReturnType<typeof viewpoint>) {
   closeMenus();
   pick?.(false);
   stop();
+  userZoom = false;
   map.flyTo({ ...camera, duration: 1800 });
 }
 function addPlace(place: typeof places[number]) {

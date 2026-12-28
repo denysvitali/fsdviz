@@ -28,7 +28,7 @@ root.innerHTML = `
   <div id="stage"></div>
   <div id="labels" aria-hidden="true"></div>
   <div id="veil" role="status"><p>Loading the map…</p><progress aria-label="Tiles loaded"></progress></div>
-  <header class="bar"><h1></h1><a id="map" href="./?map">Map</a><a href="./">Replay</a></header>
+  <header class="bar"><h1></h1><a href="./">Replay</a></header>
   <nav class="bar modes" aria-label="View">
     <button id="ride" title="Ride along the street, from any height (1 or Space)">Ride</button>
     <button id="street" title="Down to the street (2)">Street</button>
@@ -45,14 +45,14 @@ root.innerHTML = `
   <section id="absent" class="bar" role="status" hidden>
     <h2>No map here yet</h2>
     <p>The 3D map hasn't been published at this address. It will open by itself once it has.</p>
-    <p><a href="./">Watch the replay</a><a href="./?map">Open the street map</a></p>
+    <p><a href="./">Watch the replay</a><a href="./?map#13/46.00353/8.95214">Open the street map</a></p>
   </section>
   <button id="forward" class="bar" aria-label="Move forward">▲</button>
   <details id="help" class="bar"><summary aria-label="Controls">?</summary>
-    <dl class="touch"><dt>Pinch</dt><dd>from the street up to a bird's eye view, and down to the street you point at</dd>
+    <dl class="touch"><dt>Pinch</dt><dd>zoom out past the rooftops to the aerial map, or in to the street</dd>
     <dt>One finger</dt><dd>look around</dd><dt>Two fingers</dt><dd>above the roofs: move and turn the map</dd>
     <dt>▲</dt><dd>go ahead</dd><dt>Double-tap</dt><dd>a step closer</dd></dl>
-    <dl class="keys"><dt>Wheel, pinch</dt><dd>from the street up to a bird's eye view, and down to the street you point at</dd><dt>Drag</dt><dd>look around</dd>
+    <dl class="keys"><dt>Wheel, pinch</dt><dd>zoom out past the rooftops to the aerial map, or in to the street</dd><dt>Drag</dt><dd>look around</dd>
     <dt>Right-drag</dt><dd>move the map, above the roofs</dd><dt>W A S D</dt><dd>move, or pick the turn on a ride</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
     <dt>Double-click</dt><dd>a step closer</dd><dt>Space</dt><dd>ride, stop</dd><dt>R</dt><dd>usual view</dd><dt>1–4</dt><dd>ride, street, roofs, bird's eye</dd></dl></details>
   <footer id="credits"></footer>`;
@@ -149,6 +149,13 @@ let pinched = false;
 const TWIST = 0.14;
 let twisted = 0;
 
+// Only a zoom gesture can leave Explore, never a high starting position,
+// a ride or a keyboard move. Allow for the camera easing after the gesture.
+let zoomingOutUntil = 0;
+function zoomDirection(out: boolean) {
+  zoomingOutUntil = out && !inspecting ? performance.now() + 1000 : 0;
+}
+
 stage.addEventListener("contextmenu", (e) => e.preventDefault());
 stage.addEventListener("pointerdown", (e) => {
   if (e.button && e.button !== 2) return;
@@ -179,6 +186,7 @@ stage.addEventListener("pointermove", (e) => {
     // Fingers never pinch quite straight.
     const free = Math.abs(twisted) > TWIST;
     if (!free) twisted += turn;
+    zoomDirection(after.spread < before.spread);
     explorer.pinch(before.x, before.y, after.x, after.y, after.spread / before.spread, free ? turn : 0);
   } else if (e.buttons & 2) {
     const [a, b] = [point({ clientX: from.x, clientY: from.y }), point(e)];
@@ -213,6 +221,7 @@ stage.addEventListener("wheel", (e) => {
   if (fingers.size) return;
   // A trackpad's pinch comes as a wheel with Ctrl, in small steps.
   const turn = Math.max(-120, Math.min(120, e.deltaY * (e.deltaMode ? 30 : 1)));
+  zoomDirection(turn > 0);
   explorer?.wheel(...point(e), turn * (e.ctrlKey ? 0.01 : 0.0022));
   wake();
 }, { passive: false });
@@ -295,7 +304,11 @@ function describe(now: number, always = false) {
   find("#ride").setAttribute("aria-pressed", String(s.riding));
   find("#street").setAttribute("aria-pressed", String(!s.riding && above < 5));
   find("#bird").setAttribute("aria-pressed", String(above > 300));
-  find<HTMLAnchorElement>("#map").href = flatLink(toFlat({ lat, lon, above, heading, pitch: Number(explorer.link().split(",")[4]) }, stage.clientHeight));
+  if (s.shown && above >= 2500 && now < zoomingOutUntil) {
+    zoomingOutUntil = 0;
+    const pitch = Number(explorer.link().split(",")[4]);
+    location.replace(flatLink(toFlat({ lat, lon, above, heading, pitch }, stage.clientHeight)));
+  }
   // Nothing half-made: bare land would look like a broken map.
   root.classList.toggle("shown", s.shown);
   if (!s.shown && s.needed) {

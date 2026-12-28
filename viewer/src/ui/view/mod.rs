@@ -371,7 +371,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
                             "Open recording"
                         </button>
                         {example.get_value().map(|url| view! {
-                            <a class="rp-explore" href="?map">
+                            <a class="rp-explore" href="?explore">
                                 <Icon icon=icons::BOX size=19 />
                                 "Explore the 3D map"
                             </a>

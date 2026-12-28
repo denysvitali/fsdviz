@@ -23,9 +23,6 @@
 #places { gap:9px; padding:0 11px; font-weight:620; font-size:16px; }
 #places svg:first-child { color:#76c7ff; }
 #places svg:last-child { width:15px; }
-#fly { padding:0 18px; margin-right:3px; font-weight:650; background:#2178ea; }
-#fly:hover { background:#196ad4; }
-#fly[aria-pressed=true] { color:#fff; background:#2e526e; }
 #tilt { position:relative; font-size:14px; color:white; font-weight:650; }
 #tilt:hover { background:#23384d; }
 #status { top:50%; left:50%; transform:translate(-50%,-50%); padding:10px 16px; pointer-events:none; }
@@ -53,17 +50,15 @@
   .panel { top:68px; max-height:calc(100dvh - 80px); }
   #places { padding:0 6px; font-size:14px; gap:4px; }
   #places svg:first-child { display:none; }
-  #fly { padding:0 9px; }
-  #here { max-width:calc(100vw - 245px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #here { max-width:calc(100vw - 265px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 }
 #street { font-weight:650; margin:0 6px; }
 @media(max-width:530px) {
   #street { margin:0 3px 0 0; }
-  #here { max-width:calc(100vw - 305px); }
 }
 @media(max-width:360px) {
   #help { display:none; }
-  #here { max-width:calc(100vw - 260px); }
+  #here { max-width:calc(100vw - 221px); }
 }
 #street-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
 #street-list button{background:#ffffff10}

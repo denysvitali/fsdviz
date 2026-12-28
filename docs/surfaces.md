@@ -4,7 +4,7 @@ The browser's full 3D map and Hybrid views stream additional ground polygons whe
 
 ## Exploring without a recording
 
-[Open the explorer](https://denysvitali.github.io/fsdviz/?map) or choose **Explore the 3D map** on the welcome screen. The place menu accepts decimal latitude and longitude. Drag to move, scroll or pinch to zoom, and right-drag or use two fingers to tilt and rotate. **Fly** cruises forward until you pause, drag or press Escape. Use W/S to move, A/D to steer and Q/E to tilt. Copy the URL to share the camera position.
+[Open the explorer](https://denysvitali.github.io/fsdviz/?explore) and zoom out past 2.5 km to reach the aerial map. Zoom back in over published streets to return. The place menu accepts decimal latitude and longitude. Drag to move, scroll or pinch to zoom, and right-drag or use two fingers to tilt and rotate. Use W/S to move, A/D to steer and Q/E to tilt. Copy the URL to share the camera position.
 
 To compare the road shapes in Lugano, open **Layers**, turn off **Aerial imagery**, then toggle **Regional surfaces**. Zoom 14 and above uses the same packs as replay. Aerial imagery covers the vector ground layers. Outside the pilots the explorer still shows the general map.
 

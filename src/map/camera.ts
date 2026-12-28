@@ -32,22 +32,21 @@ export function advance(lng: number, lat: number, bearing: number, metres: numbe
     Math.max(-85, Math.min(85, lat + Math.cos(angle) * degrees))];
 }
 
-export function flight(map: MapView, button: HTMLButtonElement) {
+export function keyboardControls(map: MapView) {
   const down = new Set<string>();
-  let cruising = false;
   let previous = 0;
   let frame = 0;
   const axis = (plus: string, minus: string) => Number(down.has(plus)) - Number(down.has(minus));
   const update = (time: number) => {
     frame = 0;
-    if (!cruising && !down.size) return;
+    if (!down.size) return;
     const dt = Math.min(0.1, (time - previous) / 1000);
     previous = time;
     const { lng, lat } = map.getCenter();
     const bearing = map.getBearing() + axis("d", "a") * dt * 55;
     const pitch = map.getPitch() + axis("e", "q") * dt * 32;
     const speed = 19 * 2 ** (16 - map.getZoom());
-    const movement = (axis("w", "s") || Number(cruising)) * speed * dt;
+    const movement = axis("w", "s") * speed * dt;
     map.jumpTo({ center: advance(lng, lat, bearing, movement), bearing, pitch });
     frame = requestAnimationFrame(update);
   };
@@ -57,27 +56,15 @@ export function flight(map: MapView, button: HTMLButtonElement) {
     frame = requestAnimationFrame(update);
   };
   const stop = () => {
-    cruising = false;
     down.clear();
     cancelAnimationFrame(frame);
     frame = 0;
-    button.setAttribute("aria-pressed", "false");
-    button.textContent = "Fly";
-  };
-  button.onclick = () => {
-    if (cruising) return stop();
-    map.stop();
-    cruising = true;
-    button.setAttribute("aria-pressed", "true");
-    button.textContent = "Pause";
-    start();
   };
   window.addEventListener("keydown", event => {
     const key = event.key.toLowerCase();
     if (key === "escape") stop();
     if (event.ctrlKey || event.metaKey || event.altKey || event.target instanceof HTMLInputElement ||
         !["w", "s", "a", "d", "q", "e"].includes(key)) return;
-    if (key === "s" && cruising) stop();
     down.add(key);
     start();
   });

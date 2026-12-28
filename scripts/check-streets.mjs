@@ -171,7 +171,7 @@ try {
   } else if (args.includes("--rides")) {
     await rides();
   } else {
-    await page.goto(new URL("?map", site).href);
+    await page.goto(new URL("?map#17.9/46.00353/8.95214/39/49", site).href);
     const list = page.locator("#street-list button");
     await list.first().waitFor({ state: "attached" });
     await page.locator("#street").click();

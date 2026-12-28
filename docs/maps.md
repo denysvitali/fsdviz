@@ -93,7 +93,9 @@ A link to a street without a height, and the page without a link, begin 350 m ab
 
 ### Older pages
 
-Where the rolling map has streets (`Region.units` in its snapshot), `?map`'s **Street**, **Fly** and list of cities open the explorer with the same view, and the street page links to it ([coverage.ts](../src/explore/coverage.ts)). Elsewhere, and without a published map, they stay as they are. The explorer's **Map** leads back.
+The welcome screen and bare `?map` links open `?explore`. Zoom out past 2.5 km above ground to switch to the aerial map. Zoom back in below 1.2 km where the rolling map has streets (`Region.units` in its snapshot) to return. The gap keeps small zoom changes from switching maps repeatedly.
+
+Saved aerial views (`?map#zoom/lat/lon/bearing/pitch`) and the street picker open directly. **Street** and the list of cities still open Explore where it has coverage ([coverage.ts](../src/explore/coverage.ts)).
 
 ### Performance
 

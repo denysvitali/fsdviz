@@ -31,13 +31,19 @@ export function toEye({ lat, lon, zoom, bearing, pitch }: Flat, tall: number): E
   return { lat: lat + north, lon: lon + east, above: distance * Math.cos(pitch * radians), heading: bearing, pitch: pitch - 90 };
 }
 
-export const flatLink = (f: Flat) => `./?map#${f.zoom.toFixed(2)}/${f.lat.toFixed(6)}/${f.lon.toFixed(6)}/${f.bearing.toFixed(1)}/${f.pitch.toFixed(0)}`;
+function mapStoreQuery() {
+  const maps = new URLSearchParams(location.search).get("maps");
+  return maps ? `&maps=${encodeURIComponent(maps)}` : "";
+}
+
+export function flatLink(f: Flat) {
+  return `./?map${mapStoreQuery()}#${f.zoom.toFixed(2)}/${f.lat.toFixed(6)}/${f.lon.toFixed(6)}/${f.bearing.toFixed(1)}/${f.pitch.toFixed(0)}`;
+}
 
 /** `ground` is the height above sea level there. Without one it opens on the
  * street, and with `street` it comes down to it. */
 export function explorerLink(eye: { lat: number; lon: number; heading: number } & Partial<Eye>, ground?: number, street = false) {
-  const maps = new URLSearchParams(location.search).get("maps");
-  const query = `./?explore${street ? "&street" : ""}${maps ? `&maps=${encodeURIComponent(maps)}` : ""}`;
+  const query = `./?explore${street ? "&street" : ""}${mapStoreQuery()}`;
   const heading = (((eye.heading % 360) + 360) % 360).toFixed(1);
   const [height, pitch] = ground === undefined ? ["-", "-2"] : [(ground + (eye.above ?? 0)).toFixed(1), (eye.pitch ?? -2).toFixed(1)];
   return `${query}#${eye.lat.toFixed(7)},${eye.lon.toFixed(7)},${height},${heading},${pitch}`;

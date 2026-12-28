@@ -78,8 +78,9 @@ async function rests(page, least, most) {
 
 try {
   // As on a site whose map isn't published. It appears without a reload.
-  const page = await open("?explore", { viewport: { width: 640, height: 400 } });
+  const page = await open("?map", { viewport: { width: 640, height: 400 } });
   await page.getByText("No map here yet").waitFor();
+  assert.equal(new URL(page.url()).search, "?explore");
   assert(!(await page.locator("#message").isVisible()) && !(await page.locator(".modes").isVisible()));
   await shoot(page, "absent");
   published = true;
@@ -108,6 +109,25 @@ try {
   await page.waitForFunction(() => Number(/ · (\d+)[\d.]* m up/.exec(document.querySelector("#where").textContent)?.[1]) > 40);
   await page.locator("#ride[aria-pressed=true]").waitFor();
   await drawn(page, "ride");
+  if (await page.locator("#ride[aria-pressed=true]").count()) await page.keyboard.press("Space");
+  // Keep aerial imagery offline. The fixture supplies the street coverage.
+  await page.route(url => url.origin !== new URL(site).origin, route => route.fulfill({ status: 204 }));
+  const [lat, lon] = before.split(" · ")[0].split(", ");
+
+  await page.keyboard.press("4");
+  await rests(page, 500, 1000);
+  await page.keyboard.down("Control");
+  for (let i = 0; i < 3; i++) await page.mouse.wheel(0, 80);
+  await page.keyboard.up("Control");
+  await page.waitForURL(url => url.search === "?map" && url.hash.includes("/"));
+  await page.locator("#terrain canvas").first().waitFor();
+  assert.equal(await page.locator("#fly").count(), 0);
+  // A saved aerial view stays there until the user zooms in.
+  await page.goto(new URL(`?map&maps=./maps/#16/${lat}/${lon}/0/0`, site).href);
+  await page.locator("#terrain canvas").first().waitFor();
+  await page.mouse.move(320, 200);
+  await page.mouse.wheel(0, -180);
+  await page.waitForURL(url => url.searchParams.has("explore") && url.searchParams.get("maps") === "./maps/" && url.hash.includes(","));
   await page.close();
 
   const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });

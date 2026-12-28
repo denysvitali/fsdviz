@@ -5,8 +5,7 @@ Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a
 **[Open it](https://denysvitali.github.io/fsdviz/)**
 
 - **[Ride along Riva Vincenzo Vela](https://denysvitali.github.io/fsdviz/?map&street)** — a street-level model of the Lugano waterfront, built from surveys before publishing.
-- **[Explore Map](https://denysvitali.github.io/fsdviz/?explore)** — the new Rust map: fly or drive through whole districts generated from open geodata. [How it is made](docs/maps.md).
-- **[Explore the 3D map](https://denysvitali.github.io/fsdviz/?map)** — fly over Lugano or jump to coordinates without loading a recording. [Controls and coverage](docs/surfaces.md#exploring-without-a-recording).
+- **[Explore the 3D map](https://denysvitali.github.io/fsdviz/?explore)** — ride through streets built from open geodata or zoom out to the [aerial map](docs/surfaces.md#exploring-without-a-recording). [How it is made](docs/maps.md).
 - **Private** — recordings and your own car model stay in your browser. Map services see which area a drive covers.
 - **Try it** — the Zurich demo is a simulated drive. Nobody recorded it.
 - **Your car** — a generic model by default. **Layers → Car** takes your own `.glb`.
