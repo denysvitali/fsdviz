@@ -158,7 +158,9 @@ impl Lists {
         self.lists.iter_mut().flatten().for_each(Vec::clear);
     }
 
-    pub fn add(&mut self, tile: &Copies, pose: &Pose, frustum: &Frustum, scale: Scale) {
+    /// Not those in the `hidden` sixteenths, row by row, of a tile of `size`
+    /// metres.
+    pub fn add(&mut self, tile: &Copies, pose: &Pose, frustum: &Frustum, scale: Scale, (hidden, size): (u16, f32)) {
         let to = tile.pose.to(pose);
         if !frustum.sphere(to.transform_point3(tile.centre), tile.radius) { return; }
         for (model, chunk) in &tile.chunks {
@@ -172,6 +174,10 @@ impl Lists {
             };
             if pixels(chunk.radius.min(40.), nearest) < PIXELS[LODS - 1] { continue; }
             for copy in &tile.all[chunk.copies.clone()] {
+                if hidden != 0 {
+                    let [x, y] = [copy.foot[0], copy.foot[2]].map(|v| ((v / size + 0.5) * 4.).clamp(0., 3.) as u32);
+                    if hidden >> (y * 4 + x) & 1 != 0 { continue; }
+                }
                 let foot = to.transform_point3(copy.foot.into());
                 let size = (copy.turn >> 16).max(copy.width & 0xffff) as f32 * 1e-3;
                 let seen = pixels(size, foot.length().max(0.1));
@@ -201,14 +207,19 @@ mod tests {
         let (lat, lon) = id.at(-0.01, 0.95);
         let view = View { pose: Pose::new(lat, lon, 274.), heading: 0.75, pitch: 0., fov: 1., size: [800, 600], above: 1.6 };
         let mut lists = Lists::default();
-        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()));
+        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), (0, 1.));
         let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..4].iter().map(|f| f[l].len()).sum::<usize>()).collect();
         assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
+        // Finer tiles took over the northern half.
+        lists.clear();
+        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), (0xff, id.metres() as f32));
+        let left: usize = lists.lists[..4].iter().flatten().map(Vec::len).sum();
+        assert!(left > 20 && left < counts.iter().sum(), "{left}");
         // Turned away, and far enough for whole chunks to be behind.
         let (lat, lon) = id.at(-0.5, 1.5);
         let behind = View { pose: Pose::new(lat, lon, 274.), heading: 0.75 + std::f32::consts::PI, ..view };
         lists.clear();
-        lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()));
+        lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()), (0, 1.));
         assert!(lists.lists[..4].iter().flatten().all(Vec::is_empty));
     }
 }

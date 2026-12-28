@@ -7,7 +7,7 @@ use map_format::wire::{put, take};
 use glam::Vec3;
 use map_format::mesh::{Copy, Triangles};
 use map_format::proto::{Material, Model};
-use map_format::{geo::TileId, RENDER_EXTENT};
+use map_format::{geo::TileId, LEVELS, RENDER_EXTENT};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ops::Range;
@@ -27,6 +27,9 @@ pub type Vertex = [u32; 5];
 const WEST: i32 = 7 << 16 | 1 << 15;
 const DEEP: i32 = 1 << 22;
 
+/// A tile's children in the next level.
+pub const CELLS: usize = 16;
+
 /// Drawn before the ground, which they mostly hide. Facades come first.
 fn built(material: Material) -> bool {
     use Material::*;
@@ -45,6 +48,9 @@ pub struct Packed {
     pub(crate) indices: Range<usize>,
     pub(crate) built: u32,
     pub(crate) ground: u32,
+    /// Where each of the three ends in each of the next level's tiles, row by
+    /// row, so that finer ones can replace a part. Empty at the finest.
+    pub(crate) cells: Vec<u32>,
     /// Lowest and highest corner in tile units and millimetres.
     pub(crate) bounds: [[i32; 3]; 2],
     pub(crate) copies: Option<Copies>,
@@ -58,12 +64,27 @@ impl Packed {
         let mut out = Vertices { lanes, all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]], facades: vec![] };
         let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|m| m.1.indices.len()).sum());
         let (mut solids, mut ground) = (0, 0);
+        let mut cells = vec![];
         for pass in 0..3 {
             let turn = |m| if m == Material::Facade { 0 } else if built(m) { 1 } else { 2 };
+            let begun = indices.len();
             for (material, mesh) in meshes.iter().filter(|m| turn(m.0) == pass) {
                 let first = out.all.len() as u32;
                 out.mesh(*material, mesh, metres);
                 indices.extend(mesh.indices.iter().map(|i| first + i));
+            }
+            if Some(&id.z) != LEVELS.last() {
+                let mut parts: [Vec<u32>; CELLS] = Default::default();
+                for t in indices[begun..].chunks_exact(3) {
+                    // Thrice the middle of the triangle, west and north of the tile too.
+                    let cell = [0, 1].map(|k| t.iter().map(|&i| i64::from(out.all[i as usize][k] & 0xf_ffff) - i64::from(WEST)).sum::<i64>().div_euclid(3 << 14).clamp(0, 3) as usize);
+                    parts[cell[1] * 4 + cell[0]].extend(t);
+                }
+                indices.truncate(begun);
+                for part in parts {
+                    indices.extend(part);
+                    cells.push(indices.len() as u32);
+                }
             }
             if pass == 0 { solids = indices.len() as u32; }
             if pass < 2 { ground = indices.len() as u32; }
@@ -72,7 +93,7 @@ impl Packed {
         let site = Site::new(id, base);
         let blob = [bytemuck::cast_slice(&out.all), bytemuck::cast_slice(&indices)].concat();
         let middle = out.all.len() * size_of::<Vertex>();
-        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, built: solids, ground, bounds: out.bounds, copies: Copies::new(&site, instances), fronts: Fronts::new(&out.facades, &site) }
+        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, built: solids, ground, cells, bounds: out.bounds, copies: Copies::new(&site, instances), fronts: Fronts::new(&out.facades, &site) }
     }
 
     pub fn id(&self) -> TileId {
@@ -89,6 +110,7 @@ impl Packed {
         put(out, &[u32::from(self.id.z), self.id.x, self.id.y, self.built, self.ground, u32::from(self.copies.is_some()) | u32::from(self.fronts.is_some()) << 1, self.vertices.len() as u32, self.indices.len() as u32]);
         put(out, &[self.base]);
         put(out, &self.bounds);
+        put(out, &self.cells);
         if let Some(copies) = &self.copies { copies.write(out); }
         if let Some(fronts) = &self.fronts { fronts.write(out); }
         out.extend_from_slice(&self.blob[self.vertices.clone()]);
@@ -101,12 +123,13 @@ impl Packed {
         let [z, x, y, built, ground, more, vertices, indices] = take(&mut rest)?.try_into().ok()?;
         let [base] = take(&mut rest)?.try_into().ok()?;
         let bounds = take(&mut rest)?.try_into().ok()?;
+        let cells = take(&mut rest)?;
         let copies = if more & 1 != 0 { Some(Copies::read(&mut rest)?) } else { None };
         let fronts = if more & 2 != 0 { Some(Fronts::read(&mut rest)?) } else { None };
         let start = blob.len() - rest.len();
         let middle = start + vertices as usize;
         (rest.len() == vertices as usize + indices as usize).then_some(())?;
-        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, built, ground, bounds, copies, fronts })
+        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, built, ground, cells, bounds, copies, fronts })
     }
 }
 
@@ -283,6 +306,20 @@ mod tests {
         let (at, n) = unpack(vertices[4 + 2]);
         assert_eq!(at, [9000, 0, 4000]);
         assert!(n.y > 0.9 && n.x < -0.04 && n.z.abs() < 0.01, "{n}");
+    }
+
+    #[test]
+    fn a_coarse_tile_is_sorted_by_its_children() {
+        let flat = |x: i32, y: i32| [vertex(x, y, 0, [0; 2]), vertex(x, y + 900, 0, [0; 2]), vertex(x + 900, y, 0, [0; 2])];
+        // The last, the first, the second of the second row, and a skirt outside.
+        let vertices: Vec<_> = [[60_000, 60_000], [100, 100], [17_000, 17_000], [-3000, 100]].into_iter().flat_map(|[x, y]| flat(x, y)).collect();
+        let mesh = Triangles { indices: (0..12).collect(), runs: vec![Run { vertices: 12, rgb: 0, ..Default::default() }], vertices };
+        let p = Packed::new(TILE.ancestor(14), 27_000, &[(Material::Grass, mesh.clone())], &[]);
+        assert_eq!(p.cells[..32], [0; 32]);
+        assert_eq!(p.cells[32..], [6, 6, 6, 6, 6, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 12]);
+        let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&p.blob[p.indices.clone()]);
+        assert_eq!(indices, [3, 4, 5, 9, 10, 11, 6, 7, 8, 0, 1, 2]);
+        assert!(Packed::new(TILE, 27_000, &[(Material::Grass, mesh)], &[]).cells.is_empty());
     }
 
     #[test]

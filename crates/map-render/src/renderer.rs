@@ -2,7 +2,7 @@ use crate::batch::{Copies, Instance, Lists, Scale, Site};
 use crate::host::{Depth, Host, HostViews, Stripe, Uniform};
 use crate::light::Light;
 use crate::models::{Library, Part, LODS, MODELS};
-use crate::pack::Packed;
+use crate::pack::{Packed, CELLS};
 use crate::pipelines::{Pipelines, DEPTH};
 use crate::shadow::{strength, Cascade, CASCADES, COVER};
 use crate::texture::{Pictures, Textures};
@@ -12,7 +12,7 @@ use glam::{DVec3, Mat4, Vec2, Vec3};
 use map_format::geo::{self, TileId};
 use map_format::mesh::{self, Triangles};
 use map_format::proto::{Material, Run};
-use map_format::RENDER_EXTENT;
+use map_format::{LEVELS, RENDER_EXTENT};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -107,6 +107,7 @@ struct GpuTile {
     built: u32,
     ground: u32,
     end: u32,
+    cells: Vec<u32>,
     base: f64,
     /// The corners of its bounds, Earth-centred.
     hull: [DVec3; 8],
@@ -161,8 +162,22 @@ struct Main {
     tiles: Vec<(TileId, u32)>,
     batches: Vec<(Part, Range<u32>)>,
     trims: Vec<Shown>,
+    /// By tile, which children are drawn instead.
+    hidden: HashMap<TileId, u16>,
     /// The place of the uniform of the host's.
     stripes: Option<u32>,
+}
+
+/// Which children, row by row, are drawn instead of a part of each tile.
+fn hidden(tiles: &[TileId]) -> HashMap<TileId, u16> {
+    let mut out = HashMap::new();
+    for id in tiles {
+        for z in LEVELS.into_iter().filter(|z| *z < id.z) {
+            let (up, child) = (id.ancestor(z), id.ancestor(z + 2));
+            *out.entry(up).or_default() |= 1 << ((child.y & 3) << 2 | child.x & 3);
+        }
+    }
+    out
 }
 
 struct Pass {
@@ -223,6 +238,8 @@ pub struct MapRenderer {
     main: Main,
     /// Tiles came or went since the shadows were drawn.
     stale: bool,
+    /// Those of the last picture.
+    drawn: Vec<TileId>,
     anchor: Option<Pose>,
     stats: Cell<Stats>,
     /// Nothing more to make for this view.
@@ -373,6 +390,16 @@ impl GpuFronts {
 }
 
 impl GpuTile {
+    /// The indices of one of its three parts but for `hidden` children.
+    fn ranges(&self, layer: usize, hidden: u16) -> impl Iterator<Item = Range<u32>> + '_ {
+        let whole = [0..self.built, self.built..self.ground, self.ground..self.end][layer].clone();
+        let split = if hidden == 0 || self.cells.is_empty() { 0 } else { CELLS };
+        let at = move |i: usize| if layer * CELLS + i == 0 { 0 } else { self.cells[layer * CELLS + i - 1] };
+        (split == 0).then_some(whole).into_iter()
+            .chain((0..split).filter(move |i| hidden >> i & 1 == 0).map(move |i| at(i)..self.cells[layer * CELLS + i]))
+            .filter(|r| !r.is_empty())
+    }
+
     fn hull(id: TileId, base: f64, [lo, hi]: [[i32; 3]; 2]) -> [DVec3; 8] {
         let corners = id.corners();
         std::array::from_fn(|i| {
@@ -450,7 +477,7 @@ impl MapRenderer {
             #[cfg(feature = "inspector")]
             lines: (vec![], filled(device, queue, "lines", &[0; 32], BufferUsages::VERTEX)),
             device: device.clone(), queue: queue.clone(), format, samples, depth, host: None, quality, light: Light::DAY, lit: Vec3::ZERO, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
-            lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, anchor: None, stats: Cell::default(), settled: false, exposure: (1., None),
+            lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, drawn: vec![], anchor: None, stats: Cell::default(), settled: false, exposure: (1., None),
         }
     }
 
@@ -535,7 +562,7 @@ impl MapRenderer {
         let fronts = tile.fronts.as_ref().map(|f| GpuFronts::new(&self.device, &self.queue, &self.pipelines.designs, f, Site::new(tile.id, tile.base).pose));
         let bytes = tile.bytes();
         let old = self.tiles.insert(tile.id, GpuTile {
-            vertices, indices, built: tile.built, ground: tile.ground, end: tile.indices.len() as u32 / 4, base: tile.base,
+            vertices, indices, built: tile.built, ground: tile.ground, end: tile.indices.len() as u32 / 4, cells: tile.cells.clone(), base: tile.base,
             hull: GpuTile::hull(tile.id, tile.base, if tile.vertices.is_empty() { [[0; 3]; 2] } else { tile.bounds }),
             copies: tile.copies.clone(), fronts, bytes,
             #[cfg(feature = "inspector")]
@@ -608,7 +635,8 @@ impl MapRenderer {
         self.anchor = None;
     }
 
-    /// Draws `tiles`, those of them that were uploaded, into `canvas`. Give
+    /// Draws `tiles`, those of them that were uploaded, into `canvas`. Where
+    /// one lies in another, the finer one is drawn. Give
     /// all tiles around the viewer: what is behind can throw shadows.
     pub fn render(&mut self, encoder: &mut CommandEncoder, target: &Target, canvas: &TextureView, view: &View, tiles: &[TileId]) {
         self.prepare(encoder, view, tiles);
@@ -633,6 +661,9 @@ impl MapRenderer {
     pub fn prepare(&mut self, encoder: &mut CommandEncoder, view: &View, tiles: &[TileId]) {
         self.count(|s| *s = Stats { gpu_bytes: s.gpu_bytes, ..Default::default() });
         let tiles: Vec<TileId> = tiles.iter().copied().filter(|t| self.tiles.contains_key(t)).collect();
+        if self.drawn != tiles { (self.stale, self.drawn) = (true, tiles.clone()); }
+        let hidden = hidden(&tiles);
+        let hides = |id: &TileId| hidden.get(id).copied().unwrap_or(0);
         let anchor = match self.anchor {
             Some(a) if a.origin.distance(view.pose.origin) < LEASH => a,
             _ => {
@@ -704,7 +735,7 @@ impl MapRenderer {
             };
             for id in &tiles {
                 let tile = &this.tiles[id];
-                if let Some(c) = &tile.copies { this.lists.add(c, pose, &frustum, scale); }
+                if let Some(c) = &tile.copies { this.lists.add(c, pose, &frustum, scale, (hides(id), id.metres() as f32)); }
                 if tile.end == 0 || !frustum.hull(&tile.hull.map(|p| pose.relative(p))) { continue; }
                 shown.push((*id, slot(bytemuck::bytes_of(&tile.uniform(*id, pose, level)))));
                 let Some(f) = &tile.fronts else { continue };
@@ -776,7 +807,9 @@ impl MapRenderer {
                     pass.set_bind_group(2, &self.slot_group, &[*slot]);
                     pass.set_vertex_buffer(0, tile.vertices.slice(..));
                     pass.set_index_buffer(tile.indices.slice(..), IndexFormat::Uint32);
-                    stats.draw(&mut pass, 0..tile.end, 0..1);
+                    if hides(id) == 0 { stats.draw(&mut pass, 0..tile.end, 0..1); } else {
+                        for range in (0..3).flat_map(|layer| tile.ranges(layer, hides(id))) { stats.draw(&mut pass, range, 0..1); }
+                    }
                 }
                 self.trims(&mut pass, trims, &mut stats, &self.pipelines.trim_shadow, false);
                 self.batches(&mut pass, batches, &mut stats, [&self.pipelines.solid_shadow, &self.pipelines.holed_shadow]);
@@ -787,7 +820,7 @@ impl MapRenderer {
         stats.tiles = tiles.len() as u32;
         stats.instances = batches.iter().map(|b| b.1.len() as u32).sum();
         self.stats.set(stats);
-        self.main = Main { tiles, batches, trims, stripes };
+        self.main = Main { tiles, batches, trims, hidden, stripes };
         #[cfg(feature = "inspector")]
         self.write_lines(view);
     }
@@ -796,7 +829,7 @@ impl MapRenderer {
     /// [`Self::within`]. Leaves its own bind groups behind.
     pub fn draw(&self, pass: &mut RenderPass) {
         let mut stats = self.stats.get();
-        let Main { tiles: shown, batches, trims, stripes } = &self.main;
+        let Main { tiles: shown, batches, trims, hidden, stripes } = &self.main;
         pass.set_bind_group(0, &self.passes[0].group, &[]);
         pass.set_bind_group(1, &self.shadow.group, &[]);
         // Nearest first, and what hides the most: buildings before the ground.
@@ -804,13 +837,13 @@ impl MapRenderer {
             pass.set_pipeline(self.surface(layer));
             for (id, slot) in shown {
                 let Some(tile) = self.tiles.get(id) else { continue };
-                let range = [0..tile.built, tile.built..tile.ground, tile.ground..tile.end][layer].clone();
-                if range.is_empty() { continue; }
+                let mut ranges = tile.ranges(layer, hidden.get(id).copied().unwrap_or(0)).peekable();
+                if ranges.peek().is_none() { continue; }
                 if let (0, Some(f)) = (layer, &tile.fronts) { pass.set_bind_group(3, &f.designs, &[]); }
                 pass.set_bind_group(2, &self.slot_group, &[*slot]);
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.set_index_buffer(tile.indices.slice(..), IndexFormat::Uint32);
-                stats.draw(pass, range, 0..1);
+                for range in ranges { stats.draw(pass, range, 0..1); }
             }
             if layer == 1 {
                 self.trims(pass, trims, &mut stats, &self.pipelines.trim, true);

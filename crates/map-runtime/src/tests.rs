@@ -176,7 +176,8 @@ impl Drive {
         assert_eq!(drawn.len(), self.draw.len());
         for id in &self.draw {
             assert!(self.held.contains_key(id), "{id} drawn but not uploaded");
-            assert!(LEVELS.iter().filter(|z| **z < id.z).all(|z| !drawn.contains(&id.ancestor(*z))), "{id} overlaps");
+            let finer = LEVELS.iter().find(|z| **z > id.z).map_or(0, |z| id.descendants(*z).filter(|k| drawn.contains(k)).count());
+            assert!(finer < 16, "{id} is drawn for nothing");
         }
         for tile in self.uploads.drain(..self.speed.min(self.uploads.len())) {
             self.map.uploaded(tile.id, tile.bytes());
@@ -206,7 +207,7 @@ impl Drive {
     }
 
     fn share(&self, root: TileId) -> f64 {
-        self.draw.iter().filter(|id| id.ancestor(12) == root).map(|id| 0.25f64.powi(i32::from(id.z) - 12)).sum()
+        self.draw.iter().filter(|id| id.ancestor(12) == root && !LEVELS.iter().any(|z| *z < id.z && self.draw.contains(&id.ancestor(*z)))).map(|id| 0.25f64.powi(i32::from(id.z) - 12)).sum()
     }
 
     fn unculled(&mut self) {

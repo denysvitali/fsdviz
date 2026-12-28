@@ -139,7 +139,7 @@ The goal is a photo, not a model. The reference is the [waterfront pilot](surfac
 | z14 | 1.7 km | Roads, land, buildings, some trees. Plain terrain outside the units |
 | z16 | 425 m | Everything |
 
-A tile gives way to its children once all of them are loaded, so a tile either has all its children or none.
+Each child replaces its part of a tile as soon as it has loaded: triangles are sorted by the child they lie in ([pack.rs](../crates/map-render/src/pack.rs)). A tile has all its children or none.
 
 ## Scale
 

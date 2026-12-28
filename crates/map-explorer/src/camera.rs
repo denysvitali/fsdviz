@@ -249,11 +249,17 @@ impl Camera {
         if self.size[0] < self.size[1] { 1.22 } else { 1.05 }
     }
 
-    pub fn view(&self, ground: Option<f64>) -> View {
+    /// Metres above the ground, or above where it was last known: beyond the
+    /// map's edge there is none.
+    pub fn above(&self, ground: &Ground) -> f64 {
+        self.height - ground.below(self.lat, self.lon, self.height + 0.7).unwrap_or(self.floor)
+    }
+
+    pub fn view(&self, ground: &Ground) -> View {
         View {
             pose: Pose::new(self.lat, self.lon, self.height),
             heading: self.heading as f32, pitch: self.pitch as f32, fov: self.fov() as f32, size: self.size,
-            above: (self.height - ground.unwrap_or(self.height - 50.)).max(0.3) as f32,
+            above: self.above(ground).max(0.3) as f32,
         }
     }
 
@@ -849,6 +855,8 @@ mod tests {
         c.reach(BIRD, p.world());
         p.run(&mut c, 5., STILL);
         assert!((c.height - 274. - BIRD).abs() < 60., "{}", c.height);
+        // The eye is off the map by now, and still knows how high it is.
+        assert!(p.0.top(c.lat, c.lon).is_none() && (c.above(&p.0) - BIRD).abs() < 60.);
         // What was ahead is in the middle.
         let middle = c.pick([0.; 2], p.world()).0;
         let [x, y] = start.to(middle.0, middle.1);
@@ -989,7 +997,7 @@ mod tests {
     fn rays_go_through_the_picture() {
         let mut c = camera(0.5, 0.5, 300.);
         c.size = [1600, 900];
-        let v = c.view(Some(275.));
+        let v = c.view(&slope());
         assert_eq!(v.above, 25.);
         assert!(c.ray([0., 0.]).distance(c.direction()) < 1e-9);
         let p = v.clip() * v.pose.direction(c.ray([0.5, -0.4])).extend(1.);

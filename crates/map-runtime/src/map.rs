@@ -75,7 +75,8 @@ pub struct Selection<T = Tile> {
     pub evicted: Vec<TileId>,
     /// Upload these. Each comes once.
     pub ready: Vec<Arc<T>>,
-    /// Draw these, nearest first. They were all uploaded and don't overlap.
+    /// Draw these, nearest first. They were all uploaded. Where one lies in
+    /// another, the finer one replaces that part.
     pub draw: Vec<TileId>,
 }
 
@@ -178,6 +179,8 @@ pub struct Map<T = Tile> {
     live: BTreeSet<TileId>,
     /// Wanted, not uploaded yet, most urgent first.
     queue: Vec<TileId>,
+    /// Of `View.first`.
+    first: Vec<TileId>,
     units: HashMap<TileId, [Option<Object>; 2]>,
     details: HashMap<What, Detail>,
     eye: Option<Eye>,
@@ -206,6 +209,7 @@ impl<T: Build> Map<T> {
             nodes: HashMap::new(),
             live: BTreeSet::new(),
             queue: vec![],
+            first: vec![],
             units: HashMap::new(),
             details: HashMap::new(),
             eye: None,
@@ -555,7 +559,7 @@ impl<T: Build> Map<T> {
         let mut left = self.budget.gpu;
         let mut wanted = vec![];
         self.stats.needed = 0;
-        let first: Vec<TileId> = eye.view.first.iter().flat_map(|&(lat, lon)| LEVELS.iter().map(move |&z| TileId::containing(lat, lon, z))).collect();
+        self.first = eye.view.first.iter().flat_map(|&(lat, lon)| LEVELS.iter().map(move |&z| TileId::containing(lat, lon, z))).collect();
         // Distance in tile sizes, and whether it is about the tile or its children.
         let mut heap = BinaryHeap::new();
         let key = |d: f64, id: TileId| (d / eye.metres(id.z)).to_bits();
@@ -606,7 +610,7 @@ impl<T: Build> Map<T> {
                 if !node.dead() && !node.uploaded() {
                     let c = node.corners(id);
                     let hidden = if eye.sees(c) { 0. } else { 0.5 };
-                    let urgent = if first.contains(&id) { f64::from(id.z) - 100. } else { 0. };
+                    let urgent = if self.first.contains(&id) { f64::from(id.z) - 100. } else { 0. };
                     wanted.push((d / eye.metres(id.z) + 0.5 * eye.aside(c) * f64::from(d > 0.) + hidden + urgent, id));
                 }
             }
@@ -664,6 +668,8 @@ impl<T: Build> Map<T> {
         let near = d < eye.metres(id.z) * eye.view.detail * if node.refined { HYSTERESIS } else { 1. };
         if node.uploaded() && !(near && self.kids_cover(id, node)) {
             out.push((d, id));
+            // Each finer one takes its place as soon as it can.
+            if near { kids(id, node.kids).filter(|k| self.covered(*k)).for_each(|k| self.visit(k, eye, out)); }
         } else {
             // Without this one, some of the finer is better than nothing.
             kids(id, node.kids).for_each(|k| self.visit(k, eye, out));
@@ -707,8 +713,10 @@ impl<T: Build> Map<T> {
         }
         self.start_details(now);
         let [_, mut fetched, mut cpu] = self.usage();
+        // Side by side they would share the line, and all come late.
+        let held = self.running.values().filter_map(|r| match r.what { What::Render(id) if self.first.contains(&id) => Some(id.z), _ => None }).min();
         for id in self.queue.clone() {
-            if self.running.len() >= self.budget.requests {
+            if self.running.len() >= self.budget.requests || held.is_some_and(|z| id.z > z || !self.first.contains(&id)) {
                 return;
             }
             let above = parent(id).and_then(|p| self.nodes.get(&p)).is_none_or(|p| p.dead() || !p.idle());

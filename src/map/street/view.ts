@@ -43,7 +43,6 @@ let yaw = 0,
   frame = 0;
 const explorer = document.getElementById("explorer") as HTMLAnchorElement;
 let published = new Set<string>();
-void coverage().then((units) => ((published = units), request()));
 const more = document.getElementById("more-roads") as HTMLAnchorElement;
 function continueOnRoads() {
   // Continue along the nearest published road when the survey runs out.
@@ -52,6 +51,7 @@ function continueOnRoads() {
   location.assign(destination);
 }
 const { route, update, populate } = await loadScene(scene);
+void coverage().then((units) => ((published = units), request()));
 slider.min = "8";
 slider.max = String(route.length - 2);
 slider.value = String(Number(location.hash.slice(1)) || 181);

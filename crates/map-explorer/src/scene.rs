@@ -120,10 +120,8 @@ impl Scene {
         self.dirty = true;
     }
 
-    /// Metres from the eye to the ground, or a guess.
     pub fn above(&self) -> f64 {
-        let c = &self.camera;
-        self.ground.below(c.lat, c.lon, c.height + 0.7).map_or(50., |g| c.height - g)
+        self.camera.above(&self.ground)
     }
 
     pub fn loading(&self) -> bool {
@@ -139,6 +137,8 @@ impl Scene {
 
     /// Loads what the streets are where the camera is, or will come down.
     fn learn(&mut self) {
+        // The first picture needs all of the line.
+        if !self.shown { return; }
         let c = &self.camera;
         let mut units = if self.above() < 1500. { around(c.lat, c.lon) } else { vec![] };
         for id in c.goal().into_iter().flat_map(|(lat, lon)| around(lat, lon)) {
@@ -161,8 +161,7 @@ impl Scene {
     }
 
     pub fn view(&self) -> map_render::View {
-        let c = &self.camera;
-        c.view(self.ground.below(c.lat, c.lon, c.height + 0.7))
+        self.camera.view(&self.ground)
     }
 
     /// Draws into a texture of the camera's size.

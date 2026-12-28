@@ -6,6 +6,7 @@
 #veil { position:fixed; inset:0; display:grid; place-content:center; justify-items:center; gap:12px; background:#dde4e8; color:#22313f; font:500 15px/1.4 system-ui,sans-serif; font-variant-numeric:tabular-nums; transition:opacity .5s, visibility .5s; }
 .shown #veil { opacity:0; visibility:hidden; }
 #root:has(#message:not([hidden])) #veil * { visibility:hidden; }
+#root:not(.shown) :is(.modes,#where,#forward,#help) { visibility:hidden; }
 #veil p { margin:0; }
 #veil progress { width:min(240px,60vw); height:6px; accent-color:#2178ea; }
 #labels { pointer-events:none; overflow:hidden; }
