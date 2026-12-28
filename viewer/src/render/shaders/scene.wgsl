@@ -274,7 +274,7 @@ fn street_lamps(world: vec3f, n: vec3f) -> vec3f {
     let side = vec2f(frame.street[0].x * toward.x + frame.street[1].x * toward.y, frame.street[0].y * toward.x + frame.street[1].y * toward.y);
     let facing = 0.80 * max(n.y, 0.) + 0.95 * max(dot(n.xz, side), 0.) + 0.06;
     let below = 1. - 0.92 * smoothstep(4., 9.5, world.y);
-    return street_colour(select(t.g, 0., frame.world[8].z > 0.)) * (select(1.7, 2.7, frame.world[8].z > 0.) * t.r * power * facing * below * (1. - smoothstep(115., 160., r)));
+    return street_colour(select(t.g, 0., frame.world[8].z > 0.)) * (select(1.7 * t.r, 2.3 * t.r / (1. + 0.8 * t.r), frame.world[8].z > 0.) * power * facing * below * (1. - smoothstep(115., 160., r)));
 }
 
 // Lamps on a surface, as light to multiply with its albedo.
