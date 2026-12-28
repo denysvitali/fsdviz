@@ -151,7 +151,10 @@ impl Course {
         let last = self.length() / 10. - 2.;
         let mut t = 4.;
         while t < last {
-            for i in 0..15 { stage.frame(t + f64::from(i) / 15., true); }
+            for i in 0..15 {
+                stage.frame(t + f64::from(i) / 15., true);
+                assert!(stage.scene.renderer().mapped(), "the map went at {t} s");
+            }
             t += 1.;
             look(&stage, t - 1. / 15., t > 12.);
         }
@@ -180,6 +183,13 @@ fn below_the_railway() {
     for structure in [Structure::Tunnel, Structure::Ground] {
         Course { line: straight(420.), road: ramp, land: |_| 0., storeys: vec![(185., 215., 5.6)], structure }.check(DVec2::new(-3., 3.5), &[20., 8., 19.]);
     }
+}
+
+#[test]
+fn beside_a_ramp_by_gps_alone() {
+    // Up on the street, by GPS, while the road goes down.
+    Course { line: straight(420.), road: |s| -0.09 * (s - 80.).clamp(0., 80.), land: |_| 0., storeys: vec![], structure: Structure::Ground }
+        .check(DVec2::new(6., -2.8), &[15., 22.]);
 }
 
 #[test]

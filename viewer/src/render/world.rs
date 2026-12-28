@@ -379,7 +379,11 @@ impl World {
         // The field continues one storey. If that was the wrong one, another
         // is due before anyone sees it.
         if let (Some(level), Some(held)) = (level, self.height(scene.geo)) {
-            if (held - level).abs() > 1.6 { (self.field, self.laying) = (None, None); }
+            // GPS alone may put the car beside the road, where no surface is as
+            // high: compare with the one nearest to it.
+            let (lat, lon) = scene.geo.car();
+            let there = self.ground.beside(geo::mercator(lat, lon, LAID), LAID, level);
+            if there.is_some_and(|there| (held - there).abs() > 1.6) { (self.field, self.laying) = (None, None); }
         }
     }
 
