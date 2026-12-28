@@ -148,9 +148,9 @@ Measured in December 2026 with full detail (photo, laser scan, survey), 4 cores:
 | Village | 32 | 3.8 | 240 | 49 |
 | Lugano | 42 | 4.7 | 290 | 60 |
 
-A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store.
+A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store: [hosting.md](hosting.md).
 
-A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time.
+A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time. That is the strip alone: tiles come by whole families, and [measured drives](hosting.md#measured) need more.
 
 ## Releases
 
@@ -167,7 +167,7 @@ It builds the regions, joins them with the published ones, checks the result, mo
 - `parts = 12` in a region's file cuts it into as many jobs. `map build ch-ticino-south@3/12` builds one of them.
 - Regions that weren't rebuilt keep their objects. The last four snapshots stay.
 - In a store of your own `map point ID` rolls back.
-- GitHub serves release files without CORS, so the site carries a copy of the store in `maps/`. Any static host works. Serve `objects/` and `snapshots/` as immutable, `channels/` revalidated, all without Content-Encoding.
+- GitHub serves release files without CORS, so the site carries a copy of the store in `maps/`. Any static host works: [hosting.md](hosting.md).
 
 ## Migration
 

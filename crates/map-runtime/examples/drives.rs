@@ -19,16 +19,21 @@ const WEST: TileId = TileId { z: 12, x: 2144, y: 1434 };
 /// Of z14 tiles, from the west: the drive goes along the middle of row 2.
 const ROW: f64 = 2.5;
 
-/// Hardly compressible, so that it has this size when stored.
-fn mesh(seed: u32, bytes: usize) -> Mesh {
+/// Numbers that hardly compress.
+fn noise(seed: u32) -> impl FnMut(i32) -> i32 {
     let mut state = seed.wrapping_mul(2_654_435_769) | 1;
-    let mut random = move |n: i32| {
+    move |n| {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
         (state % n as u32) as i32
-    };
-    let count = bytes / 11 / 3 * 3;
+    }
+}
+
+/// About so large when stored.
+fn mesh(seed: u32, bytes: usize) -> Mesh {
+    let mut random = noise(seed);
+    let count = bytes * 10 / 69 / 3 * 3;
     Triangles {
         vertices: (0..count).map(|_| Vertex { at: [random(65_536), random(65_536), random(9000)], uv: [0; 2] }).collect(),
         indices: (0..count as u32).collect(),
@@ -44,15 +49,25 @@ fn put(files: &mut Memory, message: &impl Message) -> Object {
     object
 }
 
-/// 4 × 1 tiles of z12 with the sizes of docs/maps.md § Scale.
-fn world(fine: usize) -> Memory {
+/// Bytes of a tile at z12, z14 and z16, and of a semantic one. The first two
+/// after docs/maps.md § Scale, the third as Zurich was published in December 2026.
+const MAPS: [(u32, [usize; 4]); 3] = [
+    (4, [55_000, 400_000, 160_000, 300_000]),
+    (4, [55_000, 900_000, 290_000, 500_000]),
+    (2, [55_000, 2_900_000, 500_000, 900_000]),
+];
+
+/// So many tiles of z12 in a row.
+fn world((count, sizes): (u32, [usize; 4])) -> Memory {
     let mut files = Memory::default();
     let mut shards: BTreeMap<TileId, TileIndex> = BTreeMap::new();
     let half = 1 << 17;
-    for id in (0..4).flat_map(|i| LEVELS.iter().flat_map(move |z| TileId { x: WEST.x + i, ..WEST }.descendants(*z))) {
-        let size = match id.z { 12 => 200_000, 14 => 300_000, _ => fine };
+    let mut stored = [(0, 0); 4];
+    for id in (0..count).flat_map(|i| LEVELS.iter().flat_map(move |z| TileId { x: WEST.x + i, ..WEST }.descendants(*z))) {
+        let size = sizes[usize::from(id.z - 12) / 2];
         let render = RenderTile { z: id.z.into(), x: id.x, y: id.y, base_cm: 40_000, meshes: vec![mesh(id.x * 7919 + id.y, size)], instances: vec![] };
         let road = |class: &str, a, b| Road { class: class.into(), speed: 0, line: Some(Line::new([a, b])), ..Default::default() };
+        let mut random = noise(id.x * 31 + id.y);
         let semantic = (id.z == 14).then(|| SemanticTile {
             x: id.x, y: id.y,
             roads: vec![
@@ -60,15 +75,20 @@ fn world(fine: usize) -> Memory {
                 road("residential", [half, 0], [half, half]), road("residential", [half, half], [half, 2 * half]),
             ],
             // Stands for the paint, land and buildings of a real one.
-            paint: vec![Paint { polygon: Some(Polygon { rings: vec![Line::new((0..30_000).map(|i: i32| [i * 7919 % 262_144, i.wrapping_mul(104_729).rem_euclid(262_144)]))] }), ..Default::default() }],
+            paint: vec![Paint { polygon: Some(Polygon { rings: vec![Line::new((0..sizes[3] / 5).map(|_| [random(1 << 18), random(1 << 18)]))] }), ..Default::default() }],
             ..Default::default()
         });
         let entry = TileEntry {
             z: id.z.into(), x: id.x, y: id.y, max_cm: 60_000,
             render: Some(put(&mut files, &render)), semantic: semantic.map(|s| put(&mut files, &s)), ..Default::default()
         };
+        for (i, object) in [(usize::from(id.z - 12) / 2, &entry.render), (3, &entry.semantic)] {
+            stored[i].0 += object.as_ref().map_or(0, |o| o.size);
+            stored[i].1 += u32::from(object.is_some());
+        }
         shards.entry(id.ancestor(SHARD)).or_default().tiles.push(entry);
     }
+    println!("Mean KB at z12, z14, z16 and of semantic tiles: {:?}", stored.map(|(sum, n)| sum / n / 1000));
     let shards = shards.into_iter().map(|(id, index)| Shard { x: id.x, y: id.y, index: Some(put(&mut files, &index)) }).collect();
     publish(&mut files, &Snapshot { format: FORMAT, shards, ..Default::default() });
     files
@@ -77,6 +97,8 @@ fn world(fine: usize) -> Memory {
 #[derive(Clone, Copy)]
 struct Plan {
     name: &'static str,
+    /// Of [`MAPS`].
+    map: usize,
     speed: f64,
     ahead: bool,
     /// The connection is gone between these shares of the drive.
@@ -87,23 +109,26 @@ struct Plan {
     rate: f64,
 }
 
-const PLAIN: Plan = Plan { name: "town, 14 m/s", speed: 14., ahead: true, tunnel: [2., 2.], jump: 0., rate: 1_250_000. };
-const PLANS: [Plan; 12] = [
-    PLAIN,
-    Plan { name: "town, no look-ahead", ahead: false, ..PLAIN },
-    Plan { name: "town, teleport of 13 km", jump: 8., ..PLAIN },
-    Plan { name: "motorway, 36 m/s", speed: 36., ..PLAIN },
-    Plan { name: "motorway, no look-ahead", speed: 36., ahead: false, ..PLAIN },
-    Plan { name: "motorway, tunnel", speed: 36., tunnel: [0.4, 0.73], ..PLAIN },
-    Plan { name: "motorway, tunnel, no look-ahead", speed: 36., ahead: false, tunnel: [0.4, 0.73], ..PLAIN },
-    Plan { name: "motorway, 1 Mbit/s", speed: 36., rate: 125_000., ..PLAIN },
-    Plan { name: "motorway, 1 Mbit/s, no look-ahead", speed: 36., rate: 125_000., ahead: false, ..PLAIN },
-    Plan { name: "town, second time", ..PLAIN },
-    Plan { name: "motorway, second time", speed: 36., ..PLAIN },
-    Plan { name: "motorway, second time, offline", speed: 36., tunnel: [-1., 2.], ..PLAIN },
+const TOWN: Plan = Plan { name: "town, 14 m/s", map: 1, speed: 14., ahead: true, tunnel: [2., 2.], jump: 0., rate: 1_250_000. };
+const ROAD: Plan = Plan { name: "motorway, 36 m/s", map: 0, speed: 36., ..TOWN };
+const PLANS: [Plan; 14] = [
+    TOWN,
+    Plan { name: "town, no look-ahead", ahead: false, ..TOWN },
+    Plan { name: "town, teleport of 13 km", jump: 8., ..TOWN },
+    Plan { name: "city as published, 14 m/s", map: 2, ..TOWN },
+    Plan { name: "city as published, no look-ahead", map: 2, ahead: false, ..TOWN },
+    ROAD,
+    Plan { name: "motorway, no look-ahead", ahead: false, ..ROAD },
+    Plan { name: "motorway, tunnel", tunnel: [0.4, 0.73], ..ROAD },
+    Plan { name: "motorway, tunnel, no look-ahead", ahead: false, tunnel: [0.4, 0.73], ..ROAD },
+    Plan { name: "motorway, 1 Mbit/s", rate: 125_000., ..ROAD },
+    Plan { name: "motorway, 1 Mbit/s, no look-ahead", rate: 125_000., ahead: false, ..ROAD },
+    Plan { name: "town, second time", ..TOWN },
+    Plan { name: "motorway, second time", ..ROAD },
+    Plan { name: "motorway, second time, offline", tunnel: [-1., 2.], ..ROAD },
 ];
 /// Which of the drives before left its cache.
-const AGAIN: [(usize, usize); 3] = [(9, 0), (10, 3), (11, 4)];
+const AGAIN: [(usize, usize); 3] = [(11, 0), (12, 5), (13, 6)];
 
 /// In a process of its own, for its memory.
 fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
@@ -177,13 +202,10 @@ fn main() {
     }
     let seconds: f64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(60.);
     let only = args.get(2);
-    let (town, country) = std::thread::scope(|s| {
-        let country = s.spawn(|| Arc::new(world(160_000)));
-        (Arc::new(world(240_000)), country.join().unwrap())
-    });
+    let maps = MAPS.map(|m| Arc::new(world(m)));
     let dir = Temp::new("drives");
     let run = |i: usize| {
-        let (plan, files) = (&PLANS[i], if PLANS[i].speed > 25. { country.clone() } else { town.clone() });
+        let (plan, files) = (&PLANS[i], maps[PLANS[i].map].clone());
         let cache = AGAIN.iter().find(|a| a.0 == i).map_or(i, |a| a.1);
         let server = Server::new(move |path| files.files.get(path).cloned());
         {
@@ -203,7 +225,7 @@ fn main() {
     };
     println!("| Drive | km | MB | MB/km after a third | Full detail | Hole | Got coarser | Cache hits | First picture | Full detail after | Update p50 / p99 / max, ms | Peak memory, MB |");
     println!("|{}", " --- |".repeat(12));
-    for round in [0..9, 9..12] {
+    for round in [0..11, 11..14] {
         std::thread::scope(|s| round.filter(|i| only.is_none_or(|o| PLANS[*i].name.contains(o))).for_each(|i| drop(s.spawn({ let run = &run; move || run(i) }))));
     }
 }

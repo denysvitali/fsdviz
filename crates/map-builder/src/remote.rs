@@ -149,7 +149,7 @@ pub fn pull(url: &str, to: &Store, channel: &str, areas: &[Area], jobs: usize, d
 }
 
 fn size(objects: &[&Object]) -> f64 {
-    objects.iter().map(|o| f64::from(o.size)).sum::<f64>() / 1e6
+    objects.iter().map(|o| u64::from(o.size)).sum::<u64>() as f64 / 1e6
 }
 
 const FOREVER: &str = "public, max-age=31536000, immutable";
