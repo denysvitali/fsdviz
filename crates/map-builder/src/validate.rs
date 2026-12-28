@@ -194,7 +194,9 @@ fn semantic(t: &SemanticTile, id: TileId, r: &mut Report) {
                 *bad.entry("highway lane directions").or_default() += 1;
             }
         }
-        if !(100..=8000).contains(&road.width_cm) || road.lanes == 0 { *bad.entry("road width").or_default() += 1; }
+        // The unit's plane and the way's true metres can differ a little.
+        let limit = (map_roads::width_limit(&road.class, road.lanes) * 100.1).ceil() as u32;
+        if !(100..=limit).contains(&road.width_cm) || road.lanes == 0 { *bad.entry("road width").or_default() += 1; }
         for n in [road.from, road.to] { *ends.entry(n).or_default() += 1; }
     }
     let mut ids = HashSet::new();

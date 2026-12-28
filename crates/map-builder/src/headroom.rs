@@ -142,7 +142,7 @@ pub fn check(roads: &Roads, terrain: &map_core::Ground, local: &Local, tile: &Re
             };
             // A toll island belongs between lanes. On wide motorways
             // generic probes can hit two such islands and miss every car.
-            let shut = if !tunnel && road.class == "motorway" && road.lanes >= 3 {
+            let shut = if !tunnel && road.lanes >= 3 && matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link") {
                 (0..road.lanes).any(|k| blocked(0.5 - (f64::from(k) + 0.5) / f64::from(road.lanes)))
             } else {
                 [-0.3, 0., 0.3].into_iter().filter(|&side| blocked(side)).count() > 1
@@ -294,6 +294,30 @@ mod tests {
     }
 
     const ROOF: [Material; 2] = [Material::TunnelLining, Material::Concrete];
+
+    #[test]
+    fn wide_links_probe_each_lane_clear_of_toll_dividers() {
+        let inputs = place(|_| 400., &[("highway=motorway_link lanes=5 width=20", &[[10., 32.], [54., 32.]])]);
+        let (mut roads, terrain) = map_roads::build(&inputs);
+        let bounds = [P::ZERO, P::splat(64.)];
+        let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        let walls = |offsets: &[f64]| {
+            let mut mesh = crate::drape::Builder::default();
+            for &off in offsets {
+                let at = |y, h| local.at(P::new(32., 32. + off + y), 400. + h);
+                mesh.face([at(-0.7, 0.), at(0.7, 0.), at(0., 3.)], 0);
+            }
+            RenderTile { meshes: vec![mesh.finish().encode(Material::Concrete)], ..Default::default() }
+        };
+        for class in ["motorway", "motorway_link", "trunk", "trunk_link"] {
+            roads.roads[0].class = class.into();
+            let notes = check(&roads, &terrain, &local, &walls(&[-6., 6.]));
+            assert!(notes.is_empty(), "{class} {notes:?}");
+            for lane in [-8., -4., 0., 4., 8.] {
+                assert!(!check(&roads, &terrain, &local, &walls(&[lane])).is_empty(), "{class} lane at {lane}");
+            }
+        }
+    }
 
     #[test]
     fn a_roof_over_only_the_middle_lane_fails_headroom() {

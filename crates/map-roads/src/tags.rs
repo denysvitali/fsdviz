@@ -21,6 +21,16 @@ pub fn kind(class: &str) -> &str {
     class.strip_suffix("_link").unwrap_or(class)
 }
 
+/// A large toll bank can be wider than an ordinary way. Only accept the
+/// extra width with enough lanes to account for it, including the islands.
+pub fn width_limit(class: &str, lanes: u32) -> f64 {
+    if class == "motorway" || class.ends_with("_link") {
+        (6. * f64::from(lanes)).clamp(80., 120.)
+    } else {
+        80.
+    }
+}
+
 /// More important roads first.
 pub fn rank(class: &str) -> u8 {
     const ORDER: [&str; 10] = ["motorway", "trunk", "primary", "secondary", "tertiary", "busway", "unclassified", "road", "residential", "living_street"];
@@ -109,10 +119,9 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
     let link = class.ends_with("_link");
     let get = |key: &str| tags.get(key).map_or("", String::as_str);
     let roundabout = matches!(get("junction"), "roundabout" | "circular");
-    // Wide toll plazas can exceed ten lanes. Keep even a 20-lane approach
-    // within the tile validator's 80 m limit at the usual motorway width.
+    // A single centreline can stand for more than twenty payment lanes.
     let motorway_or_toll_link = kind == "motorway" || link && set(tags, "toll");
-    let (max_lanes, max_width) = if motorway_or_toll_link { (20, 80.) } else { (10, 45.) };
+    let max_lanes = if motorway_or_toll_link { 24 } else { 10 };
     let count = |key: &str| get(key).trim().parse::<u32>().ok().filter(|n| (1..=max_lanes).contains(n)).unwrap_or(0);
     let direction = match get("oneway").trim() {
         "" if roundabout => "yes",
@@ -231,6 +240,8 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
     let mut forward = directional(along, &turns);
     let backward = if oneway { 0 } else { directional(against, &turns_back) };
     let shared = count("lanes:both_ways");
+    let total = if lanes > 0 { lanes } else { (forward + backward + shared).min(max_lanes) };
+    let max_width = if motorway_or_toll_link { width_limit(&class, total) } else { 45. };
     let tagged = ["width:carriageway", "width"].iter().find_map(|k| metres(get(k), 1.8, max_width));
     let strips: f64 = parking.iter().chain(&cycle).sum();
     let tagged = tagged.or_else(|| {
@@ -333,6 +344,11 @@ mod tests {
     fn toll_approaches_can_exceed_ten_lanes() {
         let r = read("highway=motorway_link toll=yes lanes=12 width=48", Country::IT);
         assert_eq!((r.lanes, r.forward, r.width, r.width_evidence), (12, 12, 48., Evidence::Mapped));
+        let r = read("highway=motorway toll=yes lanes=22 width=110", Country::IT);
+        assert_eq!((r.lanes, r.forward, r.width, r.width_evidence), (22, 22, 110., Evidence::Mapped));
+        for text in ["highway=motorway lanes=3 width=110", "highway=residential lanes=22 width=110"] {
+            assert_eq!(read(text, Country::IT).width_evidence, Evidence::Inferred);
+        }
         let r = read("highway=motorway_link toll=yes lanes=900 width=900", Country::IT);
         assert_eq!((r.lanes, r.width), (1, 4.));
         let r = read("highway=trunk_link toll=yes oneway=yes toll:lanes=yes|yes|no", Country::IT);

@@ -32,6 +32,26 @@ fn height(road: &Road, p: P) -> f64 {
 }
 
 #[test]
+fn a_toll_roof_is_not_an_underground_road() {
+    for (roof, barrier, tags, expected) in [
+        (true, "toll_booth", "", Structure::Ground),
+        (true, "toll_gantry", "", Structure::Tunnel),
+        (false, "toll_booth", "", Structure::Tunnel),
+        (true, "toll_booth", "tunnel=yes", Structure::Tunnel),
+        (true, "toll_booth", "location=underground", Structure::Tunnel),
+    ] {
+        let mut place = Place::new(flat);
+        place.way(&format!("highway=motorway toll=yes lanes=22 width=110 covered=yes layer=-1 {tags}"), &[[-6., 0.], [0., 0.], [6., 0.]])
+            .node(&format!("barrier={barrier}"), 0., 0.);
+        if roof { place.area("building=roof", &[[-6., -56.], [6., -56.], [6., 56.], [-6., 56.]]); }
+        let (roads, _) = place.build();
+        let r = &roads.roads[0];
+        assert_eq!(r.structure, expected, "roof={roof} barrier={barrier} {tags}");
+        assert_eq!(roads.decks.is_empty(), expected == Structure::Ground);
+    }
+}
+
+#[test]
 fn the_town_holds_together() {
     let inputs = fixture::town();
     let (roads, ground) = map_roads::build(&inputs);

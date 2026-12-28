@@ -154,6 +154,17 @@ pub fn build(inputs: &Inputs) -> Network {
     net
 }
 
+/// The negative layer of a toll bank can describe its position under a
+/// canopy. A nearby plaza or a toll tag alone cannot disprove a tunnel.
+fn under_toll_roof(inputs: &Inputs, line: &[(u64, P)]) -> bool {
+    let path: Vec<P> = line.iter().map(|n| n.1).collect();
+    inputs.features.iter().any(|f| {
+        let Geometry::Point(p) = f.geometry else { return false };
+        f.is("barrier", "toll_booth") && geom::project(&path, p).1 <= 0.6 * inputs.frame.metre(p)
+            && inputs.features.iter().any(|r| r.is("building", "roof") && matches!(&r.geometry, Geometry::Area(a) if a.contains(p)))
+    })
+}
+
 fn ways(inputs: &Inputs) -> Vec<Cut> {
     // Rank coincident ways before counting shared nodes. Otherwise an
     // earlier service way can erase a motorway, or split it at every point.
@@ -168,6 +179,11 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         if nodes.len() < 2 { continue; }
         let middle = nodes[nodes.len() / 2].1;
         let Some(mut section) = tags::section(&f.tags, inputs.country_at(middle)) else { continue };
+        if section.road.structure == Structure::Tunnel && f.is("covered", "yes")
+            && !tags::set(&f.tags, "tunnel") && !tags::set(&f.tags, "bridge")
+            && !f.is("location", "underground") && under_toll_roof(inputs, &nodes) {
+            section.road.structure = Structure::Ground;
+        }
         // North and south of an edge a frame's metres differ by 0.03 %, which
         // shows where a kerb runs almost along it. The way's own place decides.
         let scale = inputs.frame.scale(nodes[0].1);
