@@ -112,7 +112,9 @@ pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
         let marks: Vec<bool> = places.iter().enumerate().map(|(k, &(p, along, h))| inside(p) && {
             let across = [-0.4, 0., 0.4].map(|side| p + along.perp() * (side * width(p)));
             if tunnel {
-                !roof.over(local.at(p, h)).any(|up| (CEILING[0]..CEILING[1]).contains(&up))
+                across.into_iter().filter(|&q| inside(q)).any(|q| {
+                    !roof.over(local.at(q, h)).any(|up| (CEILING[0]..CEILING[1]).contains(&up))
+                })
             } else {
                 let up = across.iter().filter(|q| inside(**q)).flat_map(|&q| ground.over(local.at(q, h))).fold(0., f64::max);
                 worst.insert(k, up);
@@ -220,8 +222,9 @@ mod tests {
 
     /// Everything about the roads, and what lies above a place on one, looked up
     /// in the tile it is in.
-    fn built(inputs: &Inputs, look: impl Fn(&Roads, &dyn Fn(P, f64, &[Material]) -> Vec<f64>)) -> Vec<Note> {
-        let (roads, mut ground) = map_roads::build(inputs);
+    fn built(inputs: &Inputs, prepare: impl FnOnce(&mut Roads), look: impl Fn(&Roads, &dyn Fn(P, f64, &[Material]) -> Vec<f64>)) -> Vec<Note> {
+        let (mut roads, mut ground) = map_roads::build(inputs);
+        prepare(&mut roads);
         let markings = map_markings::build(inputs, &roads);
         let mut environment = map_environment::build(inputs, &roads, &mut ground);
         let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
@@ -258,6 +261,46 @@ mod tests {
     }
 
     const ROOF: [Material; 2] = [Material::TunnelLining, Material::Concrete];
+
+    #[test]
+    fn a_roof_over_only_the_middle_lane_fails_headroom() {
+        let inputs = place(|_| 400., &[
+            ("highway=motorway lanes=3 oneway=yes tunnel=yes", &[[10., 32.], [54., 32.]]),
+        ]);
+        let (mut roads, _) = map_roads::build(&inputs);
+        roads.decks[0].heights.fill(400.);
+        let bounds = [P::ZERO, P::splat(64.)];
+        let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        let mut lining = crate::drape::Builder::default();
+        let strip = [P::new(10., 30.), P::new(54., 30.), P::new(54., 34.), P::new(10., 34.)];
+        lining.fan(false, &strip, |p| local.at(p, 405.));
+        let tile = RenderTile { meshes: vec![lining.finish().encode(Material::TunnelLining)], ..Default::default() };
+        let notes = check(&roads, &local, &tile);
+        assert!(notes.iter().any(|n| n.text.contains("44 m of tunnel without a roof")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_motorway_exit_through_an_exposed_tunnel_wall_stays_open() {
+        let inputs = place(|_| 400., &[
+            ("highway=motorway lanes=3 oneway=yes tunnel=yes layer=-1", &[[45., 80.], [60., 80.], [120., 80.]]),
+            ("highway=motorway_link lanes=2 oneway=yes tunnel=yes layer=-1", &[[60., 80.], [140., 120.], [230., 180.]]),
+        ]);
+        // Keep the shell exposed all the way through the fork, even if
+        // the grade solver would normally bury it below this flat terrain.
+        let level = |roads: &mut Roads| {
+            for deck in &mut roads.decks { deck.heights.fill(400.); }
+            for road in &mut roads.roads { road.heights.fill(400.); }
+        };
+        let flaws = built(&inputs, level, |roads, over| {
+            assert_eq!(roads.decks.len(), 2);
+            let ramp = roads.decks.iter().find(|d| d.line[0] == P::new(60., 80.)).unwrap();
+            for k in 1..40 {
+                let (p, _) = geom::at(&ramp.line, f64::from(k)).unwrap();
+                assert!(over(p, ramp.height(p), &[Material::TunnelLining]).iter().any(|up| (4. ..6.).contains(up)), "missing ceiling at {p}");
+            }
+        });
+        assert!(flaws.is_empty(), "{flaws:?}");
+    }
 
     /// Long and short, below a railway or a hill, for cars or on foot: a tunnel
     /// has its roof and room for its lanes, and what leads there stays open.
@@ -296,7 +339,7 @@ mod tests {
             ("hills", |p| 420. + 7. * (p.x / 45.).sin() * (p.y / 60.).cos()),
         ];
         for (ground, height) in grounds {
-            let flaws = built(&place(height, ways), |roads, over| {
+            let flaws = built(&place(height, ways), |_| {}, |roads, over| {
                 let tunnels: Vec<_> = roads.decks.iter().filter(|d| d.structure == Structure::Tunnel).collect();
                 assert_eq!(tunnels.len(), 6, "{ground}");
                 for d in &tunnels {

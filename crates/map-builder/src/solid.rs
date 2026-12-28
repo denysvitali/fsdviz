@@ -546,12 +546,16 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     // The face above each mouth, from the ceiling up. Not where it goes on.
     let out = mesh(meshes, Material::Concrete);
     let ends: Vec<[P; 2]> = ends_of(deck).collect();
-    let open: Vec<[P; 2]> = ends.iter().copied().filter(|[a, b]| { let beyond = (*a + *b) / 2. - (*b - *a).normalize_or_zero().perp() * 0.3; !decks.iter().any(|d| d.structure == Structure::Tunnel && d.outline.contains(beyond)) }).collect();
-    run(&open, &mut |a, b| {
-        // A hair inside, as a cut may have a wall there too.
+    // Set the face just inside the cut wall before clipping. A face exactly
+    // on a tile boundary would otherwise be discarded by both tiles.
+    let faces: Vec<_> = ends.iter().map(|&[a, b]| {
         let inward = (b - a).normalize_or_zero().perp() * 0.03;
+        [a + inward, b + inward]
+    }).collect();
+    run(&faces, &mut |a, b| {
+        if joined(a, b) { return; }
         out.edge();
-        wall(out, local, [a + inward, b + inward], [ceiling(a), ceiling(b)], [top(a).max(surface.at(a)), top(b).max(surface.at(b))], 0);
+        wall(out, local, [a, b], [ceiling(a), ceiling(b)], [top(a).max(surface.at(a)), top(b).max(surface.at(b))], 0);
     });
     let hood = hood.and(&tile);
     if hood.is_empty() { return; }
@@ -564,6 +568,8 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
             let mouth = |p: P| ends.iter().any(|e| geom::project(e, p).1 < 0.05);
             if on_rim(local, a, b) || mouth((a + b) / 2.) { continue; }
             for w in stations(surface, a, b).windows(2) {
+                // Leave the same opening in the outer shell as in the lining.
+                if joined(w[0], w[1]) { continue; }
                 out.edge();
                 // Up to the ground, where that takes over.
                 let foot = |p: P| surface.at(p).min(top(p)) - 0.1;
@@ -706,6 +712,29 @@ mod tests {
         assert!(wall.vertices.iter().filter(middle).any(|v| v.at[2] == 2000));
         assert!(wall.vertices.iter().filter(middle).all(|v| v.at[2] <= 2000));
         assert!(wall.vertices.iter().any(|v| v.at[2] > 2500));
+    }
+
+    #[test]
+    fn a_portal_on_the_tile_boundary_keeps_its_face() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        let ground = Ground::new(&frame, &Terrain { origin: P::splat(-2000.), step: 4000., columns: 2, heights: vec![0.; 4] });
+        let surface = Surface { ground: &ground, stride: 1 };
+        let bounds = [P::ZERO, P::splat(64.)];
+        let local = Local { tile: frame.tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let line = vec![P::new(0., 32.), P::new(64., 32.)];
+        let outline = geom::stroke(&line, 14., geom::Cap::Butt);
+        let tunnel = Deck { structure: Structure::Tunnel, layer: -1, heights: vec![0.; 2], asphalt: outline.clone(), outline, line, roads: vec![0], bore: Bore::STREET };
+        // The far portal also crosses a lower tunnel in plan.
+        let lower = vec![P::new(64., 10.), P::new(64., 54.)];
+        let outline = geom::stroke(&lower, 14., geom::Cap::Butt);
+        let crossing = Deck { line: lower, heights: vec![-10.; 2], asphalt: outline.clone(), outline, ..tunnel.clone() };
+        let decks = [tunnel, crossing];
+        let mut meshes = Meshes::new();
+        deck(&mut meshes, &local, &surface, &decks[0], &hood(&decks[0], &surface), &decks);
+        let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
+        for x in [0, 65536] {
+            assert!(concrete.vertices.iter().any(|v| (v.at[0] - x).abs() < 40 && (v.at[1] - 32768).abs() < 6000 && v.at[2] == 4300), "no face at {x}");
+        }
     }
 
     #[test]
