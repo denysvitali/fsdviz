@@ -1,5 +1,5 @@
 //! What the explorer makes of a tile, away from the thread that draws.
-use crate::ground::Raster;
+use map_runtime::ground::Raster;
 use crate::roads::drivable;
 use map_format::proto::SemanticTile;
 use map_format::TileId;
@@ -44,5 +44,28 @@ impl Wire for Piece {
         roads.retain(drivable);
         roads.iter_mut().for_each(|r| r.name.clear());
         *tile = SemanticTile { x: tile.x, y: tile.y, roads, ..Default::default() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_format::mesh::Copy;
+    use map_format::proto::{Material, Model};
+    use map_runtime::ground::sample::{quad, TILE};
+
+    #[test]
+    fn a_tile_survives_the_way_from_the_worker() {
+        let copies = vec![Copy { at: [500, 900, 0], yaw: 0, height: 0, width: 0 }; 60];
+        for instances in [vec![], vec![(Model::Lamp, copies)]] {
+            let meshes = vec![(Material::Grass, quad([0, 10_000, 10_000, 0], [0, 65536]))];
+            let piece = Piece::build(Tile { id: TILE, base_cm: 27_000, meshes, instances });
+            let mut bytes = vec![];
+            piece.write(&mut bytes);
+            let mut again = vec![];
+            Piece::read(bytes.clone()).unwrap().write(&mut again);
+            assert!(again == bytes);
+            assert!(Piece::read(bytes[..bytes.len() - 1].to_vec()).is_none() && Piece::read(vec![]).is_none());
+        }
     }
 }

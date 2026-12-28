@@ -15,6 +15,7 @@ mod depot;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 mod eye;
+pub mod ground;
 mod load;
 mod map;
 mod node;

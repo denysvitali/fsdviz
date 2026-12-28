@@ -1,6 +1,6 @@
 //! What the Map Inspector shows on top: where tiles end, what the map knows
 //! and how it knows it.
-use crate::ground::Ground;
+use map_runtime::ground::Ground;
 use glam::DVec3;
 use map_format::proto::{DebugTile, Evidence, Line, Marking, Material, Polygon, SemanticTile, Structure};
 use map_format::{geo, TileId, SEMANTIC_EXTENT, UNIT};
@@ -309,7 +309,7 @@ fn facts(all: &[(&str, String)]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ground::tests::{slope, TILE};
+    use map_runtime::ground::sample::{slope, TILE};
     use map_format::proto::{Building, Feature, Note, Road};
     use std::sync::Arc;
 

@@ -954,6 +954,7 @@ dependencies = [
 name = "map-format"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "prost",
  "prost-build",

@@ -35,6 +35,18 @@ struct Frame {
     haze: vec4f,
     // Tints the sky's photo.
     dome: vec4f,
+    // Of a host (host.rs): to its scene, to its map of shadows from there, its
+    // car's front, rear, headlamps and brakes, its pictures of street light and
+    // of what its car saw, where nothing may stand in the way, and a texel of
+    // its shadows, how far the ground lies lower, 1 with a host or 2 with its
+    // sky, the depth of the sky.
+    scene: mat4x4f,
+    throws: mat4x4f,
+    beam: vec4f,
+    lamps: array<vec4f, 2>,
+    seen: array<vec4f, 2>,
+    sight: vec4f,
+    host: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -46,12 +58,47 @@ struct Frame {
 @group(0) @binding(6) var room_map: texture_2d<f32>;
 @group(0) @binding(7) var turf_map: texture_2d<f32>;
 @group(0) @binding(8) var sky_map: texture_2d<f32>;
+@group(0) @binding(9) var clamped: sampler;
+@group(0) @binding(10) var lamp_map: texture_2d<f32>;
+@group(0) @binding(11) var seen_map: texture_2d<f32>;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
 @group(1) @binding(2) var cover_map: texture_depth_2d;
+@group(1) @binding(3) var thrown_map: texture_depth_2d;
 
 const PI: f32 = 3.14159265;
 const EARTH: f32 = 6371000.0;
+
+// ------------------------------------------------------------------- places
+
+// The same pixel, as deep as if it lay `by` times as far from the eye. The
+// eye is the origin, so this stays linear between corners.
+fn deeper(rel: vec3f, by: f32) -> vec4f {
+    let at = frame.clip * vec4f(rel, 1.0);
+    return vec4f(at.xy, (frame.clip * vec4f(rel * by, 1.0)).z / by, at.w);
+}
+
+// What the host's car knows better about a place: red for paint, green for
+// things that stand there.
+fn seen_at(rel: vec3f) -> vec2f {
+    if (frame.seen[0].w <= 0.0) { return vec2f(0.0); }
+    let p = vec3f((frame.scene * vec4f(rel, 1.0)).xz, 1.0);
+    let uv = vec2f(dot(p, frame.seen[0].xyz), dot(p, frame.seen[1].xyz));
+    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec2f(0.0); }
+    return textureSampleLevel(seen_map, clamped, uv, 0.0).rg;
+}
+
+// Whether this hides the host's car from the eye. It leaves pixel by
+// pixel, as blending would need an order.
+fn in_the_way(rel: vec3f, pixel: vec2f) -> bool {
+    if (frame.sight.w <= 0.0) { return false; }
+    let t = dot(rel, frame.sight.xyz) / dot(frame.sight.xyz, frame.sight.xyz);
+    if (t > 0.93) { return false; }
+    let off = length(rel - frame.sight.xyz * max(t, 0.0));
+    let share = 1.0 - smoothstep(0.75, 1.0, off / frame.sight.w);
+    let i = vec2u(pixel) & vec2u(3u);
+    return share * 0.95 > (f32((i.x * 5u + i.y * 3u + (i.x ^ i.y) * 2u) & 15u) + 0.5) / 16.0;
+}
 
 // Value noise in four channels, 0..1. Whole numbers of `p` are its texels.
 // `foot` is the pixel's size in the units of `p`.
@@ -161,7 +208,19 @@ fn sunlit(rel: vec3f, n: vec3f) -> f32 {
         if (!inside(far, 1u)) { return 1.0; }
         light = mix(penumbra(far, 1.3), 1.0, smoothstep(frame.texel.w, frame.texel.w * 1.12, length(rel)));
     }
-    return mix(1.0, light, frame.sun.w);
+    return mix(1.0, light, frame.sun.w) * shaded_by_host(rel, n);
+}
+
+// The shade of what the host draws.
+fn shaded_by_host(rel: vec3f, n: vec3f) -> f32 {
+    let texel = frame.host.x;
+    if (texel <= 0.0) { return 1.0; }
+    let q = (frame.throws * vec4f(rel + n * 0.05, 1.0)).xyz;
+    let rim = max(abs(q.x - 0.5), abs(q.y - 0.5)) * 2.0;
+    if (rim > 0.98 || q.z > 1.0) { return 1.0; }
+    var light = 0.0;
+    for (var i = 0u; i < 4u; i++) { light += textureSampleCompareLevel(thrown_map, shadow_sampler, q.xy + texel * 1.2 * DISC[i * 2u], q.z - 0.001); }
+    return mix(light / 4.0, 1.0, smoothstep(0.8, 0.98, rim));
 }
 
 fn ambient(n: vec3f) -> vec3f {
@@ -205,7 +264,62 @@ fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
     let facing = dot(n, frame.sun.xyz);
     var sun = 0.0;
     if (facing > 0.0) { sun = facing * sunlit(rel, n); }
-    return albedo * (frame.sunlight.rgb * sun + skylight(rel, n, open));
+    return albedo * (frame.sunlight.rgb * sun + skylight(rel, n, open) + lamplight(rel, n));
+}
+
+// ------------------------------------------------------------------- lamps
+
+// The host's, as it lights its own scene (scene.wgsl in the viewer): keep the
+// two alike, or a street would change where the map ends.
+fn lamplight(rel: vec3f, n: vec3f) -> vec3f {
+    if (frame.beam.z <= 0.0 && frame.lamps[0].w <= 0.0) { return vec3f(0.0); }
+    let at = (frame.scene * vec4f(rel, 1.0)).xyz;
+    let m = normalize((frame.scene * vec4f(n, 0.0)).xyz);
+    return own_lamps(at, m) + street_lamps(at, m);
+}
+
+fn low_beam(x: f32, ahead: f32) -> f32 {
+    let core = x / (0.34 + 0.15 * ahead);
+    let wide = x / (0.55 + 0.44 * ahead);
+    let kerb = smoothstep(-0.07, 0.10, x / (ahead + 3.0));
+    let far = saturate(ahead / mix(36.0, 60.0, kerb));
+    let fade = (1.0 - far) * (1.0 - far) * (1.0 + 2.0 * far);
+    return smoothstep(-0.15, 2.4, ahead)
+        * (0.62 * exp2(-1.5 * core * core) * fade + 0.30 * exp2(-2.4 * wide * wide) * (1.0 - smoothstep(1.0, 24.0, ahead)));
+}
+
+fn own_lamps(at: vec3f, n: vec3f) -> vec3f {
+    let power = frame.beam.z;
+    if (power <= 0.0 || abs(at.x) > 28.0) { return vec3f(0.0); }
+    let ahead = frame.beam.x - at.z;
+    if (ahead > -0.15 && ahead < 60.0) {
+        let beam = low_beam(at.x - 0.66, ahead) + low_beam(at.x + 0.66, ahead);
+        let cut = 0.72 + 0.022 * ahead * smoothstep(-0.05, 0.12, at.x / (ahead + 3.0));
+        let below = 1.0 - 0.94 * smoothstep(cut - 0.10, cut + 0.30, at.y);
+        let ray = normalize(vec3f(-at.x, 0.66 - at.y, ahead + 0.5));
+        let light = beam * below * (0.70 * max(n.y, 0.0) + 0.80 * max(dot(n, ray), 0.0));
+        return vec3f(2.65, 2.40, 2.00) * (power * light / (1.0 + 0.30 * light));
+    }
+    let behind = at.z - frame.beam.y;
+    if (frame.beam.w > 0.0 && behind > -0.4 && behind < 3.6 && abs(at.x) < 3.0) {
+        let x = max(abs(at.x) - 0.6, 0.0) / (0.5 + 0.28 * max(behind, 0.0));
+        let reach = smoothstep(-0.4, 0.5, behind) * (1.0 - smoothstep(0.3, 3.6, behind));
+        return vec3f(1.15, 0.03, 0.012) * (0.62 * power * frame.beam.w * reach * (0.5 * max(n.y, 0.0) + 0.7 * max(-n.z, 0.0)) * exp2(-x * x * 1.6));
+    }
+    return vec3f(0.0);
+}
+
+fn street_lamps(at: vec3f, n: vec3f) -> vec3f {
+    let power = frame.lamps[0].w;
+    let r = length(at.xz);
+    if (power <= 0.0 || r > 140.0) { return vec3f(0.0); }
+    let p = vec3f(at.xz, 1.0);
+    let t = textureSampleLevel(lamp_map, clamped, vec2f(dot(p, frame.lamps[0].xyz), dot(p, frame.lamps[1].xyz)), 0.0);
+    let toward = (t.ba * 2.0 - 1.0) * frame.lamps[1].w;
+    let side = vec2f(frame.lamps[0].x * toward.x + frame.lamps[1].x * toward.y, frame.lamps[0].y * toward.x + frame.lamps[1].y * toward.y);
+    let facing = 0.80 * max(n.y, 0.0) + 0.95 * max(dot(n.xz, side), 0.0) + 0.06;
+    let below = 1.0 - 0.92 * smoothstep(4.0, 9.5, at.y);
+    return mix(vec3f(1.0, 0.80, 0.56), vec3f(1.0, 0.52, 0.16), t.g) * (1.6 * t.r * power * facing * below * (1.0 - smoothstep(95.0, 140.0, r)));
 }
 
 // ------------------------------------------------------------------ output

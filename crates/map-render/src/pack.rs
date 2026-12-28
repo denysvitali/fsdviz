@@ -3,7 +3,7 @@
 use crate::batch::{Copies, Site};
 use crate::facade::{facades, Facade};
 use crate::trim::Fronts;
-use crate::wire::{put, take};
+use map_format::wire::{put, take};
 use glam::Vec3;
 use map_format::mesh::{Copy, Triangles};
 use map_format::proto::{Material, Model};

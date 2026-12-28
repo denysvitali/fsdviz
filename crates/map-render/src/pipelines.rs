@@ -1,8 +1,7 @@
 //! Bind groups and pipelines.
-use crate::{models, texture, trim};
+use crate::{models, texture, trim, Depth};
 use wgpu::*;
 
-/// 1 at the near plane, 0 infinitely far.
 pub const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
 pub struct Pipelines {
@@ -91,7 +90,7 @@ fn layout(device: &Device, label: &str, entries: &[(ShaderStages, BindingType)])
 }
 
 impl Pipelines {
-    pub fn new(device: &Device, format: TextureFormat, samples: u32) -> Self {
+    pub fn new(device: &Device, format: TextureFormat, samples: u32, depth: Depth) -> Self {
         let uniform = |has_dynamic_offset| BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset, min_binding_size: None };
         let picture = |sample_type| BindingType::Texture { sample_type, view_dimension: TextureViewDimension::D2, multisampled: false };
         let filtered = picture(TextureSampleType::Float { filterable: true });
@@ -100,10 +99,16 @@ impl Pipelines {
             (ShaderStages::FRAGMENT, BindingType::Sampler(SamplerBindingType::Filtering)),
         ];
         entries.extend([(ShaderStages::FRAGMENT, filtered); 1 + texture::PICTURES.len()]);
+        entries.extend([
+            (ShaderStages::VERTEX_FRAGMENT, BindingType::Sampler(SamplerBindingType::Filtering)),
+            (ShaderStages::FRAGMENT, filtered),
+            (ShaderStages::VERTEX_FRAGMENT, filtered),
+        ]);
         let frame = layout(device, "frame", &entries);
         let shadow = layout(device, "shadow", &[
             (ShaderStages::FRAGMENT, picture(TextureSampleType::Depth)),
             (ShaderStages::FRAGMENT, BindingType::Sampler(SamplerBindingType::Comparison)),
+            (ShaderStages::FRAGMENT, picture(TextureSampleType::Depth)),
             (ShaderStages::FRAGMENT, picture(TextureSampleType::Depth)),
         ]);
         let designs = layout(device, "designs", &[(ShaderStages::VERTEX, picture(TextureSampleType::Float { filterable: false }))]);
@@ -142,7 +147,7 @@ impl Pipelines {
                 fragment: Some(FragmentState { module: l.module, entry_point: Some(l.entries[1]), compilation_options: Default::default(), targets: &[Some(ColorTargetState { format, blend, write_mask })] }),
                 primitive: PrimitiveState { topology, ..Default::default() },
                 depth_stencil: Some(DepthStencilState {
-                    format: DEPTH, depth_write_enabled: Some(write), depth_compare: Some(CompareFunction::GreaterEqual),
+                    format: DEPTH, depth_write_enabled: Some(write), depth_compare: Some(depth.nearer()),
                     stencil: Default::default(), bias: Default::default(),
                 }),
                 multisample: MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: l.cover },
@@ -175,7 +180,7 @@ impl Pipelines {
         #[cfg(feature = "inspector")]
         let inspect = module("inspect");
         Self {
-            // Writing depth 0 changes nothing.
+            // Writing the far depth changes nothing.
             sky: make(Look { label: "sky", layout: &model_layout, module: &sky_module, entries: ["vs_sky", "fs_sky"], buffers: &[], cover: false }),
             facade: make(Look { label: "facade", layout: &facade_layout, module: &facade_module, entries: ["vs_facade", "fs_facade"], buffers: &tiles, cover: false }),
             trim: make(Look { label: "trim", layout: &tile_layout, module: &trim_module, entries: ["vs_trim", "fs_trim"], buffers: &slabs, cover: false }),

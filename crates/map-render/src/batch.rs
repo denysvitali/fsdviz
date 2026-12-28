@@ -2,7 +2,7 @@
 //! a model and level for the whole view.
 use crate::models::{form, grows, usual, COUNT, LODS, MODELS, PIXELS};
 use crate::view::{Frustum, Pose};
-use crate::wire::{put, take};
+use map_format::wire::{put, take};
 use glam::{DVec3, Vec3};
 use map_format::geo::{self, TileId};
 use map_format::mesh::Copy;

@@ -1,4 +1,5 @@
 use crate::batch::{Copies, Instance, Lists, Scale, Site};
+use crate::host::{Depth, Host, HostViews, Stripe, Uniform};
 use crate::light::Light;
 use crate::models::{Library, Part, LODS, MODELS};
 use crate::pack::Packed;
@@ -12,6 +13,7 @@ use map_format::geo::{self, TileId};
 use map_format::mesh::{self, Triangles};
 use map_format::proto::{Material, Run};
 use map_format::RENDER_EXTENT;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use wgpu::*;
@@ -129,6 +131,7 @@ struct Frame {
     cover: Mat4,
     canopy: [f32; 4],
     light: [[f32; 4]; 6],
+    host: Uniform,
 }
 
 #[repr(C)]
@@ -151,6 +154,16 @@ struct TrimUniform {
 /// Boxes to draw: which tile's, whether with those close to the viewer besides
 /// its roofs', and where their uniform is.
 type Shown = (TileId, bool, u32);
+
+/// What a pass draws: tiles with the place of their uniform, models, boxes.
+#[derive(Default)]
+struct Main {
+    tiles: Vec<(TileId, u32)>,
+    batches: Vec<(Part, Range<u32>)>,
+    trims: Vec<Shown>,
+    /// The place of the uniform of the host's.
+    stripes: Option<u32>,
+}
 
 struct Pass {
     uniform: Buffer,
@@ -178,12 +191,19 @@ pub struct MapRenderer {
     queue: Queue,
     format: TextureFormat,
     samples: u32,
+    depth: Depth,
+    /// Who draws into the same picture.
+    pub host: Option<Host>,
     pub quality: Quality,
     /// Set it before a frame. The picture needs no pass after this one.
     pub light: Light,
     /// Where the light came from when shadows were drawn.
     lit: Vec3,
     pipelines: Pipelines,
+    textures: Textures,
+    samplers: [Sampler; 2],
+    /// The host's shadows.
+    cast: TextureView,
     tiles: HashMap<TileId, GpuTile>,
     /// Being uploaded: vertices, indices and the bytes written.
     coming: Option<(TileId, [Buffer; 2], usize)>,
@@ -197,12 +217,14 @@ pub struct MapRenderer {
     cube: [Buffer; 2],
     shadow: Shadow,
     cascades: [Option<Cascade>; CASCADES + 1],
-    /// Bytes of the pictures.
-    pictures: u64,
+    /// The host's, and where they lie.
+    stripes: Option<(Pose, Trim)>,
+    /// What the picture shows that is being made.
+    main: Main,
     /// Tiles came or went since the shadows were drawn.
     stale: bool,
     anchor: Option<Pose>,
-    stats: Stats,
+    stats: Cell<Stats>,
     /// Nothing more to make for this view.
     settled: bool,
     /// How much brighter the picture is than in the open, and where.
@@ -239,6 +261,17 @@ fn slots(device: &Device, layout: &BindGroupLayout, count: u64) -> (Buffer, Bind
     (buffer, group)
 }
 
+fn frame_group(device: &Device, layout: &BindGroupLayout, uniform: &Buffer, textures: &Textures, [tiled, clamped]: &[Sampler; 2], host: [&TextureView; 2]) -> BindGroup {
+    let mut entries = vec![
+        BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+        BindGroupEntry { binding: 1, resource: BindingResource::Sampler(tiled) },
+        BindGroupEntry { binding: 9, resource: BindingResource::Sampler(clamped) },
+    ];
+    let views = textures.views.iter().zip(2..).chain(host.into_iter().zip(10..));
+    entries.extend(views.map(|(v, binding)| BindGroupEntry { binding, resource: BindingResource::TextureView(v) }));
+    device.create_bind_group(&BindGroupDescriptor { label: Some("frame"), layout, entries: &entries })
+}
+
 struct Shadow {
     /// The atlas of the sun, and the sky's square.
     views: [TextureView; 2],
@@ -247,7 +280,7 @@ struct Shadow {
 }
 
 impl Shadow {
-    fn new(device: &Device, layout: &BindGroupLayout, side: u32) -> Self {
+    fn new(device: &Device, layout: &BindGroupLayout, side: u32, cast: &TextureView) -> Self {
         let side = side.min(device.limits().max_texture_dimension_2d / CASCADES as u32);
         let views = [[side * CASCADES as u32, side], if side > 0 { [SKYWARD; 2] } else { [1; 2] }].map(|[width, height]| device.create_texture(&TextureDescriptor {
             label: Some("shadows"),
@@ -264,6 +297,7 @@ impl Shadow {
                 BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&views[0]) },
                 BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&sampler) },
                 BindGroupEntry { binding: 2, resource: BindingResource::TextureView(&views[1]) },
+                BindGroupEntry { binding: 3, resource: BindingResource::TextureView(cast) },
             ],
         });
         Self { views, group, side }
@@ -364,7 +398,12 @@ impl GpuTile {
 impl MapRenderer {
     /// `samples` is 1 or 4. The device needs [`crate::limits`].
     pub fn new(device: &Device, queue: &Queue, format: TextureFormat, samples: u32, pictures: &Pictures) -> Self {
-        let pipelines = Pipelines::new(device, format, samples);
+        Self::within(device, queue, format, samples, Depth::Reversed, pictures)
+    }
+
+    /// For [`Self::draw`] in a pass whose depth grows like this.
+    pub fn within(device: &Device, queue: &Queue, format: TextureFormat, samples: u32, depth: Depth, pictures: &Pictures) -> Self {
+        let pipelines = Pipelines::new(device, format, samples, depth);
         let textures = Textures::new(device, queue, pictures);
         let tiled = device.create_sampler(&SamplerDescriptor {
             label: Some("tiled"),
@@ -374,16 +413,18 @@ impl MapRenderer {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        let clamped = device.create_sampler(&SamplerDescriptor { label: Some("clamped"), mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..Default::default() });
+        let samplers = [tiled, clamped];
+        let nothing = |label, format| device.create_texture(&TextureDescriptor {
+            label: Some(label), size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            dimension: TextureDimension::D2, format, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT, view_formats: &[], texture_binding_view_dimension: None,
+        }).create_view(&Default::default());
+        let (cast, dark) = (nothing("no shadows", DEPTH), nothing("nothing", TextureFormat::Rgba8Unorm));
         let passes = ["view", "near shadows", "far shadows", "sky"].map(|label| {
             let uniform = device.create_buffer(&BufferDescriptor {
                 label: Some(label), size: size_of::<Frame>() as u64, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false,
             });
-            let mut entries = vec![
-                BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&tiled) },
-            ];
-            entries.extend(textures.views.iter().zip(2..).map(|(v, binding)| BindGroupEntry { binding, resource: BindingResource::TextureView(v) }));
-            let group = device.create_bind_group(&BindGroupDescriptor { label: Some(label), layout: &pipelines.frame, entries: &entries });
+            let group = frame_group(device, &pipelines.frame, &uniform, &textures, &samplers, [&dark; 2]);
             Pass { uniform, group }
         });
         let library = Library::new();
@@ -400,17 +441,52 @@ impl MapRenderer {
             cube: [
                 filled(device, queue, "cube", bytemuck::cast_slice(&cube.0), BufferUsages::VERTEX), filled(device, queue, "cube sides", bytemuck::cast_slice(&cube.1), BufferUsages::INDEX),
             ],
-            shadow: Shadow::new(device, &pipelines.shadow, quality.shadows),
-            pictures: textures.bytes,
+            shadow: Shadow::new(device, &pipelines.shadow, quality.shadows, &cast),
+            textures, samplers, cast, stripes: None, main: Main::default(),
             #[cfg(feature = "inspector")]
             debug: Debug::Off,
             #[cfg(feature = "inspector")]
             wireframe: false,
             #[cfg(feature = "inspector")]
             lines: (vec![], filled(device, queue, "lines", &[0; 32], BufferUsages::VERTEX)),
-            device: device.clone(), queue: queue.clone(), format, samples, quality, light: Light::DAY, lit: Vec3::ZERO, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
-            lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, anchor: None, stats: Stats::default(), settled: false, exposure: (1., None),
+            device: device.clone(), queue: queue.clone(), format, samples, depth, host: None, quality, light: Light::DAY, lit: Vec3::ZERO, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
+            lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, anchor: None, stats: Cell::default(), settled: false, exposure: (1., None),
         }
+    }
+
+    /// The host's pictures, whenever they are others.
+    pub fn show(&mut self, views: &HostViews) {
+        for pass in &mut self.passes {
+            pass.group = frame_group(&self.device, &self.pipelines.frame, &pass.uniform, &self.textures, &self.samplers, [views.lamps, views.seen]);
+        }
+        self.cast = views.cast.clone();
+        self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows, &self.cast);
+        self.cascades = [None; CASCADES + 1];
+    }
+
+    /// Paints these from now on, about `pose`.
+    pub fn stripe(&mut self, pose: Pose, stripes: &[Stripe]) {
+        let like = Slabs { origin: Vec3::ZERO, step: Stripe::STEP, all: vec![] };
+        let slabs: Vec<Slab> = stripes.iter().flat_map(Stripe::slabs).collect();
+        self.stripes = Trim::new(&self.device, &self.queue, &like, &slabs, &[]).map(|t| (pose, t));
+    }
+
+    /// The sun's shadows in the last picture ([`Self::shadow_map`]): two squares side by side,
+    /// how to get there from places relative to `to`, and a texel of each in metres.
+    pub fn sunlight(&self, to: &Pose) -> Option<([Mat4; CASCADES], [f32; CASCADES])> {
+        let [Some(near), Some(far), _] = self.cascades else { return None };
+        let c = [near, far];
+        Some((std::array::from_fn(|i| c[i].atlas(i, self.lit, to)), c.map(|c| 2. * c.radius / self.shadow.side as f32)))
+    }
+
+    /// The texture of [`Self::sunlight`]. Another one after a change of quality.
+    pub fn shadow_map(&self) -> &TextureView {
+        &self.shadow.views[0]
+    }
+
+    /// How much brighter the last picture is for the narrow street it shows.
+    pub fn exposure(&self) -> f32 {
+        self.exposure.0
     }
 
     pub fn target(&self, [width, height]: [u32; 2]) -> Target {
@@ -465,7 +541,7 @@ impl MapRenderer {
             #[cfg(feature = "inspector")]
             edges,
         });
-        self.stats.gpu_bytes = self.stats.gpu_bytes + bytes - old.map_or(0, |t| t.bytes);
+        self.count(|s| s.gpu_bytes = s.gpu_bytes + bytes - old.map_or(0, |t| t.bytes));
         self.stale = true;
         Some(bytes)
     }
@@ -474,7 +550,7 @@ impl MapRenderer {
     pub fn free(&mut self, id: TileId) {
         self.coming.take_if(|c| c.0 == id);
         if let Some(tile) = self.tiles.remove(&id) {
-            self.stats.gpu_bytes -= tile.bytes;
+            self.count(|s| s.gpu_bytes -= tile.bytes);
             self.stale = true;
         }
     }
@@ -482,13 +558,19 @@ impl MapRenderer {
     /// Tiles only. Targets, pictures, models and shadows take a fixed amount
     /// on top, and so do the trims of walls nearby.
     pub fn stats(&self) -> Stats {
-        self.stats
+        self.stats.get()
+    }
+
+    fn count(&self, change: impl FnOnce(&mut Stats)) {
+        let mut stats = self.stats.get();
+        change(&mut stats);
+        self.stats.set(stats);
     }
 
     /// Bytes besides the tiles.
     pub fn fixed_bytes(&self, target: &Target) -> u64 {
         let trims: u64 = self.tiles.values().filter_map(|t| t.fronts.as_ref()).filter_map(|f| f.close.as_ref()).map(|n| n.buffer.size()).sum();
-        target.bytes + (u64::from(self.shadow.side).pow(2) * CASCADES as u64 + u64::from(SKYWARD).pow(2)) * 4 + self.pictures + trims
+        target.bytes + (u64::from(self.shadow.side).pow(2) * CASCADES as u64 + u64::from(SKYWARD).pow(2)) * 4 + self.textures.bytes + trims
             + self.models.0.size() + self.models.1.size() + self.copies.size() + self.slots.size()
     }
 
@@ -529,7 +611,27 @@ impl MapRenderer {
     /// Draws `tiles`, those of them that were uploaded, into `canvas`. Give
     /// all tiles around the viewer: what is behind can throw shadows.
     pub fn render(&mut self, encoder: &mut CommandEncoder, target: &Target, canvas: &TextureView, view: &View, tiles: &[TileId]) {
-        self.stats = Stats { gpu_bytes: self.stats.gpu_bytes, ..Default::default() };
+        self.prepare(encoder, view, tiles);
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("map"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target.colour.as_ref().unwrap_or(canvas),
+                depth_slice: None,
+                resolve_target: target.colour.as_ref().map(|_| canvas),
+                // The sky covers whatever is left. Clearing is still the cheapest way to start.
+                ops: Operations { load: LoadOp::Clear(Color { r: 0.7, g: 0.8, b: 0.9, a: 1. }), store: if target.colour.is_some() { StoreOp::Discard } else { StoreOp::Store } },
+            })],
+            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                view: &target.depth, depth_ops: Some(Operations { load: LoadOp::Clear(self.depth.far()), store: StoreOp::Discard }), stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw(&mut pass);
+    }
+
+    /// The first half of [`Self::render`]: shadows, and what to draw.
+    pub fn prepare(&mut self, encoder: &mut CommandEncoder, view: &View, tiles: &[TileId]) {
+        self.count(|s| *s = Stats { gpu_bytes: s.gpu_bytes, ..Default::default() });
         let tiles: Vec<TileId> = tiles.iter().copied().filter(|t| self.tiles.contains_key(t)).collect();
         let anchor = match self.anchor {
             Some(a) if a.origin.distance(view.pose.origin) < LEASH => a,
@@ -545,7 +647,7 @@ impl MapRenderer {
         self.approach(view, &tiles);
         self.adapt(view, &tiles, sun);
         if self.shadow.side != self.quality.shadows.min(self.device.limits().max_texture_dimension_2d / CASCADES as u32) {
-            self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows);
+            self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows, &self.cast);
             self.cascades = [None; CASCADES + 1];
         }
         let side = self.shadow.side;
@@ -562,7 +664,7 @@ impl MapRenderer {
         if redraw[..CASCADES].contains(&true) { redraw[..CASCADES].copy_from_slice(&std::array::from_fn::<_, CASCADES, _>(|i| self.cascades[i].is_some())); }
         self.stale &= !redraw.contains(&true);
 
-        let clip = view.clip();
+        let clip = self.host.map_or_else(|| view.clip(), |h| h.clip);
         let shadowed = self.cascades.iter().all(Option::is_some);
         let exposure = self.exposure.0 * self.light.exposure;
         let frame = Frame {
@@ -579,6 +681,7 @@ impl MapRenderer {
             cover: self.cascades[COVER].map_or(Mat4::ZERO, |c| c.atlas(COVER, Vec3::Y, &view.pose)),
             canopy: self.cascades[COVER].map_or([0., 0., exposure, 0.], |c| [c.depth(), c.radius, exposure, 0.]),
             light: self.light.uniform(view.above),
+            host: Uniform::new(self.host.as_ref(), self.depth),
             look: [view.above, if self.format.has_srgb_suffix() { 0. } else { 1. }, 1. / view.focal(), self.debug_mode()],
         };
         self.queue.write_buffer(&self.passes[0].uniform, 0, bytemuck::bytes_of(&frame));
@@ -629,11 +732,18 @@ impl MapRenderer {
             let light = c.light(from);
             let mut frame = frame;
             (frame.clip, frame.ground, frame.facing) = (light, c.pose.to(&anchor), from.extend(1.).to_array());
+            frame.host.seen_from(&c.pose.to(&view.pose));
             self.queue.write_buffer(&self.passes[1 + i].uniform, 0, bytemuck::bytes_of(&frame));
             // Trims only throw shadows sharp enough to see.
             let reach = [[CROWNS, TRIMS * fine], [CROWNS, -1e9], [-1e9; 2]][i];
             casts.push((i, plan(self, &c.pose, light, Scale::Flat(texels as f32 / (2. * c.radius) * if i == COVER { 1.6 } else { 0.6 }), reach)));
         }
+        let stripes = self.stripes.as_ref().map(|(pose, trim)| {
+            let at = uniforms.len() as u32;
+            uniforms.extend_from_slice(bytemuck::bytes_of(&trim.uniform(pose, &view.pose)));
+            uniforms.resize(uniforms.len().next_multiple_of(SLOT as usize), 0);
+            at
+        });
         if uniforms.len() as u64 > self.slots.size() {
             (self.slots, self.slot_group) = slots(&self.device, &self.pipelines.tile, (uniforms.len() as u64 / SLOT).next_power_of_two());
         }
@@ -644,7 +754,7 @@ impl MapRenderer {
         }
         if !bytes.is_empty() { self.queue.write_buffer(&self.copies, 0, bytes); }
 
-        let mut stats = self.stats;
+        let mut stats = self.stats.get();
         for (view, squares) in self.shadow.views.iter().zip([0..CASCADES, COVER..COVER + 1]) {
             if !casts.iter().any(|c| squares.contains(&c.0)) { continue; }
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -673,52 +783,54 @@ impl MapRenderer {
             }
         }
 
-        let (shown, batches, trims) = main;
-        stats.tiles = shown.len() as u32;
+        let (tiles, batches, trims) = main;
+        stats.tiles = tiles.len() as u32;
         stats.instances = batches.iter().map(|b| b.1.len() as u32).sum();
+        self.stats.set(stats);
+        self.main = Main { tiles, batches, trims, stripes };
         #[cfg(feature = "inspector")]
         self.write_lines(view);
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("map"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: target.colour.as_ref().unwrap_or(canvas),
-                depth_slice: None,
-                resolve_target: target.colour.as_ref().map(|_| canvas),
-                // The sky covers whatever is left. Clearing is still the cheapest way to start.
-                ops: Operations { load: LoadOp::Clear(Color { r: 0.7, g: 0.8, b: 0.9, a: 1. }), store: if target.colour.is_some() { StoreOp::Discard } else { StoreOp::Store } },
-            })],
-            depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                view: &target.depth, depth_ops: Some(Operations { load: LoadOp::Clear(0.), store: StoreOp::Discard }), stencil_ops: None,
-            }),
-            ..Default::default()
-        });
+    }
+
+    /// The second half, in a pass with the colour and depth given to
+    /// [`Self::within`]. Leaves its own bind groups behind.
+    pub fn draw(&self, pass: &mut RenderPass) {
+        let mut stats = self.stats.get();
+        let Main { tiles: shown, batches, trims, stripes } = &self.main;
         pass.set_bind_group(0, &self.passes[0].group, &[]);
         pass.set_bind_group(1, &self.shadow.group, &[]);
         // Nearest first, and what hides the most: buildings before the ground.
         for layer in 0..3 {
             pass.set_pipeline(self.surface(layer));
-            for (id, slot) in &shown {
-                let tile = &self.tiles[id];
+            for (id, slot) in shown {
+                let Some(tile) = self.tiles.get(id) else { continue };
                 let range = [0..tile.built, tile.built..tile.ground, tile.ground..tile.end][layer].clone();
                 if range.is_empty() { continue; }
                 if let (0, Some(f)) = (layer, &tile.fronts) { pass.set_bind_group(3, &f.designs, &[]); }
                 pass.set_bind_group(2, &self.slot_group, &[*slot]);
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.set_index_buffer(tile.indices.slice(..), IndexFormat::Uint32);
-                stats.draw(&mut pass, range, 0..1);
+                stats.draw(pass, range, 0..1);
             }
             if layer == 1 {
-                self.trims(&mut pass, &trims, &mut stats, &self.pipelines.trim, true);
-                self.batches(&mut pass, &batches, &mut stats, [&self.pipelines.solid, &self.pipelines.holed]);
+                self.trims(pass, trims, &mut stats, &self.pipelines.trim, true);
+                if let (Some((_, trim)), Some(slot)) = (&self.stripes, stripes) {
+                    pass.set_pipeline(&self.pipelines.trim);
+                    pass.set_vertex_buffer(0, self.cube[0].slice(..));
+                    pass.set_index_buffer(self.cube[1].slice(..), IndexFormat::Uint16);
+                    pass.set_bind_group(2, &self.slot_group, &[*slot]);
+                    pass.set_vertex_buffer(1, trim.buffer.slice(..));
+                    stats.draw(pass, 0..30, 0..trim.solid);
+                }
+                self.batches(pass, batches, &mut stats, [&self.pipelines.solid, &self.pipelines.holed]);
             }
         }
         pass.set_pipeline(&self.pipelines.sky);
         pass.draw(0..3, 0..1);
         stats.draws += 1;
         #[cfg(feature = "inspector")]
-        self.overlays(&mut pass, &shown);
-        drop(pass);
-        self.stats = stats;
+        self.overlays(pass, shown);
+        self.stats.set(stats);
     }
 
     /// Decorates walls the viewer comes near to, which each picture does too.
@@ -764,7 +876,7 @@ impl MapRenderer {
         pass.set_vertex_buffer(0, self.cube[0].slice(..));
         pass.set_index_buffer(self.cube[1].slice(..), IndexFormat::Uint16);
         for (id, close, slot) in shown {
-            let Some(f) = &self.tiles[id].fronts else { continue };
+            let Some(f) = self.tiles.get(id).and_then(|t| t.fronts.as_ref()) else { continue };
             pass.set_bind_group(2, &self.slot_group, &[*slot]);
             for t in [f.crown.as_ref(), f.close.as_ref().filter(|_| *close)].into_iter().flatten() {
                 pass.set_vertex_buffer(1, t.buffer.slice(..));
@@ -876,5 +988,26 @@ mod tests {
             r.warm();
             assert_eq!(r.stats().shadows, 0);
         }
+    }
+
+    /// A host's camera keeps its own depth: near is small, and ground lies deeper.
+    #[test]
+    fn draws_into_the_pass_of_a_host() {
+        let mut desc = InstanceDescriptor::new_without_display_handle();
+        desc.backends = Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let adapter = pollster::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            required_limits: crate::limits(adapter.limits()), ..Default::default()
+        })).unwrap();
+        let mut r = MapRenderer::within(&device, &queue, TextureFormat::Rgba8Unorm, 4, Depth::Usual, &std::array::from_fn(|_| crate::Picture { size: [4, 4], rgba: vec![99; 64] }));
+        let zero = [[0.; 4]; 2];
+        r.host = Some(Host { clip: Mat4::IDENTITY, scene: Mat4::IDENTITY, cast: None, below: 0.1, beam: [0.; 4], lamps: zero, seen: zero, sight: glam::Vec4::ZERO, sky: true });
+        let (lat, lon) = TileId { z: 16, x: 34_000, y: 23_000 }.at(0.07, 0.17);
+        r.stripe(Pose::new(lat, lon, 0.), &[Stripe { ends: [Vec3::ZERO, Vec3::new(3., 0.2, -4.)], width: 0.12 }]);
+        assert_eq!(r.stripes.as_ref().unwrap().1.solid, 6);
+        r.warm();
+        assert!(r.stats().draws > 20 && r.sunlight(&Pose::new(0.8, 0.15, 4.)).is_none());
+        assert_eq!((Depth::Usual.far(), Depth::Reversed.far()), (1., 0.));
     }
 }

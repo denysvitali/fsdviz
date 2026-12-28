@@ -2,7 +2,6 @@
 //! browser, with the `inspector` feature the Map Inspector, and `map-shot`
 //! without a window. Drawing is map-render's, loading map-runtime's.
 pub mod camera;
-pub mod ground;
 #[cfg(feature = "inspector")]
 pub mod inspect;
 pub mod piece;

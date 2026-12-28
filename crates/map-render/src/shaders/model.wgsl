@@ -95,6 +95,8 @@ fn vs_model(in: ModelIn) -> ModelOut {
     }
     out.part = vec2f(f32(part), seed);
     out.clip = frame.clip * vec4f(out.rel, 1.0);
+    // Not where the car went or saw a free road.
+    if (frame.seen[0].w > 0.0 && seen_at(in.foot).y > 0.5) { out.clip = vec4f(0.0, 0.0, 2.0, 1.0); }
     return out;
 }
 
@@ -158,6 +160,7 @@ fn solid(in: ModelOut) -> vec3f {
 
 @fragment
 fn fs_model(in: ModelOut) -> @location(0) vec4f {
+    if (in_the_way(in.rel, in.clip.xy)) { discard; }
     return finished(solid(in), in.rel);
 }
 
@@ -178,7 +181,7 @@ fn holed(in: ModelOut) -> vec4f {
         // Light seeps through the leaves above.
         let sun = mix(0.40, 1.0, sunlit(in.spot, frame.sun.xyz));
         // Averaging thins out small leaves in the distance.
-        return vec4f(albedo * in.open * (frame.sunlight.rgb * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) * 1.2), leaf.a * (1.0 + mip * 0.28));
+        return vec4f(albedo * in.open * (frame.sunlight.rgb * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) * 1.2 + lamplight(in.rel, n)), leaf.a * (1.0 + mip * 0.28));
     }
     let n = normalize(select(in.normal, -in.normal, dot(in.normal, in.rel) > 0.0));
     let view = normalize(in.rel);
@@ -191,7 +194,7 @@ fn holed(in: ModelOut) -> vec4f {
 @fragment
 fn fs_cover(in: ModelOut) -> @location(0) vec4f {
     let c = holed(in);
-    if (c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
+    if (in_the_way(in.rel, in.clip.xy) || c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
     var a = c.a;
     if (in.part.x > 7.5 && in.part.x < 15.5) { a = clamp((c.a - 0.42) / max(fwidth(c.a), 0.05), 0.0, 1.0); }
     return vec4f(finished(c.rgb, in.rel).rgb, a);
@@ -200,7 +203,7 @@ fn fs_cover(in: ModelOut) -> @location(0) vec4f {
 @fragment
 fn fs_cut(in: ModelOut) -> @location(0) vec4f {
     let c = holed(in);
-    if (c.a < 0.42) { discard; }
+    if (c.a < 0.42 || in_the_way(in.rel, in.clip.xy)) { discard; }
     return finished(c.rgb, in.rel);
 }
 

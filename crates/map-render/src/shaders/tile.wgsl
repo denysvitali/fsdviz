@@ -78,11 +78,14 @@ fn unpack_normal(bits: u32) -> vec3f {
 fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     var out: TileOut;
     out.rel = place(a);
-    out.clip = frame.clip * vec4f(out.rel, 1.0);
     let material = (a.z >> 20u) & 31u;
+    // What a host lays on the ground stays in sight.
+    var by = 1.0;
+    if (material < FACADE) { by += frame.host.y / max(frame.look.x, 1.0); }
     // Paint lies a hair above the asphalt. Bring it nearer by a share of the
     // distance, which works at every distance and on every backend.
-    if (material >= PAINT_WHITE && material <= PAINT_RED) { out.clip.z *= 1.0004; }
+    if (material >= PAINT_WHITE && material <= PAINT_RED) { by *= 0.9996; }
+    out.clip = deeper(out.rel, by);
     out.site = (frame.ground * vec4f(out.rel, 1.0)).xyz;
     out.normal = unpack_normal(a.z);
     out.rgb = unpack_rgb(a.w);
@@ -332,6 +335,9 @@ fn fs_ground(in: TileOut) -> @location(0) vec4f {
     var albedo: vec3f;
     if (in.kind.x >= PAINT_WHITE && in.kind.x <= PAINT_RED) {
         albedo = painted(in, foot);
+        // The car saw something else.
+        let gone = seen_at(in.rel).x;
+        if (gone > 0.0) { albedo = mix(albedo, asphalt(in, foot), gone); }
     } else {
         albedo = ground_albedo(in, foot);
     }
@@ -375,6 +381,7 @@ fn tiles(in: TileOut, n: vec3f, foot: f32) -> vec3f {
 @fragment
 fn fs_built(in: TileOut) -> @location(0) vec4f {
     let foot = footprint(in.rel);
+    if (in_the_way(in.rel, in.clip.xy)) { discard; }
     let n = upright(in);
     let p = in.site;
     // Walls are textured across and up, the rest from above.

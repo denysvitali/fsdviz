@@ -21,6 +21,9 @@ map-runtime.workspace = true
 glam.workspace = true
 image-webp = "0.2"
 
+[dev-dependencies]
+map-runtime = { workspace = true, features = ["fixture"] }
+
 # map-shot
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { version = "31", default-features = false, features = ["vulkan", "noop"] }

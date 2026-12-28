@@ -1,6 +1,6 @@
 //! The map as seen by one camera: loads, uploads, draws.
 use crate::camera::{Camera, Input, World};
-use crate::ground::Ground;
+use map_runtime::ground::Ground;
 use crate::roads::{aim, Aim};
 use crate::town::Town;
 #[cfg(feature = "inspector")]

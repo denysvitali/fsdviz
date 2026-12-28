@@ -11,6 +11,7 @@ publish.workspace = true
 write = ["dep:zstd"]
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["min_const_generics", "extern_crate_alloc"] }
 glam.workspace = true
 prost = { version = "0.14", default-features = false, features = ["std", "derive"] }
 # Same versions as viewer/Cargo.toml, or the car carries both.

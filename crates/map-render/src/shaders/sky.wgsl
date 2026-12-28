@@ -8,8 +8,7 @@ struct SkyOut {
 fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
     var out: SkyOut;
-    // Depth 0 is infinitely far.
-    out.clip = vec4f(p, 0.0, 1.0);
+    out.clip = vec4f(p, frame.host.w, 1.0);
     let q = frame.unclip * vec4f(p, 1.0, 1.0);
     out.ray = q.xyz / q.w;
     return out;
@@ -35,6 +34,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4f {
     let d = normalize(in.ray);
     let ground = land(d);
     if (ground.w > 0.0) { return finished(ground.rgb, d * ground.w); }
+    if (frame.host.z > 1.5) { discard; }
     // The photo is already exposed. Haze takes over toward the horizon.
     return written(mix(tone(haze_colour(d)), sky(d, 0.0), smoothstep(-0.01, 0.14, d.y)) * mix(1.0, frame.canopy.z, 0.5));
 }

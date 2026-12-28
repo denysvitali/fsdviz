@@ -3,6 +3,7 @@
 pub mod geo;
 pub mod object;
 pub mod mesh;
+pub mod wire;
 
 /// Generated from proto/fsdviz/map/v1/map.proto.
 #[allow(clippy::all)]

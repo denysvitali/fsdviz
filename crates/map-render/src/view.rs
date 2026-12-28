@@ -59,6 +59,11 @@ impl View {
         Vec3::new(self.heading.cos(), 0., self.heading.sin())
     }
 
+    /// Of a camera that never rolls, looking along `forward`.
+    pub fn toward(pose: Pose, forward: Vec3, fov: f32, size: [u32; 2], above: f32) -> Self {
+        Self { pose, heading: forward.x.atan2(-forward.z), pitch: forward.y.clamp(-1., 1.).asin(), fov, size, above }
+    }
+
     /// Pixels a metre covers at a distance of one metre.
     pub fn focal(&self) -> f32 {
         self.size[1] as f32 * 0.5 / (self.fov * 0.5).tan()

@@ -5,6 +5,7 @@
 //! The axes at the eye are x east, y up, z south.
 mod batch;
 mod facade;
+mod host;
 mod light;
 mod models;
 mod pack;
@@ -14,10 +15,11 @@ mod shadow;
 mod texture;
 mod trim;
 mod view;
-pub mod wire;
+pub use map_format::wire;
 
 #[cfg(feature = "inspector")]
 pub use renderer::{Debug, Segment};
+pub use host::{Depth, Host, HostViews, Stripe};
 pub use light::Light;
 pub use pack::Packed;
 pub use pipelines::DEPTH;

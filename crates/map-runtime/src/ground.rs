@@ -1,8 +1,8 @@
 //! Heights of the drawn surfaces, to stand on.
 use map_format::proto::Material;
 use map_format::{geo, TileId, LEVELS, RENDER_EXTENT};
-use map_render::wire::{put, take};
-use map_runtime::Tile;
+use map_format::wire::{put, take};
+use crate::Tile;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -75,18 +75,27 @@ impl Raster {
     }
 
     /// The highest surface not above `under`, else the lowest.
-    fn at(&self, [u, v]: [f64; 2], under: f64) -> Option<f64> {
+    fn at(&self, at: [f64; 2], under: f64) -> Option<f64> {
+        let under = (under - self.base) as f32;
+        self.pick(at, |[low, high]| if high <= under || high - low < STOREY { high } else { low })
+    }
+
+    /// The surface closest to a height.
+    fn beside(&self, at: [f64; 2], near: f64) -> Option<f64> {
+        let near = (near - self.base) as f32;
+        self.pick(at, |[low, high]| if high - low < STOREY || (high - near).abs() < (near - low).abs() { high } else { low })
+    }
+
+    fn pick(&self, [u, v]: [f64; 2], which: impl Fn([f32; 2]) -> f32) -> Option<f64> {
         let last = self.nodes - 1;
         let (x, y) = (u.clamp(0., 1.) * last as f64, v.clamp(0., 1.) * last as f64);
         let (i, j) = ((x as usize).min(last - 1), (y as usize).min(last - 1));
         let (fx, fy) = (x - i as f64, y - j as f64);
-        let under = (under - self.base) as f32;
         let (mut sum, mut weight) = (0., 0.);
         for (dx, dy, w) in [(0, 0, (1. - fx) * (1. - fy)), (1, 0, fx * (1. - fy)), (0, 1, (1. - fx) * fy), (1, 1, fx * fy)] {
-            let [low, high] = self.layers[(j + dy) * self.nodes + i + dx];
-            if low.is_nan() { continue; }
-            let h = if high <= under || high - low < STOREY { high } else { low };
-            sum += f64::from(h) * (w + 1e-9);
+            let layers = self.layers[(j + dy) * self.nodes + i + dx];
+            if layers[0].is_nan() { continue; }
+            sum += f64::from(which(layers)) * (w + 1e-9);
             weight += w + 1e-9;
         }
         (weight > 0.).then(|| self.base + sum / weight)
@@ -114,6 +123,16 @@ impl Ground {
         LEVELS.iter().rev().find_map(|&z| {
             let id = TileId::containing(lat, lon, z);
             self.tiles.get(&id)?.at(id.fraction(lat, lon), under)
+        })
+    }
+
+    /// The surface closest to the height `near`, from the finest tile there, at
+    /// a place in Web Mercator of level `z` ([`geo::mercator`]).
+    pub fn beside(&self, at: [f64; 2], z: u8, near: f64) -> Option<f64> {
+        LEVELS.iter().rev().find_map(|&level| {
+            let [x, y] = at.map(|v| v * (f64::from(level) - f64::from(z)).exp2());
+            let id = TileId::new(level, x.max(0.) as u32, y.max(0.) as u32)?;
+            self.tiles.get(&id)?.beside([x.fract(), y.fract()], near)
         })
     }
 
@@ -152,10 +171,10 @@ impl Ground {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// A piece of land to test on.
+#[cfg(any(test, feature = "fixture"))]
+pub mod sample {
     use super::*;
-    use glam::DVec3;
     use map_format::mesh::{Triangles, Vertex};
     use map_format::proto::Run;
 
@@ -181,6 +200,13 @@ pub(crate) mod tests {
         ground.add(TILE, Raster::new(&Tile { id: TILE, base_cm: 27_000, meshes, instances: vec![] }));
         ground
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample::*;
+    use super::*;
+    use glam::DVec3;
 
     #[test]
     fn stands_on_the_nearest_surface_below() {
@@ -190,27 +216,11 @@ pub(crate) mod tests {
         let (lat, lon) = TILE.at(0.1, 0.4);
         assert!((g.top(lat, lon).unwrap() - 276.).abs() < 1e-3);
         assert!((g.below(lat, lon, 273.).unwrap() - 271.).abs() < 1e-3);
+        for (near, h) in [(270., 271.), (273., 271.), (274., 276.), (299., 276.)] {
+            assert!((g.beside(geo::mercator(lat, lon, 14), 14, near).unwrap() - h).abs() < 1e-3);
+        }
         let (lat, lon) = TILE.at(1.1, 0.4);
         assert_eq!(g.top(lat, lon), None);
-    }
-
-    #[test]
-    fn a_tile_survives_the_way_from_the_worker() {
-        use crate::piece::Piece;
-        use map_format::mesh::Copy;
-        use map_format::proto::Model;
-        use map_runtime::{Build, Wire};
-        let copies = vec![Copy { at: [500, 900, 0], yaw: 0, height: 0, width: 0 }; 60];
-        for instances in [vec![], vec![(Model::Lamp, copies)]] {
-            let meshes = vec![(Material::Grass, quad([0, 10_000, 10_000, 0], [0, 65536]))];
-            let piece = Piece::build(Tile { id: TILE, base_cm: 27_000, meshes, instances });
-            let mut bytes = vec![];
-            piece.write(&mut bytes);
-            let mut again = vec![];
-            Piece::read(bytes.clone()).unwrap().write(&mut again);
-            assert!(again == bytes);
-            assert!(Piece::read(bytes[..bytes.len() - 1].to_vec()).is_none() && Piece::read(vec![]).is_none());
-        }
     }
 
     #[test]

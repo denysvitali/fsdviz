@@ -2,7 +2,7 @@
 //! and awnings, all boxes.
 use crate::batch::Site;
 use crate::facade::{dice, pick, Design, Facade, ARCADE, HINGED, STORES, TEXELS};
-use crate::wire::{put, take};
+use map_format::wire::{put, take};
 use glam::{Vec2, Vec3, Vec4};
 use map_format::proto::Front;
 use std::collections::HashMap;

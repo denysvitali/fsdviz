@@ -1,6 +1,6 @@
 //! What a landing camera must know of the town: streets to stand on, and
 //! walls and crowns to keep out of.
-use crate::ground::Ground;
+use map_runtime::ground::Ground;
 use crate::roads::{drivable, lane, wrap};
 use map_format::proto::{Model, SemanticTile, Structure};
 use map_format::{TileId, SEMANTIC_EXTENT, UNIT};
@@ -184,15 +184,15 @@ impl Town {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ground::tests::slope;
+    use map_runtime::ground::sample::slope;
     use map_format::proto::{Building, Line, Polygon, Prop, Road};
 
     /// The unit around the tests' ground: a street eastward through its
     /// middle, a house to the north of it and a tree on the lane.
     pub fn town() -> Town {
-        let unit = crate::ground::tests::TILE.ancestor(UNIT);
+        let unit = map_runtime::ground::sample::TILE.ancestor(UNIT);
         let at = |u: f64, v: f64| {
-            let (lat, lon) = crate::ground::tests::TILE.at(u, v);
+            let (lat, lon) = map_runtime::ground::sample::TILE.at(u, v);
             unit.fraction(lat, lon).map(|v| (v * SEMANTIC_EXTENT).round() as i32)
         };
         let ring = [[0.4, 0.3], [0.6, 0.3], [0.6, 0.45], [0.4, 0.45]].map(|[u, v]| at(u, v));
@@ -210,13 +210,13 @@ pub(crate) mod tests {
     }
 
     fn metres(site: &Site) -> P {
-        crate::ground::tests::TILE.fraction(site.lat, site.lon).map(|v| v * crate::ground::tests::TILE.metres())
+        map_runtime::ground::sample::TILE.fraction(site.lat, site.lon).map(|v| v * map_runtime::ground::sample::TILE.metres())
     }
 
     #[test]
     fn lands_in_the_lane_and_not_under_a_tree() {
         let (t, g) = (town(), slope());
-        let tile = crate::ground::tests::TILE;
+        let tile = map_runtime::ground::sample::TILE;
         let land = |u: f64, v: f64, heading: f64| t.land(tile.at(u, v).0, tile.at(u, v).1, heading, &g).unwrap();
         // From the middle of the house to the street south of it, eastward.
         let s = land(0.5, 0.4, 1.2);
@@ -234,7 +234,7 @@ pub(crate) mod tests {
     #[test]
     fn knows_walls_and_roofs() {
         let t = town();
-        let tile = crate::ground::tests::TILE;
+        let tile = map_runtime::ground::sample::TILE;
         let ((lat, lon), (a, b)) = (tile.at(0.5, 0.4), tile.at(0.5, 0.5));
         assert!(t.solid(lat, lon, 1.6) && !t.solid(lat, lon, 31.) && !t.solid(a, b, 1.6));
         assert_eq!(t.roofs(lat, lon), 33.);

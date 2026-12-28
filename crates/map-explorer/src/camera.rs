@@ -1,6 +1,6 @@
 //! Moving through the map: one camera from standing on a street to a bird's
 //! view. Pure: no input events, no clock.
-use crate::ground::Ground;
+use map_runtime::ground::Ground;
 use crate::place::Place;
 use crate::roads::{aim, wrap, Aim};
 use crate::town::{Site, Town};
@@ -716,7 +716,7 @@ const REST: Flow = [0.02, 0.01, 0.01, 0.01, 0.01, 0.01];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ground::tests::{slope, TILE};
+    use map_runtime::ground::sample::{slope, TILE};
     use crate::town::tests::town;
 
     fn camera(u: f64, v: f64, height: f64) -> Camera {
