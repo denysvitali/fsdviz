@@ -41,7 +41,7 @@ fn vs_trim(@location(0) corner: vec4f, @location(1) normal: vec4f, @location(2) 
 @fragment
 fn fs_trim(in: TrimOut) -> @location(0) vec4f {
     var albedo = in.rgb;
-    if (in_the_way(in.rel, in.clip.xy)) { discard; }
+    if (in_the_way(in.rel, in.clip.xy) || driven_through(in.rel)) { discard; }
     if (in.slats.y > 0.5) {
         let wide = fwidth(in.slats.x) / 0.09;
         let t = fract(in.slats.x / 0.09);

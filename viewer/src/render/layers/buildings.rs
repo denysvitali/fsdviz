@@ -547,7 +547,8 @@ impl SceneLayer for RealBuildings {
         self.overpasses.carried(&r.built.carrying);
         // This draw still uses the old geo frame. Place the meshes again
         // even if the other inputs to the paused scene stay unchanged.
-        self.busy |= r.scenery.steer(self.overpasses.astray, ease.is_none());
+        // The map knows its own roads (world.rs).
+        if !r.mapped() { self.busy |= r.scenery.steer(self.overpasses.astray, ease.is_none()); }
         r.hillside.way = self.overpasses.way.clone();
         r.street_map.overhead = self.overpasses.overhead.clone();
         // Satellite draws its streets from the map as well, in the country too.

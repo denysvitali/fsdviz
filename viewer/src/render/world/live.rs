@@ -10,7 +10,7 @@ use glam::Vec2;
 use std::collections::{HashMap, VecDeque};
 
 /// Lines are searched for this far to either side, metres.
-const REACH: f32 = 1.6;
+const REACH: f32 = 2.4;
 /// A line of the map this near a seen one is the same, metres.
 const SAME: f32 = 0.3;
 /// Lane lines are this wide, metres.
@@ -91,27 +91,55 @@ pub fn look(lines: &[Line], paint: &[Shape]) -> Vec<Look> {
     out
 }
 
-/// How the map has to move for its lines to lie on the car's. None without
-/// enough of them, or if two ways would do.
-pub fn fit(looks: &[Look]) -> Option<Estimate> {
-    /// Metres of a bin, and the bins to either side of none.
-    const BIN: f32 = 0.05;
-    const BINS: usize = (REACH / BIN) as usize;
-    let seen = looks.iter().filter(|l| !l.offsets.is_empty()).count();
-    if seen < 6 { return None; }
-    let mut votes = vec![0f32; 2 * BINS + 1];
-    for l in looks.iter().filter(|l| l.side.x.abs() > 0.8) {
-        for o in &l.offsets {
-            let at = -o / l.side.x / BIN + BINS as f32;
-            for (k, w) in [(-2, 0.3), (-1, 0.7), (0, 1.), (1, 0.7), (2, 0.3)] {
-                // Nearer is likelier.
-                if let Some(v) = votes.get_mut((at.round() as i32 + k).max(0) as usize) { *v += w * (1. - 0.25 * o.abs() / REACH); }
+/// Metres of a bin of [`Votes`], and the bins to either side of none.
+const BIN: f32 = 0.05;
+const BINS: usize = 80;
+
+/// Which shift would lay the map's lines on the car's, over the last seconds:
+/// one look at a few dashes fits many, the same lane for a while only one.
+/// Shifts count from GPS alone.
+pub struct Votes(Vec<f32>);
+
+impl Default for Votes {
+    fn default() -> Self {
+        Self(vec![0.; 2 * BINS + 1])
+    }
+}
+
+impl Votes {
+    /// What is left of older looks at each new one.
+    const KEEP: f32 = 0.86;
+
+    /// `base` is how far the map was shifted for these looks.
+    fn add(&mut self, looks: &[Look], base: f32) {
+        self.0.iter_mut().for_each(|v| *v *= Self::KEEP);
+        let count = looks.iter().filter(|l| !l.offsets.is_empty()).count().max(8) as f32;
+        for l in looks.iter().filter(|l| l.side.x.abs() > 0.8) {
+            for o in &l.offsets {
+                let at = ((base - o / l.side.x) / BIN + BINS as f32).round() as i32;
+                for (k, w) in [(-3, 0.2), (-2, 0.5), (-1, 0.8), (0, 1.), (1, 0.8), (2, 0.5), (3, 0.2)] {
+                    if let Some(v) = usize::try_from(at + k).ok().and_then(|i| self.0.get_mut(i)) { *v += w * (1. - 0.2 * o.abs() / REACH) / count; }
+                }
             }
         }
     }
-    let best = (0..votes.len()).max_by(|a, b| votes[*a].total_cmp(&votes[*b]))?;
-    let other = (0..votes.len()).filter(|i| i.abs_diff(best) > (0.5 / BIN) as usize).map(|i| votes[i]).fold(0., f32::max);
-    let (mut right, mut yaw) = ((best as f32 - BINS as f32) * BIN, 0f32);
+
+    /// The best shift, and how good the best other one is against it.
+    fn best(&self) -> Option<(f32, f32)> {
+        let best = (0..self.0.len()).max_by(|a, b| self.0[*a].total_cmp(&self.0[*b])).filter(|i| self.0[*i] > 0.)?;
+        let other = (0..self.0.len()).filter(|i| i.abs_diff(best) > (0.5 / BIN) as usize).map(|i| self.0[i]).fold(0., f32::max);
+        Some(((best as f32 - BINS as f32) * BIN, other / self.0[best]))
+    }
+}
+
+/// How the map has to move for its lines to lie on the car's. None without
+/// enough of them, or if two ways would do.
+pub fn fit(looks: &[Look], votes: &mut Votes, base: f32) -> Option<Estimate> {
+    votes.add(looks, base);
+    let seen = looks.iter().filter(|l| !l.offsets.is_empty()).count();
+    if seen < 6 { return None; }
+    let (best, other) = votes.best()?;
+    let (mut right, mut yaw) = (best - base, 0f32);
     for scale in [0.35, 0.25, 0.15, 0.1] {
         // A turn is only believed with lines both near and far.
         let mut m = [[0.02f32, 0.], [0., 12.]];
@@ -134,7 +162,7 @@ pub fn fit(looks: &[Look]) -> Option<Estimate> {
         let turn = l.side.x * l.at.y - l.side.y * l.at.x;
         l.offsets.iter().any(|o| (o + right * l.side.x + yaw * turn).abs() < 0.15)
     }).count() as f32;
-    let sure = (agree / seen as f32) * (agree / 14.).min(1.) * (1. - (other / votes[best]).powi(2) * 0.7);
+    let sure = (agree / seen as f32) * (agree / 14.).min(1.) * (1. - other.powi(2) * 0.7);
     (sure > 0.25).then(|| Estimate { right: right.into(), yaw: yaw.into(), confidence: sure.clamp(0., 1.).into() })
 }
 
@@ -148,15 +176,18 @@ pub struct Differs {
 }
 
 /// `sure` says that the map lies right, so that what differs is the road.
-pub fn differs(lines: &[Line], looks: &[Look], sure: bool) -> Differs {
+/// `plain` tells places where lines run on: in junctions and roundabouts the car
+/// joins up pieces that nobody painted.
+pub fn differs(lines: &[Line], looks: &[Look], sure: bool, plain: impl Fn(Vec2) -> bool) -> Differs {
     let mut out = Differs::default();
     for (i, line) in lines.iter().enumerate() {
         let looks: Vec<&Look> = looks.iter().filter(|l| l.line == i).collect();
         let nearest = |l: &Look| l.offsets.iter().map(|o| o.abs()).fold(f32::INFINITY, f32::min);
         for run in looks.chunk_by(|a, b| (nearest(a) < SAME) == (nearest(b) < SAME)) {
-            if nearest(run[0]) < SAME || (run.len() as f32) * STEP < PROOF { continue; }
-            out.missing.extend(run.windows(2).map(|w| ([w[0].at, w[1].at], line.dashed)));
+            if nearest(run[0]) < SAME || (run.len() as f32) * STEP < PROOF || !run.iter().all(|l| plain(l.at)) { continue; }
+            // Nothing new is painted next to a map that lies wrong.
             if !sure { continue; }
+            out.missing.extend(run.windows(2).map(|w| ([w[0].at, w[1].at], line.dashed)));
             // Lines beside it that no other seen line accounts for.
             for l in run {
                 for o in &l.offsets {
@@ -173,9 +204,26 @@ pub fn differs(lines: &[Line], looks: &[Look], sure: bool) -> Differs {
     out
 }
 
+/// Mapped lines in the middle of the car's own lane, between two it sees: it
+/// drives there, whatever the map lies like.
+fn astride(lines: &[Line], looks: &[Look]) -> Vec<Vec2> {
+    const CLEAR: f32 = 0.6;
+    let beside = |p: Vec2| lines.iter().flat_map(|l| l.points.windows(2)).filter_map(|w| {
+        let (d, to) = (w[1] - w[0], p - w[0]);
+        let t = to.dot(d) / d.length_squared().max(1e-6);
+        ((0. ..=1.).contains(&t) && d.y.abs() > d.x.abs()).then(|| p.x - (w[0] + d * t).x)
+    }).fold([f32::INFINITY; 2], |[left, right], x| if x >= 0. { [left.min(x), right] } else { [left, right.min(-x)] });
+    looks.iter().flat_map(|l| l.offsets.iter().map(|o| l.at + l.side * *o)).filter(|p| {
+        let [left, right] = beside(*p);
+        left > CLEAR && right > CLEAR && left + right < 4.5 && p.x.abs() < 1.2 && p.y > -30.
+    }).collect()
+}
+
 /// Metres across the picture of what the map must not show, and its texels.
 pub const SPAN: f64 = 96.;
 pub const SIZE: usize = 192;
+/// Looks that make a line certain: about a second.
+const OFTEN: u8 = 5;
 /// What was seen this far away is forgotten, metres.
 const KEPT: f64 = 90.;
 
@@ -187,9 +235,15 @@ type Cell = (i32, i32);
 pub struct Watch {
     /// Seconds of the last lane packet.
     last: Option<f64>,
-    missing: HashMap<Cell, ([[f64; 2]; 2], bool)>,
+    /// With how often it was seen.
+    missing: HashMap<Cell, ([[f64; 2]; 2], bool, u8)>,
+    votes: Votes,
+    /// Seconds since when the map didn't lie right.
+    unsure: Option<f64>,
     wrong: HashMap<Cell, [f64; 2]>,
     driven: VecDeque<[f64; 2]>,
+    /// The last place it was noted.
+    here: [f64; 2],
     /// How the map should still move.
     pub estimate: Option<Estimate>,
     /// How far the car's lines lay from the map's at the last look, the median
@@ -207,7 +261,8 @@ fn plane(pose: &PoseSample, p: Vec2) -> [f64; 2] {
 
 impl Watch {
     /// Takes in the newest lines at or before `time`. True if something is new.
-    pub fn see(&mut self, log: &Log, time: f64, car: &PoseSample, paint: impl FnOnce() -> Vec<Shape>) -> bool {
+    /// `base` is how far right the lanes hold the map already.
+    pub fn see(&mut self, log: &Log, time: f64, car: &PoseSample, base: f32, plain: impl Fn(Vec2) -> bool, paint: impl FnOnce() -> Vec<Shape>) -> bool {
         const PAUSE: f64 = 0.18;
         let Some(i) = log.lanes.packets.index_at(time) else { return false };
         let at = log.lanes.packets.time(i);
@@ -228,13 +283,16 @@ impl Watch {
             ..l
         }).collect();
         let looks = look(&lines, &shapes);
-        self.estimate = fit(&looks);
+        self.estimate = fit(&looks, &mut self.votes, base);
         let mut gaps: Vec<f32> = looks.iter().filter_map(|l| l.offsets.iter().map(|o| o.abs()).min_by(f32::total_cmp)).collect();
         gaps.sort_by(f32::total_cmp);
         self.gap = gaps.get(gaps.len() / 2).copied().filter(|_| gaps.len() >= 6);
         let sure = self.estimate.is_some_and(|e| e.confidence > 0.45 && e.right.abs() < 0.15);
-        self.learn(car, &looks, differs(&lines, &looks, sure));
-        self.drive([pose.east, pose.north]);
+        self.unsure = if sure { None } else { self.unsure.or(Some(at)) };
+        let mut new = differs(&lines, &looks, sure, &plain);
+        if self.unsure.is_some_and(|since| at - since > 1.5) { new.wrong.extend(astride(&lines, &looks)); }
+        self.learn(car, &looks, new);
+        self.drive(&pose);
         true
     }
 
@@ -253,10 +311,11 @@ impl Watch {
         for (ends, dashed) in new.missing {
             let ends = ends.map(|p| plane(car, p));
             let at = middle(&ends);
+            let mut count = 1;
             for c in around(cell(at)) {
-                if self.missing.get(&c).is_some_and(|m| beside(middle(&m.0), at)) { self.missing.remove(&c); }
+                if self.missing.get(&c).is_some_and(|m| beside(middle(&m.0), at)) { count = count.max(self.missing.remove(&c).map_or(0, |m| m.2) + 1); }
             }
-            self.missing.insert(cell(at), (ends, dashed));
+            self.missing.insert(cell(at), (ends, dashed, count.min(OFTEN)));
         }
         for p in new.wrong {
             let p = plane(car, p);
@@ -267,10 +326,13 @@ impl Watch {
         self.wrong.retain(|_, p| near(p));
     }
 
-    fn drive(&mut self, at: [f64; 2]) {
-        if self.driven.back().is_some_and(|b| (b[0] - at[0]).hypot(b[1] - at[1]) < 0.8) { return; }
-        self.driven.push_back(at);
-        if self.driven.len() > 80 { self.driven.pop_front(); }
+    fn drive(&mut self, pose: &PoseSample) {
+        let at = [pose.east, pose.north];
+        if (self.here[0] - at[0]).hypot(self.here[1] - at[1]) < 0.8 && !self.driven.is_empty() { return; }
+        // The whole body, from behind the rear axle to the front.
+        self.driven.extend([-0.7, 0.9, 2.4, 3.5].map(|z| plane(pose, Vec2::new(0., -z))));
+        while self.driven.len() > 320 { self.driven.pop_front(); }
+        self.here = at;
         self.middle = at;
     }
 
@@ -278,12 +340,12 @@ impl Watch {
     /// dashed lines, which are about a third.
     pub fn stripes(&self, car: &PoseSample) -> Vec<[Vec2; 2]> {
         let to = |p: [f64; 2]| { let [x, z] = car.to_scene(p); Vec2::new(x as f32, z as f32) };
-        self.missing.values().filter(|(ends, dashed)| {
+        self.missing.values().filter(|m| m.2 >= OFTEN).filter(|(ends, dashed, _)| {
             // Fixed to the ground: along the way it runs.
             let [a, b] = ends;
             let along = [b[0] - a[0], b[1] - a[1]].map(|v| v / (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6));
             !dashed || (a[0] * along[0] + a[1] * along[1]).rem_euclid(9.) < 3.
-        }).map(|(ends, _)| ends.map(to)).collect()
+        }).map(|(ends, ..)| ends.map(to)).collect()
     }
 
     /// Red where the map's paint is wrong, green where the car went.
@@ -300,7 +362,7 @@ impl Watch {
             }
         };
         for p in self.wrong.values() { disc(p, 1.3, 0); }
-        for p in &self.driven { disc(p, 1.25, 1); }
+        for p in &self.driven { disc(p, 1.15, 1); }
         out
     }
 
@@ -352,10 +414,10 @@ mod tests {
         let lines = [seen(-1.7), seen(1.7), seen(5.1)];
         for (off, yaw) in [(0., 0.), (0.4, 0.), (-0.7, 0.01), (0.9, -0.015)] {
             let paint: Vec<_> = [-1.7, 1.7, 5.1].iter().flat_map(|x| (0..7).map(move |k| stripe(x + off, 6. * k as f32, 6. * k as f32 + 3., yaw))).collect();
-            let e = fit(&look(&lines, &paint)).unwrap();
+            let e = fit(&look(&lines, &paint), &mut Votes::default(), 0.).unwrap();
             assert!((e.right + f64::from(off)).abs() < 0.03 && (e.yaw + f64::from(yaw)).abs() < 0.002 && e.confidence > 0.5, "{off} {yaw}: {e:?}");
         }
-        assert_eq!(fit(&look(&lines, &[])), None);
+        assert_eq!(fit(&look(&lines, &[]), &mut Votes::default(), 0.), None);
     }
 
     #[test]
@@ -370,13 +432,15 @@ mod tests {
         let lines = [seen(-1.7), seen(1.7), seen(4.1)];
         let paint: Vec<_> = [-1.7, 1.7, 5.1].map(|x| stripe(x, 0., 42., 0.)).into_iter().collect();
         let looks = look(&lines, &paint);
-        assert!(fit(&looks).unwrap().right.abs() < 0.02);
-        let d = differs(&lines, &looks, true);
+        assert!(fit(&looks, &mut Votes::default(), 0.).unwrap().right.abs() < 0.02);
+        let d = differs(&lines, &looks, true, |_| true);
         assert!(d.missing.len() > 15 && d.missing.iter().all(|m| (m.0[0].x - 4.1).abs() < 0.01));
         assert!(d.wrong.len() > 15 && d.wrong.iter().all(|p| (p.x - 5.1).abs() < 0.02));
         // Not while nobody knows where the map lies.
-        assert!(differs(&lines, &looks, false).wrong.is_empty());
-        assert_eq!(differs(&lines[..2], &look(&lines[..2], &paint), true), Differs::default());
+        assert_eq!(differs(&lines, &looks, false, |_| true), Differs::default());
+        assert_eq!(differs(&lines[..2], &look(&lines[..2], &paint), true, |_| true), Differs::default());
+        // Nor what it makes up across a junction.
+        assert_eq!(differs(&lines, &looks, true, |p| p.y > -15.), Differs::default());
     }
 
     #[test]
@@ -386,8 +450,11 @@ mod tests {
         let wrong: Vec<_> = [-1.7, 1.7, 5.1].map(|x| stripe(x, 0., 42., 0.)).into_iter().collect();
         let looks = look(&lines, &wrong);
         let mut w = Watch { last: Some(0.), ..Default::default() };
-        w.learn(&car(0.), &looks, differs(&lines, &looks, true));
-        w.drive([5., 0.]);
+        w.learn(&car(0.), &looks, differs(&lines, &looks, true, |_| true));
+        // Once is no proof.
+        assert!(w.stripes(&car(10.)).is_empty());
+        for _ in 1..OFTEN { w.learn(&car(0.), &looks, differs(&lines, &looks, true, |_| true)); }
+        w.drive(&car(0.));
         // Ten metres on, the same line lies ten metres farther back.
         let ends: Vec<_> = w.stripes(&car(10.)).concat();
         assert!(!ends.is_empty() && ends.iter().all(|p| (p.x - 4.1).abs() < 0.01 && p.y < 10.1));
@@ -401,5 +468,33 @@ mod tests {
         let right: Vec<_> = [-1.7, 1.7, 4.1].map(|x| stripe(x, 0., 42., 0.)).into_iter().collect();
         w.learn(&car(0.), &look(&lines, &right), Differs::default());
         assert!(w.stripes(&car(0.)).is_empty());
+    }
+
+    #[test]
+    fn a_metre_off_beside_many_lines_is_found_in_a_while() {
+        // Cycle lanes and turn lanes: lines 1.4 to 3.3 m apart, all a metre off.
+        let lines = [seen(-1.6), seen(1.7)];
+        let mut votes = Votes::default();
+        let mut base = 0.;
+        for k in 0..25 {
+            let at = |x: f32| x + 1.05 - base;
+            // Only some dashes at a time, and a stray line now and then.
+            let mut paint: Vec<_> = [-4.9, -1.6, 1.7, 3.1].iter().flat_map(|x| (0..5).map(move |i| (*x, i))).filter(|(_, i)| (i + k) % 3 != 0)
+                .map(|(x, i)| stripe(at(x), 9. * i as f32, 9. * i as f32 + 3., 0.)).collect();
+            if k % 4 == 0 { paint.push(stripe(-0.6, 0., 14., 0.)); }
+            if let Some(e) = fit(&look(&lines, &paint), &mut votes, -base) {
+                // The map follows gently.
+                if k > 3 { base -= (e.right as f32).clamp(-0.2, 0.2); }
+            }
+        }
+        assert!((base - 1.05).abs() < 0.08, "{base}");
+    }
+
+    #[test]
+    fn no_mapped_line_stays_in_the_middle_of_the_lane() {
+        let lines = [seen(-1.6), seen(1.7)];
+        let looks = look(&lines, &[stripe(0.1, 0., 40., 0.), stripe(1.6, 0., 40., 0.)]);
+        let found = astride(&lines, &looks);
+        assert!(!found.is_empty() && found.iter().all(|p| (p.x - 0.1).abs() < 0.02));
     }
 }

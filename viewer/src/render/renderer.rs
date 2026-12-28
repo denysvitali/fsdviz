@@ -214,6 +214,8 @@ pub struct Renderer {
     pub world: Option<crate::render::world::World>,
     /// The map's shadows, as `frame_group` has them.
     world_shadow: wgpu::TextureView,
+    /// Whether it was the world a frame ago.
+    pub mapped_before: bool,
     /// How far inside a mapped tunnel the car is, 0 to 1.
     pub enclosed: f32,
     /// The pose's east, north and heading: pins procedural materials.
@@ -323,6 +325,7 @@ impl Renderer {
             scenery_haze: Default::default(),
             world: None,
             world_shadow,
+            mapped_before: false,
             enclosed: 0.,
             anchor: [0.; 3],
         }

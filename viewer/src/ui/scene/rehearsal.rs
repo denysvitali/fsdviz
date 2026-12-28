@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use crate::scenery::{elevation, Fetched, Source, TileKey, TileSource};
 use crate::ui::layers::{DisplayMode, Layer};
 
+mod hills;
+
 /// A town for a map and a hillside for the terrain.
 #[derive(Clone, Default)]
 pub struct Town(Rc<RefCell<Server>>);
@@ -212,7 +214,8 @@ fn slope(has: impl Fn(map_format::TileId) -> bool) -> map_runtime::Memory {
     };
     let units: Vec<TileId> = top.descendants(14).collect();
     let fine: Vec<TileId> = units.iter().filter(|id| has(**id)).flat_map(|id| id.descendants(16)).collect();
-    map_runtime::fixture::store(std::iter::once(top).chain(units).chain(fine).map(tile), [])
+    let streets = units.clone().into_iter().filter(|id| has(*id)).map(|id| map_format::proto::SemanticTile { x: id.x, y: id.y, ..Default::default() });
+    map_runtime::fixture::store(std::iter::once(top).chain(units).chain(fine).map(tile), streets)
 }
 
 impl Stage {

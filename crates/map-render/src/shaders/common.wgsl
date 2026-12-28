@@ -46,6 +46,8 @@ struct Frame {
     lamps: array<vec4f, 2>,
     seen: array<vec4f, 2>,
     sight: vec4f,
+    // How far what is above the car opens, from which height, and how far around.
+    cut: vec4f,
     host: vec4f,
 }
 
@@ -88,16 +90,39 @@ fn seen_at(rel: vec3f) -> vec2f {
     return textureSampleLevel(seen_map, clamped, uv, 0.0).rg;
 }
 
-// Whether this hides the host's car from the eye. It leaves pixel by
-// pixel, as blending would need an order.
-fn in_the_way(rel: vec3f, pixel: vec2f) -> bool {
-    if (frame.sight.w <= 0.0) { return false; }
+// How far this gives way to the sight of the host's car, 0 to 1: what stands
+// between, and all of what is above it while it is below something.
+fn yields(rel: vec3f) -> f32 {
+    if (frame.sight.w <= 0.0) { return 0.0; }
+    var share = 0.0;
     let t = dot(rel, frame.sight.xyz) / dot(frame.sight.xyz, frame.sight.xyz);
-    if (t > 0.93) { return false; }
-    let off = length(rel - frame.sight.xyz * max(t, 0.0));
-    let share = 1.0 - smoothstep(0.75, 1.0, off / frame.sight.w);
-    let i = vec2u(pixel) & vec2u(3u);
-    return share * 0.95 > (f32((i.x * 5u + i.y * 3u + (i.x ^ i.y) * 2u) & 15u) + 0.5) / 16.0;
+    if (t < 0.93) {
+        let off = length(rel - frame.sight.xyz * max(t, 0.0));
+        share = 1.0 - smoothstep(0.55, 1.0, off / frame.sight.w);
+    }
+    if (frame.cut.x > 0.0) {
+        let at = (frame.scene * vec4f(rel, 1.0)).xyz;
+        let away = length(at.xz);
+        share = max(share, frame.cut.x * smoothstep(0.0, 0.5, at.y - frame.cut.y - 0.12 * away) * (1.0 - smoothstep(0.8, 1.0, away / frame.cut.z)));
+    }
+    return share;
+}
+
+// Even grain without a pattern (interleaved gradient noise).
+fn grainy(pixel: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(floor(pixel), vec2f(0.06711056, 0.00583715))));
+}
+
+// The same for what can't blend: it leaves pixel by pixel.
+fn in_the_way(rel: vec3f, pixel: vec2f) -> bool {
+    return yields(rel) > grainy(pixel);
+}
+
+// Whether something solid stands where the host's car drove.
+fn driven_through(rel: vec3f) -> bool {
+    if (frame.seen[0].w <= 0.0 || dot(rel, rel) > 8100.0) { return false; }
+    let up = (frame.scene * vec4f(rel, 1.0)).y;
+    return abs(up) < 2.6 && seen_at(rel).y > 0.5;
 }
 
 // Value noise in four channels, 0..1. Whole numbers of `p` are its texels.

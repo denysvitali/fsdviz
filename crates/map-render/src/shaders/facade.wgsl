@@ -244,6 +244,6 @@ fn facade(in: FacadeOut) -> Look {
 @fragment
 fn fs_facade(in: FacadeOut) -> @location(0) vec4f {
     let look = facade(in);
-    if (in_the_way(in.rel, in.clip.xy)) { discard; }
+    if (in_the_way(in.rel, in.clip.xy) || driven_through(in.rel)) { discard; }
     return finished(lit(look.albedo, look.normal, in.rel, 1.0) + look.mirror * look.shine + look.glow, in.rel);
 }

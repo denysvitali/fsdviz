@@ -194,9 +194,12 @@ fn holed(in: ModelOut) -> vec4f {
 @fragment
 fn fs_cover(in: ModelOut) -> @location(0) vec4f {
     let c = holed(in);
-    if (in_the_way(in.rel, in.clip.xy) || c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
+    let gone = yields(in.rel);
+    if (gone > 0.99 || c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
     var a = c.a;
     if (in.part.x > 7.5 && in.part.x < 15.5) { a = clamp((c.a - 0.42) / max(fwidth(c.a), 0.05), 0.0, 1.0); }
+    // Four samples a pixel, and grain between their steps.
+    if (gone > 0.0) { a = clamp(a * (1.0 - gone) + (grainy(in.clip.xy) - 0.5) * 0.25, 0.0, 1.0); }
     return vec4f(finished(c.rgb, in.rel).rgb, a);
 }
 

@@ -4,7 +4,7 @@ use crate::render::camera::Lens;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::{Quality, SceneryDetail};
 use crate::render::renderer::Renderer;
-use crate::render::world::Opening;
+use crate::render::world::{Moment, Opening};
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
@@ -60,7 +60,12 @@ impl SceneLayer for WorldLayer {
         }
         let Some(mut world) = r.world.take() else { return };
         world.lean(self.patience.level > 0);
-        let mut changed = world.update(r, geo.as_ref(), now);
+        let astray = r.scenery.astray();
+        let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray });
+        let mut changed = world.update(r, scene, now);
+        // Paused, or where the map just came, nobody watches it move.
+        if let Some(off) = world.off() { changed |= r.scenery.steer(off, !f.playing && f.seekable || !r.mapped_before); }
+        r.mapped_before = world.shown();
         if let (Some(geo), Some(pose)) = (&geo, f.pose.as_ref().filter(|p| p.heading.is_finite())) {
             changed |= world.watch(r, geo, f.log, f.time, pose);
         }

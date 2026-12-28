@@ -284,7 +284,7 @@ impl Renderer {
             (uniform.street, uniform.city) = (self.street_light.placement, self.street_light.city);
         }
         if !parked {
-            uniform.enclose(self.enclosed);
+            uniform.enclose(self.world.as_ref().filter(|_| self.mapped()).map_or(self.enclosed, |w| w.enclosed()));
             uniform.hills = self.lift.placement;
             uniform.hollow = self.lift.hollow;
             uniform.grade = self.lift.grade.rows;

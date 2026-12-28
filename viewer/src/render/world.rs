@@ -6,15 +6,17 @@
 //!
 //! [`Painter::scenery`]: super::renderer::Painter::scenery
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::pose::PoseSample;
+use crate::analysis::pose::{PoseSample, Poses};
+use crate::analysis::route::{geographic, local_position, Fix};
 use crate::log::Log;
 use crate::render::lift::{Grade, FIELD};
 use crate::render::light::Lighting;
 use crate::render::renderer::Renderer;
 use crate::render::uniforms::FrameUniform;
 use crate::scenery::snap::Estimate;
-use glam::{DVec3, Mat4, Vec2, Vec3, Vec3Swizzles};
-use map_format::{geo, TileId};
+use glam::{DVec2, DVec3, Mat4, Vec2, Vec3, Vec3Swizzles};
+use map_format::proto::SemanticTile;
+use map_format::{geo, TileId, UNIT};
 use map_render::{Depth, Host, HostViews, Light, MapRenderer, Packed, Pictures, Pose, View};
 use map_runtime::ground::{Ground, Raster};
 use map_runtime::{Budget, Build, Decoder, Map, Select, State, Tile, Wire};
@@ -25,6 +27,8 @@ use std::sync::Arc;
 #[cfg_attr(not(target_arch = "wasm32"), path = "world/native.rs")]
 mod files;
 pub mod live;
+mod town;
+mod track;
 #[cfg(target_arch = "wasm32")]
 pub use files::{decode_map, decode_picture};
 pub use files::Opening;
@@ -34,6 +38,8 @@ const SPACING: f32 = 1.5;
 const SPAN: f32 = (FIELD - 1) as f32 * SPACING;
 /// The field is laid anew this far from its middle, metres.
 const LEASH: f32 = 36.;
+/// Finer tiles come this near, in their own widths: all that a car sees well.
+const DETAIL: f64 = 0.25;
 /// The level with everything on it.
 const FINEST: u8 = map_format::LEVELS[map_format::LEVELS.len() - 1];
 /// Milliseconds a frame may spend on the field, and on uploading tiles: more
@@ -44,6 +50,9 @@ const UPLOAD_SHARE: f64 = 0.1;
 /// The map's ground gives way to what lies on it by this much, metres. Its
 /// heights here are a grid's, a few centimetres off beside a kerb.
 const BELOW: f32 = 0.12;
+
+/// Places are looked up in Mercator coordinates of this level.
+const LAID: u8 = 16;
 
 /// What a worker makes of a tile.
 pub struct Piece {
@@ -77,6 +86,10 @@ impl Wire for Piece {
         let at = bytes.len() - rest.len();
         Some(Self { ground, packed: Packed::read(bytes, at)? })
     }
+
+    fn trim(tile: &mut SemanticTile) {
+        town::trim(tile);
+    }
 }
 
 /// Heights around a place, on the storey that connects to the middle: a road
@@ -98,12 +111,11 @@ impl Field {
     /// Lays rings until `more` says no. True once all of them lie.
     fn lay(&mut self, ground: &Ground, mut more: impl FnMut() -> bool) -> bool {
         const MID: i32 = (FIELD / 2) as i32;
-        const Z: u8 = 16;
         let cell = |x: i32, y: i32| (y + MID) as usize * FIELD + (x + MID) as usize;
         // So near, Mercator is a plane.
         let at = |e: f64, n: f64| {
-            let (lat, lon) = crate::analysis::route::geographic(self.middle, e, n);
-            glam::DVec2::from(geo::mercator(lat, lon, Z))
+            let (lat, lon) = geographic(self.middle, e, n);
+            glam::DVec2::from(geo::mercator(lat, lon, LAID))
         };
         let o = at(0., 0.);
         let (east, north) = ((at(100., 0.) - o) * (f64::from(SPACING) / 100.), (at(0., 100.) - o) * (f64::from(SPACING) / 100.));
@@ -114,7 +126,7 @@ impl Field {
                 let inner = |v: i32| if v.abs() == r { v - v.signum() } else { v };
                 let near = if r == 0 { 0. } else { self.heights[cell(inner(x), inner(y))] };
                 let p = o + east * f64::from(x) + north * f64::from(y);
-                self.heights[cell(x, y)] = ground.beside([p.x, p.y], Z, self.base + f64::from(near)).map_or(near, |h| (h - self.base) as f32);
+                self.heights[cell(x, y)] = ground.beside([p.x, p.y], LAID, self.base + f64::from(near)).map_or(near, |h| (h - self.base) as f32);
             };
             for x in -r..=r {
                 put(x, -r);
@@ -161,6 +173,58 @@ impl Place {
     }
 }
 
+/// The car at the playhead, and how it came there.
+pub struct Moment<'a> {
+    pub geo: &'a GeoFrame,
+    pub poses: Poses<'a>,
+    pub route: &'a [Fix],
+    pub pose: Option<PoseSample>,
+    /// What moves the map now ([`World::off`]).
+    pub astray: Vec2,
+}
+
+/// Where the car is on the map.
+struct Matched {
+    /// In the plane of the poses.
+    at: [f64; 2],
+    time: f64,
+    /// What GPS lacks to be on the road, metres east and north.
+    off: Option<DVec2>,
+    /// Metres above the ellipsoid.
+    level: Option<f64>,
+    enclosed: f32,
+}
+
+/// The way here, [`track::STEP`] apart, without what came before a gap.
+fn places(scene: &Moment, place: impl Fn(f64, f64) -> DVec2) -> Vec<track::Place> {
+    /// Seconds after which a fix no longer counts, while driving.
+    const LOST: f64 = 2.5;
+    let mut out: Vec<track::Place> = vec![];
+    let (Poses::Local(poses), Some(pose)) = (scene.poses, &scene.pose) else { return out };
+    let near = |t: f64| {
+        let i = scene.route.partition_point(|f| f.time <= t);
+        [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| scene.route.get(i)).any(|f| (f.time - t).abs() < LOST)
+    };
+    let end = poses.partition_point(|p| p.time <= pose.time);
+    let mut metres = pose.meters;
+    let mut last = place(pose.east, pose.north);
+    let (s, c) = (pose.heading - scene.geo.map_rotation()).sin_cos();
+    out.push(track::Place { at: last, along: DVec2::new(c, s), fix: near(pose.time) });
+    for p in poses[..end].iter().rev() {
+        if pose.meters - p.meters > track::BACK { break; }
+        if metres - p.meters >= track::STEP {
+            let at = place(p.east, p.north);
+            if (last - at).length() > 0.5 {
+                out.push(track::Place { at, along: (last - at).normalize(), fix: near(p.time) });
+                (metres, last) = (p.meters, at);
+            }
+        }
+        if p.gap { break; }
+    }
+    out.reverse();
+    out
+}
+
 pub struct World {
     map: Map<Piece>,
     pub renderer: MapRenderer,
@@ -178,9 +242,9 @@ pub struct World {
     seen: (wgpu::Texture, wgpu::TextureView),
     seen_at: [[f32; 4]; 2],
     stripes: usize,
-    /// Since when the map has all around the car, and how far it took over.
-    since: Option<f64>,
-    shown: f32,
+    towns: town::Towns,
+    matched: Option<Matched>,
+    shown: bool,
     now: f64,
     /// Milliseconds since the frame before.
     passed: f64,
@@ -201,7 +265,7 @@ impl World {
         Self {
             watch: Default::default(), estimate: None, seen: (seen.clone(), seen.create_view(&Default::default())), seen_at: [[0.; 4]; 2], stripes: 0,
             map, renderer, ground: Ground::default(), waiting: VecDeque::new(), draw: vec![], field: None, laying: None, stale: false,
-            place: None, since: None, shown: 0., now: 0., passed: 0., samples: target.samples,
+            place: None, towns: Default::default(), matched: None, shown: false, now: 0., passed: 0., samples: target.samples,
         }
     }
 
@@ -210,6 +274,12 @@ impl World {
     pub fn made_up(r: &Renderer, store: impl map_runtime::MapSource + 'static) -> Self {
         let map = Map::new(Box::new(store), Select::Channel("rolling".into()), Budget::default(), Decoder::inline(1e3));
         Self::new(r, map, &std::array::from_fn(|_| map_render::Picture { size: [4, 4], rgba: vec![99; 64] }))
+    }
+
+    /// Where on the map the car stands: radians, and metres above the ellipsoid.
+    #[cfg(all(test, feature = "native"))]
+    pub fn standing(&self) -> Option<(f64, f64, f64)> {
+        self.place.map(|p| geo::geographic(p.pose.origin))
     }
 
     /// The scene's pictures that the map looks things up in, whenever they are
@@ -232,26 +302,33 @@ impl World {
 
     /// Whether the map is the world now.
     pub fn shown(&self) -> bool {
-        self.shown >= 1.
+        self.shown
+    }
+
+    /// How far below something the car is, 0 to 1.
+    pub fn enclosed(&self) -> f32 {
+        self.matched.as_ref().filter(|_| self.shown).map_or(0., |m| m.enclosed)
     }
 
     /// Loads around the car, and brings the scene's slope up to date. Returns
     /// whether that changes the picture.
-    pub fn update(&mut self, r: &mut Renderer, geo_frame: Option<&GeoFrame>, now: f64) -> bool {
+    pub fn update(&mut self, r: &mut Renderer, scene: Option<Moment>, now: f64) -> bool {
         self.passed = (now - std::mem::replace(&mut self.now, now)).clamp(0., 400.);
-        let was = (self.place, self.shown());
-        let Some(geo_frame) = geo_frame.filter(|g| g.presence > 0.) else {
-            (self.place, self.shown, self.since) = (None, 0., None);
+        let was = (self.place, self.shown);
+        let Some(scene) = scene.filter(|s| s.geo.presence > 0.) else {
+            (self.place, self.shown) = (None, false);
             return was.1;
         };
-        let (lat, lon) = geo_frame.car();
-        let height = self.height(geo_frame);
+        let geo_frame = scene.geo;
+        let car = geo_frame.car();
+        // What is known of the ground, however coarse: tiles load by distance.
+        let height = self.height(geo_frame).or_else(|| self.ground.top(car.0, car.1));
         let mut changed = self.load(&Place::new(geo_frame, height.unwrap_or(0.)), r, now);
-        self.follow((lat, lon));
-        let covered = self.height(geo_frame).is_some() && self.covers((lat, lon));
-        self.since = if covered { self.since.or(Some(now)) } else { None };
-        self.shown = f32::from(u8::from(covered));
-        if self.shown() {
+        let (known, came) = self.towns.follow(car, |id| self.map.semantic(id));
+        if known { self.track(&scene, came); }
+        self.follow(car);
+        self.shown = known && self.height(geo_frame).is_some() && self.covers(car);
+        if self.shown {
             let field = self.field.as_ref().expect("covered");
             r.lift.grade.drape(&r.gpu.queue, field.of(), &field.heights);
             r.lift.grade.lie(geo_frame.enu_to_scene(field.middle).inverse(), SPAN + SPACING);
@@ -259,29 +336,84 @@ impl World {
         } else {
             self.place = None;
         }
-        changed |= was != (self.place, self.shown());
+        changed |= was != (self.place, self.shown);
         changed
+    }
+
+    /// Finds the road the car came along, and its storey: every two metres, and
+    /// after a jump or new tiles.
+    fn track(&mut self, scene: &Moment, came: bool) {
+        let Some(pose) = &scene.pose else { return };
+        let here = [pose.east, pose.north];
+        let gone = |m: &Matched| (m.at[0] - here[0]).hypot(m.at[1] - here[1]);
+        let jumped = self.matched.as_ref().is_none_or(|m| gone(m) > 25. || pose.time < m.time - 0.01 || pose.time > m.time + 20.);
+        if !jumped && !came && !self.stale && self.matched.as_ref().is_some_and(|m| gone(m) < 2.) { return; }
+        // By GPS alone: what moves the map now isn't evidence.
+        let by_gps = scene.geo.corrected(0., 0., 0.).moved(-f64::from(scene.astray.x), -f64::from(scene.astray.y));
+        let middle = by_gps.car();
+        let places = places(scene, |e, n| DVec2::from(local_position(middle, by_gps.ground(e, n))));
+        let ways = self.towns.ways(middle, track::BACK);
+        let roads = track::Roads::new(&ways, &places);
+        let last = self.matched.as_ref().filter(|_| !jumped);
+        let found = roads.astray(&places, last.and_then(|m| m.off));
+        // Settles instead of following every fix.
+        let off = match (last.and_then(|m| m.off), found) {
+            // The lanes in sight say it better, and count from here.
+            (Some(a), Some(b)) => Some(a.lerp(b, if self.watch.estimate.is_some_and(|e| e.confidence > 0.45) { 0.02 } else { 0.25 })),
+            (_, b) => b,
+        };
+        let at16 = |p: DVec2| {
+            let (lat, lon) = geographic(middle, p.x, p.y);
+            geo::mercator(lat, lon, LAID)
+        };
+        let ground = &self.ground;
+        let level = roads.storey(&places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID))
+            .or_else(|| last.and_then(|m| m.level));
+        // Something above, before, here and behind.
+        let along = places.last().map_or(DVec2::Y, |p| p.along);
+        let covered = level.map_or(0, |level| (-4..=4i32).filter(|k| {
+            let p = off.unwrap_or(DVec2::ZERO) + along * (f64::from(*k) * 6.);
+            ground.both(at16(p), LAID).is_some_and(|[_, high]| high - level > 2.6 + 1.2 * f64::from(k.abs()))
+        }).count());
+        self.matched = Some(Matched { at: here, time: pose.time, off, level, enclosed: covered as f32 / 9. });
+        // The field continues one storey. If that was the wrong one, another
+        // is due before anyone sees it.
+        if let (Some(level), Some(held)) = (level, self.height(scene.geo)) {
+            if (held - level).abs() > 1.6 { (self.field, self.laying) = (None, None); }
+        }
+    }
+
+    /// Metres east and north that the map has to move for the car to be on its
+    /// road. None while no road explains the way driven.
+    pub fn off(&self) -> Option<Vec2> {
+        self.matched.as_ref().filter(|_| self.shown)?.off.map(|o| -o.as_vec2())
     }
 
     /// Holds the map against the lines the car sees. Returns whether that
     /// changes the picture.
     pub fn watch(&mut self, r: &Renderer, geo_frame: &GeoFrame, log: &Log, time: f64, car: &PoseSample) -> bool {
         let Some(place) = &self.place else { return false };
-        let new = self.watch.see(log, time, car, || {
+        let towns = &self.towns;
+        let to_scene = geo_frame.enu_to_scene(geo_frame.car());
+        let busy: Vec<(Vec2, f32)> = towns.0.iter().flat_map(|t| {
+            let by = DVec2::from(local_position(geo_frame.car(), t.middle())).as_vec2();
+            t.busy.iter().map(move |b| (b.0 + by, b.1)).filter(|b| b.0.length() < 80.)
+        }).map(|(p, reach)| (to_scene.transform_point3(p.extend(0.)).xz(), reach)).collect();
+        let plain = |p: Vec2| busy.iter().all(|b| b.0.distance(p) > b.1);
+        let new = self.watch.see(log, time, car, r.scenery.snap().right as f32, plain, || {
             /// Metres from the car, beyond which no line is seen well.
             const NEAR: f32 = 60.;
-            r.scenery.details.tiles.iter().flat_map(|(id, d)| {
-                let to = geo_frame.enu_to_scene(id.center());
+            towns.0.iter().flat_map(|t| {
+                let to = geo_frame.enu_to_scene(t.middle());
                 let car = to.inverse().transform_point3(Vec3::ZERO).truncate();
-                d.regional.iter().flat_map(|r| &r.paint).filter(move |p| p.points.iter().any(|q| Vec2::from(*q).distance(car) < NEAR))
-                    .filter_map(move |p| live::Shape::new(p.points.iter().map(|q| to.transform_point3(Vec2::from(*q).extend(0.)).xz()).collect()))
+                t.near(car, NEAR).filter_map(move |o| live::Shape::new(o.ring.iter().map(|q| to.transform_point3(q.extend(0.)).xz()).collect()))
             }).collect()
         });
         self.seen_at = self.watch.placement(car);
         if !new { return false; }
         // By GPS alone, as every estimate counts. Never against one set by hand.
         let snap = r.scenery.snap();
-        self.estimate = self.watch.estimate.filter(|e| e.confidence > 0.4 && crate::scenery::nudge() == Default::default())
+        self.estimate = self.watch.estimate.filter(|e| e.confidence > 0.3 && crate::scenery::nudge() == Default::default())
             .map(|e| Estimate { right: e.right + snap.right, yaw: e.yaw + snap.yaw, ..e });
         super::texture::write_pixels(&r.gpu.queue, &self.seen.0, bytemuck::cast_slice(&self.watch.picture()));
         let back = place.scene.inverse();
@@ -297,22 +429,23 @@ impl World {
         self.estimate.filter(|_| self.shown())
     }
 
-    /// Whether the finest tiles, the only ones with streets, are there: to take
-    /// over all around the car, and then for as long as it stands on one.
+    /// Whether there are streets: to take over the finest tiles around the car,
+    /// then whatever has them, for as long as it is on the map.
     fn covers(&self, car: (f64, f64)) -> bool {
-        const AROUND: f64 = 110.;
-        let fine = |e: f64, n: f64| {
-            let (lat, lon) = crate::analysis::route::geographic(car, e, n);
-            self.draw.contains(&TileId::containing(lat, lon, FINEST))
+        const AROUND: f64 = 45.;
+        let has = |e: f64, n: f64, z: u8| {
+            let (lat, lon) = geographic(car, e, n);
+            self.draw.contains(&TileId::containing(lat, lon, z))
         };
-        fine(0., 0.) && (self.shown() || [(AROUND, 0.), (-AROUND, 0.), (0., AROUND), (0., -AROUND)].into_iter().all(|(e, n)| fine(e, n)))
+        if self.shown { return has(0., 0., FINEST) || has(0., 0., UNIT); }
+        [(0., 0.), (AROUND, 0.), (-AROUND, 0.), (0., AROUND), (0., -AROUND)].into_iter().all(|(e, n)| has(e, n, FINEST))
     }
 
     /// Of the ground under the car, on its storey.
     fn height(&self, geo_frame: &GeoFrame) -> Option<f64> {
         let (lat, lon) = geo_frame.car();
         let field = self.field.as_ref()?;
-        let (e, n) = crate::analysis::route::local_position(field.middle, (lat, lon));
+        let (e, n) = local_position(field.middle, (lat, lon));
         // Within what was laid.
         if e.abs().max(n.abs()) > f64::from(SPAN) / 2. - 4. { return None; }
         Some(field.at(Vec2::new(e as f32, n as f32)))
@@ -324,7 +457,7 @@ impl World {
             let ahead = turn.inverse().transform_vector3(r.camera.forward());
             (pose.axes[0] * f64::from(ahead.x) + pose.axes[1] * f64::from(ahead.y) + pose.axes[2] * f64::from(ahead.z)).normalize()
         });
-        view.detail = f64::from(self.renderer.quality.models.max(0.7));
+        view.detail = DETAIL * f64::from(self.renderer.quality.models.max(0.7));
         let selection = self.map.update(&view, now);
         for id in &selection.evicted {
             self.waiting.retain(|t| t.packed.id() != *id);
@@ -353,7 +486,7 @@ impl World {
     /// Keeps the field about the car.
     fn follow(&mut self, car: (f64, f64)) {
         let from = |f: &Field| {
-            let (e, n) = crate::analysis::route::local_position(f.middle, car);
+            let (e, n) = local_position(f.middle, car);
             Vec2::new(e as f32, n as f32)
         };
         // A jump: another place, and maybe another storey.
@@ -361,10 +494,8 @@ impl World {
         if self.laying.is_none() {
             let held = self.field.as_ref().map(|f| (from(f).length(), f)).filter(|f| f.0 < SPAN / 3.);
             if held.is_none_or(|(d, _)| d > LEASH) || self.stale {
-                let base = match held {
-                    Some((_, f)) => Some(f.at(from(f))),
-                    None => self.ground.top(car.0, car.1),
-                };
+                let level = self.matched.as_ref().and_then(|m| m.level);
+                let base = held.map(|(_, f)| f.at(from(f))).or(level).or_else(|| self.ground.top(car.0, car.1));
                 self.stale = false;
                 self.laying = base.map(|base| Field::new(car, base));
             }
@@ -425,6 +556,7 @@ impl World {
             lamps: uniform.street,
             seen: self.seen_at,
             sight: scene.focus.map_or(glam::Vec4::ZERO, |(at, reach)| back.transform_vector3(at - eye).extend(reach)),
+            cut: [if scene.focus.is_some() { (self.enclosed() * 4.).min(1.) } else { 0. }, 2.7, 30.],
             sky: uniform.solar[3] > 0.5,
         });
         let above = (eye.y - scene.ground).max(0.5);
@@ -461,36 +593,67 @@ pub struct Seen {
     pub focus: Option<(Vec3, f32)>,
 }
 
-/// The scene's light, as the map's materials take it: by day they were made for
-/// [`Light::DAY`], which the scene's own noon stands for.
+/// The scene's light, as the map's materials take it. [`Light::DAY`] is what they
+/// were made for and warm already, so the recorded sky only counts against the
+/// scene's own noon, and its colours mostly in brightness: eyes adapt, and
+/// asphalt stays grey until the sun is about to set.
 fn light(u: &FrameUniform, toward: Vec3) -> Light {
     let v = |a: [f32; 4]| Vec3::from_slice(&a[..3]);
+    let bright = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-5);
     let recorded = u.solar[3] > 0.5;
     let noon = if recorded { crate::render::daylight::midday() } else { Lighting::live(false) };
     let night = if recorded { u.scenery[3] } else { u.zenith[3].max(0.) };
+    let smooth = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0., 1.); t * t * (3. - 2. * t) };
     // `exposure` in scene.wgsl.
     let open = if recorded {
-        let t = ((u.to_sun[1] - 0.25) / 0.4).clamp(0., 1.);
-        let day = 1.95 + (1.65 - 1.95) * t * t * (3. - 2. * t);
+        let day = 1.95 + (1.65 - 1.95) * smooth(0.25, 0.65, u.to_sun[1]);
         day + (1. - day) * night
     } else { 1. };
     let full = if recorded { 1.65 } else { 1. };
-    let part = |now: Vec3, noon: Vec3| now * open / (noon * full);
+    // By the height of the sun: from about 9 degrees down to 1.
+    let dusk = if recorded { 1. - smooth(0.02, 0.16, u.solar[1]) } else { night };
+    let part = |now: Vec3, noon: Vec3, hue: f32| {
+        let (a, b) = (bright(now), bright(noon));
+        let tone = (now.max(Vec3::splat(1e-5)) / a) / (noon / b);
+        tone.powf(hue) * (a * open / (b * full))
+    };
     let filled = noon.fill_intensity / std::f32::consts::PI;
-    let sky = part(v(u.sky), noon.sky * filled);
+    let sky = part(v(u.sky), noon.sky * filled, 0.25 + 0.6 * dusk);
     Light {
         toward,
-        sun: Light::DAY.sun * part(v(u.sun), noon.sun_color * noon.sun_intensity),
+        sun: Light::DAY.sun * part(v(u.sun), noon.sun_color * noon.sun_intensity, 0.25 + 0.5 * dusk),
         sky: Light::DAY.sky * sky,
-        ground: Light::DAY.ground * part(v(u.ground), noon.ground * filled),
+        ground: Light::DAY.ground * part(v(u.ground), noon.ground * filled, 0.25 + 0.6 * dusk),
         bounce: Light::DAY.bounce * sky,
         haze: v(u.fog) * open,
-        dome: part(v(u.horizon) + v(u.zenith), noon.horizon + noon.zenith),
+        dome: part(v(u.horizon) + v(u.zenith), noon.horizon + noon.zenith, 1.),
         exposure: 1.,
         adapt: night < 0.5,
         lamps: night,
         ..Light::DAY
     }
+}
+
+#[test]
+fn asphalt_is_grey_in_any_daylight() {
+    use crate::analysis::celestial::{Bearing, Sky};
+    let rig = crate::render::camera::CameraRig::new(crate::render::camera::View::Follow, 1.);
+    let sky = |altitude: f64| Sky { sun: Bearing { altitude: altitude.to_radians(), azimuth: 4. }, moon: Bearing { altitude: -0.5, azimuth: 2. }, phase: 0.5 };
+    let on_road = |altitude: f64| {
+        let day = crate::render::daylight::Daylight::new(&sky(altitude), 1.);
+        let u = FrameUniform::recorded(&rig, &day, Default::default(), 0., true, &crate::render::quality::Quality::Full.budget(), true);
+        let l = light(&u, Vec3::Y);
+        (l.sky + l.sun * u.to_sun[1], l.sky)
+    };
+    let noon = on_road(35.).0;
+    for altitude in [8., 12., 20., 35., 60.] {
+        let (sunny, shade) = on_road(altitude);
+        assert!(sunny.x / sunny.z < 1.25, "{altitude}: {sunny}");
+        assert!(shade.x / shade.z < 1.02, "{altitude}: {shade}");
+        // Bright enough to see, and not twice exposed.
+        assert!((0.5..1.25).contains(&(sunny.y / noon.y)), "{altitude}: {sunny} at noon {noon}");
+    }
+    assert!(on_road(-14.).0.y < 0.25 * noon.y);
 }
 
 

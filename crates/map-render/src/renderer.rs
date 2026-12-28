@@ -1038,7 +1038,7 @@ mod tests {
         })).unwrap();
         let mut r = MapRenderer::within(&device, &queue, TextureFormat::Rgba8Unorm, 4, Depth::Usual, &std::array::from_fn(|_| crate::Picture { size: [4, 4], rgba: vec![99; 64] }));
         let zero = [[0.; 4]; 2];
-        r.host = Some(Host { clip: Mat4::IDENTITY, scene: Mat4::IDENTITY, cast: None, below: 0.1, beam: [0.; 4], lamps: zero, seen: zero, sight: glam::Vec4::ZERO, sky: true });
+        r.host = Some(Host { clip: Mat4::IDENTITY, scene: Mat4::IDENTITY, cast: None, below: 0.1, beam: [0.; 4], lamps: zero, seen: zero, sight: glam::Vec4::ZERO, cut: [0.; 3], sky: true });
         let (lat, lon) = TileId { z: 16, x: 34_000, y: 23_000 }.at(0.07, 0.17);
         r.stripe(Pose::new(lat, lon, 0.), &[Stripe { ends: [Vec3::ZERO, Vec3::new(3., 0.2, -4.)], width: 0.12 }]);
         assert_eq!(r.stripes.as_ref().unwrap().1.solid, 6);

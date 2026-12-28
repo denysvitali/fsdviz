@@ -546,7 +546,7 @@ impl SceneLayer for Aerial {
         // them. Only a standalone photograph has no vector reference.
         let vectors = f.layers.has(Toggle::RealBuildings) || r.display_mode.uses_map();
         // The lines the car sees say more than the middle of the street.
-        if let Some(lanes) = r.world.as_ref().and_then(|w| w.estimate()) { r.scenery.road = Some(lanes); }
+        if r.mapped() { r.scenery.road = r.world.as_ref().and_then(|w| w.estimate()); }
         let observation = if measure {
             self.snapped = now;
             self.sampled = mask.asphalt(&aligned).unwrap_or_default();

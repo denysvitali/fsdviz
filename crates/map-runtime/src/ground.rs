@@ -86,6 +86,11 @@ impl Raster {
         self.pick(at, |[low, high]| if high - low < STOREY || (high - near).abs() < (near - low).abs() { high } else { low })
     }
 
+    /// The lowest and the highest.
+    fn both(&self, at: [f64; 2]) -> Option<[f64; 2]> {
+        Some([self.pick(at, |l| l[0])?, self.pick(at, |l| l[1])?])
+    }
+
     fn pick(&self, [u, v]: [f64; 2], which: impl Fn([f32; 2]) -> f32) -> Option<f64> {
         let last = self.nodes - 1;
         let (x, y) = (u.clamp(0., 1.) * last as f64, v.clamp(0., 1.) * last as f64);
@@ -129,10 +134,19 @@ impl Ground {
     /// The surface closest to the height `near`, from the finest tile there, at
     /// a place in Web Mercator of level `z` ([`geo::mercator`]).
     pub fn beside(&self, at: [f64; 2], z: u8, near: f64) -> Option<f64> {
+        self.finest(at, z, |raster, at| raster.beside(at, near))
+    }
+
+    /// The lowest and the highest surface at such a place.
+    pub fn both(&self, at: [f64; 2], z: u8) -> Option<[f64; 2]> {
+        self.finest(at, z, Raster::both)
+    }
+
+    fn finest<T>(&self, at: [f64; 2], z: u8, read: impl Fn(&Raster, [f64; 2]) -> Option<T>) -> Option<T> {
         LEVELS.iter().rev().find_map(|&level| {
             let [x, y] = at.map(|v| v * (f64::from(level) - f64::from(z)).exp2());
             let id = TileId::new(level, x.max(0.) as u32, y.max(0.) as u32)?;
-            self.tiles.get(&id)?.beside([x.fract(), y.fract()], near)
+            read(self.tiles.get(&id)?, [x.fract(), y.fract()])
         })
     }
 
@@ -221,6 +235,9 @@ mod tests {
         }
         let (lat, lon) = TILE.at(1.1, 0.4);
         assert_eq!(g.top(lat, lon), None);
+        let (lat, lon) = TILE.at(0.1, 0.4);
+        let [low, high] = g.both(geo::mercator(lat, lon, 16), 16).unwrap();
+        assert!((low - 271.).abs() < 1e-3 && (high - 276.).abs() < 1e-3);
     }
 
     #[test]

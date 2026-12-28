@@ -326,6 +326,7 @@ fn embossed(n: vec3f, rel: vec3f) -> vec3f {
 @fragment
 fn fs_ground(in: TileOut) -> @location(0) vec4f {
     let foot = footprint(in.rel);
+    if (frame.cut.x > 0.0 && in_the_way(in.rel, in.clip.xy)) { discard; }
     let n = upright(in);
     across = dpdx(in.site.xz);
     down = dpdy(in.site.xz);
@@ -340,6 +341,8 @@ fn fs_ground(in: TileOut) -> @location(0) vec4f {
         if (gone > 0.0) { albedo = mix(albedo, asphalt(in, foot), gone); }
     } else {
         albedo = ground_albedo(in, foot);
+        // Where the car went is a road.
+        if ((in.kind.x == PAVING || in.kind.x == KERB || in.kind.x == GRASS) && driven_through(in.rel)) { albedo = asphalt(in, foot); }
     }
     var c = lit(albedo, embossed(n, in.rel), in.rel, 1.0);
     if (in.kind.x == 1u && in.kind.y != 0u) {
@@ -381,7 +384,7 @@ fn tiles(in: TileOut, n: vec3f, foot: f32) -> vec3f {
 @fragment
 fn fs_built(in: TileOut) -> @location(0) vec4f {
     let foot = footprint(in.rel);
-    if (in_the_way(in.rel, in.clip.xy)) { discard; }
+    if (in_the_way(in.rel, in.clip.xy) || driven_through(in.rel)) { discard; }
     let n = upright(in);
     let p = in.site;
     // Walls are textured across and up, the rest from above.
