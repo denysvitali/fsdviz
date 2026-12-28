@@ -1,5 +1,3 @@
-// Where the published map can take over from the older pages, and the way
-// there and back with the same view.
 import { storeUrl } from "./store";
 
 const radians = Math.PI / 180;
@@ -16,15 +14,6 @@ const metresPerPixel = (lat: number, zoom: number) => (40_075_017 * Math.cos(lat
 export type Eye = { lat: number; lon: number; above: number; heading: number; pitch: number };
 export type Flat = { lat: number; lon: number; zoom: number; bearing: number; pitch: number };
 
-/** The explorer's eye as a view of the flat map (`?map`). */
-export function toFlat({ lat, lon, above, heading, pitch }: Eye, tall: number): Flat {
-  const down = Math.max(15, Math.min(90, -pitch));
-  const distance = Math.max(above, 60) / Math.sin(down * radians);
-  const [north, east] = ahead(lat, heading, above < 60 ? 0 : distance * Math.cos(down * radians));
-  const zoom = Math.log2(metresPerPixel(lat, 0) / (distance / (1.5 * tall)));
-  return { lat: lat + north, lon: lon + east, zoom: Math.min(20, Math.max(3, zoom)), bearing: heading, pitch: 90 - down };
-}
-
 export function toEye({ lat, lon, zoom, bearing, pitch }: Flat, tall: number): Eye {
   const distance = 1.5 * tall * metresPerPixel(lat, zoom);
   const [north, east] = ahead(lat, bearing, -distance * Math.sin(pitch * radians));
@@ -34,10 +23,6 @@ export function toEye({ lat, lon, zoom, bearing, pitch }: Flat, tall: number): E
 function mapStoreQuery() {
   const maps = new URLSearchParams(location.search).get("maps");
   return maps ? `&maps=${encodeURIComponent(maps)}` : "";
-}
-
-export function flatLink(f: Flat) {
-  return `./?map${mapStoreQuery()}#${f.zoom.toFixed(2)}/${f.lat.toFixed(6)}/${f.lon.toFixed(6)}/${f.bearing.toFixed(1)}/${f.pitch.toFixed(0)}`;
 }
 
 /** `ground` is the height above sea level there. Without one it opens on the

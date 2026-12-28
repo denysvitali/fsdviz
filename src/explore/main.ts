@@ -1,7 +1,7 @@
 // The page around the map explorer (crates/map-explorer, docs/maps.md).
 // `?explore` is for everyone, `?inspect` the same with the map's innards.
 import type { Explorer } from "../../crates/map-explorer/pkg/map_explorer";
-import { flatLink, toFlat } from "./coverage";
+import { Gesture, type Point } from "./gesture";
 import { storeUrl } from "./store";
 import leaves from "../../assets/landscape/leaves.webp?url";
 import bark from "../../assets/landscape/bark.webp?url";
@@ -47,12 +47,17 @@ root.innerHTML = `
     <p>The 3D map hasn't been published at this address. It will open by itself once it has.</p>
     <p><a href="./">Watch the replay</a><a href="./?map#13/46.00353/8.95214">Open the street map</a></p>
   </section>
+  <div class="bar zoom" role="group" aria-label="Zoom">
+    <button id="closer" aria-label="Zoom in">+</button>
+    <button id="farther" aria-label="Zoom out">−</button>
+  </div>
   <button id="forward" class="bar" aria-label="Move forward">▲</button>
   <details id="help" class="bar"><summary aria-label="Controls">?</summary>
-    <dl class="touch"><dt>Pinch</dt><dd>zoom out past the rooftops to the aerial map, or in to the street</dd>
-    <dt>One finger</dt><dd>look around</dd><dt>Two fingers</dt><dd>above the roofs: move and turn the map</dd>
+    <dl class="touch"><dt>Pinch</dt><dd>zoom in or out</dd>
+    <dt>Drag</dt><dd>look around on the street or pan from above</dd>
+    <dt>Two fingers</dt><dd>twist to rotate or slide up and down to tilt</dd>
     <dt>▲</dt><dd>go ahead</dd><dt>Double-tap</dt><dd>a step closer</dd></dl>
-    <dl class="keys"><dt>Wheel, pinch</dt><dd>zoom out past the rooftops to the aerial map, or in to the street</dd><dt>Drag</dt><dd>look around</dd>
+    <dl class="keys"><dt>Wheel, pinch</dt><dd>zoom in or out</dd><dt>Drag</dt><dd>look around</dd>
     <dt>Right-drag</dt><dd>move the map, above the roofs</dd><dt>W A S D</dt><dd>move, or pick the turn on a ride</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
     <dt>Double-click</dt><dd>a step closer</dd><dt>Space</dt><dd>ride, stop</dd><dt>R</dt><dd>usual view</dd><dt>1–4</dt><dd>ride, street, roofs, bird's eye</dd></dl></details>
   <footer id="credits"></footer>`;
@@ -139,92 +144,108 @@ const point = (e: { clientX: number; clientY: number }) => {
   return [((e.clientX - box.left) / box.width) * 2 - 1, 1 - ((e.clientY - box.top) / box.height) * 2] as const;
 };
 
-type Point = { x: number; y: number };
 const fingers = new Map<number, Point>();
-let pressed = { x: 0, y: 0, at: 0 };
-let tapped = { x: 0, y: 0, at: 0 };
-/** After a pinch the finger that stays doesn't turn the view. */
-let pinched = false;
-/** Radians the fingers must turn before the map does. */
-const TWIST = 0.14;
-let twisted = 0;
+type Tap = Point & { at: number };
+let pressed: Tap | undefined, tapped: Tap | undefined;
+let drag: Point | undefined;
+let pan = false;
+let gesture: Gesture | undefined;
+let moved = false;
 
-// Only a zoom gesture can leave Explore, never a high starting position,
-// a ride or a keyboard move. Allow for the camera easing after the gesture.
-let zoomingOutUntil = 0;
-function zoomDirection(out: boolean) {
-  zoomingOutUntil = out && !inspecting ? performance.now() + 1000 : 0;
+const screen = (p: Point) => point({ clientX: p.x, clientY: p.y });
+function flushGesture() {
+  if (!gesture || !moved || !explorer) return;
+  moved = false;
+  const change = gesture.move([...fingers.values()]);
+  if (!change) return;
+  if (change.tilt !== undefined) explorer.look(0, change.tilt * 1.8 / stage.clientHeight);
+  else explorer.pinch(...screen(change.from), ...screen(change.to), change.spread, change.rotation);
+}
+
+function beginDrag(from: Point, touch: boolean, right = false) {
+  // Keep the same gesture for the whole drag, even across sloping ground.
+  pan = right || (touch && !!explorer && !riding() && explorer.whereabouts()[2] >= 30);
+  drag = from;
 }
 
 stage.addEventListener("contextmenu", (e) => e.preventDefault());
 stage.addEventListener("pointerdown", (e) => {
-  if (e.button && e.button !== 2) return;
+  if ((e.button && e.button !== 2) || fingers.size >= 2) return;
   (document.activeElement as HTMLElement | null)?.blur();
   stage.setPointerCapture(e.pointerId);
-  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  pressed = fingers.size === 1 ? { x: e.clientX, y: e.clientY, at: e.timeStamp } : { ...pressed, at: 0 };
-  pinched = fingers.size > 1 || e.button === 2;
-  twisted = 0;
+  const at = { x: e.clientX, y: e.clientY };
+  fingers.set(e.pointerId, at);
+  if (fingers.size === 1) {
+    pressed = e.button ? undefined : { ...at, at: e.timeStamp };
+    beginDrag(at, e.pointerType === "touch", e.button === 2);
+  } else {
+    pressed = tapped = drag = undefined;
+    gesture = new Gesture([...fingers.values()]);
+  }
   explorer?.grab();
   wake();
 });
-/** What two points of the page do to the map: middle, spread and angle. */
-function pair([a, b]: Point[]) {
-  const [x, y] = point({ clientX: (a.x + b.x) / 2, clientY: (a.y + b.y) / 2 });
-  return { x, y, spread: Math.max(24, Math.hypot(a.x - b.x, a.y - b.y)), angle: Math.atan2(a.y - b.y, a.x - b.x) };
-}
 stage.addEventListener("pointermove", (e) => {
-  const from = fingers.get(e.pointerId);
-  if (!from || !explorer) return;
+  if (!fingers.has(e.pointerId) || !explorer) return;
   const to = { x: e.clientX, y: e.clientY };
-  if (fingers.size > 1) {
-    const before = pair([...fingers.values()]);
-    fingers.set(e.pointerId, to);
-    if (![...fingers.keys()].slice(0, 2).includes(e.pointerId)) return;
-    const after = pair([...fingers.values()]);
-    const turn = Math.atan2(Math.sin(after.angle - before.angle), Math.cos(after.angle - before.angle));
-    // Fingers never pinch quite straight.
-    const free = Math.abs(twisted) > TWIST;
-    if (!free) twisted += turn;
-    zoomDirection(after.spread < before.spread);
-    explorer.pinch(before.x, before.y, after.x, after.y, after.spread / before.spread, free ? turn : 0);
-  } else if (e.buttons & 2) {
-    const [a, b] = [point({ clientX: from.x, clientY: from.y }), point(e)];
-    explorer.pinch(...a, ...b, 1, 0);
-  } else if (!pinched) {
-    // The world follows the finger: a drag over the height turns by the view.
-    const turn = 1.05 / stage.clientHeight;
-    explorer.look(-(to.x - from.x) * turn, (to.y - from.y) * turn);
-  }
   fingers.set(e.pointerId, to);
+  if (gesture) {
+    moved = true;
+  } else if (drag) {
+    const dx = to.x - drag.x, dy = to.y - drag.y;
+    // A resting thumb or a second tap shouldn't nudge the map.
+    if (pressed && e.pointerType === "touch" && Math.hypot(dx, dy) < 5) return;
+    if (dx === 0 && dy === 0) return;
+    pressed = undefined;
+    if (pan) explorer.pinch(...screen(drag), ...screen(to), 1, 0);
+    else explorer.look(-dx * 1.05 / stage.clientHeight, dy * 1.05 / stage.clientHeight);
+    drag = to;
+  }
   wake();
 });
 const lift = (e: PointerEvent) => {
-  if (!fingers.delete(e.pointerId)) return;
-  // The second last ends a pinch.
-  if (fingers.size === (pinched && e.pointerType === "touch" ? 1 : 0)) explorer?.release();
+  if (!fingers.has(e.pointerId)) return;
+  flushGesture();
+  fingers.delete(e.pointerId);
+  gesture = undefined;
+  if (fingers.size) {
+    // Re-anchor on the remaining finger. Never continue zooming underneath it.
+    explorer?.grab();
+    beginDrag([...fingers.values()][0], true);
+  } else {
+    if (e.type !== "pointerup") explorer?.grab();
+    explorer?.release();
+    drag = undefined;
+  }
   wake();
-  if (e.type !== "pointerup" || e.button) return;
-  const still = (p: typeof pressed, ms: number) => e.timeStamp - p.at < ms && Math.hypot(e.clientX - p.x, e.clientY - p.y) < 12;
-  if (!still(pressed, 350)) return;
+  const still = (p: Tap | undefined, ms: number) => p && e.timeStamp - p.at < ms && Math.hypot(e.clientX - p.x, e.clientY - p.y) < 12;
+  if (e.type !== "pointerup" || !still(pressed, 350)) {
+    tapped = undefined;
+    return;
+  }
   if (still(tapped, 420)) {
-    tapped.at = 0;
+    tapped = undefined;
     if (!explorer?.approach(...point(e))) say("Nothing to stand on there");
   } else {
     tapped = { x: e.clientX, y: e.clientY, at: e.timeStamp };
     inspector?.pick(...point(e));
   }
 };
-for (const type of ["pointerup", "pointercancel"] as const) stage.addEventListener(type, lift);
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"] as const) stage.addEventListener(type, lift);
 stage.addEventListener("wheel", (e) => {
   e.preventDefault();
   if (fingers.size) return;
   // A trackpad's pinch comes as a wheel with Ctrl, in small steps.
   const turn = Math.max(-120, Math.min(120, e.deltaY * (e.deltaMode ? 30 : 1)));
-  zoomDirection(turn > 0);
   explorer?.wheel(...point(e), turn * (e.ctrlKey ? 0.01 : 0.0022));
   wake();
 }, { passive: false });
+for (const [id, step] of [["#closer", -1], ["#farther", 1]] as const) {
+  find(id).onclick = () => {
+    explorer?.wheel(0, 0, step * Math.log(2));
+    wake();
+  };
+}
 const forward = find("#forward");
 forward.addEventListener("pointerdown", (e) => {
   forward.setPointerCapture(e.pointerId);
@@ -304,11 +325,6 @@ function describe(now: number, always = false) {
   find("#ride").setAttribute("aria-pressed", String(s.riding));
   find("#street").setAttribute("aria-pressed", String(!s.riding && above < 5));
   find("#bird").setAttribute("aria-pressed", String(above > 300));
-  if (s.shown && above >= 2500 && now < zoomingOutUntil) {
-    zoomingOutUntil = 0;
-    const pitch = Number(explorer.link().split(",")[4]);
-    location.replace(flatLink(toFlat({ lat, lon, above, heading, pitch }, stage.clientHeight)));
-  }
   // Nothing half-made: bare land would look like a broken map.
   root.classList.toggle("shown", s.shown);
   if (!s.shown && s.needed) {
@@ -342,6 +358,7 @@ function tick(now: number) {
   requested = 0;
   if (!explorer) return;
   if (explorer.lost()) return void open(explorer.link());
+  flushGesture();
   const busy = explorer.frame(now);
   inspector?.label();
   if (busy) wake();

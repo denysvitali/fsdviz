@@ -69,9 +69,10 @@ Before publishing a new region compare it with Street View from both approaches 
 
 | | Keys and mouse | Touch |
 | --- | --- | --- |
-| Zoom between the street and a bird's eye view | wheel, trackpad pinch, Q E | pinch |
-| Look around, from above around the middle | drag | one finger |
-| Move and turn the map, above the roofs | right-drag moves it | two fingers |
+| Zoom between the street and a bird's eye view | wheel, trackpad pinch, Q E | pinch or tap + / − |
+| Look around on the street or during a ride | drag | one finger |
+| Pan above the roofs | right-drag | one finger |
+| Turn and tilt from above | drag | twist or slide two fingers vertically |
 | Move | W A S D or arrows, Shift for faster | hold ▲ to go ahead |
 | A step closer. On the street, go there | double-click | double-tap |
 | Ride along the street, stop | 1 or Space, A D choose the turn | Ride |
@@ -93,9 +94,9 @@ A link to a street without a height, and the page without a link, begin 350 m ab
 
 ### Older pages
 
-The welcome screen and bare `?map` links open `?explore`. Zoom out past 2.5 km above ground to switch to the aerial map. Zoom back in below 1.2 km where the rolling map has streets (`Region.units` in its snapshot) to return. The gap keeps small zoom changes from switching maps repeatedly.
+The welcome screen and bare `?map` links open `?explore`. Zooming out keeps you in the 3D explorer.
 
-Saved aerial views (`?map#zoom/lat/lon/bearing/pitch`) and the street picker open directly. **Street** and the list of cities still open Explore where it has coverage ([coverage.ts](../src/explore/coverage.ts)).
+Saved aerial views (`?map#zoom/lat/lon/bearing/pitch`) and the street picker open directly. Zooming in below 1.2 km on the aerial map opens Explore where the published map has streets. **Street** and the list of cities still open Explore where it has coverage ([coverage.ts](../src/explore/coverage.ts)).
 
 ### Performance
 

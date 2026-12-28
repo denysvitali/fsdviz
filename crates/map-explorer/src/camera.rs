@@ -43,7 +43,7 @@ const ROOFS: f64 = 22.;
 /// From here on the map sticks to the fingers. In between one trades that for
 /// a street to land on.
 const SKY: f64 = 90.;
-/// Where "Bird's eye" goes, and the end of zooming out.
+/// Where "Bird's eye" goes.
 pub const BIRD: f64 = 700.;
 const TOP: f64 = 12_000.;
 const CEILING: f64 = 40_000.;
@@ -319,7 +319,8 @@ impl Camera {
 
     /// Fingers on the glass or a new wheel turn: what still moved, rests.
     pub fn grab(&mut self) {
-        self.touch = Touch { down: true, ..Default::default() };
+        self.glide = None;
+        self.touch = Touch { down: true, settles: self.touch.settles, ..Default::default() };
         self.velocity = [0.; 2];
         self.arriving = false;
     }
@@ -333,10 +334,12 @@ impl Camera {
         self.zoom(from, to, -ln, twist, world);
     }
 
-    /// The fingers let go. What they were doing goes on for a moment.
+    /// Let drags coast, but keep the scale and bearing the fingers chose.
     pub fn release(&mut self) {
         let t = &mut self.touch;
         t.down = false;
+        t.speed[0] = 0.;
+        t.speed[3] = 0.;
         t.coasting = t.speed.iter().zip(REST).any(|(v, rest)| v.abs() > rest * 12.);
     }
 
@@ -914,16 +917,23 @@ mod tests {
         }
         p.run(&mut c, 2., STILL);
         assert!((c.height - p.0.top(c.lat, c.lon).unwrap() - EYE).abs() < 0.05);
-        // Out again, flung.
+        // Zoom stops at release, even after a fast pinch.
         c.grab();
         for _ in 0..12 {
             c.pinch([0.; 2], [0.; 2], -0.06, 0., p.world());
             c.update(1. / 60., &STILL, p.world(), None);
         }
         c.release();
-        let flung = c.height;
+        let released = c.height;
         p.run(&mut c, 0.1, STILL);
-        assert!(c.height > flung * 1.01);
+        assert!((c.height - released).abs() < 0.01);
+        c.grab();
+        c.look(0.1, 0., p.world());
+        c.update(1. / 60., &STILL, p.world(), None);
+        c.release();
+        let heading = c.heading;
+        p.run(&mut c, 0.1, STILL);
+        assert_ne!(c.heading, heading);
         c.grab();
         let stopped = c.eye();
         p.run(&mut c, 0.5, STILL);

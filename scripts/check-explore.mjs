@@ -123,9 +123,8 @@ try {
     await page.keyboard.down("Control");
     for (let i = 0; i < 3; i++) await page.mouse.wheel(0, 80);
     await page.keyboard.up("Control");
-    await page.waitForURL(url => url.search === "?map" && url.hash.includes("/"));
-    await page.locator("#terrain canvas").first().waitFor();
-    assert.equal(await page.locator("#fly").count(), 0);
+    await rests(page, 2600, Infinity);
+    assert.equal(new URL(page.url()).search, "?explore");
     // A saved aerial view stays there until the user zooms in.
     await page.goto(new URL(`?map&maps=./maps/#16/${lat}/${lon}/0/0`, site).href);
     await page.locator("#terrain canvas").first().waitFor();
@@ -166,7 +165,6 @@ try {
     await rests(phone, 1.4, 1.8);
     let up = 1.6;
     for (let i = 0; i < 12 && up < 500; i++) {
-      // Gently from the roofs up: a glide past 2.5 km would open the aerial map.
       await pinch(300, up < 150 ? 100 : 200);
       const now = await height(phone);
       assert(now > up, `A pinch went from ${up} to ${now} m`);
@@ -180,6 +178,19 @@ try {
     }
     await rests(phone, 1.4, 1.8);
     await drawn(phone, "landed");
+    // With one hand, zoom out and pan without turning the map.
+    await phone.getByRole("button", { name: "Zoom out" }).tap();
+    await rests(phone, 6, 14);
+    await phone.getByRole("button", { name: "Zoom in" }).tap();
+    await rests(phone, 1.4, 1.8);
+    await phone.locator("#bird").tap();
+    await rests(phone, 600, 800);
+    const above = await place(phone);
+    await send("touchStart", { x: 180, y: 320 });
+    await send("touchMove", { x: 235, y: 320 });
+    await send("touchEnd");
+    await phone.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, above.split(" · ")[0]);
+    assert.equal((await place(phone)).split(" · ")[2], above.split(" · ")[2]);
     await phone.locator("#help summary").tap();
     await phone.getByText("Double-tap").waitFor();
     await shoot(phone, "touch");
