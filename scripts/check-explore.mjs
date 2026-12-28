@@ -183,10 +183,12 @@ try {
   const address = `http://127.0.0.1:${host.address().port}${pathname}?explore`;
   await visitor.goto(address);
   await drawn(visitor, "elsewhere");
+  await rests(visitor, 1.4, 1.8);
   assert(asked.some((path) => path.startsWith("objects/")));
   asked = [];
   await visitor.goto(address);
   await drawn(visitor, "again");
+  await rests(visitor, 1.4, 1.8);
   assert.deepEqual([...new Set(asked)], ["channels/rolling.pb"], "The browser keeps what never changes");
   await visitor.close();
   host.close();
