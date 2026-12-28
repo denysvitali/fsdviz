@@ -1,9 +1,10 @@
 //! Copies of models: which level of detail each needs, in one list per form of
 //! a model and level for the whole view.
 use crate::models::{form, grows, usual, COUNT, LODS, MODELS, PIXELS};
+use crate::lamps::{Kind, Light, REACH};
 use crate::view::{Frustum, Pose};
 use map_format::wire::{put, take};
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Vec2, Vec3, Vec3Swizzles};
 use map_format::geo::{self, TileId};
 use map_format::mesh::Copy;
 use map_format::proto::Model;
@@ -108,6 +109,30 @@ impl Copies {
 
     pub fn bytes(&self) -> u64 {
         (self.all.len() * size_of::<Instance>()) as u64
+    }
+
+    /// The lamps near `at`, about it. `hidden` as in [`Lists::add`].
+    pub fn lamps(&self, at: &Pose, hidden: u16, out: &mut Vec<Light>) {
+        let to = self.pose.to(at);
+        for (model, chunk) in self.chunks.iter().filter(|c| hidden >> c.1.part & 1 == 0) {
+            // How far the lens is in front of the foot and below the top, as
+            // models.rs builds it.
+            let (kind, [metres, share], below) = match MODELS[*model] {
+                Model::Lamp => (Kind::Street, [0.1, 0.8], 0.),
+                Model::LampSuspended => (Kind::Street, [0., 0.], 0.27),
+                Model::LampWall => (Kind::Wall, [0.87, 0.], 0.08),
+                Model::Lantern => (Kind::Lantern, [0., 0.], 0.4),
+                _ => continue,
+            };
+            if to.transform_point3(chunk.centre).xz().length() - chunk.radius > REACH { continue; }
+            for c in &self.all[chunk.copies.clone()] {
+                let (sin, cos) = ((c.turn & 0xffff) as f32 / 65536. * std::f32::consts::TAU).sin_cos();
+                let (toward, high) = (Vec2::new(sin, -cos), (c.turn >> 16) as f32 * 1e-3 - below);
+                let reach = toward * (metres + share * (c.width & 0xffff) as f32 * 1e-3);
+                let lens = to.transform_point3(Vec3::from(c.foot) + Vec3::new(reach.x, high, reach.y));
+                if lens.xz().length() < REACH { out.push(Light { at: lens, high, toward: to.transform_vector3(Vec3::new(toward.x, 0., toward.y)).xz(), kind }); }
+            }
+        }
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -216,6 +241,14 @@ mod tests {
         lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), 0);
         let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..4].iter().map(|f| f[l].len()).sum::<usize>()).collect();
         assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
+        // A lamp reaches over the street it looks at, west here.
+        let lamp = Copies::new(&Site::new(id, 270.), &[(Model::Lamp, vec![Copy { at: [30_000, 30_000, 2500], yaw: 4712, height: 8000, width: 2000 }])]).unwrap();
+        let mut lit = vec![];
+        lamp.lamps(&tile.pose, 0, &mut lit);
+        let off = lit[0].at - Vec3::from(lamp.all[0].foot);
+        assert!(off.distance(Vec3::new(-1.7, 8., 0.)) < 0.02 && lit[0].toward.x < -0.99, "{off}");
+        lamp.lamps(&tile.pose, 0xffff, &mut lit);
+        assert_eq!(lit.len(), 1);
         // Turned away, and far enough for whole chunks to be behind.
         let (lat, lon) = id.at(-0.5, 1.5);
         let behind = View { pose: Pose::new(lat, lon, 274.), heading: 0.75 + std::f32::consts::PI, ..view };

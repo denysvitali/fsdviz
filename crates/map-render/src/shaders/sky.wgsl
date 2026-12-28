@@ -31,6 +31,7 @@ fn land(d: vec3f) -> vec4f {
 
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4f {
+    dithered(in.clip);
     let d = normalize(in.ray);
     let ground = land(d);
     if (ground.w > 0.0) { return finished(ground.rgb, d * ground.w); }

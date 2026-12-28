@@ -1,5 +1,6 @@
 use crate::batch::{Copies, Instance, Lists, Scale, Site};
 use crate::host::{Depth, Host, HostViews, Stripe, Uniform};
+use crate::lamps::{Lamps, Light as Lamp};
 use crate::light::Light;
 use crate::models::{Library, Part, LODS, MODELS};
 use crate::pack::Packed;
@@ -131,6 +132,7 @@ struct Frame {
     cover: Mat4,
     canopy: [f32; 4],
     light: [[f32; 4]; 6],
+    lamps: [[f32; 4]; 4],
     host: Uniform,
 }
 
@@ -213,8 +215,10 @@ pub struct MapRenderer {
     pipelines: Pipelines,
     textures: Textures,
     samplers: [Sampler; 2],
-    /// The host's shadows.
+    /// The host's shadows, and what its car saw.
     cast: TextureView,
+    seen: TextureView,
+    lamps: Lamps,
     tiles: HashMap<TileId, GpuTile>,
     /// Being uploaded: vertices, indices and the bytes written.
     coming: Option<(TileId, [Buffer; 2], usize)>,
@@ -432,12 +436,13 @@ impl MapRenderer {
             label: Some(label), size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
             dimension: TextureDimension::D2, format, usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT, view_formats: &[], texture_binding_view_dimension: None,
         }).create_view(&Default::default());
-        let (cast, dark) = (nothing("no shadows", DEPTH), nothing("nothing", TextureFormat::Rgba8Unorm));
+        let (cast, seen) = (nothing("no shadows", DEPTH), nothing("nothing", TextureFormat::Rgba8Unorm));
+        let lamps = Lamps::new(device);
         let passes = ["view", "near shadows", "far shadows", "sky"].map(|label| {
             let uniform = device.create_buffer(&BufferDescriptor {
                 label: Some(label), size: size_of::<Frame>() as u64, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false,
             });
-            let group = frame_group(device, &pipelines.frame, &uniform, &textures, &samplers, [&dark; 2]);
+            let group = frame_group(device, &pipelines.frame, &uniform, &textures, &samplers, [&lamps.view, &seen]);
             Pass { uniform, group }
         });
         let library = Library::new();
@@ -455,7 +460,7 @@ impl MapRenderer {
                 filled(device, queue, "cube", bytemuck::cast_slice(&cube.0), BufferUsages::VERTEX), filled(device, queue, "cube sides", bytemuck::cast_slice(&cube.1), BufferUsages::INDEX),
             ],
             shadow: Shadow::new(device, &pipelines.shadow, quality.shadows, &cast),
-            textures, samplers, cast, stripes: None, main: Main::default(),
+            textures, samplers, cast, seen, lamps, stripes: None, main: Main::default(),
             #[cfg(feature = "inspector")]
             debug: Debug::Off,
             #[cfg(feature = "inspector")]
@@ -470,8 +475,9 @@ impl MapRenderer {
     /// The host's pictures, whenever they are others.
     pub fn show(&mut self, views: &HostViews) {
         for pass in &mut self.passes {
-            pass.group = frame_group(&self.device, &self.pipelines.frame, &pass.uniform, &self.textures, &self.samplers, [views.lamps, views.seen]);
+            pass.group = frame_group(&self.device, &self.pipelines.frame, &pass.uniform, &self.textures, &self.samplers, [&self.lamps.view, views.seen]);
         }
+        self.seen = views.seen.clone();
         self.cast = views.cast.clone();
         self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows, &self.cast);
         self.cascades = [None; CASCADES + 1];
@@ -500,6 +506,23 @@ impl MapRenderer {
     /// How much brighter the last picture is for the narrow street it shows.
     pub fn exposure(&self) -> f32 {
         self.exposure.0
+    }
+
+    /// The street lamps' light, for what the host draws: its picture and how to
+    /// get there from places relative to `to` (u, v). None in the daytime.
+    pub fn lamplight(&self, to: &Pose) -> Option<[glam::Vec4; 2]> {
+        let [u, v, _] = self.lamps.placement(to).filter(|_| self.light.lamps > 0.)?;
+        Some([u, v])
+    }
+
+    /// Its picture: strength, height, and the way to the light (x, z).
+    pub fn lamplight_map(&self) -> &TextureView {
+        &self.lamps.view
+    }
+
+    /// The lamps that shine nearby, relative to `to`.
+    pub fn lit(&self, to: &Pose) -> impl Iterator<Item = Lamp> + '_ {
+        self.lamps.lit(to).filter(|_| self.light.lamps > 0.)
     }
 
     pub fn target(&self, [width, height]: [u32; 2]) -> Target {
@@ -555,7 +578,7 @@ impl MapRenderer {
             edges,
         });
         self.count(|s| s.gpu_bytes = s.gpu_bytes + bytes - old.map_or(0, |t| t.bytes));
-        self.stale = true;
+        (self.stale, self.lamps.stale) = (true, true);
         Some(bytes)
     }
 
@@ -564,7 +587,7 @@ impl MapRenderer {
         self.coming.take_if(|c| c.0 == id);
         if let Some(tile) = self.tiles.remove(&id) {
             self.count(|s| s.gpu_bytes -= tile.bytes);
-            self.stale = true;
+            (self.stale, self.lamps.stale) = (true, true);
         }
     }
 
@@ -650,7 +673,7 @@ impl MapRenderer {
         // In any order: that by distance changes all the time.
         let mut all = tiles.clone();
         all.sort_unstable();
-        if self.drawn != all { (self.stale, self.drawn) = (true, all); }
+        if self.drawn != all { (self.stale, self.lamps.stale, self.drawn) = (true, true, all); }
         let hidden = hidden(&tiles);
         let hides = |id: &TileId| hidden.get(id).copied().unwrap_or(0);
         let anchor = match self.anchor {
@@ -666,6 +689,20 @@ impl MapRenderer {
         if self.lit.dot(sun) < 0.99996 { (self.lit, self.stale) = (sun, true); }
         self.approach(view, &tiles);
         self.adapt(view, &tiles, sun);
+        // About the host's car, or else the ground below the eye.
+        let middle = self.host.map_or(Vec3::NEG_Y * view.above, |h| h.scene.inverse().transform_point3(Vec3::ZERO));
+        let place = Pose { origin: view.pose.world(middle.as_dvec3()), ..view.pose };
+        if self.light.lamps > 0. {
+            let (all, tiles) = (&self.tiles, &tiles);
+            self.lamps.follow(&self.queue, &place, |at| {
+                let mut out = vec![];
+                for id in tiles {
+                    if let Some(c) = &all[id].copies { c.lamps(at, hides(id), &mut out); }
+                    if let Some(f) = &all[id].fronts { f.walls.shops(&f.pose, at, &mut out); }
+                }
+                out
+            });
+        }
         if self.shadow.side != self.quality.shadows.min(self.device.limits().max_texture_dimension_2d / CASCADES as u32) {
             self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows, &self.cast);
             self.cascades = [None; CASCADES + 1];
@@ -700,7 +737,8 @@ impl MapRenderer {
             },
             cover: self.cascades[COVER].map_or(Mat4::ZERO, |c| c.atlas(COVER, Vec3::Y, &view.pose)),
             canopy: self.cascades[COVER].map_or([0., 0., exposure, 0.], |c| [c.depth(), c.radius, exposure, 0.]),
-            light: self.light.uniform(view.above),
+            light: self.light.uniform(view.above, self.lamps.town(&place)),
+            lamps: self.lamps.placement(&view.pose).map_or([[0.; 4]; 4], |[u, v, up]| [u.to_array(), v.to_array(), up.to_array(), [middle.x, middle.z, 0., self.light.lamps]]),
             host: Uniform::new(self.host.as_ref(), self.depth),
             look: [view.above, if self.format.has_srgb_suffix() { 0. } else { 1. }, 1. / view.focal(), self.debug_mode()],
         };
@@ -868,7 +906,7 @@ impl MapRenderer {
     /// Whether the next picture would show the same. Walls get their trims a
     /// few at a time.
     pub fn settled(&self) -> bool {
-        self.settled
+        self.settled && (self.light.lamps <= 0. || self.lamps.settled())
     }
 
     /// Opens up in narrow streets and courtyards, as eyes do.
@@ -1022,7 +1060,7 @@ mod tests {
         })).unwrap();
         let mut r = MapRenderer::within(&device, &queue, TextureFormat::Rgba8Unorm, 4, Depth::Usual, (0..6).map(|i| Ready::new(i, &crate::Picture { size: [4, 4], rgba: vec![99; 64] })));
         let zero = [[0.; 4]; 2];
-        r.host = Some(Host { clip: Mat4::IDENTITY, scene: Mat4::IDENTITY, cast: None, below: 0.1, beam: [0.; 4], lamps: zero, seen: zero, sight: glam::Vec4::ZERO, cut: [0.; 3], sky: true });
+        r.host = Some(Host { clip: Mat4::IDENTITY, scene: Mat4::IDENTITY, cast: None, below: 0.1, beam: [0.; 4], seen: zero, sight: glam::Vec4::ZERO, cut: [0.; 3], sky: true });
         let (lat, lon) = TileId { z: 16, x: 34_000, y: 23_000 }.at(0.07, 0.17);
         r.stripe(Pose::new(lat, lon, 0.), &[Stripe { ends: [Vec3::ZERO, Vec3::new(3., 0.2, -4.)], width: 0.12 }]);
         assert_eq!(r.stripes.as_ref().unwrap().1.solid, 6);

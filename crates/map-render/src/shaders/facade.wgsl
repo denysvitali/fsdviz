@@ -233,7 +233,7 @@ fn facade(in: FacadeOut) -> Look {
         out.shine = clear * hole * (select(0.17, 0.34, glazed) + 0.83 * pow(1.0 - clamp(dot(-ray, tilt), 0.0, 1.0), 4.0));
         // In the evening some are at home, and shops keep their lights on.
         let lit_up = frame.sunlight.w * select(step(0.62, hash(cell + 7.3)), 1.0, store);
-        out.glow = inside * vec3f(1.9, 1.32, 0.74) * lit_up * hole * (0.6 + 0.8 * luck);
+        out.glow = inside * vec3f(1.75, 1.36, 0.92) * lit_up * hole * (0.6 + 0.8 * luck);
         inside *= 1.0 - out.shine;
     }
     out.normal = normalize(mix(outward, facing, hole));
@@ -243,6 +243,7 @@ fn facade(in: FacadeOut) -> Look {
 
 @fragment
 fn fs_facade(in: FacadeOut) -> @location(0) vec4f {
+    dithered(in.clip);
     let look = facade(in);
     if (in_the_way(in.rel, in.clip.xy) || driven_through(in.rel)) { discard; }
     return finished(lit(look.albedo, look.normal, in.rel, 1.0) + look.mirror * look.shine + look.glow, in.rel);

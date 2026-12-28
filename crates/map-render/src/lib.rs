@@ -6,6 +6,7 @@
 mod batch;
 mod facade;
 mod host;
+mod lamps;
 mod light;
 mod models;
 mod pack;
@@ -20,6 +21,7 @@ pub use map_format::wire;
 #[cfg(feature = "inspector")]
 pub use renderer::{Debug, Segment};
 pub use host::{Depth, Host, HostViews, Stripe};
+pub use lamps::{Kind, Light as Lamp};
 pub use light::Light;
 pub use pack::Packed;
 pub use pipelines::DEPTH;

@@ -333,6 +333,7 @@ fn embossed(n: vec3f, rel: vec3f) -> vec3f {
 
 @fragment
 fn fs_ground(in: TileOut) -> @location(0) vec4f {
+    dithered(in.clip);
     let foot = footprint(in.rel);
     if (frame.cut.x > 0.0 && in_the_way(in.rel, in.clip.xy)) { discard; }
     let n = upright(in);
@@ -342,17 +343,20 @@ fn fs_ground(in: TileOut) -> @location(0) vec4f {
     let lake = vec3f(0.012, 0.052, 0.050);
     if (in.kind.x == WATER) { return finished(water(in, tint(in, lake), foot), in.rel); }
     var albedo: vec3f;
+    var beads = 0.0;
     if (in.kind.x >= PAINT_WHITE && in.kind.x <= PAINT_RED) {
         albedo = painted(in, foot);
         // The car saw something else.
         let gone = seen_at(in.rel).x;
         if (gone > 0.0) { albedo = mix(albedo, asphalt(in, foot), gone); }
+        beads = 1.0 - gone;
     } else {
         albedo = ground_albedo(in, foot);
         // Where the car went is a road.
         if ((in.kind.x == PAVING || in.kind.x == KERB || in.kind.x == GRASS) && driven_through(in.rel)) { albedo = asphalt(in, foot); }
     }
     var c = lit(albedo, embossed(n, in.rel), in.rel, 1.0);
+    if (beads > 0.0) { c += albedo * beads * returned(in.rel); }
     if (in.kind.x == 1u && in.kind.y != 0u) {
         // Dark and perfectly level in the photo is a lake.
         let wet = smoothstep(0.9997, 0.99997, n.y) * (1.0 - smoothstep(0.06, 0.10, luma(in.rgb)));
@@ -391,6 +395,7 @@ fn tiles(in: TileOut, n: vec3f, foot: f32) -> vec3f {
 
 @fragment
 fn fs_built(in: TileOut) -> @location(0) vec4f {
+    dithered(in.clip);
     let foot = footprint(in.rel);
     if (in_the_way(in.rel, in.clip.xy) || driven_through(in.rel)) { discard; }
     let n = upright(in);

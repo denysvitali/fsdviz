@@ -28,7 +28,7 @@ struct Frame {
     hills: array<vec4f, 2>, // scene x,z,1 -> raised ground u, v; strength, eased
     hollow: array<vec4f, 2>, // scene x,z,1 -> sunken ground u, v; strength, turned
     grade: array<vec4f, 3>, // scene x,z,1 -> height of our road u, v; strength, eased; at the car, lowest, highest
-    world: array<vec4f, 9>, // the map's shadows: two matrices from the scene as it is drawn; their texels in metres, -, exposure
+    world: array<vec4f, 9>, // the map's shadows: two matrices from the scene as it is drawn; their texels in metres, 1 with the map's lamps, exposure
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -113,48 +113,48 @@ fn air(world: vec3f) -> vec3f {
 // One lamp's low beam on level ground, `x` to the right of it and `ahead`:
 // a hot core over a wide foreground. The right side reaches farther.
 fn low_beam(x: f32, ahead: f32) -> f32 {
-    let core = x / (0.34 + 0.15 * ahead);
-    let wide = x / (0.55 + 0.44 * ahead);
-    let kerb = smoothstep(-0.07, 0.10, x / (ahead + 3.));
-    let far = saturate(ahead / mix(36., 60., kerb));
-    let fade = (1. - far) * (1. - far) * (1. + 2. * far);
+    let core = x / (0.36 + 0.16 * ahead);
+    let wide = x / (0.60 + 0.52 * ahead);
+    let kerb = smoothstep(-0.10, 0.14, x / (ahead + 3.));
+    let far = saturate(ahead / mix(58., 92., kerb));
+    let near = saturate(ahead / 44.);
     return smoothstep(-0.15, 2.4, ahead)
-        * (0.62 * exp2(-1.5 * core * core) * fade + 0.30 * exp2(-2.4 * wide * wide) * (1. - smoothstep(1., 24., ahead)));
+        * (0.60 * exp2(-1.4 * core * core) * pow(saturate(1. - far), 2.2) * (1. + 1.6 * far) + 0.30 * exp2(-2. * wide * wide) * (1. - near) * (1. - near));
 }
 
 // The recording car's low beams and tail lights. The beam cuts off just
 // above the bumper, higher along the kerb.
 fn own_lamps(world: vec3f, n: vec3f) -> vec3f {
     let power = frame.glow.w;
-    if (power <= 0. || abs(world.x) > 28.) {
+    if (power <= 0. || abs(world.x) > 34.) {
         return vec3f(0.);
     }
     let ahead = frame.beam.x - world.z;
-    if (ahead > -0.15 && ahead < 60.) {
+    if (ahead > -0.15 && ahead < 92.) {
         let beam = low_beam(world.x - 0.66, ahead) + low_beam(world.x + 0.66, ahead);
         let cut = 0.72 + 0.022 * ahead * smoothstep(-0.05, 0.12, world.x / (ahead + 3.));
-        let below = 1. - 0.94 * smoothstep(cut - 0.10, cut + 0.30, world.y);
+        let below = 1. - 0.93 * smoothstep(cut - 0.15, cut + 0.75, world.y);
         let ray = normalize(vec3f(-world.x, 0.66 - world.y, ahead + 0.5));
         let facing = 0.70 * max(n.y, 0.) + 0.80 * max(dot(n, ray), 0.);
         // Pale paving and façades roll off instead of clipping.
         let light = beam * below * facing;
-        return vec3f(2.65, 2.40, 2.00) * (power * light / (1. + 0.30 * light));
+        return vec3f(2.45, 2.42, 2.36) * (power * light / (1. + 0.30 * light));
     }
     // Brake lamps redden the road by the bumper. Running lights alone
     // would only tint the blue night purple.
     let behind = world.z - frame.beam.y;
-    if (frame.beam.w > 0. && behind > -0.4 && behind < 3.6 && abs(world.x) < 3.) {
+    if (frame.beam.w > 0. && behind > -0.4 && behind < 5. && abs(world.x) < 3.4) {
         let x = max(abs(world.x) - 0.6, 0.) / (0.5 + 0.28 * max(behind, 0.));
-        let reach = smoothstep(-0.4, 0.5, behind) * (1. - smoothstep(0.3, 3.6, behind));
+        let reach = smoothstep(-0.4, 0.5, behind) * (1. - smoothstep(0.3, 5., behind));
         let facing = 0.5 * max(n.y, 0.) + 0.7 * max(-n.z, 0.);
         return vec3f(1.15, 0.03, 0.012) * (0.62 * power * frame.beam.w * reach * facing * exp2(-x * x * 1.6));
     }
     return vec3f(0.);
 }
 
-// LED street light, about 3800 K, to old sodium.
+// LED street light, a warm white, to old sodium.
 fn street_colour(amber: f32) -> vec3f {
-    return mix(vec3f(1., 0.80, 0.56), vec3f(1., 0.52, 0.16), amber);
+    return mix(vec3f(1., 0.86, 0.69), vec3f(1., 0.52, 0.16), amber);
 }
 
 // The scene is flat along our road: light, shade and everything that compares
@@ -259,11 +259,12 @@ fn hill_at(p: vec2f) -> f32 {
 }
 
 // Street lamps after dark, baked around the car (render/layers/lamps.rs):
-// strength, amber share and the mean direction toward them.
+// strength, amber share and the mean direction toward them. The map's own
+// (render/world.rs) are all the same white, with their height for the amber.
 fn street_lamps(world: vec3f, n: vec3f) -> vec3f {
     let power = frame.street[0].w;
     let r = length(world.xz);
-    if (power <= 0. || r > 140.) {
+    if (power <= 0. || r > 160.) {
         return vec3f(0.);
     }
     let p = vec3f(world.xz, 1.);
@@ -273,7 +274,7 @@ fn street_lamps(world: vec3f, n: vec3f) -> vec3f {
     let side = vec2f(frame.street[0].x * toward.x + frame.street[1].x * toward.y, frame.street[0].y * toward.x + frame.street[1].y * toward.y);
     let facing = 0.80 * max(n.y, 0.) + 0.95 * max(dot(n.xz, side), 0.) + 0.06;
     let below = 1. - 0.92 * smoothstep(4., 9.5, world.y);
-    return street_colour(t.g) * (1.6 * t.r * power * facing * below * (1. - smoothstep(95., 140., r)));
+    return street_colour(select(t.g, 0., frame.world[8].z > 0.)) * (select(1.7, 2.7, frame.world[8].z > 0.) * t.r * power * facing * below * (1. - smoothstep(115., 160., r)));
 }
 
 // Lamps on a surface, as light to multiply with its albedo.

@@ -48,10 +48,7 @@ pub struct Host {
     pub below: f32,
     /// The front and rear of its car, the power of its headlamps and whether it brakes.
     pub beam: [f32; 4],
-    /// From its scene (x, z, 1) to its picture of street light, with the
-    /// lamps' power and the picture's width in metres.
-    pub lamps: [[f32; 4]; 2],
-    /// The same to what the car saw for itself ([`HostViews::seen`]). The last
+    /// From its scene (x, z, 1) to what the car saw for itself ([`HostViews::seen`]). The last
     /// of the first says whether it counts.
     pub seen: [[f32; 4]; 2],
     /// Whatever hides this place from the eye turns to glass, within so many metres of the line.
@@ -98,8 +95,6 @@ impl Stripe {
 pub struct HostViews<'a> {
     /// Depth from the sun.
     pub cast: &'a TextureView,
-    /// Strength, share of amber and direction of the street lamps' light.
-    pub lamps: &'a TextureView,
     /// Red where the car saw other paint than the map has or none, green where
     /// nothing of the map may stand.
     pub seen: &'a TextureView,
@@ -112,7 +107,6 @@ pub(crate) struct Uniform {
     scene: Mat4,
     throws: Mat4,
     beam: [f32; 4],
-    lamps: [[f32; 4]; 2],
     seen: [[f32; 4]; 2],
     sight: [f32; 4],
     cut: [f32; 4],
@@ -125,10 +119,10 @@ impl Uniform {
     pub fn new(host: Option<&Host>, depth: Depth) -> Self {
         let zero = [0.; 4];
         let Some(h) = host else {
-            return Self { scene: Mat4::ZERO, throws: Mat4::ZERO, beam: zero, lamps: [zero; 2], seen: [zero; 2], sight: zero, cut: zero, misc: [0., 0., 0., depth.far()] };
+            return Self { scene: Mat4::ZERO, throws: Mat4::ZERO, beam: zero, seen: [zero; 2], sight: zero, cut: zero, misc: [0., 0., 0., depth.far()] };
         };
         Self {
-            scene: h.scene, throws: h.cast.map_or(Mat4::ZERO, |c| c.0 * h.scene), beam: h.beam, lamps: h.lamps, seen: h.seen, sight: h.sight.to_array(), cut: [h.cut[0], h.cut[1], h.cut[2], 0.],
+            scene: h.scene, throws: h.cast.map_or(Mat4::ZERO, |c| c.0 * h.scene), beam: h.beam, seen: h.seen, sight: h.sight.to_array(), cut: [h.cut[0], h.cut[1], h.cut[2], 0.],
             misc: [h.cast.map_or(0., |c| c.1), h.below, if h.sky { 2. } else { 1. }, depth.far()],
         }
     }

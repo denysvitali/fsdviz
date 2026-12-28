@@ -33,17 +33,20 @@ struct Frame {
     groundlight: vec4f,
     bounce: vec4f,
     haze: vec4f,
-    // Tints the sky's photo.
+    // Tints the sky's photo. w: how much of the tone curve is a night's.
     dome: vec4f,
+    // From here to the picture of street light (lamps.rs): u, v, and metres
+    // above its middle. Then where it counts (x, z), and the lamps' power.
+    lamps: array<vec4f, 3>,
+    pool: vec4f,
     // Of a host (host.rs): to its scene, to its map of shadows from there, its
-    // car's front, rear, headlamps and brakes, its pictures of street light and
-    // of what its car saw, where nothing may stand in the way, and a texel of
-    // its shadows, how far the ground lies lower, 1 with a host or 2 with its
-    // sky, the depth of the sky.
+    // car's front, rear, headlamps and brakes, its picture of what its car saw,
+    // where nothing may stand in the way, and a texel of its shadows, how far
+    // the ground lies lower, 1 with a host or 2 with its sky, the depth of the
+    // sky.
     scene: mat4x4f,
     throws: mat4x4f,
     beam: vec4f,
-    lamps: array<vec4f, 2>,
     seen: array<vec4f, 2>,
     sight: vec4f,
     // How far what is above the car opens, from which height, and how far around.
@@ -289,80 +292,122 @@ fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
     let facing = dot(n, frame.sun.xyz);
     var sun = 0.0;
     if (facing > 0.0) { sun = facing * sunlit(rel, n); }
-    return albedo * (frame.sunlight.rgb * sun + skylight(rel, n, open) + lamplight(rel, n));
+    return albedo * (frame.sunlight.rgb * sun + skylight(rel, n, open)) + lamplit(albedo, lamplight(rel, n));
+}
+
+// White light on saturated greens looks fluorescent: leaves and grass return
+// less of it, and greyer.
+fn lamplit(albedo: vec3f, light: vec3f) -> vec3f {
+    let leaf = smoothstep(0.02, 0.15, (albedo.g - max(albedo.r, albedo.b)) / max(albedo.g, 0.001));
+    return mix(albedo, vec3f(luma(albedo)), 0.45 * leaf) * light * (1.0 - 0.35 * leaf);
 }
 
 // ------------------------------------------------------------------- lamps
 
-// The host's, as it lights its own scene (scene.wgsl in the viewer): keep the
-// two alike, or a street would change where the map ends.
+// Keep them like those of the host's own scene (scene.wgsl in the viewer), or
+// its cars would stand in another light than the street.
 fn lamplight(rel: vec3f, n: vec3f) -> vec3f {
-    if (frame.beam.z <= 0.0 && frame.lamps[0].w <= 0.0) { return vec3f(0.0); }
-    let at = (frame.scene * vec4f(rel, 1.0)).xyz;
-    let m = normalize((frame.scene * vec4f(n, 0.0)).xyz);
-    return own_lamps(at, m) + street_lamps(at, m);
+    var light = street_lamps(rel, n);
+    if (frame.beam.z > 0.0) {
+        light += own_lamps((frame.scene * vec4f(rel, 1.0)).xyz, normalize((frame.scene * vec4f(n, 0.0)).xyz));
+    }
+    return light;
 }
 
+// One lamp's low beam on level ground, `x` to the right of it and `ahead`: a
+// hot core over a wide foreground. The right side reaches farther.
 fn low_beam(x: f32, ahead: f32) -> f32 {
-    let core = x / (0.34 + 0.15 * ahead);
-    let wide = x / (0.55 + 0.44 * ahead);
-    let kerb = smoothstep(-0.07, 0.10, x / (ahead + 3.0));
-    let far = saturate(ahead / mix(36.0, 60.0, kerb));
-    let fade = (1.0 - far) * (1.0 - far) * (1.0 + 2.0 * far);
+    let core = x / (0.36 + 0.16 * ahead);
+    let wide = x / (0.60 + 0.52 * ahead);
+    let kerb = smoothstep(-0.10, 0.14, x / (ahead + 3.0));
+    let far = saturate(ahead / mix(58.0, 92.0, kerb));
+    let near = saturate(ahead / 44.0);
     return smoothstep(-0.15, 2.4, ahead)
-        * (0.62 * exp2(-1.5 * core * core) * fade + 0.30 * exp2(-2.4 * wide * wide) * (1.0 - smoothstep(1.0, 24.0, ahead)));
+        * (0.60 * exp2(-1.4 * core * core) * pow(saturate(1.0 - far), 2.2) * (1.0 + 1.6 * far) + 0.30 * exp2(-2.0 * wide * wide) * (1.0 - near) * (1.0 - near));
+}
+
+const LED: vec3f = vec3f(2.45, 2.42, 2.36);
+
+// What of the beams passes a place, before it falls on anything. They cut off
+// just above the bumper, higher along the kerb.
+fn beams(at: vec3f) -> f32 {
+    let ahead = frame.beam.x - at.z;
+    if (ahead < -0.15 || ahead > 92.0 || abs(at.x) > 34.0) { return 0.0; }
+    let cut = 0.72 + 0.022 * ahead * smoothstep(-0.05, 0.12, at.x / (ahead + 3.0));
+    return (low_beam(at.x - 0.66, ahead) + low_beam(at.x + 0.66, ahead)) * (1.0 - 0.93 * smoothstep(cut - 0.15, cut + 0.75, at.y));
 }
 
 fn own_lamps(at: vec3f, n: vec3f) -> vec3f {
     let power = frame.beam.z;
-    if (power <= 0.0 || abs(at.x) > 28.0) { return vec3f(0.0); }
-    let ahead = frame.beam.x - at.z;
-    if (ahead > -0.15 && ahead < 60.0) {
-        let beam = low_beam(at.x - 0.66, ahead) + low_beam(at.x + 0.66, ahead);
-        let cut = 0.72 + 0.022 * ahead * smoothstep(-0.05, 0.12, at.x / (ahead + 3.0));
-        let below = 1.0 - 0.94 * smoothstep(cut - 0.10, cut + 0.30, at.y);
-        let ray = normalize(vec3f(-at.x, 0.66 - at.y, ahead + 0.5));
-        let light = beam * below * (0.70 * max(n.y, 0.0) + 0.80 * max(dot(n, ray), 0.0));
-        return vec3f(2.65, 2.40, 2.00) * (power * light / (1.0 + 0.30 * light));
+    let beam = beams(at);
+    if (beam > 0.0) {
+        let ray = normalize(vec3f(-at.x, 0.66 - at.y, frame.beam.x - at.z + 0.5));
+        // Pale paving and walls roll off instead of clipping.
+        let light = beam * (0.70 * max(n.y, 0.0) + 0.80 * max(dot(n, ray), 0.0));
+        return LED * (power * light / (1.0 + 0.30 * light));
     }
     let behind = at.z - frame.beam.y;
-    if (frame.beam.w > 0.0 && behind > -0.4 && behind < 3.6 && abs(at.x) < 3.0) {
+    if (frame.beam.w > 0.0 && behind > -0.4 && behind < 5.0 && abs(at.x) < 3.4) {
         let x = max(abs(at.x) - 0.6, 0.0) / (0.5 + 0.28 * max(behind, 0.0));
-        let reach = smoothstep(-0.4, 0.5, behind) * (1.0 - smoothstep(0.3, 3.6, behind));
+        let reach = smoothstep(-0.4, 0.5, behind) * (1.0 - smoothstep(0.3, 5.0, behind));
         return vec3f(1.15, 0.03, 0.012) * (0.62 * power * frame.beam.w * reach * (0.5 * max(n.y, 0.0) + 0.7 * max(-n.z, 0.0)) * exp2(-x * x * 1.6));
     }
     return vec3f(0.0);
 }
 
-fn street_lamps(at: vec3f, n: vec3f) -> vec3f {
-    let power = frame.lamps[0].w;
-    let r = length(at.xz);
-    if (power <= 0.0 || r > 140.0) { return vec3f(0.0); }
-    let p = vec3f(at.xz, 1.0);
-    let t = textureSampleLevel(lamp_map, clamped, vec2f(dot(p, frame.lamps[0].xyz), dot(p, frame.lamps[1].xyz)), 0.0);
-    let toward = (t.ba * 2.0 - 1.0) * frame.lamps[1].w;
-    let side = vec2f(frame.lamps[0].x * toward.x + frame.lamps[1].x * toward.y, frame.lamps[0].y * toward.x + frame.lamps[1].y * toward.y);
-    let facing = 0.80 * max(n.y, 0.0) + 0.95 * max(dot(n.xz, side), 0.0) + 0.06;
-    let below = 1.0 - 0.92 * smoothstep(4.0, 9.5, at.y);
-    return mix(vec3f(1.0, 0.80, 0.56), vec3f(1.0, 0.52, 0.16), t.g) * (1.6 * t.r * power * facing * below * (1.0 - smoothstep(95.0, 140.0, r)));
+// Glass beads in paint and the foil of signs send the beams back to the car,
+// also where they fall too flat to light the road.
+fn returned(rel: vec3f) -> vec3f {
+    if (frame.beam.z <= 0.0) { return vec3f(0.0); }
+    let at = (frame.scene * vec4f(rel, 1.0)).xyz;
+    let ahead = max(frame.beam.x - at.z, 0.0);
+    return LED * (frame.beam.z * beams(at) * 0.55 * smoothstep(3.0, 25.0, ahead));
+}
+
+fn street_lamps(rel: vec3f, n: vec3f) -> vec3f {
+    let power = frame.pool.w;
+    if (power <= 0.0) { return vec3f(0.0); }
+    let away = distance(rel.xz, frame.pool.xy);
+    if (away > 160.0) { return vec3f(0.0); }
+    let p = vec4f(rel, 1.0);
+    let t = textureSampleLevel(lamp_map, clamped, vec2f(dot(p, frame.lamps[0]), dot(p, frame.lamps[1])), 0.0);
+    // How far the lamps are above: they shine down, and not on what lies below
+    // their bridge.
+    let above = (t.g - 0.5) * 128.0 - dot(p, frame.lamps[2]);
+    let down = mix(0.06, 1.0, smoothstep(-1.5, 0.8, above)) * (1.0 - smoothstep(12.0, 18.0, above));
+    let facing = 0.80 * max(n.y, 0.0) + 0.95 * max(dot(n.xz, t.ba * 2.0 - 1.0), 0.0) + 0.06;
+    // Low over the ground it is a shop window.
+    let warm = (1.0 - smoothstep(2.4, 4.2, above)) * max(n.y, 0.0);
+    return mix(vec3f(1.0, 0.86, 0.69), vec3f(1.0, 0.74, 0.46), warm) * (2.7 * t.r * power * facing * down * (1.0 - smoothstep(115.0, 160.0, away)));
 }
 
 // ------------------------------------------------------------------ output
 
-// Keeps colours and rolls only the brightest off (Khronos PBR Neutral).
+// Keeps colours and rolls only the brightest off (Khronos PBR Neutral). What
+// it takes from every channel would leave nothing of a night, and of grass only
+// yellow: there the toe scales all three by their brightness.
 fn tone(c: vec3f) -> vec3f {
     let low = min(c.r, min(c.g, c.b));
-    let x = c - select(0.04, low - 6.25 * low * low, low < 0.08);
+    let toe = 1.0 - 0.009 / (max(luma(c), 0.0) + 0.05);
+    let x = mix(c - select(0.04, low - 6.25 * low * low, low < 0.08), c * toe, frame.dome.w);
     let peak = max(x.r, max(x.g, x.b));
     if (peak < 0.76) { return x; }
     let top = 1.0 - 0.0576 / (peak + 0.24 - 0.76);
     return mix(x * (top / peak), vec3f(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
 }
 
+// Of the pixel. Every entry point that writes a colour sets it.
+var<private> dither: f32;
+
+fn dithered(clip: vec4f) {
+    dither = (grainy(clip.xy) - 0.5) / 255.0;
+}
+
+// Dark gradients have few steps: grain hides them.
 fn written(c: vec3f) -> vec4f {
     let t = clamp(c, vec3f(0.0), vec3f(1.0));
-    if (frame.look.y < 0.5) { return vec4f(t, 1.0); }
-    return vec4f(select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, t * 12.92, t <= vec3f(0.0031308)), 1.0);
+    if (frame.look.y < 0.5) { return vec4f(t + dither * max(vec3f(0.077), 2.2 * sqrt(t)), 1.0); }
+    return vec4f(select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, t * 12.92, t <= vec3f(0.0031308)) + dither, 1.0);
 }
 
 fn encoded(c: vec3f) -> vec4f {

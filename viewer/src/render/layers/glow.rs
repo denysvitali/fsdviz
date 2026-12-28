@@ -1,5 +1,5 @@
 //! Lamps after dark (replay only): halos around lit lenses and the pools
-//! they throw on the road. Asphalt is matte, so nothing mirrors in it.
+//! they throw on the road, with a faint streak where worn asphalt mirrors them.
 //! Traffic and signals leave their lamps in [`Renderer::emitters`] every
 //! frame; one instanced draw blends them all. No light touches a surface
 //! here. The recording car's own beam does (scene.wgsl `headlights`).
@@ -25,16 +25,20 @@ pub enum Kind {
     /// The recording car's tail lamps. scene.wgsl draws their pool.
     Own,
     Signal,
+    /// A street lamp of the map, whose pool is the map's.
+    Street,
 }
 
-pub const HEAD: Vec3 = Vec3::new(1.0, 0.93, 0.80);
+pub const HEAD: Vec3 = Vec3::new(1.0, 0.97, 0.92);
+/// `street_colour` in scene.wgsl.
+pub const STREET: Vec3 = Vec3::new(1.0, 0.86, 0.69);
 pub const TAIL: Vec3 = Vec3::new(1.0, 0.035, 0.022);
 
 /// A quad: glow.wgsl `Lamp`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Quad {
-    /// Position, shape (0 halo, 1 tail pool, 2 low beam).
+    /// Position, shape (0 halo, 1 tail pool, 2 low beam, 3 streak).
     at: [f32; 4],
     /// Colour × strength, halo radius or pool half width.
     light: [f32; 4],
@@ -44,8 +48,10 @@ pub struct Quad {
 
 /// Farther lamps are lost in the haze.
 const REACH: f32 = 230.;
-/// Nearest first, two quads each at most.
-const MAX_EMITTERS: usize = 128;
+/// Nearest first, three quads each at most.
+const MAX_EMITTERS: usize = 160;
+/// Farther streaks are thinner than a pixel.
+const MIRRORED: f32 = 90.;
 
 /// The front and rear lamps of a vehicle box standing on the ground:
 /// `forward` is its horizontal heading.
@@ -76,7 +82,7 @@ pub fn quads(emitters: &[Emitter], eye: Vec3, dark: f32, out: &mut Vec<Quad>) {
         .collect();
     near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     near.truncate(MAX_EMITTERS);
-    for (_, e) in near {
+    for (away, e) in near {
         let quad = |shape: f32, strength: f32, size: f32, length: f32, aim: f32| Quad {
             at: e.position.extend(shape).to_array(),
             light: (e.color * (strength * dark)).extend(size).to_array(),
@@ -87,7 +93,12 @@ pub fn quads(emitters: &[Emitter], eye: Vec3, dark: f32, out: &mut Vec<Quad>) {
             Kind::Tail => (1.5, Some((1., 0.09, 1.5, 3.4))),
             Kind::Own => (0.8, None),
             Kind::Signal => (0.9, None),
+            Kind::Street => (1.1, None),
         };
+        if away < MIRRORED * MIRRORED {
+            let strength = match e.kind { Kind::Head => 0.16, Kind::Street | Kind::Own => 0.06, _ => 0.08 };
+            out.push(quad(3., strength, 0.28, 0., 1.));
+        }
         if let Some((shape, strength, width, length)) = pool {
             out.push(quad(shape, strength, width, length, 0.));
         }
@@ -136,7 +147,7 @@ mod gpu {
             });
             let buffer = kit.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("glow"),
-                size: (MAX_EMITTERS * 2 * size_of::<Quad>()) as u64,
+                size: (MAX_EMITTERS * 3 * size_of::<Quad>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -176,6 +187,12 @@ mod gpu {
                 r.emitters.extend([-0.63, 0.63].map(|x| Emitter {
                     position: Vec3::new(x, 0.93, f.body_z + size.z * 0.5 - 0.16),
                     facing: Vec3::Z, color: TAIL * brake, size: 0.30, kind: Kind::Own,
+                }));
+            }
+            if let Some(world) = r.world.as_ref().filter(|_| dark > 0. && r.mapped()) {
+                // An LED head shines down and to the street, a lantern all around.
+                r.emitters.extend(world.lamps(&r.lift.grade).map(|(position, l)| Emitter {
+                    position, facing: Vec3::ZERO, color: STREET * world.renderer.light.lamps, size: if l.kind == map_render::Kind::Lantern { 1. } else { 0.8 }, kind: Kind::Street,
                 }));
             }
             if dark == 0. {
@@ -235,7 +252,7 @@ mod tests {
         let row: Vec<_> = (0..400).rev().map(|i| lamp(i as f32)).collect();
         let mut out = vec![];
         quads(&row, Vec3::ZERO, 1., &mut out);
-        assert_eq!(out.len(), 2 * MAX_EMITTERS);
+        assert_eq!(out.len(), 2 * MAX_EMITTERS + MIRRORED as usize);
         assert!(out.iter().all(|q| q.at[2] > -(MAX_EMITTERS as f32)));
         quads(&[lamp(400.)], Vec3::ZERO, 1., &mut out);
         assert!(out.is_empty());

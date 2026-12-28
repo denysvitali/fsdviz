@@ -326,7 +326,7 @@ impl Mesh {
                 self.bar(At(Vec3::new(0., -0.06, 0.), Vec3::Y), At(Vec3::new(0., 0.04, 0.), Vec3::new(0., 1., -0.8)), [0.035, 0.035], sides.min(6), STEEL, METAL);
                 let head = At(Vec3::new(0., 0.045, -0.1), Vec3::new(0., 1., -0.8));
                 self.cuboid(head, m(0.15, 0.045, 0.34), 0x4a5054, METAL);
-                if lod < 2 { self.cuboid(head + m(0., -0.05, -0.05), m(0.11, 0.012, 0.24), 0xfff4d8, LENS); }
+                self.cuboid(head + m(0., -0.05, -0.05), m(0.11, 0.012, 0.24), 0xfff4d8, LENS);
             }
             Model::TrafficLight => {
                 self.bar(m(0., 0., 0.), s(0., 1., 0.), [0.055, 0.055], [10, 6, 3, 3][lod], 0x5a6064, METAL);

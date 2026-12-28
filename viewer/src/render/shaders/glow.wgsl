@@ -24,7 +24,18 @@ fn vs_glow(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
     var p: vec3f;
     var road = vec2f(0.);
     var core = 1.;
-    if (at.w < 0.5) {
+    if (at.w > 2.5) {
+        // Rough ground smears the image of a lamp toward the eye, the more the
+        // flatter it is seen.
+        let flat = length(ray.xz);
+        let low = max(eye.y, 0.3) / (max(eye.y, 0.3) + max(at.y, 0.2));
+        let along = ray.xz / max(flat, 0.01);
+        let half_size = vec2f(light.w + 0.014 * flat * low, clamp(0.22 * flat * low, 0.5, 8.));
+        let q = eye.xz + ray.xz * low + along * (uv.y * half_size.y) + vec2f(-along.y, along.x) * (uv.x * half_size.x);
+        let grazing = flat / distance;
+        strength *= pow(saturate(grazing), 8.) * (1. - smoothstep(60., 90., distance));
+        p = vec3f(q.x, 0.03, q.y);
+    } else if (at.w < 0.5) {
         // Glare spans an angle, not metres. A distant lens still covers a
         // pixel, dimmer instead.
         let size = max(light.w, distance * 0.018);
@@ -57,7 +68,10 @@ fn fs_glow(in: Glow) -> @location(0) vec4f {
     }
     let side = 1. - in.uv.x * in.uv.x;
     var v: f32;
-    if (in.shape > 1.5) {
+    if (in.shape > 2.5) {
+        let end = 1. - in.uv.y * in.uv.y;
+        v = side * side * end * end;
+    } else if (in.shape > 1.5) {
         // The recording car's beam, shortened to the quad.
         v = low_beam(in.road.x, in.road.y * 1.55) * side * side * (1. - smoothstep(0.4, 1., in.uv.y));
     } else {

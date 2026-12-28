@@ -230,20 +230,20 @@ impl Mesh {
                 let zinc = 0x7d8587;
                 self.bar(At(y(-0.13), y(1.)), s(0., 1., 0.), [0.02; 2], 4, IRON, METAL);
                 self.cuboid(At(y(-0.2), y(1.)), m(0.15, 0.065, 0.34), zinc, METAL);
-                if lod < 3 { self.cuboid(At(y(-0.275), y(1.)), m(0.115, 0.012, 0.29), 0xfff4d8, LENS); }
+                self.cuboid(At(y(-0.275), y(1.)), m(0.115, 0.012, 0.29), 0xfff4d8, LENS);
             }
             Model::LampWall => {
                 self.cuboid(At(Vec3::new(0., -0.35, -0.02), y(1.)), m(0.06, 0.16, 0.03), IRON, METAL);
                 self.bar(At(Vec3::new(0., -0.4, -0.03), y(1.)), At(Vec3::new(0., -0.05, -0.75), y(1.)), [0.022; 2], sides.min(6), IRON, METAL);
                 self.cuboid(At(Vec3::new(0., -0.04, -0.85), y(1.)), m(0.13, 0.04, 0.25), 0x4a5054, METAL);
-                if lod < 3 { self.cuboid(At(Vec3::new(0., -0.085, -0.87), y(1.)), m(0.1, 0.01, 0.2), 0xfff4d8, LENS); }
+                self.cuboid(At(Vec3::new(0., -0.085, -0.87), y(1.)), m(0.1, 0.01, 0.2), 0xfff4d8, LENS);
             }
             Model::Lantern => {
                 let sides = sides.min(8);
                 if lod > 1 { self.bar(m(0., 0., 0.), At(y(-0.6), y(1.)), [0.07, 0.045], 3, IRON, METAL); } else {
                     self.lathe(&[[0.12, 0., 0., 0.], [0.12, 0., 0.12, 0.], [0.075, 0., 0.2, 0.], [0.065, 0., 0.85, 0.], [0.042, 0., 0.92, 0.], [0.036, 0., -0.62, 1.]], &[IRON; 5], sides, METAL);
                 }
-                self.lathe(&[[0.1, 0., -0.62, 1.], [0.1, 0., -0.58, 1.], [0.19, 0., -0.17, 1.]], &[IRON, 0xfaf0d6], if lod < 2 { 6 } else { 4 }, if lod < 2 { LENS } else { SOLID });
+                self.lathe(&[[0.1, 0., -0.62, 1.], [0.1, 0., -0.58, 1.], [0.19, 0., -0.17, 1.]], &[IRON, 0xfaf0d6], if lod < 2 { 6 } else { 4 }, LENS);
                 self.lathe(&[[0.24, 0., -0.17, 1.], [0.12, 0., -0.05, 1.], [0.03, 0., -0.03, 1.], [0., 0., 0., 1.]], &[IRON; 3], if lod < 2 { 6 } else { 4 }, METAL);
             }
             Model::Mast => {

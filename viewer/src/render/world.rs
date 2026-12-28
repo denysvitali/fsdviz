@@ -295,8 +295,8 @@ impl World {
 
     /// The scene's pictures that the map looks things up in, whenever they are
     /// others.
-    pub fn show(&mut self, cast: &wgpu::TextureView, lamps: &wgpu::TextureView) {
-        self.renderer.show(&HostViews { cast, lamps, seen: &self.seen.1 });
+    pub fn show(&mut self, cast: &wgpu::TextureView) {
+        self.renderer.show(&HostViews { cast, seen: &self.seen.1 });
     }
 
     /// Whether it still draws into the scene's pass: a change of quality needs
@@ -608,7 +608,6 @@ impl World {
             }),
             below: BELOW,
             beam: [uniform.beam[0], uniform.beam[1], uniform.glow[3], uniform.beam[3]],
-            lamps: uniform.street,
             seen: self.seen_at,
             sight: scene.focus.map_or(glam::Vec4::ZERO, |(at, reach)| back.transform_vector3(at - eye).extend(reach)),
             cut: [if scene.focus.is_some() { (self.enclosed() * 4.).min(1.) } else { 0. }, 2.7, 30.],
@@ -625,6 +624,22 @@ impl World {
             for (rows, m) in uniform.world.chunks_exact_mut(4).zip(squares) { rows.copy_from_slice(&(m * back).to_cols_array_2d()); }
             uniform.world[8] = [texels[0], texels[1], 0., self.renderer.exposure()];
         }
+        // The cars stand in the light of the map's lamps, not of the guessed ones.
+        uniform.world[8][2] = 1.;
+        uniform.street = self.renderer.lamplight(&pose).map_or([[0.; 4]; 2], |rows| {
+            let [u, v] = rows.map(|r| back.transpose() * r);
+            [[u.x, u.z, u.w, self.renderer.light.lamps], [v.x, v.z, v.w, 1. / u.truncate().length()]]
+        });
+    }
+
+    /// The map's lamps that shine nearby: where in the scene, and which way.
+    pub fn lamps(&self, grade: &Grade) -> impl Iterator<Item = (Vec3, map_render::Lamp)> + '_ {
+        let bend = grade.at(Vec2::ZERO);
+        let at: Vec<_> = self.place.iter().filter(|_| self.shown).flat_map(|place| self.renderer.lit(&place.pose).map(|l| {
+            let p = place.scene.transform_point3(l.at);
+            (Vec3::new(p.x, p.y - grade.at(p.xz()) + bend, p.z), l)
+        })).collect();
+        at.into_iter()
     }
 }
 
@@ -675,19 +690,26 @@ fn light(u: &FrameUniform, toward: Vec3) -> Light {
         let tone = (now.max(Vec3::splat(1e-5)) / a) / (noon / b);
         tone.powf(hue) * (a * open / (b * full))
     };
+    // At night what the scene's own painters are lit by, so that no street is
+    // darker on the map, in a calmer blue: `env_lit` and `sky_average` there.
+    let calm = |c: Vec3| c.lerp(bright(c) * Vec3::new(0.92, 1., 1.16), 0.65) * 1.15;
+    let mirrored = (v(u.sky) + v(u.ground)) * (0.5 * std::f32::consts::PI * 1.1 * 0.7 * u.sky[3]);
+    let eased = |day: Vec3, dark: Vec3| if recorded { day.lerp(calm(dark), night) } else { day };
     let filled = noon.fill_intensity / std::f32::consts::PI;
     let sky = part(v(u.sky), noon.sky * filled, 0.25 + 0.6 * dusk);
     Light {
         toward,
-        sun: Light::DAY.sun * part(v(u.sun), noon.sun_color * noon.sun_intensity, 0.25 + 0.5 * dusk),
-        sky: Light::DAY.sky * sky,
-        ground: Light::DAY.ground * part(v(u.ground), noon.ground * filled, 0.25 + 0.6 * dusk),
-        bounce: Light::DAY.bounce * sky,
+        sun: eased(Light::DAY.sun * part(v(u.sun), noon.sun_color * noon.sun_intensity, 0.25 + 0.5 * dusk), v(u.sun) / std::f32::consts::PI),
+        sky: eased(Light::DAY.sky * sky, v(u.sky) + mirrored),
+        ground: eased(Light::DAY.ground * part(v(u.ground), noon.ground * filled, 0.25 + 0.6 * dusk), v(u.ground) + mirrored * 0.6),
+        bounce: eased(Light::DAY.bounce * sky, (v(u.sky) + mirrored) * 0.8),
         haze: v(u.fog) * open,
         dome: part(v(u.horizon) + v(u.zenith), noon.horizon + noon.zenith, 1.),
         exposure: 1.,
         adapt: night < 0.5,
         lamps: night,
+        // `film` and `neutral` in scene.wgsl.
+        dark: if recorded { dusk } else { 0.78 * night },
         ..Light::DAY
     }
 }
@@ -711,7 +733,14 @@ fn asphalt_is_grey_in_any_daylight() {
         // Bright enough to see, and not twice exposed.
         assert!((0.5..1.25).contains(&(sunny.y / noon.y)), "{altitude}: {sunny} at noon {noon}");
     }
-    assert!(on_road(-14.).0.y < 0.25 * noon.y);
+    // It gets dark without a jump, and never too dark to see.
+    let mut last = on_road(12.).0;
+    for step in 1..=280 {
+        let now = on_road(12. - f64::from(step) * 0.1).0;
+        assert!((now.y / last.y - 1.).abs() < 0.08, "{step}: {last} {now}");
+        last = now;
+    }
+    assert!((0.08..0.25 * noon.y).contains(&last.y), "{last}");
 }
 
 

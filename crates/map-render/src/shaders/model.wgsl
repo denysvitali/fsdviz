@@ -94,6 +94,8 @@ fn vs_model(in: ModelIn) -> ModelOut {
         out.cell = (vec2f(f32(cell % 4u), f32(cell / 4u)) + vec2f(corner.x, -corner.y) * 0.99 + 0.5) * vec2f(0.25, 0.5);
     }
     out.part = vec2f(f32(part), seed);
+    // A lit lens is never smaller than about a pixel.
+    if (part == LENS) { out.rel += out.normal * (length(out.rel) * frame.look.z * 0.6 * frame.sunlight.w); }
     out.clip = frame.clip * vec4f(out.rel, 1.0);
     // Not where the car went or saw a free road.
     if (frame.seen[0].w > 0.0 && seen_at(in.foot).y > 0.5) { out.clip = vec4f(0.0, 0.0, 2.0, 1.0); }
@@ -143,13 +145,18 @@ fn solid(in: ModelOut) -> vec3f {
             albedo *= textureSampleGrad(bark_map, tiled, in.uv, dpdx(in.uv), dpdy(in.uv)).r / 0.22;
         }
         case METAL: { gloss = 0.16; }
-        case LENS: { return albedo * (0.55 + 0.5 * (1.0 - length(in.uv - 0.5))) * (1.0 + 2.0 * frame.sunlight.w); }
+        case LENS: {
+            // Lamps are near white. What signals show the map doesn't know.
+            let on = frame.sunlight.w * step(0.4, albedo.b);
+            return albedo * ((0.55 + 0.5 * (1.0 - length(in.uv - 0.5))) * mix(1.0, 0.25, frame.dome.w) + vec3f(5.0, 4.5, 3.9) * on);
+        }
         case SIGN: { albedo = crossing_sign(in.uv * 2.0 - 1.0, aa * 2.0); gloss = 0.05; }
         case WOOD: { albedo *= 0.88 + 0.5 * (noise(vec2f((site.x + site.z) * 3.0, site.y * 40.0), foot * 20.0) - 0.5); }
         default: {}
     }
     if (dot(n, in.rel) > 0.0) { n = -n; }
     var c = lit(albedo, n, in.rel, open);
+    if (part == SIGN) { c += albedo * returned(in.rel); }
     if (gloss > 0.0) {
         let mirror = reflect(normalize(in.rel), n);
         let seen = sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 4.0);
@@ -160,6 +167,7 @@ fn solid(in: ModelOut) -> vec3f {
 
 @fragment
 fn fs_model(in: ModelOut) -> @location(0) vec4f {
+    dithered(in.clip);
     if (in_the_way(in.rel, in.clip.xy)) { discard; }
     return finished(solid(in), in.rel);
 }
@@ -181,7 +189,7 @@ fn holed(in: ModelOut) -> vec4f {
         // Light seeps through the leaves above.
         let sun = mix(0.40, 1.0, sunlit(in.spot, frame.sun.xyz));
         // Averaging thins out small leaves in the distance.
-        return vec4f(albedo * in.open * (frame.sunlight.rgb * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) * 1.2 + lamplight(in.rel, n)), leaf.a * (1.0 + mip * 0.28));
+        return vec4f(albedo * in.open * (frame.sunlight.rgb * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) * 1.2) + lamplit(albedo * in.open, lamplight(in.rel, n)), leaf.a * (1.0 + mip * 0.28));
     }
     let n = normalize(select(in.normal, -in.normal, dot(in.normal, in.rel) > 0.0));
     let view = normalize(in.rel);
@@ -193,6 +201,7 @@ fn holed(in: ModelOut) -> vec4f {
 // Coverage from alpha, or a hard edge without multisampling.
 @fragment
 fn fs_cover(in: ModelOut) -> @location(0) vec4f {
+    dithered(in.clip);
     let c = holed(in);
     let gone = yields(in.rel);
     if (gone > 0.99 || c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
@@ -205,6 +214,7 @@ fn fs_cover(in: ModelOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_cut(in: ModelOut) -> @location(0) vec4f {
+    dithered(in.clip);
     let c = holed(in);
     if (c.a < 0.42 || in_the_way(in.rel, in.clip.xy)) { discard; }
     return finished(c.rgb, in.rel);

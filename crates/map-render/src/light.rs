@@ -24,27 +24,33 @@ pub struct Light {
     pub adapt: bool,
     /// How many windows and street lamps are lit, 0 to 1.
     pub lamps: f32,
+    /// 1 keeps what is dark apart, as eyes do that got used to it.
+    pub dark: f32,
 }
 
 impl Light {
     /// A clear morning.
     pub const DAY: Self = Self {
         toward: Vec3::new(0.66, 0.68, 0.31), sun: Vec3::new(1.18, 1.01, 0.79), sky: Vec3::new(0.60, 0.62, 0.66), ground: Vec3::new(0.36, 0.29, 0.21),
-        bounce: Vec3::new(0.42, 0.40, 0.37), haze: Vec3::new(0.42, 0.53, 0.64), sight: 8700., dome: Vec3::ONE, exposure: 1., adapt: true, lamps: 0.,
+        bounce: Vec3::new(0.42, 0.40, 0.37), haze: Vec3::new(0.42, 0.53, 0.64), sight: 8700., dome: Vec3::ONE, exposure: 1., adapt: true, lamps: 0., dark: 0.,
     };
     /// A town under a moon.
     pub const NIGHT: Self = Self {
-        toward: Vec3::new(-0.45, 0.75, -0.48), sun: Vec3::new(0.035, 0.042, 0.055), sky: Vec3::new(0.050, 0.058, 0.080), ground: Vec3::new(0.040, 0.034, 0.028),
-        bounce: Vec3::new(0.085, 0.066, 0.046), haze: Vec3::new(0.016, 0.021, 0.034), sight: 5000., dome: Vec3::new(0.030, 0.040, 0.066), exposure: 1.4, adapt: false, lamps: 1.,
+        toward: Vec3::new(-0.45, 0.75, -0.48), sun: Vec3::new(0.10, 0.12, 0.16), sky: Vec3::new(0.072, 0.082, 0.106), ground: Vec3::new(0.024, 0.024, 0.028),
+        bounce: Vec3::new(0.056, 0.060, 0.070), haze: Vec3::new(0.010, 0.015, 0.027), sight: 6000., dome: Vec3::new(0.030, 0.040, 0.066), exposure: 1., adapt: false, lamps: 1., dark: 1.,
     };
+    /// What the lamps of a whole town send back down from its walls and air.
+    const TOWN: Vec3 = Vec3::new(0.060, 0.057, 0.053);
 
     /// As `Frame` in common.wgsl ends, for an eye so many metres up: most of
     /// the haze lies on the ground, so a town is clear also from far above.
-    pub(crate) fn uniform(&self, above: f32) -> [[f32; 4]; 6] {
+    /// `town` is 1 in the middle of one.
+    pub(crate) fn uniform(&self, above: f32, town: f32) -> [[f32; 4]; 6] {
+        let glow = Self::TOWN * (self.lamps * town);
         let up = above.max(1.) / 2500.;
         let thin = (1. - (-up).exp()) / up;
         [
-            self.sun.extend(self.lamps), self.sky.extend(thin / self.sight.max(1.)), self.ground.extend(0.), self.bounce.extend(0.), self.haze.extend(0.), self.dome.extend(0.),
+            self.sun.extend(self.lamps), (self.sky + glow).extend(thin / self.sight.max(1.)), (self.ground + glow * 0.4).extend(0.), (self.bounce + glow).extend(0.), self.haze.extend(0.), self.dome.extend(self.dark),
         ].map(|v| v.to_array())
     }
 }

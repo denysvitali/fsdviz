@@ -2,8 +2,10 @@
 //! and awnings, all boxes.
 use crate::batch::Site;
 use crate::facade::{dice, pick, Design, Facade, ARCADE, HINGED, STORES, TEXELS};
+use crate::lamps::{Kind, Light, REACH};
+use crate::view::Pose;
 use map_format::wire::{put, take};
-use glam::{Vec2, Vec3, Vec4};
+use glam::{Vec2, Vec3, Vec3Swizzles, Vec4};
 use map_format::proto::Front;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -200,6 +202,24 @@ impl Fronts {
         let crown = Slabs { origin: self.crown.origin, step: self.crown.step, all: vec![] };
         let (blocks, walls, pieces) = if near { (self.blocks.clone(), self.walls.clone(), self.pieces.clone()) } else { Default::default() };
         Self { centre: self.centre, radius: self.radius, texels: vec![], crown, blocks, walls, pieces }
+    }
+
+    /// The light of the shops near `at`, about it, for walls about `site`.
+    pub fn shops(&self, site: &Pose, at: &Pose, out: &mut Vec<Light>) {
+        /// Metres of a front that one of them stands for.
+        const WIDE: f32 = 5.;
+        let to = site.to(at);
+        for b in self.blocks.iter().filter(|b| to.transform_point3(b.centre).xz().length() - b.radius < REACH) {
+            for w in self.walls[b.walls.clone()].iter().filter(|w| w.design.has(STORES)) {
+                for p in &self.pieces[w.first as usize..(w.first + w.count) as usize] {
+                    let (count, toward) = ((p.length / WIDE).round() as usize, p.out());
+                    out.extend((0..count).map(|i| {
+                        let flat = p.right * ((i as f32 + 0.5) / count as f32 * p.length) + toward * 0.4;
+                        Light { at: to.transform_point3(p.at + Vec3::new(flat.x, 2.2, flat.y)), high: 2.2, toward: to.transform_vector3(Vec3::new(toward.x, 0., toward.y)).xz(), kind: Kind::Shop }
+                    }).filter(|l| l.at.xz().length() < REACH));
+                }
+            }
+        }
     }
 
     /// What it takes on the GPU while the viewer is far.

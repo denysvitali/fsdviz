@@ -224,6 +224,7 @@ impl Renderer {
 
     /// The map's own shadows, and what the scene must know of them.
     fn prepare_world(&mut self, encoder: &mut wgpu::CommandEncoder, uniform: &mut FrameUniform) {
+        if self.mapped() != self.map_lamps { self.group(); }
         if !self.mapped() { return; }
         let _span = trace::span("map");
         let eye = self.camera.eye();
