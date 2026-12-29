@@ -277,6 +277,19 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile, pairs: &Floors
 
 /// Signed height of the least favourable part of the crossing street.
 fn street(decks: &Decks, ground: &Ground, pass: &Pass, sign: f64) -> f64 {
+    if let Some([a, b, c, d]) = pass.footprint {
+        // The outside lane can be higher than the centre, especially
+        // on the floor of a cut. Include crests inside the overlap.
+        let mut top = sign * ground.floor(pass.at);
+        for triangle in [[a, c, b], [b, c, d]] {
+            ground.cut(triangle, |piece| {
+                for &p in piece {
+                    if super::on_grid(ground, p) { top = top.max(sign * ground.floor(p)); }
+                }
+            });
+        }
+        return top;
+    }
     let line = &decks.net.roads[pass.line].line;
     let s = geom::project(line, pass.at).0;
     let length = geom::length(line);
@@ -536,6 +549,24 @@ impl Group<'_> {
         self.spread(&mut z, scale);
         for (line, values) in self.lines.iter().zip(z) { levels[line.index] = values; }
     }
+}
+
+#[test]
+fn a_crest_on_the_cut_floor_can_lie_inside_the_overlapping_lane() {
+    use map_core::{Cut, Polygon};
+    let inputs = super::tests::roads(&[
+        ("highway=motorway lanes=2 width=8 bridge=yes layer=1", &[[-301, -1], [301, -1]]),
+        ("highway=primary lanes=2 width=8", &[[150, 3], [-150, 3]]),
+    ]);
+    let net = crate::graph::build(&inputs);
+    let decks = Decks::new(&net, &inputs);
+    let pass = decks.passes[0].iter().min_by(|a, b| a.at.x.abs().total_cmp(&b.at.x.abs())).unwrap();
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let strip = Polygon::rectangle([P::new(-30., -1.), P::new(30., 7.)]);
+    let peak = Ground::NODES * Ground::NODES / 2;
+    ground.cuts.push(Cut::new(0, strip.into(), [(peak, 403.)].into()));
+    assert!(ground.floor(pass.at) < 402.);
+    assert!((street(&decks, &ground, pass, 1.) - 403.).abs() < 1e-6);
 }
 
 #[test]

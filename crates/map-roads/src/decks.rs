@@ -65,6 +65,9 @@ struct Pass {
     under: f64,
     line: usize,
     at: P,
+    /// For a parallel street, the part of the pavement under this
+    /// segment of slab. The street centre can be outside the slab.
+    footprint: Option<[P; 4]>,
 }
 
 fn joined_at(a: &Road, b: &Road, at: P) -> bool {
@@ -327,11 +330,20 @@ impl<'a> Decks<'a> {
         let roads = &self.net.roads;
         let lines = roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] });
         let index = Index::new(lines.chain(self.chains.iter().map(|c| &c.line[..])));
+        let shoulders = crate::surfaces::shoulders(self.inputs);
         self.chains.iter().enumerate().map(|(i, chain)| {
             let mut out = vec![];
+            let edges: Vec<_> = chain.roads.iter().map(|&(r, forward)| {
+                let road = &roads[r];
+                let [left, right] = shoulders(road).unwrap_or_default();
+                let half = road.width / 2. + EDGE;
+                let sides = [half + left + road.left.sidewalk, half + right + road.right.sidewalk];
+                if forward { sides } else { [sides[1], sides[0]] }
+            }).collect();
             for (k, w) in chain.line.windows(2).enumerate() {
-                let me = &roads[chain.road_at(k)];
-                self.between_decks(&index, i, k, &mut out);
+                let run = chain.run_at(k);
+                let me = &roads[chain.roads[run].0];
+                self.parallel_streets(&index, i, k, edges[run], &mut out);
                 let deck_width = me.width;
                 for (line, j) in index.segments(geom::bounds(w)) {
                     let (points, other) = match line.checked_sub(roads.len()) {
@@ -370,7 +382,7 @@ impl<'a> Decks<'a> {
                         continue;
                     }
                     let half = (width / 2. + (deck_width / 2. * cos).max(m)) / sin;
-                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half, under, line, at });
+                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half, under, line, at, footprint: None });
                 }
             }
             out
@@ -419,18 +431,16 @@ impl<'a> Decks<'a> {
                 let width = self.net.roads[chain.road_at(k)].width;
                 let lateral = under * sin + street.width / 2. * cos;
                 if (at - p).dot(along).abs() > half || (at - p).perp_dot(along).abs() > width / 2. + lateral { break; }
-                out.push(Pass { station, half, under, line, at });
+                out.push(Pass { station, half, under, line, at, footprint: None });
                 left -= (b - a).abs();
                 a = b;
             }
         }
     }
 
-    /// A street can run in the slot between the two decks of a viaduct.
-    /// The kerb or slab can then be directly above a lane even though
-    /// the centrelines never intersect. Look for a deck on each side
-    /// before treating a parallel street as a lower level.
-    fn between_decks(&self, index: &Index, c: usize, k: usize, out: &mut Vec<Pass>) {
+    /// A lane can run under one edge of a viaduct for the length of
+    /// several streets without ever crossing the deck centreline.
+    fn parallel_streets(&self, index: &Index, c: usize, k: usize, [left, right]: [f64; 2], out: &mut Vec<Pass>) {
         let roads = &self.net.roads;
         let chain = &self.chains[c];
         let deck = &roads[chain.road_at(k)];
@@ -444,14 +454,33 @@ impl<'a> Decks<'a> {
         let inside = |span: &Chain, s: f64| s.min(span.stations[span.stations.len() - 1] - s) >= 8. * m;
         if !inside(chain, station) { return; }
         let dir = (b - a).normalize_or_zero();
-        for hit in index.near(at, deck.width / 2. + 8. * m) {
+        for hit in index.near(at, left.max(right) + 8. * m) {
             let Some(lower) = roads.get(hit.line) else { continue };
+            let cos = dir.dot(hit.along);
             if deck.layer <= lower.layer || tags::rank(&lower.class) > tags::rank("tertiary_link")
-                || dir.dot(hit.along).abs() < 0.94 || (hit.at - at).dot(hit.along).abs() > m
-                || hit.distance > deck.width / 2. + EDGE * m + lower.width * 0.4
+                || cos.abs() < 0.94 || (hit.at - at).dot(hit.along).abs() > m
                 || [deck.from, deck.to].iter().any(|&n| n == lower.from || n == lower.to) { continue; }
-            // A second elevated carriageway on the far side distinguishes
-            // the overlap from approach roads that simply merge.
+            // Away from both approaches, a lower-class street on a
+            // separate layer can run beneath just one carriageway.
+            if station.min(chain.stations.last().unwrap() - station) >= RISE * m
+                && !deck.class.ends_with("_link") && !matches!(tags::kind(&lower.class), "motorway" | "trunk") {
+                // Intersect each end of this short slab with the strip of
+                // street. The street can run in either direction.
+                let radius = lower.width / (2. * cos.abs());
+                let section = |p: P| {
+                    let centre = (hit.at - p).dot(hit.along.perp()) / cos;
+                    [-radius, radius].map(|x| p + dir.perp() * (centre + x).clamp(-right, left))
+                };
+                let [u, v] = section(a);
+                let [w, z] = section(b);
+                if u != v || w != z {
+                    out.push(Pass { station, half: STEP * m, under: STEP * m, line: hit.line, at: hit.at, footprint: Some([u, v, w, z]) });
+                }
+                continue;
+            }
+            // Near an end or a possible merge, look for a second
+            // elevated carriageway on the far side of the street.
+            if hit.distance > deck.width / 2. + EDGE * m + lower.width * 0.4 { continue; }
             let other_side = index.near(hit.at, lower.width / 2. + 12. * m).iter().any(|o| {
                 let Some(j) = o.line.checked_sub(roads.len()) else { return false };
                 if j == c || o.along.dot(dir).abs() < 0.9 || (hit.at - at).dot(o.at - hit.at) <= 0. { return false; }
@@ -465,7 +494,7 @@ impl<'a> Decks<'a> {
                     && o.distance <= (r.width + lower.width) / 2. + 1.5 * m
             });
             if other_side {
-                out.push(Pass { station, half: STEP * m, under: STEP * m, line: hit.line, at: hit.at });
+                out.push(Pass { station, half: STEP * m, under: STEP * m, line: hit.line, at: hit.at, footprint: None });
             }
         }
     }
@@ -1300,10 +1329,13 @@ impl Chain {
         for k in self.marks.iter_mut().flatten() { *k = remap[*k]; }
     }
 
+    fn run_at(&self, segment: usize) -> usize {
+        self.marks.partition_point(|m| m[0].max(m[m.len() - 1]) <= segment)
+    }
+
     /// Road carrying the segment between two consecutive samples.
     fn road_at(&self, segment: usize) -> usize {
-        let i = self.marks.partition_point(|m| m[0].max(m[m.len() - 1]) <= segment);
-        self.roads[i].0
+        self.roads[self.run_at(segment)].0
     }
 
     fn new(net: &Network, roads: Vec<(usize, bool)>) -> Self {
@@ -1802,6 +1834,34 @@ mod tests {
         }
         for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
             assert!((h[1] - h[0]).abs() <= (GRADE + 0.001) * w[0].distance(w[1]));
+        }
+    }
+
+    #[test]
+    fn a_parallel_street_needs_clearance_only_under_the_overhanging_shoulder() {
+        let approach = "highway=motorway lanes=2 width=8";
+        for y in [-9, 9] {
+            let inputs = roads(&[
+                (approach, &[[-400, 0], [-300, 0]]),
+                ("highway=motorway lanes=2 width=8 bridge=yes layer=1 shoulder:right:width=3", &[[-300, 0], [300, 0]]),
+                (approach, &[[300, 0], [400, 0]]),
+                ("highway=primary lanes=2 width=8 oneway=yes", &[[168, y], [-168, y]]),
+            ]);
+            let (network, ground) = crate::build(&inputs);
+            let deck = &network.decks[0];
+            for x in -160..=160 {
+                let p = P::new(x.into(), f64::from(y.signum() * 7));
+                assert_eq!(deck.outline.contains(p), y < 0);
+                let gap = deck.height(p) - ground.floor(p);
+                if y < 0 { assert!(gap >= CLEAR, "only {gap} m at {p}"); }
+                else { assert!(gap < 1., "unnecessary rise at {p}"); }
+            }
+            for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+                assert!((h[1] - h[0]).abs() <= (GRADE + 0.001) * w[0].distance(w[1]));
+            }
+            for k in [0, deck.line.len() - 1] {
+                assert!((deck.heights[k] - ground.floor(deck.line[k])).abs() < 1e-6);
+            }
         }
     }
 
