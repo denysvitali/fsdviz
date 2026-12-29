@@ -164,7 +164,13 @@ A [survey point](../regions/at/bosruck-2026.geojson) records both directions
 relative to a compass bearing in degrees. It only applies after finding
 both toll stops under the same roof. The counts must fit the roof, the
 road directions, the mapped widths and the unobstructed approaches as a
-pair. Island widths, the central gap and exact positions remain estimates.
+pair. Where the aerial image shows both ends of the concrete slab, paired
+white guides follow the passages across it. On the asphalt, the road builder
+traces the actual approach ways and narrows the markings back to the through
+lanes. It stops at ambiguous forks and obstacles. Green paint on the incoming
+left lane requires an explicit record. The roof uses the registered height
+and materials where the building tags allow them. Island widths, the central
+gap, stripe positions and the solar panel layout remain estimates.
 
 Run the following from the repository root. The first test masks the
 mapped booths, checks the inferred positions, then restores the source

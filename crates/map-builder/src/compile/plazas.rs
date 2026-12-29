@@ -396,6 +396,75 @@ fn a_registered_plaza_keeps_the_through_lanes_and_clears_all_payment_paths() {
     }
 }
 
+/// A rebuilt two-way plaza with a concrete slab ending 55 m from
+/// each gate. Stand the camera on the incoming side of each bank.
+fn rebuilt_plaza() -> Inputs {
+    let mut inputs = paired_plaza();
+    let roof = inputs.features.iter_mut().find(|f| f.is("building", "roof")).unwrap();
+    roof.tags.remove("height");
+    let survey = inputs.features.iter_mut().find(|f| f.is("survey:register", "toll_plaza")).unwrap();
+    for (tag, value) in [("building:material", "wood"), ("roof:solar", "yes"), ("height", "8.5")] {
+        survey.tags.insert(tag.into(), value.into());
+    }
+    let pixels: Vec<_> = (0..800 * 256).map(|i: i32| {
+        if (i % 800 - 400).abs() <= 220 { [200, 201, 200] } else { [114, 110, 110] }
+    }).collect();
+    inputs.photo = Some(Photo::new(800, &pixels, P::new(400., 128.), glam::DMat2::from_diagonal(P::new(4., -4.)), 0.25, 0));
+    inputs
+}
+
+#[test]
+fn registered_passages_have_paired_edges_and_join_the_through_lanes_at_the_slab() {
+    let inputs = rebuilt_plaza();
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    let roof = env.buildings.iter().find(|b| b.usage == "roof").unwrap();
+    assert_eq!((roof.height, roof.height_evidence), (8.5, Evidence::Surveyed));
+    let panels = env.platforms.iter().filter(|p| p.id == roof.id && p.rgb == 0x20324a).collect::<Vec<_>>();
+    assert!(panels.len() > 50);
+    assert!(panels.iter().all(|p| p.polygon.rings[0].iter().all(|&q| roof.polygon.contains(q))));
+    assert!(env.platforms.iter().any(|p| p.id == roof.id && p.rgb == 0xc08b52));
+    assert_eq!(roads.toll_fans.len(), 2);
+    for fan in &roads.toll_fans {
+        assert!(fan.approach.iter().all(|d| (54. ..=56.).contains(d)), "slab limits {:?}", fan.approach);
+        let across = fan.along.perp();
+        for [a,b] in fan.paths() {
+            for t in [0.10, 0.90] {
+                let p = a.lerp(b, t);
+                assert!(roads.asphalt.contains(p));
+                for sign in [-1., 1.] {
+                    let q = p + across * (sign * 1.67);
+                    assert!(paint.paint.iter().any(|m| m.material == Material::PaintWhite && m.rgb == 0 && m.polygon.contains(q)), "missing edge at {q:?}");
+                }
+            }
+        }
+        for (i, join) in fan.merges.iter().enumerate() {
+            let j = join.expect("no transition to the open road");
+            assert_eq!(j.lanes, fan.channels - 1);
+            let left = fan.paths().next().unwrap()[i];
+            let near = j.centre + j.side * (1. - 1. / f64::from(j.lanes));
+            let p = left.lerp(near, 0.42);
+            assert!(roads.asphalt.contains(p));
+            assert_eq!(paint.paint.iter().any(|m| m.rgb == 0x398663 && m.polygon.contains(p)), i == 0);
+        }
+    }
+}
+
+#[test]
+fn a_registered_canopy_preserves_explicit_heights_and_solar_exclusions() {
+    let mut inputs = rebuilt_plaza();
+    let roof = inputs.features.iter_mut().find(|f| f.is("building", "roof")).unwrap();
+    roof.tags.insert("height".into(), "7.8".into());
+    roof.tags.insert("roof:solar".into(), "no".into());
+    roof.tags.insert("building:material".into(), "metal".into());
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &[]);
+    let roof = env.buildings.iter().find(|b| b.usage == "roof").unwrap();
+    assert_eq!(roof.height, 7.8);
+    assert!(!env.platforms.iter().any(|p| p.id == roof.id && matches!(p.rgb, 0x20324a | 0xc08b52)));
+}
+
 #[test]
 fn a_stale_or_ambiguous_register_never_moves_just_one_bank() {
     for change in 0..6 {

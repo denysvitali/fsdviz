@@ -258,7 +258,7 @@ fn measure_banks(inputs: &Inputs, net: &mut Network, out: &mut Roads, mut gates:
                     apron::Measurement::Fan(fan, bank) => {
                         let text = format!("{} payment channels around {} through lanes", fan.channels, r.lanes);
                         if let Some(bank) = bank { bank.apply(net, out); }
-                        out.toll_fans.push(fan);
+                        out.toll_fans.push(*fan);
                         out.notes.push(Note { stage: "toll-photo", at: p, text });
                         continue;
                     }

@@ -202,6 +202,15 @@ impl Deck {
     }
 }
 
+/// Cross-section of the through road at the outer end of a plaza taper.
+#[derive(Clone, Copy, Debug)]
+pub struct TollMerge {
+    pub centre: P,
+    /// From the centre line to the left edge in the direction of traffic.
+    pub side: P,
+    pub lanes: u32,
+}
+
 /// A measured payment plaza with additional channels beside the mapped
 /// through lanes. These channels describe the site, not traffic permissions.
 #[derive(Clone, Debug)]
@@ -220,6 +229,8 @@ pub struct TollFan {
     pub outer_islands: bool,
     /// Full-width pavement before and after the gate.
     pub approach: [f64; 2],
+    /// Where the approach and departure rejoin the ordinary lane layout.
+    pub merges: [Option<TollMerge>; 2],
     /// Transverse bars used to measure the taper and their visible fractions.
     pub bars: Vec<(Polygon, f64)>,
     pub apron: Polygon,
@@ -228,6 +239,8 @@ pub struct TollFan {
 impl TollFan {
     /// Usual straight length on either side. Short aprons taper before a nearby fork.
     pub const REACH: f64 = 38.;
+    /// Estimated width reserved for each island at a surveyed plaza.
+    pub const ISLAND: f64 = 1.36;
 
     pub fn paths(&self) -> impl Iterator<Item = [P; 2]> + '_ {
         let [before, after] = self.approach.map(|d| self.along * d);

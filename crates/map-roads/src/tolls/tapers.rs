@@ -10,7 +10,7 @@ fn eligible(road: &Road) -> bool {
         && road.left.cycle == 0. && road.right.cycle == 0.
 }
 
-fn next(net: &Network, i: usize, forward: bool) -> Option<Arm> {
+pub(super) fn next(net: &Network, i: usize, forward: bool) -> Option<Arm> {
     let r = &net.roads[i];
     let node = if forward { r.to } else { r.from };
     let arms = net.arms.get(&node)?;

@@ -7,6 +7,7 @@ use map_core::{Barrier, Building, Evidence, Feature, Geometry, Id, Inputs, Marki
 use std::collections::BTreeSet;
 
 mod median;
+mod roof;
 mod tips;
 
 // Even a 110 m carriageway or a roof over opposing banks can cross a
@@ -75,6 +76,9 @@ pub(super) fn canopies(inputs: &Inputs, roads: &Roads, buildings: &mut [Building
         }
         if f.tag("building:colour").is_none() && f.tag("building:material").is_none() {
             b.wall_rgb = f.tag("colour").and_then(colour).unwrap_or(0x6b8597);
+        }
+        if let Some(record) = roof::record(inputs, roads, b) {
+            roof::apply(b, f, record, written || levels);
         }
     }
 }
@@ -449,6 +453,12 @@ impl<'a> Canopy<'a> {
         let roof = Shape::from(self.building.polygon.clone());
         let lip = self.lip();
         let top = self.bottom + self.depth;
+        let record = roof::record(site.inputs, site.roads, self.building);
+        let mapped = feature(site.inputs, self.building.id);
+        let solar = record.is_some_and(|r| r.is("roof:solar", "yes"))
+            && !mapped.is_some_and(|r| r.is("roof:solar", "no"));
+        let timber = record.is_some_and(|r| r.is("building:material", "wood"))
+            && !mapped.is_some_and(|f| f.tag("building:material").is_some_and(|s| s != "wood") || f.tag("building:colour").is_some());
         let mut edges = roof.buffer(0.08 * metre);
         // A side of a canopy can end flush against the office wall.
         let bounds = edges.bounds();
@@ -459,7 +469,12 @@ impl<'a> Canopy<'a> {
                 edges = edges.minus(&Shape::from(b.polygon.clone()).buffer(0.005 * metre));
             }
         }
+        if solar { roof::array(parts, self.building, &edges, top, metre); }
         for rim in edges.minus(&roof).0 {
+            if timber && self.depth > 0.6 {
+                let low = (top - lip - 1.1).max(self.bottom + lip);
+                parts.add(rim.clone(), low, top - lip, Material::Wall, 0xc08b52);
+            }
             parts.add(rim.clone(), self.bottom, self.bottom + lip, Material::Metal, GRAPHITE);
             parts.add(rim, top - lip, top, Material::Metal, ALLOY);
         }

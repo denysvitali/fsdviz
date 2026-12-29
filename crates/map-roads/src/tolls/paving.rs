@@ -155,6 +155,13 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &mut Roads) -> V
         }
         let surface = apron.minus(&Shape::union(keep));
         if let Some(slab) = slab {
+            if mapped.is_none() {
+                for fan in roads.toll_fans.iter_mut().filter(|f| f.register.is_some() && roof.contains(f.centre)) {
+                    if let Some(&through) = roads.toll_centres.get(&fan.booth) {
+                        super::register::extend(inputs, net, fan, through, &slab);
+                    }
+                }
+            }
             roads.toll_slabs = roads.toll_slabs.or(&surface.and(&slab.into()));
         }
         out.extend(surface.0);

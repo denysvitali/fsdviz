@@ -647,7 +647,7 @@ mod tests {
         }
         roads.toll_fans.push(map_core::TollFan {
             booth: Id::new(Kind::OsmNode, 40), register: None, centre: at(30., 0.), along: DIR,
-            channels: 3, pitch: 5., outer_islands: false, approach: [31.; 2], bars: vec![],
+            channels: 3, pitch: 5., outer_islands: false, approach: [31.; 2], merges: [None; 2], bars: vec![],
             apron: Polygon::quad([at(-1., -7.5), at(61., -7.5), at(61., 7.5), at(-1., 7.5)]),
         });
         assert!(toll_gantries(&inputs, &roads, &ground).is_empty());

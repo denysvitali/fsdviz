@@ -115,7 +115,7 @@ fn confirmed(photo: &Photo, centre: P, along: P, grid: Grid, lanes: u32) -> bool
 
 pub(super) enum Measurement {
     Width(f64),
-    Fan(TollFan, Option<Bank>),
+    Fan(Box<TollFan>, Option<Bank>),
 }
 
 pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, reach: [f64; 2]) -> Option<Measurement> {
@@ -144,7 +144,7 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
         let mut fan = spread(inputs, net, parts, id, row, true)?;
         let bank = Bank::compact(inputs, net, (i, station, id), &fan)?;
         bands::extend(inputs, net, road, &mut fan);
-        return Some(Measurement::Fan(fan, Some(bank)));
+        return Some(Measurement::Fan(Box::new(fan), Some(bank)));
     };
     if !confirmed(photo, centre, normal, grid, road.lanes) { return None; }
     let channels = grid.channels(road.lanes);
@@ -155,7 +155,7 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     // with an unbranched approach on each side. Never spread them across
     // individually mapped gates or an unrelated building.
     let mid = centre + along.perp() * (f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5);
-    fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(|fan| Measurement::Fan(fan, None))
+    fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(|fan| Measurement::Fan(Box::new(fan), None))
 }
 
 pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, (mid, along): (P, P), channels: u32, pitch: f64) -> Option<TollFan> {
@@ -207,5 +207,5 @@ pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
             _ => {}
         }
     }
-    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, outer_islands, approach, bars: vec![], apron })
+    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, outer_islands, approach, merges: [None; 2], bars: vec![], apron })
 }

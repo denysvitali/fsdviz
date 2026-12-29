@@ -3,6 +3,7 @@
 mod chevrons;
 mod measured;
 mod noses;
+mod registered;
 mod rumble;
 
 use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure, Track};
@@ -37,7 +38,11 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                     let ink = Ink { material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: *confidence, deck: None };
                     canvas.put(ink, bar.clone(), 0.9);
                 }
-                for (sign, reach) in [-1., 1.].into_iter().zip(fan.approach) {
+                for (i, (sign, reach)) in [-1., 1.].into_iter().zip(fan.approach).enumerate() {
+                    if let (Some(record), Some(join)) = (fan.register.and_then(|id| scene.feature(id)), fan.merges[i]) {
+                        registered::paint(canvas, fan, join, i == 0, record.is("colour:left", "green"));
+                        continue;
+                    }
                     // At a nearby fork the straight guides end where
                     // the measured apron narrows back to through lanes.
                     let far = if reach < map_core::TollFan::REACH || sign < 0. && !fan.bars.is_empty() { reach } else { 54. };
