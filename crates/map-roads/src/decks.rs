@@ -152,7 +152,13 @@ impl<'a> Decks<'a> {
                 continue;
             }
             for kind in [Structure::Bridge, Structure::Tunnel] {
-                let same: Vec<Arm> = arms.iter().filter(|a| on(a) == kind).copied().collect();
+                let mut same: Vec<Arm> = arms.iter().filter(|a| on(a) == kind).copied().collect();
+                // A portal can meet both a viaduct and a maintenance
+                // spur. Do not let that spur (or one arm of a fork)
+                // replace an end of the shared mainline profile.
+                if same.len() >= 2 && inputs.deck_heights.contains_key(&(kind, node)) {
+                    same.retain(|a| matches!(net.roads[a.road].class.as_str(), "motorway" | "trunk"));
+                }
                 let known: Vec<_> = same.iter().map(|a| (a.away, tags::rank(&net.roads[a.road].class))).collect();
                 if let Some((i, j)) = through(&known).filter(|&(i, j)| same[i].road != same[j].road) {
                     next.insert((same[i].road, same[i].start), same[j]);
@@ -280,6 +286,9 @@ impl<'a> Decks<'a> {
         let mut levels: Vec<Vec<f64>> = vec![vec![]; self.chains.len()];
         let mut on: BTreeMap<u64, f64> = BTreeMap::new();
         let mut left: Vec<usize> = (0..self.chains.len()).collect();
+        // A branch shares the mainline height at its junction, even
+        // when the branch was mapped first and has the lower way id.
+        left.sort_by_key(|&c| self.reference(c).is_none());
         while !left.is_empty() {
             let inner = |c: usize, node: u64| {
                 let chain = &self.chains[c];
@@ -823,6 +832,31 @@ mod tests {
     }
 
     const BRIDGE: &str = "highway=motorway lanes=3 bridge=yes layer=1";
+
+    #[test]
+    fn a_service_arm_at_the_portal_does_not_remove_the_viaduct_profile() {
+        let mut inputs = roads(&[
+            // The maintenance spur and the tunnel are outside the
+            // neighbouring unit's margin. Its bridge is the same way.
+            ("highway=service bridge=yes layer=1", &[[400, 0], [400, 40]]),
+            (BRIDGE, &[[-400, 0], [400, 0]]),
+            ("highway=motorway tunnel=yes", &[[400, 0], [700, 0]]),
+        ]);
+        let Geometry::Line(nodes) = &inputs.features[1].geometry else { unreachable!() };
+        for &(node, _) in nodes { inputs.deck_heights.insert((Structure::Bridge, node), 414.); }
+        let (full, _) = crate::build(&inputs);
+        inputs.features.retain(|f| f.id.number() == 2);
+        let (partial, _) = crate::build(&inputs);
+        let at = |roads: &map_core::Roads| {
+            let r = roads.roads.iter().find(|r| r.id.number() == 2).unwrap();
+            geom::value(&r.line, &r.heights, P::ZERO)
+        };
+        assert!((at(&full) - at(&partial)).abs() < 0.001);
+        for r in &full.roads {
+            let h = geom::value(&r.line, &r.heights, P::new(400., 0.));
+            assert!((h - 414.).abs() < 0.001, "{} {h}", r.class);
+        }
+    }
 
     #[test]
     fn split_approach_continues_over_a_drop_at_the_abutment() {
