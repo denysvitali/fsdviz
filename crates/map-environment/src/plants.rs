@@ -111,12 +111,28 @@ fn felled(photo: &Photo, p: P, width: f64) -> bool {
 }
 
 pub fn props(site: &Site, out: &mut Vec<Prop>) {
+    // Tunnel lanes are absent from the surface asphalt index. At a
+    // portal the rendered roof can stand well above the bare terrain.
+    let mut tunnels = None;
+    for (i, d) in site.roads.decks.iter().enumerate() {
+        if d.structure != map_core::Structure::Tunnel { continue; }
+        let index = tunnels.get_or_insert_with(|| Segments::new(&site.inputs.frame));
+        index.area(d.outline.0.iter().flat_map(|p| &p.rings), i as u32);
+    }
     let mut taken = Points::default();
     for p in out.iter() { taken.push(p.at, 0); }
     let mut mapped = Points::default();
     let mut place = |at: P, seed: u64, model: Model, [height, width]: [f64; 2], evidence: Evidence| {
         // A crown doesn't grow into a wall.
         let room = site.solids.nearest(at, width / 2.).map_or(width, |(.., d)| (2. * d + 0.8).min(width));
+        if let Some(index) = &tunnels {
+            let exposed = |i: u32| {
+                let deck = &site.roads.decks[i as usize];
+                let depth = site.ground.floor(at) - deck.height(at);
+                depth + height >= 0. && !deck.bore.buried(depth)
+            };
+            if index.nearest_of(at, room * 0.5, exposed).is_some() || index.containing(at).into_iter().any(exposed) { return; }
+        }
         out.push(prop(model, at, chance(seed, 9) * TAU, [height, room], evidence));
     };
     let scan = Scan::new(site);

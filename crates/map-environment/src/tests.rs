@@ -582,6 +582,30 @@ fn a_street_without_lamps_on_the_map_gets_a_row() {
 
 /// Lamps of bridges and tunnels, on the decks that the road stage makes.
 #[test]
+fn shrubs_clear_the_opening_but_can_grow_above_a_buried_tunnel() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    inputs.terrain.heights.fill(410.);
+    let line = vec![P::new(-60., 0.), P::new(60., 0.)];
+    add(&mut inputs, 1, &[("highway", "trunk"), ("tunnel", "yes")],
+        Geometry::Line(vec![(1, line[0]), (2, line[1])]));
+    let points = [P::new(-52., 0.), P::new(-36., 5.2), P::new(52., 0.), P::new(-52., 9.)];
+    for (i, p) in points.iter().enumerate() {
+        add(&mut inputs, 2 + i as u64, &[("natural", "shrub"), ("height", "2")], Geometry::Point(*p));
+    }
+    let mut net = roads(&inputs);
+    net.decks.push(map_core::Deck {
+        structure: Structure::Tunnel, layer: -1, heights: vec![409., 401.],
+        outline: stroke(&line, 9., Cap::Butt), asphalt: stroke(&line, 7., Cap::Butt),
+        line, roads: vec![0], bore: map_core::Bore::STREET,
+    });
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let env = build(&inputs, &net, &mut ground);
+    let grows = points.map(|at| env.props.iter().any(|p| p.model == Model::Shrub && p.at == at));
+    assert_eq!(grows, [false, false, true, true]);
+}
+
+#[test]
 fn lamps_stand_on_bridges_and_hang_in_tunnels() {
     let mut inputs = fixture::town();
     inputs.features.retain(|f| !f.is("highway", "street_lamp"));
