@@ -364,10 +364,27 @@ impl<'a> Decks<'a> {
         let m = self.net.frame.metre(centre);
         // Leave room for the rise on either side in the common profile.
         let reach = (map_core::MARGIN - 2. * RISE) * m;
-        for end in [(start - reach).max(0.), (start + reach).min(geom::length(&street.line))] {
-            let mut a = start;
-            while (end - a).abs() > 1e-6 {
-                let b = a + (end - a).clamp(-STEP * m, STEP * m);
+        for forward in [false, true] {
+            let (mut line, mut a, mut left) = (line, start, reach);
+            let mut end = if forward { geom::length(&street.line) } else { 0. };
+            while left > 1e-6 {
+                let street = &self.net.roads[line];
+                if (end - a).abs() <= 1e-6 {
+                    // A junction can split the same way between the
+                    // centreline crossing and the edge of the portal.
+                    let node = if forward { street.to } else { street.from };
+                    let Some(next) = self.net.arms[&node].iter().find(|arm| {
+                        let r = &self.net.roads[arm.road];
+                        arm.road != line && arm.start == forward && r.id == street.id && r.structure == Structure::Ground
+                    }) else { break };
+                    line = next.road;
+                    let length = geom::length(&self.net.roads[line].line);
+                    if length <= 1e-6 { break; }
+                    (a, end) = if forward { (0., length) } else { (length, 0.) };
+                    continue;
+                }
+                let step = left.min(STEP * m);
+                let b = a + (end - a).clamp(-step, step);
                 let Some((at, across)) = geom::at(&street.line, (a + b) / 2.) else { break };
                 let station = geom::project(&chain.line, at).0;
                 let Some((p, along)) = geom::at(&chain.line, station) else { break };
@@ -380,6 +397,7 @@ impl<'a> Decks<'a> {
                 let lateral = under * sin + street.width / 2. * cos;
                 if (at - p).dot(along).abs() > half || (at - p).perp_dot(along).abs() > width / 2. + lateral { break; }
                 out.push(Pass { station, half, under, line, at });
+                left -= (b - a).abs();
                 a = b;
             }
         }
