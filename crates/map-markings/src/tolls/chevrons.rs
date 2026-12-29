@@ -147,10 +147,30 @@ fn detect(at: impl Fn(f64, f64) -> Option<Colour>, width: f64, pitch: f64, half:
         let delta = (v.distance - p.distance).abs();
         v.colour == p.colour && (3.5..=12.5).contains(&delta) && (p.left - v.left).abs() <= 0.5 + delta * 0.12
     };
+    // Some mixed payment lanes alternate blue and yellow. Two of each
+    // would fail the same-colour test. Require four strong chevrons at
+    // a regular interval within the same narrow strip.
+    let mut mixed = vec![];
+    for first in peaks.iter().filter(|v| v.support >= 10) {
+        let mut row = vec![first];
+        while row.len() < 4 {
+            let last = row[row.len() - 1];
+            let Some(next) = peaks.iter().filter(|p| {
+                let d = p.distance - last.distance;
+                (3.5..=9.).contains(&d) && (last.left - p.left).abs() < 0.75
+            }).min_by(|a, b| a.distance.total_cmp(&b.distance)) else { break };
+            if next.support < 10 || next.colour == last.colour { break; }
+            let step = next.distance - last.distance;
+            if row.len() >= 2 && (step - (row[1].distance - first.distance)).abs() > 0.65 { break; }
+            row.push(next);
+        }
+        if row.len() == 4 { mixed.extend(row.into_iter().copied()); }
+    }
     // Allow a gap at a vehicle, but no single marks or pairs. Preserve
     // both ends of a row even when the middle arrow is its only neighbour.
     let centres: Vec<_> = peaks.iter().copied().filter(|v| peaks.iter().filter(|p| aligned(v, p)).count() >= 2).collect();
-    peaks.retain(|v| centres.iter().any(|p| aligned(v, p) || v.distance == p.distance && v.left == p.left));
+    peaks.retain(|v| centres.iter().any(|p| aligned(v, p) || v.distance == p.distance && v.left == p.left)
+        || mixed.iter().any(|p| v.distance == p.distance && v.left == p.left));
     peaks
 }
 

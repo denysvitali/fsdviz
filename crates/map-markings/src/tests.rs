@@ -752,6 +752,39 @@ fn coloured_toll_chevrons_need_repetition_in_the_photo() {
 }
 
 #[test]
+fn a_mixed_payment_lane_needs_four_regular_alternating_chevrons() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 1), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[92, 96, 105]; 800 * 300];
+    for (i, c) in pixels.iter_mut().enumerate() {
+        let d = (700. - (i % 800) as f64) * 0.1;
+        let y = (150. - (i / 800) as f64) * 0.1;
+        for (left, tips) in [(5., &[30., 36., 42.][..]), (0., &[30., 36., 42., 48.]), (-5., &[30., 36., 42., 50.])] {
+            let lateral = (y - left).abs();
+            if lateral > 1.7 { continue; }
+            for (k, tip) in tips.iter().enumerate() {
+                if (d - tip - 1.12 * lateral).abs() < 0.34 { *c = [[215, 184, 100], [72, 150, 176]][k % 2]; }
+            }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 3, forward: 3, speed: 40, width: 15., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    let mut arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 4);
+    arrows.sort_by(|a, b| b.polygon.centroid().x.total_cmp(&a.polygon.centroid().x));
+    for (k, arrow) in arrows.iter().enumerate() {
+        assert!(arrow.polygon.centroid().y.abs() < 0.5);
+        assert_eq!(arrow.rgb == 0x248abc, k % 2 == 1);
+        assert_eq!(arrow.material == Material::PaintYellow, k % 2 == 0);
+    }
+}
+
+#[test]
 fn two_way_toll_approaches_can_reverse_at_the_canopy() {
     let mut input = inputs(Country::IT);
     input.features.push(Feature {
