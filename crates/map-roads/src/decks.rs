@@ -991,6 +991,7 @@ impl<'a> Decks<'a> {
     /// Decks side by side, as those of a dual carriageway, don't overlap.
     /// Asphalt comes before another deck's edge.
     fn part(&self, levels: &[Vec<f64>], shapes: &mut [[Shape; 2]]) {
+        const OVERLAP: f64 = 0.02;
         let height = |c: usize, p: P| interpolate(&self.chains[c].stations, &levels[c], geom::project(&self.chains[c].line, p).0);
         for c in 1..shapes.len() {
             for o in 0..c {
@@ -1040,7 +1041,7 @@ impl<'a> Decks<'a> {
                 // A hair left at an edge would be a wall in a tunnel.
                 // Confine that extra clearance to the verge. Cutting into
                 // retained asphalt leaves a second wall inside the lane.
-                let clean = |s: Shape, pavement: &Shape| if bores { s.buffer(0.02).minus(pavement) } else { s };
+                let clean = |s: Shape, pavement: &Shape| if bores { s.buffer(OVERLAP).minus(pavement) } else { s };
                 let theirs = clean(level.minus(&mine), &kept).minus(&mine);
                 // Only drop a deck's own asphalt where the other deck's asphalt
                 // is actually flush with it; a vertically offset deck cannot
@@ -1051,6 +1052,22 @@ impl<'a> Decks<'a> {
                 }).cloned().collect());
                 shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&flush)];
                 shapes[o][0] = shapes[o][0].minus(&clean(mine, &shapes[o][1]));
+            }
+        }
+        // At a shallow tunnel fork the two buffered verges can leave
+        // pinholes beside the asphalt. Each would become a floor-to-roof
+        // wall. Seal only small holes about twice the overlap in width.
+        // Outside rings have positive signed area.
+        for (i, [outline, _]) in shapes.iter_mut().enumerate() {
+            if self.sign(i) > 0. { continue; }
+            for polygon in &mut outline.0 {
+                if polygon.rings.len() <= 1 { continue; }
+                polygon.rings.retain(|ring| {
+                    let hole = -geom::ring_area(ring);
+                    if hole <= 0. || hole > 0.1 { return true; }
+                    let perimeter = geom::length(ring) + ring[0].distance(ring[ring.len() - 1]);
+                    hole > OVERLAP * perimeter
+                });
             }
         }
     }
@@ -1371,6 +1388,21 @@ mod tests {
         for (i, z) in t.heights.iter_mut().enumerate() {
             let x = t.origin.x + (i % t.columns) as f64 * t.step;
             *z = height(x) as f32;
+        }
+    }
+
+    #[test]
+    fn a_shallow_service_join_leaves_no_wall_in_the_bore() {
+        let inputs = roads(&[
+            ("highway=motorway_link lanes=1 oneway=yes layer=-2 tunnel=yes maxspeed=80",
+                &[[-100, -80], [-64, -50], [0, 0], [64, 50], [100, 80]]),
+            ("highway=service access=no layer=-1 tunnel=yes", &[[-120, -120], [-60, -61], [0, 0]]),
+        ]);
+        let (network, _) = crate::build(&inputs);
+        assert_eq!(network.decks.len(), 2);
+        for d in &network.decks {
+            assert!(d.outline.area() > 200.);
+            assert!(d.outline.0.iter().all(|p| p.rings.len() == 1), "internal wall at merge");
         }
     }
 
