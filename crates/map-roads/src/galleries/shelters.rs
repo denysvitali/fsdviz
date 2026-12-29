@@ -15,7 +15,8 @@ const MAX_STEP: f64 = 0.08;
 const SHOULDER: f64 = 3.5;
 
 fn candidate<'a>(inputs: &'a Inputs, road: &Road) -> Option<(&'a Feature, Opening)> {
-    if !matches!(road.structure, Structure::Ground | Structure::Bridge) || road.roundabout || road.unpaved { return None; }
+    if !matches!(road.structure, Structure::Ground | Structure::Bridge)
+        || road.roundabout || road.unpaved || road.line.len() < 2 { return None; }
     let f = feature(inputs, road)?;
     // A side tag alone also occurs on a surface road. An explicit
     // denial or an unrelated kind of passage takes precedence.
@@ -46,7 +47,8 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Shel
         let signed = signed_height(f);
         let usual = Bore::STREET.inside;
         let headroom = signed.map_or(usual, |h| (h + 0.2).max(usual.min(h + 0.8)));
-        let site = Site { scene, i, road, asphalt, outline, opening, headroom, signed };
+        let joints = [true, false].map(|start| scene.joint(inputs, i, start));
+        let site = Site { scene, i, road, joints, asphalt, outline, opening, headroom, signed };
         site.runs(&mut out, inputs, limit);
     }
     out
@@ -71,6 +73,13 @@ struct Scene<'a> {
     walks: Rows,
 }
 
+#[derive(Clone, Copy)]
+struct Joint {
+    other: usize,
+    at: P,
+    face: P,
+}
+
 impl<'a> Scene<'a> {
     fn new(roads: &'a Roads, ground: &'a Ground) -> Self {
         let mut decks = vec![None; roads.roads.len()];
@@ -88,12 +97,41 @@ impl<'a> Scene<'a> {
     fn height(&self, i: usize, p: P) -> f64 {
         self.decks[i].map_or_else(|| self.ground.floor(p), |d| d.height(p))
     }
+
+    /// Only one aligned arm can continue a roof. Judge the alignment at
+    /// the node, even if the road bends away from it within a few metres.
+    fn joint(&self, inputs: &Inputs, i: usize, start: bool) -> Option<Joint> {
+        let r = &self.roads.roads[i];
+        let last = r.line.len() - 1;
+        let (node, at, along) = if start {
+            (r.from, r.line[0], r.line[1] - r.line[0])
+        } else {
+            (r.to, r.line[last], r.line[last] - r.line[last - 1])
+        };
+        let mut hits = self.index.near(at, 0.01).into_iter().filter(|h| h.line != i);
+        let hit = hits.next()?;
+        if hits.next().is_some() { return None; }
+        let other = &self.roads.roads[hit.line];
+        let away = if other.from == node { hit.along } else if other.to == node { -hit.along } else { return None };
+        let normal = along.normalize_or_zero().perp();
+        let peer = if start { -away.perp() } else { away.perp() };
+        if normal.dot(peer) < 0.94 { return None; }
+        // Match the fixed face of a deck, or bisect a bend between
+        // like roofs so their inner edges don't cross.
+        let face = if r.structure == Structure::Ground && other.structure != Structure::Ground {
+            peer
+        } else if other.structure == r.structure && other.layer == r.layer && candidate(inputs, other).is_some() {
+            (normal + peer).normalize_or_zero()
+        } else { normal };
+        Some(Joint { other: hit.line, at, face })
+    }
 }
 
 struct Site<'a> {
     scene: &'a Scene<'a>,
     i: usize,
     road: &'a Road,
+    joints: [Option<Joint>; 2],
     asphalt: &'a Rows,
     outline: Option<&'a Rows>,
     opening: Opening,
@@ -134,7 +172,8 @@ impl Site<'_> {
                 continue;
             }
             let normal = (q - p).normalize_or_zero();
-            let face = if i == 0 || i + 1 == points.len() { self.joint(inputs, i == 0, normal) } else { normal };
+            let joint = if i == 0 { self.joints[0] } else if i + 1 == points.len() { self.joints[1] } else { None };
+            let face = joint.map_or(normal, |j| j.face);
             let Some((left, mut s)) = self.section(inputs, station, p, normal, face) else {
                 flush(&mut run, out);
                 continue;
@@ -147,24 +186,6 @@ impl Site<'_> {
             run.sections.push(s);
         }
         flush(&mut run, out);
-    }
-
-    /// A gallery may be split into ways in a bend. At a simple join
-    /// both roofs must end at the same angle or their inner edges cross.
-    fn joint(&self, inputs: &Inputs, start: bool, normal: P) -> P {
-        let r = self.road;
-        let (node, end) = if start { (r.from, r.line[0]) } else { (r.to, r.line[r.line.len() - 1]) };
-        let mut hits = self.scene.index.near(end, 0.01).into_iter().filter(|h| h.line != self.i);
-        let Some(hit) = hits.next() else { return normal };
-        let other = &self.scene.roads.roads[hit.line];
-        if hits.next().is_some() { return normal; }
-        let away = if other.from == node { hit.along } else if other.to == node { -hit.along } else { return normal };
-        let peer = if start { -away.perp() } else { away.perp() };
-        if normal.dot(peer) < 0.94 { return normal; }
-        // A deck already has a fixed end face. Fit the ground roof to it.
-        if r.structure == Structure::Ground && other.structure != Structure::Ground { return peer; }
-        if other.structure != r.structure || other.layer != r.layer || candidate(inputs, other).is_none() { return normal; }
-        (normal + peer).normalize_or_zero()
     }
 
     /// Cast through the actual pavement. The first exit can be farther
@@ -262,9 +283,9 @@ impl Site<'_> {
             }
             // An aligned continuation ends at the common node. A road
             // doubling back from that node still needs its own space.
-            let ends = [(other.from, other.line[0]), (other.to, other.line[other.line.len() - 1])];
-            if near.along.dot(normal).abs() < 0.35 && ends.iter().any(|&(node, at)|
-                (node == self.road.from || node == self.road.to) && near.at.distance(at) < 1e-5) { continue; }
+            let separated = (near.at - facing).dot(delta) > clearance * near.distance;
+            if (near.along.dot(normal).abs() < 0.35 || separated) && self.joints.iter().flatten()
+                .any(|joint| joint.other == near.line && joint.at.distance(near.at) < 1e-5) { continue; }
             if let Some(d) = self.scene.decks[near.line].filter(|d| d.structure == Structure::Tunnel) {
                 // Account for the lower roof, not just its lane height.
                 if d.ceiling(near.at, self.scene.ground.at(near.at)) + Bore::COVER <= z { continue; }
@@ -273,8 +294,7 @@ impl Site<'_> {
                 // At a bridgehead the lower street can be straight ahead.
                 // Measure the gap towards it, so the width of our roof
                 // doesn't count as an overhang in the direction of travel.
-                if other.structure == Structure::Ground
-                    && (near.at - facing).dot(delta) > clearance * near.distance { continue; }
+                if other.structure == Structure::Ground && separated { continue; }
             }
             return true;
         }

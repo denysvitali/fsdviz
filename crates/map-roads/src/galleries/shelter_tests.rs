@@ -127,6 +127,40 @@ fn a_cross_street_or_overpass_interrupts_the_roof() {
 }
 
 #[test]
+fn a_shallow_fork_at_a_tunnel_mouth_is_still_an_intersection() {
+    let road = "highway=primary width=6.4 sidewalk=no shoulder=no";
+    let mut inputs = plan(&[
+        (&format!("{road} {OPEN}"), &[[-60, 0], [0, 0]]),
+        (&format!("{road} tunnel=yes"), &[[0, 0], [70, 6]]),
+        ("highway=tertiary width=5.6 sidewalk=no", &[[70, -21], [0, 0]]),
+    ]);
+    inputs.terrain.heights.fill(400.);
+    let (roads, ground) = crate::build(&inputs);
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [roof] = g.shelters() else { panic!("one approach") };
+    let end = roof.sections.last().unwrap();
+    assert!(end.open.x < -3. && end.wall.x < -3., "{end:?}");
+}
+
+#[test]
+fn a_curving_bridge_clears_its_own_approaches() {
+    let road = "highway=secondary width=7.2 sidewalk=both shoulder=no";
+    let mut inputs = plan(&[
+        (road, &[[-60, 0], [0, 0]]),
+        (&format!("{road} bridge=yes avalanche_protector:right=open"), &[[0, 0], [8, 0], [15, 5]]),
+        (road, &[[15, 5], [65, 40]]),
+    ]);
+    inputs.terrain.heights.fill(400.);
+    let (roads, ground) = crate::build(&inputs);
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [roof] = g.shelters() else { panic!("one bridge roof") };
+    let r = &roads.roads[roof.road];
+    assert_eq!(r.structure, Structure::Bridge);
+    assert!(roof.sections[0].station < 0.1);
+    assert!(roof.sections.last().unwrap().station > geom::length(&r.line) - 0.1);
+}
+
+#[test]
 fn ground_supports_follow_each_triangle_and_stop_at_a_drop() {
     let (inputs, roads, mut ground) = site(&[(OPEN, -80, 80, 1)], 0.);
     for i in 0..ground.heights.len() {
