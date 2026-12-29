@@ -379,9 +379,16 @@ fn across(p: P, along: P, a: P, b: P) -> Option<f64> {
 /// the road, not for the nearest way: it is often our own continuation.
 fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, i: usize, p: P, along: P) -> [Option<f64>; 2] {
     let empty = [None; 2];
-    if p.abs().max_element() > site.half + 45. || !pavement.contains(p) { return empty; }
+    if p.abs().max_element() > site.half + 45. { return empty; }
     let road = &site.roads.roads[i];
     let m = site.inputs.frame.metre(p);
+    // Two butt caps can round to adjacent overlay cells. Read just
+    // inside the way only if the road continues across that join.
+    let p = if pavement.contains(p) { p } else {
+        let step = along * (0.01 * m);
+        if !pavement.contains(p - step) || !pavement.contains(p + step) { return empty; }
+        p + step
+    };
     let left = along.perp();
     let reach = road.width / 2. + 5. * m;
     let (a, b) = (p - left * reach, p + left * (30. * m));
@@ -406,6 +413,9 @@ fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, i: usize, p: P, al
         }
     }
     let Some((separation, other)) = opposite else { return empty };
+    // A branch can itself be tagged motorway. It cannot be part of this
+    // pair if its normal crosses the through lanes first.
+    if between <= separation { return empty; }
     let (mut right, mut near, mut far) = (f64::INFINITY, f64::INFINITY, 0_f64);
     for [a, b] in pavement.edges(bounds) {
         let Some(d) = across(p, along, a, b) else { continue };
@@ -422,7 +432,7 @@ fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, i: usize, p: P, al
     // way ids and of the order in which the unit sees the roads.
     let axis = along - other;
     let owner = if axis.y.abs() > 1. { axis.y > 0. } else { axis.x > 0. };
-    let median = if between <= separation || near > reach || gap < 0.6 * m { None }
+    let median = if near > reach || gap < 0.6 * m { None }
         else if gap >= 3.25 * m { Some(near + 0.5 * m) }
         else { owner.then_some((near + far) / 2.) };
     [median, outer]

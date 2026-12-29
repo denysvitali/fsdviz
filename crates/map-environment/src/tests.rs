@@ -614,9 +614,8 @@ mod motorway_rails {
     }
 
     fn section(rails: &[Barrier], x: f64) -> Vec<f64> {
-        let mut ys: Vec<_> = rails.iter().flat_map(|b| b.line.windows(2)).filter_map(|w| {
-            ((w[0].x > x) != (w[1].x > x)).then(|| w[0].lerp(w[1], (x - w[0].x) / (w[1].x - w[0].x)).y)
-        }).collect();
+        let mut ys: Vec<_> = rails.iter().flat_map(|b| b.line.windows(2)).filter(|w| (w[0].x > x) != (w[1].x > x))
+            .map(|w| w[0].lerp(w[1], (x - w[0].x) / (w[1].x - w[0].x)).y).collect();
         ys.sort_by(f64::total_cmp);
         ys
     }
@@ -645,6 +644,64 @@ mod motorway_rails {
         let ys = section(&rails, 0.);
         assert_eq!(ys.len(), 2);
         assert!(ys[0] < -4. && ys[1] > 12.);
+    }
+
+    #[test]
+    fn a_lane_added_across_a_short_way_has_a_continuous_flare() {
+        let mut inputs = divided(16.);
+        for f in inputs.features.iter_mut().filter(|f| matches!(f.id.number(), 3 | 5)) {
+            f.tags.insert("width".into(), if f.id.number() == 3 { "12" } else { "10" }.into());
+            f.tags.insert("lanes".into(), "3".into());
+        }
+        let rails = inferred(&inputs);
+        let mut last = section(&rails, -40.);
+        assert!((-5. ..-4.3).contains(&last[0]));
+        for x in -39..40 {
+            let ys = section(&rails, f64::from(x));
+            assert_eq!(ys.len(), 4, "at {x}: {ys:?}");
+            assert!(ys.iter().zip(&last).all(|(a, b)| (a - b).abs() < 0.25), "at {x}: {last:?} to {ys:?}");
+            last = ys;
+        }
+        assert!((-7. ..-6.3).contains(&last[0]));
+    }
+
+    #[test]
+    fn do_not_follow_the_branch_at_a_fork_or_pair_it_across_the_through_lanes() {
+        for class in ["motorway_link", "motorway"] {
+            let mut inputs = divided(12.);
+            add(&mut inputs, 6, &[("highway", class), ("lanes", "2"), ("width", "8"), ("oneway", "yes")],
+                Geometry::Line(vec![(13, P::new(1., 0.)), (65, P::new(110., -16.))]));
+            let rails = inferred(&inputs);
+            assert!(rails.iter().all(|b| b.id.number() != 6), "{class}");
+            for x in [10., 20., 30.] {
+                assert!(section(&rails, x).iter().all(|&y| y > 0.), "{class} at {x}");
+            }
+            assert_eq!(section(&rails, -50.).len(), 4);
+            assert_eq!(section(&rails, 140.).len(), 4);
+        }
+    }
+
+    #[test]
+    fn both_units_see_the_same_three_rails_through_a_way_split() {
+        let mut inputs = divided(9.2);
+        let frame = inputs.frame;
+        let edge = P::Y * (frame.side / 2.);
+        for f in &mut inputs.features {
+            let Geometry::Line(nodes) = &mut f.geometry else { unreachable!() };
+            for (_, p) in nodes { *p = edge + p.perp(); }
+        }
+        let cross = |input: &Inputs| {
+            let mut rails = inferred(input);
+            for p in rails.iter_mut().flat_map(|b| &mut b.line) {
+                let (lat, lon) = input.frame.unproject(*p);
+                *p = (edge - frame.project(lat, lon)).perp();
+            }
+            section(&rails, 0.)
+        };
+        let north = seen_from(&inputs, next(&frame, 0, -1));
+        let (a, b) = (cross(&inputs), cross(&north));
+        assert_eq!((a.len(), b.len()), (3, 3));
+        assert!(a.iter().zip(&b).all(|(u, v)| (u - v).abs() < 0.01), "{a:?} {b:?}");
     }
 
     #[test]
