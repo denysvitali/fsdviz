@@ -213,19 +213,23 @@ pub struct TollFan {
     pub channels: u32,
     /// Centre-to-centre, including the island.
     pub pitch: f64,
+    /// The two end islands were visible in both approaches.
+    pub outer_islands: bool,
+    /// Full-width pavement before and after the gate.
+    pub approach: [f64; 2],
     pub apron: Polygon,
 }
 
 impl TollFan {
-    /// Length on each side of the gate before payment lanes converge.
+    /// Minimum length on each side before payment lanes converge.
     pub const REACH: f64 = 38.;
 
     pub fn paths(&self) -> impl Iterator<Item = [P; 2]> + '_ {
-        let delta = self.along * Self::REACH;
+        let [before, after] = self.approach.map(|d| self.along * d);
         (0..self.channels).map(move |i| {
             let offset = (0.5 * f64::from(self.channels) - f64::from(i) - 0.5) * self.pitch;
             let p = self.centre + self.along.perp() * offset;
-            [p - delta, p + delta]
+            [p - before, p + after]
         })
     }
 }

@@ -11,7 +11,10 @@ fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64) -> bool {
     if site.keep.within(p, radius) || site.built(p, radius, 1.) || site.wet.within(p, radius)
         || site.walks.within(p, radius) || other.nearest(p, 1.5 * m).is_some()
         || (site.ground.floor(p) - site.ground.at(p)).abs() > 0.1 { return false; }
-    if site.roads.toll_fans.iter().any(|f| f.paths().any(|path| geom::project(&path, p).1 < f.pitch / 2. + radius)) { return false; }
+    if site.roads.toll_fans.iter().any(|f| {
+        let margin = if f.outer_islands { 1.51 * m } else { f.pitch / 2. };
+        f.paths().any(|path| geom::project(&path, p).1 < margin + radius)
+    }) { return false; }
     for &i in roads {
         let r = site.road(i);
         let (s, d) = geom::project(&r.line, p);
@@ -23,7 +26,7 @@ fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64) -> bool {
     true
 }
 
-pub(super) fn build(site: &mut Site, edges: &[(u32, Axis)]) -> Vec<Barrier> {
+pub(super) fn build(site: &mut Site, edges: &[(u32, Axis, bool)]) -> Vec<Barrier> {
     let mut out = vec![];
     if edges.len() < 2 { return out; }
     let mut obstacles = Segments::new(&site.inputs.frame);
@@ -35,14 +38,16 @@ pub(super) fn build(site: &mut Site, edges: &[(u32, Axis)]) -> Vec<Barrier> {
             Geometry::Area(area) => obstacles.area(&area.rings, 0),
         }
     }
-    for (i, &(roof, a)) in edges.iter().enumerate() {
+    for (i, &(roof, a, measured)) in edges.iter().enumerate() {
         let m = a.unit.length();
-        for &(_, b) in edges[i + 1..].iter().filter(|e| e.0 == roof) {
+        for &(_, b, facing) in edges[i + 1..].iter().filter(|e| e.0 == roof) {
             // Only the two facing, left-hand edges of one-way banks.
             if a.unit.dot(b.unit) > -0.985 * m * m { continue; }
             let delta = (b.centre - a.centre) / m;
             let along = (a.unit - b.unit).normalize();
-            if !(1. ..=6.).contains(&along.perp_dot(delta)) || along.dot(delta).abs() > 6. { continue; }
+            let gap = along.perp_dot(delta);
+            let shared = measured && facing && gap.abs() < 0.1;
+            if !(shared || (1. ..=6.).contains(&gap)) || along.dot(delta).abs() > 6. { continue; }
             let centre = (a.centre + b.centre) / 2.;
             if !site.buildings[roof as usize].polygon.contains(centre) { continue; }
             let near = site.lines.around([centre - 145. * m, centre + 145. * m]);

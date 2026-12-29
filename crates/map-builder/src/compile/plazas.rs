@@ -134,7 +134,13 @@ fn two_unmarked_links_share_a_measured_row_of_eight_payment_channels() {
     assert_eq!(roads.toll_fans.iter().map(|f| f.channels).collect::<Vec<_>>(), [3, 5]);
     let paint = map_markings::build(&inputs, &roads);
     let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    // The adjacent banks share their centre island. Include both outer
+    // islands and keep the full approach paved up to the merge.
+    let islands = env.platforms.iter().filter(|p| roads.toll_fans.iter().any(|b| b.booth == p.id)
+        && p.bottom < ground.floor(p.polygon.centroid())).count();
+    assert_eq!(islands, 9);
     for bank in &roads.toll_fans {
+        assert!(bank.outer_islands && bank.approach.iter().all(|&d| (50. ..51.).contains(&d)));
         assert!((bank.pitch - 5.).abs() < 0.08);
         assert!(env.platforms.iter().filter(|p| p.id == bank.booth && p.bottom < 410.).count() >= bank.channels as usize - 1);
         clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
@@ -188,7 +194,14 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let env = map_environment::build_with_paint(inputs, &roads, &mut ground, &paint.paint);
     let medians = env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86).count();
     if name == "it/a9-grandate" { assert!(medians > 0, "missing separation of opposing banks"); }
-    if name == "it/a1-milano-sud" { assert_eq!(medians, 2, "missing median between the measured banks"); }
+    if matches!(name, "it/a1-milano-sud" | "it/a58-paullo") {
+        assert_eq!(medians, 2, "missing median between the measured banks");
+    }
+    if name == "it/a58-paullo" {
+        let islands = env.platforms.iter().filter(|p| gates.iter().any(|&(id, _)| id == p.id)
+            && p.bottom < ground.floor(p.polygon.centroid())).count();
+        assert_eq!(islands, 9, "expected eight channels with a single shared centre island");
+    }
     println!("{name} {medians} median sections");
     if name.starts_with("it/") {
         let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite

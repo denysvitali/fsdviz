@@ -6,7 +6,7 @@ use super::{Axis, Canopy, Evidence, Island, Marking, Material, Paint, Passage, S
 pub(super) const LIMIT: f64 = 28.;
 
 pub(super) fn measure(axis: Axis, pitch: f64, channels: u32, paint: &[Paint]) -> Vec<[f64; 2]> {
-    let mut tips = vec![[0.; 2]; channels as usize - 1];
+    let mut tips = vec![[0.; 2]; channels as usize + 1];
     if channels < 4 { return tips; }
     let m = axis.unit.length();
     for p in paint {
@@ -23,8 +23,8 @@ pub(super) fn measure(axis: Axis, pitch: f64, channels: u32, paint: &[Paint]) ->
             || axis.unit.perp_dot(end - mid).abs() > 1.25 * m * m { continue; }
         let lane = f64::from(channels) / 2. - axis.unit.perp_dot(mid - axis.centre) / (m * m * pitch);
         let k = lane.round();
-        if k < 1. || k >= f64::from(channels) || (lane - k).abs() > 0.25 { continue; }
-        let value = &mut tips[k as usize - 1][usize::from(s > 0.)];
+        if k < 0. || k > f64::from(channels) || (lane - k).abs() > 0.25 { continue; }
+        let value = &mut tips[k as usize][usize::from(s > 0.)];
         if *value == 0. || *value > s.abs() { *value = s.abs(); }
     }
     // A partial or isolated hatch must not put hardware on the road.

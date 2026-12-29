@@ -163,10 +163,19 @@ pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id
     };
     let [a, b] = endpoint(-1.)?;
     let [c, d] = endpoint(1.)?;
-    let side = along.perp() * (width * 0.5);
-    let open = along * TollFan::REACH;
+    // Only the joint fit of both banks can fan a single lane out.
+    // It requires the two outer islands as well as all internal ones.
+    // Carry the asphalt through the guides up to the final merge.
+    let outer_islands = road.lanes == 1;
+    let approach = [[a, b], [c, d]].map(|ends| {
+        if !outer_islands { return TollFan::REACH; }
+        let [near, far] = ends.map(|p| (p - mid).dot(along).abs());
+        (near.min(far) - 10.).clamp(TollFan::REACH, 54.)
+    });
+    let side = along.perp() * (width * 0.5 + if outer_islands { 0.9 } else { 0. });
+    let [before, after] = approach.map(|d| along * d);
     let apron = Polygon::new(vec![vec![
-        a, b, mid - open - side, mid + open - side, d, c, mid + open + side, mid - open + side,
+        a, b, mid - before - side, mid + after - side, d, c, mid + after + side, mid - before + side,
     ]]);
     for f in &inputs.features {
         match &f.geometry {
@@ -177,5 +186,5 @@ pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id
             _ => {}
         }
     }
-    Some(TollFan { booth: id, centre: mid, along, channels, pitch, apron })
+    Some(TollFan { booth: id, centre: mid, along, channels, pitch, outer_islands, approach, apron })
 }

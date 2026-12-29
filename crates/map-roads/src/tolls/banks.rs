@@ -60,7 +60,7 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
             let fan = apron::fan(inputs, net, &pieces(net, gate.0, gate.1), gate.2,
                 (row.centre, row.along), row.count, row.pitch)?;
             if tapers::obstructed(inputs, &fan.apron, &road.line, road.width) { return None; }
-            let centre = fan.paths().map(|[a, b]| (a + b) / 2.)
+            let centre = fan.paths().map(|[a, _]| a + row.along * fan.approach[0])
                 .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))?;
             if centre.distance(at) > row.pitch * 0.55 { return None; }
             Some((Bank::new(inputs, net, gate, centre, row.along, road.width)?, fan))

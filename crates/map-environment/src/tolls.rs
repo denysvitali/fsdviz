@@ -542,9 +542,11 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         let half = width / (2. * metre);
         let roof = Canopy::at(site, centre);
         let pitch = 2. * half / f64::from(channels);
-        let mut islands: Vec<_> = Island::verge(site, axis, half, pitch, None).into_iter().collect();
+        let ends = fan.is_some_and(|fan| fan.outer_islands);
+        let mut islands = vec![];
+        if !ends { islands.extend(Island::verge(site, axis, half, pitch, None)); }
         let regular = half <= HALF_ROAD && (2.8..=6.01).contains(&pitch) && bank(site.inputs, road);
-        let paved = regular && islands.is_empty() && roof.is_some();
+        let paved = !ends && regular && islands.is_empty() && roof.is_some();
         let path = if regular && channels >= 2 && pitch >= 3.68 || paved { Passage::new(site, i, station, axis, width) } else { None };
         if let Some(path) = &path {
             // A shared forecourt has no grass verge between banks. Only
@@ -556,12 +558,15 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             }
             let covered = f.is("covered", "yes") || path.covered;
             let tips = tips::measure(axis, pitch, channels, paint);
-            for lane in 1..channels {
+            // At a measured edge, put the island directly on its
+            // boundary. The opposite bank shares the central island.
+            let skip = u32::from(!ends);
+            for lane in skip..=channels - skip {
                 let fraction = 0.5 - f64::from(lane) / f64::from(channels);
                 let divider = axis.offset(2. * half * fraction);
                 if !covered && !roof.is_some_and(|r| r.building.polygon.contains(divider.centre)) { continue; }
                 if let Some(mut island) = Island::between(site, divider, path, pitch) {
-                    island.extend(site, path, roof, tips[lane as usize - 1]);
+                    island.extend(site, path, roof, tips[lane as usize]);
                     islands.push(island);
                 }
             }
@@ -575,7 +580,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             island.build(&mut Parts { out: &mut out, id: f.id }, support);
         }
         let Some(roof) = roof else { continue };
-        if road.oneway && channels >= 3 && path.is_some() { edges.push((roof.index, axis.offset(half))); }
+        if road.oneway && channels >= 3 && path.is_some() { edges.push((roof.index, axis.offset(half), ends)); }
         let mut parts = Parts { out: &mut out, id: roof.building.id };
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }
         if regular && (channels == 1 || path.is_some()) {
