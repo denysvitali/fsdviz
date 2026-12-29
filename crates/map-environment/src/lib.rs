@@ -48,7 +48,9 @@ pub fn build_with_paint(inputs: &Inputs, roads: &Roads, ground: &mut Ground, pai
 /// Keep these building outlines in the margin too. A neighbouring building
 /// can own objects in this unit even when none of its walls crosses the edge.
 pub fn build_with_anchors(inputs: &Inputs, roads: &Roads, ground: &mut Ground, paint: &[Paint], anchors: &[Id]) -> Environment {
-    compile(inputs, roads, ground, 0., paint, anchors)
+    let mut environment = compile(inputs, roads, ground, 0., paint, anchors);
+    gantries::reserve(inputs, roads, ground, &mut environment);
+    environment
 }
 
 fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, paint: &[Paint], anchors: &[Id]) -> Environment {

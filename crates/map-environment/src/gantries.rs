@@ -2,7 +2,7 @@
 //! A pair across a median shares a span, with both feet on the outer verges.
 use crate::tags::{hidden, length, metres, one_of, yes};
 use map_core::geom::{self, Rows};
-use map_core::{Environment, Evidence, Feature, Frame, Geometry, Ground, Id, Inputs, Kind, Material, Model, Polygon, Road, Roads, Shape, Structure, P};
+use map_core::{Environment, Evidence, Feature, Frame, Geometry, Ground, Id, Inputs, Kind, Material, Model, Polygon, Prop, Road, Roads, Shape, Structure, P};
 
 /// In the unit's frame, looking along the direction of the first mapped
 /// approach. Elevations are absolute metres above sea level.
@@ -26,6 +26,9 @@ pub struct TollGantry {
 const POST: f64 = 0.46;
 const BEAM: f64 = 0.9;
 const MAX_SPAN: f64 = 42.;
+// A 26 m surveyed crown can widen by 35% in sparse woods, then the
+// outer corners of its leaf cards reach 1.1 times that width.
+const CROWN_REACH: f64 = 40.;
 /// A central reservation may be grass, with no mapped or raised island.
 const MEDIAN: f64 = 14.;
 
@@ -57,7 +60,7 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
     if !f.is("highway", "toll_gantry") || f.evidence != Evidence::Mapped
         || f.id != Id::new(Kind::OsmNode, f.id.number()) || !open(f) || yes(f, "barrier") { return None; }
     let Geometry::Point(p) = f.geometry else { return None };
-    if !p.is_finite() || p.abs().max_element() > inputs.frame.side / 2. + 60. { return None; }
+    if !p.is_finite() || p.abs().max_element() > inputs.frame.side / 2. + MAX_SPAN + CROWN_REACH + BEAM { return None; }
     let m = inputs.frame.metre(p);
     let mut ways = inputs.features.iter().filter(|way| {
         matches!(&way.geometry, Geometry::Line(nodes) if way.tag("highway").is_some()
@@ -222,37 +225,44 @@ impl TollGantry {
             return self.posts(half).into_iter().any(|z| z.hits(f));
         }
         if yes(f, "railway") || yes(f, "waterway") || f.is("natural", "water") || yes(f, "area:highway")
-            || one_of(f, "highway", &["footway", "cycleway", "path", "steps", "track", "pedestrian"]) {
+            || one_of(f, "highway", &["footway", "cycleway", "path", "steps", "track", "pedestrian", "bridleway"]) {
             return self.posts(length(f, "width").unwrap_or(4.) / 2.).into_iter().any(|z| z.hits(f));
         }
         false
     }
 
-    /// Check the final positions of objects the sources alone cannot
-    /// locate, including shifted walls, inferred rails and planted trees.
+    fn conflicts(&self, p: &Prop) -> bool {
+        // The renderer's rotating leaf cards extend beyond the
+        // nominal crown. Bound their corners at every level of detail,
+        // including the shader's variation. Zero means the usual size.
+        let width = |usual| if p.width > 0. { p.width } else { usual };
+        let radius = match p.model {
+            Model::TreeBroadleaf => width(6.5) * 1.1,
+            Model::TreeConifer => width(5.5),
+            Model::TreePalm => width(3.8) * 0.75,
+            Model::Shrub => width(1.7) * 1.25,
+            Model::Lamp | Model::LampWall => p.width.max(1.4) + 0.2,
+            _ => p.width / 2.,
+        };
+        self.beam(radius).point(p.at)
+    }
+
+    /// Check every remaining object, including any trees still present.
     pub fn clear(&self, environment: &Environment) -> bool {
+        self.clear_except(environment, |_| false)
+    }
+
+    fn clear_except(&self, environment: &Environment, ignore: impl Fn(&Prop) -> bool) -> bool {
         let beam = self.beam(0.);
-        !environment.props.iter().any(|p| {
-            // The renderer's rotating leaf cards extend beyond the
-            // nominal crown. Bound their corners at every level of detail,
-            // including the shader's variation. Zero means the usual size.
-            let width = |usual| if p.width > 0. { p.width } else { usual };
-            let radius = match p.model {
-                Model::TreeBroadleaf => width(6.5) * 1.1,
-                Model::TreeConifer => width(5.5),
-                Model::TreePalm => width(3.8) * 0.75,
-                Model::Shrub => width(1.7) * 1.25,
-                Model::Lamp | Model::LampWall => p.width.max(1.4) + 0.2,
-                _ => p.width / 2.,
-            };
-            self.beam(radius).point(p.at)
-        })
+        !environment.props.iter().any(|p| !ignore(p) && self.conflicts(p))
             && !environment.water.iter().any(|(area, _)| self.stands_on(area))
             && !environment.land.iter().any(|(material, area)| *material == Material::Asphalt && self.stands_on(area))
             && !environment.buildings.iter().any(|b| beam.area(&b.polygon))
             && !environment.platforms.iter().any(|p| beam.area(&p.polygon))
             && !environment.barriers.iter().any(|b| {
-                let half = b.thickness / 2.;
+                // The detailed mesh dresses a hedge with shrubs 1.12
+                // times its thickness. Those plants belong to the barrier.
+                let half = if b.material == Material::Woodland { b.thickness.max(0.48) * 1.12 * 1.25 } else { b.thickness / 2. };
                 b.line.windows(2).any(|w| self.posts(half).into_iter().any(|z| z.edge(w[0], w[1]))
                     || (b.height >= 4. || !b.tops.is_empty()) && self.beam(half).edge(w[0], w[1]))
             })
@@ -358,10 +368,32 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
     Some(span)
 }
 
+// Only the individual plants that were filled in. Mapped rows still
+// constrain the footprint in blocked(), even when their spacing is inferred.
+fn generated_plant(p: &Prop) -> bool {
+    matches!(p.evidence, Evidence::Procedural | Evidence::Inferred)
+        && matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub)
+}
+
+/// Wait until all utilities and other obstacles have their final positions.
+/// A rejected span must not open a gap in the trees. A neighbouring unit
+/// may own the entire beam while a crown here overhangs it.
+pub(super) fn reserve(inputs: &Inputs, roads: &Roads, ground: &Ground, environment: &mut Environment) {
+    for span in placements(inputs, roads, ground, CROWN_REACH) {
+        if span.clear_except(environment, generated_plant) {
+            environment.props.retain(|p| !generated_plant(p) || !span.conflicts(p));
+        }
+    }
+}
+
 /// Fit free-flow readers only at explicit, attached toll nodes. A span
 /// crossing a unit edge is drawn whole by the tile containing its centre.
 /// Check [`TollGantry::clear`] against the finished environment before drawing.
 pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<TollGantry> {
+    placements(inputs, roads, ground, 0.)
+}
+
+fn placements(inputs: &Inputs, roads: &Roads, ground: &Ground, margin: f64) -> Vec<TollGantry> {
     let mut approaches: Vec<_> = inputs.features.iter().filter_map(|f| approach(inputs, roads, f)).collect();
     if approaches.is_empty() { return vec![]; }
     approaches.sort_by_key(|a| a.id);
@@ -379,17 +411,17 @@ pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Tol
                 || approaches.iter().any(|&c| c.id != a.id && b.paired(c, &inputs.frame)) { continue; }
         }
         let Some(span) = fit(inputs, roads, ground, &pavement, a, b) else { continue };
-        if !span.beam(0.).area(&unit) { continue; }
+        if !span.beam(margin * m).area(&unit) { continue; }
         if out.iter().any(|other: &TollGantry| other.beam(2. * m).edge(span.left, span.right)) { continue; }
         // Each unit owns only its own props. Account for the far post
-        // and overhanging crowns beyond the edge. A 26 m surveyed crown
-        // in plants can widen by 35% where the forest thins out.
-        let reach = 40. * m;
+        // and any fixed obstacles beyond the edge. Each unit handles
+        // its own generated vegetation in reserve().
+        let reach = CROWN_REACH * m;
         if span.left.abs().max(span.right.abs()).max_element() + reach >= inputs.frame.side / 2. {
             let wider = neighbours.get_or_insert_with(|| {
-                crate::compile(inputs, roads, &mut ground.clone(), (MAX_SPAN + BEAM) * m + reach, &[], &[])
+                crate::compile(inputs, roads, &mut ground.clone(), (MAX_SPAN + BEAM + margin) * m + reach, &[], &[])
             });
-            if !span.clear(wider) { continue; }
+            if !span.clear_except(wider, generated_plant) { continue; }
         }
         out.push(span);
     }
@@ -670,7 +702,7 @@ mod tests {
 
     #[test]
     fn check_generated_objects_as_well_as_mapped_ones() {
-        use map_core::{Barrier, Prop};
+        use map_core::Barrier;
         let span = place(&motorway(true)).remove(0);
         let mut env = Environment::default();
         let mid = span.left.lerp(span.right, 0.5);
@@ -681,6 +713,10 @@ mod tests {
         assert!(!span.clear(&env));
         env.barriers[0].height = 0.75;
         env.barriers[0].line = line(span.right - DIR.perp() * 0.4);
+        assert!(!span.clear(&env));
+        env.barriers[0].line = line(span.right - DIR.perp() * 1.);
+        assert!(span.clear(&env));
+        env.barriers[0].material = Material::Woodland;
         assert!(!span.clear(&env));
         env.barriers.clear();
         env.props.push(Prop {
@@ -705,16 +741,65 @@ mod tests {
     }
 
     #[test]
-    fn both_units_see_the_same_beam_and_any_tree_at_the_far_post() {
+    fn only_generated_plants_in_the_way_of_a_clear_span_yield() {
+        let inputs = motorway(true);
+        let (roads, ground) = map_roads::build(&inputs);
+        let span = toll_gantries(&inputs, &roads, &ground).remove(0);
+        let plant = Prop {
+            model: Model::TreeBroadleaf, at: span.left + DIR * 7., yaw: 0., width: 7., height: 11.,
+            evidence: Evidence::Procedural, foot: None, crown: 0.,
+        };
+        let neighbour = Prop { at: span.left + DIR * 9., ..plant.clone() };
+        let row = Prop { model: Model::TreeConifer, at: span.right, evidence: Evidence::Inferred, ..plant.clone() };
+        let mut env = Environment { props: vec![plant.clone(), neighbour.clone(), row], ..Environment::default() };
+        assert!(!span.clear(&env));
+        for (model, evidence) in [
+            (Model::TreeBroadleaf, Evidence::Mapped), (Model::TreeConifer, Evidence::Measured),
+            (Model::TreePalm, Evidence::Surveyed), (Model::TreeBroadleaf, Evidence::Detected),
+            (Model::StreetCabinet, Evidence::Inferred), (Model::Lamp, Evidence::Procedural),
+        ] {
+            let mut blocked = env.clone();
+            blocked.props.push(Prop { model, evidence, at: span.right, ..plant.clone() });
+            let before = blocked.props.clone();
+            reserve(&inputs, &roads, &ground, &mut blocked);
+            assert_eq!(blocked.props, before);
+            assert!(!span.clear(&blocked));
+        }
+        reserve(&inputs, &roads, &ground, &mut env);
+        assert_eq!(env.props, [neighbour]);
+        assert!(span.clear(&env));
+    }
+
+    #[test]
+    fn rejected_spans_leave_the_woods_intact() {
+        let inputs = motorway(false);
+        let span = place(&inputs).remove(0);
+        let p = span.left;
+        let woods = feature(5, "landuse=forest", Geometry::Area(Polygon::rectangle([p - 35., p + 35.])));
+        for tag in ["highway=footway", "highway=bridleway", "highway=motorway_link lanes=1", "highway=service", "power=line", "natural=tree_row"] {
+            let mut inputs = inputs.clone();
+            inputs.features.push(woods.clone());
+            inputs.features.push(feature(6, tag, Geometry::Line(vec![(20, p - DIR * 50.), (21, p + DIR * 50.)])));
+            let (roads, mut ground) = map_roads::build(&inputs);
+            let before = crate::compile(&inputs, &roads, &mut ground.clone(), 0., &[], &[]);
+            let env = crate::build(&inputs, &roads, &mut ground);
+            assert!(toll_gantries(&inputs, &roads, &ground).is_empty(), "{tag}");
+            assert!(before.props.iter().any(generated_plant));
+            assert_eq!(env.props, before.props, "{tag}");
+        }
+    }
+
+    #[test]
+    fn both_units_leave_room_for_the_same_beam_in_a_forest() {
         let south = fixture::town().frame;
         let mut north = south.tile;
         north.y -= 1;
         let frames = [south, Frame::new(north)];
-        let build = |frame: Frame, woods| {
+        let build = |frame: Frame, shift: f64, mapped| {
             let mut inputs = fixture::town();
             inputs.frame = frame;
             let p = |x, y| {
-                let (lat, lon) = south.unproject(P::new(x, south.side / 2. + y));
+                let (lat, lon) = south.unproject(P::new(x, south.side / 2. + y + shift));
                 frame.project(lat, lon)
             };
             let tags = "highway=motorway oneway=yes lanes=2";
@@ -724,22 +809,32 @@ mod tests {
                 feature(3, tags, Geometry::Line(vec![(10, p(-110., -6.)), (1, p(0., -6.)), (11, p(120., -6.))])),
                 feature(4, tags, Geometry::Line(vec![(12, p(120., 6.)), (2, p(0., 6.)), (13, p(-120., 6.))])),
             ];
-            if woods {
-                let strip = Polygon::rectangle([p(-50., 11.), p(50., 60.)]);
-                inputs.features.push(feature(5, "landuse=forest", Geometry::Area(strip)));
+            let strip = Polygon::rectangle([p(-50., 11.), p(50., 60.)]);
+            inputs.features.push(feature(5, "landuse=forest", Geometry::Area(strip)));
+            if mapped {
+                // The trunk misses the frame, but its drawn crown does not.
+                inputs.features.push(feature(6, "natural=tree diameter_crown=10", Geometry::Point(p(8., 16.))));
             }
             let (roads, mut ground) = map_roads::build(&inputs);
             ground.heights.fill(400.);
+            let before = crate::compile(&inputs, &roads, &mut ground.clone(), 0., &[], &[]);
             let env = crate::build(&inputs, &roads, &mut ground);
+            if mapped {
+                assert_eq!(env.props, before.props);
+            } else if frame.tile == north {
+                assert!(env.props.len() < before.props.len());
+            }
             toll_gantries(&inputs, &roads, &ground).into_iter().filter(|s| s.clear(&env)).map(|s| {
                 let (lat, lon) = frame.unproject(s.left);
                 (s.id, south.project(lat, lon))
             }).collect::<Vec<_>>()
         };
-        let [a, b] = frames.map(|frame| build(frame, false));
+        let [a, b] = frames.map(|frame| build(frame, 0., false));
         assert_eq!((a.len(), b.len()), (1, 1));
         assert_eq!(a[0].0, b[0].0);
         assert!(a[0].1.distance(b[0].1) < 0.01);
-        assert_eq!(frames.map(|frame| build(frame, true).len()), [0, 0]);
+        // Only overhanging foliage reaches the unit containing the gantry.
+        assert_eq!(frames.map(|frame| build(frame, -16., false).len()), [1, 0]);
+        assert_eq!(frames.map(|frame| build(frame, 0., true).len()), [0, 0]);
     }
 }
