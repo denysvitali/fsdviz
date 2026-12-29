@@ -535,6 +535,53 @@ mod tests {
     }
 
     #[test]
+    fn a_close_pair_of_single_lanes_can_share_a_roof_and_a_low_divider() {
+        let trunk = "highway=trunk lanes=1 oneway=yes tunnel=yes layer=-1 ref=A1 maxspeed=80";
+        let other = format!("{trunk} placement=left_of:1");
+        let inputs = place(|p| 410. - (p.x.abs() - 20.).clamp(0., 60.) * 0.14, &[
+            (trunk, &[[-56., 70.], [58., 70.]]),
+            (&other, &[[58., 73.8], [10., 73.6], [-56., 73.6]]),
+        ]);
+        let flaws = built(&inputs, |_| {}, |roads, over| {
+            assert_eq!(roads.decks.len(), 2);
+            assert_eq!(roads.shared_bores.len(), 1);
+            for x in [-45., -1., 1., 42.] {
+                let p = P::new(x, 71.85);
+                let h = roads.decks[0].height(p);
+                let divider = over(p, h, &[Material::Concrete]);
+                assert!(divider.iter().any(|z| (0.6..0.95).contains(z)), "missing median at {p}: {divider:?}");
+                for y in [69., 70., 71.48, 72.2, 73.6, 74.6] {
+                    let q = P::new(x, y);
+                    let obstruction = over(q, h, &[Material::Concrete, Material::TunnelLining]);
+                    assert!(obstruction.iter().all(|&z| !(0.25..4.).contains(&z)), "obstruction at {q}: {obstruction:?}");
+                }
+            }
+        });
+        assert!(flaws.is_empty(), "{flaws:?}");
+    }
+
+    #[test]
+    fn one_lane_bores_need_matching_alignment_on_the_full_length() {
+        let main = "highway=trunk lanes=1 oneway=yes tunnel=yes layer=-1 ref=A1 maxspeed=80";
+        let placed = format!("{main} placement=left_of:1");
+        for (tags, x, y) in [
+            (main.to_string(), -60., 73.7),
+            (placed.replace("A1", "A2"), -60., 73.7),
+            (placed.replace("-1", "-2"), -60., 73.7),
+            (format!("{placed} dual_carriageway=yes"), -60., 73.7),
+            (placed.clone(), -49., 73.7),
+            (placed.clone(), -60., 75.2),
+            (placed, -60., 73.2),
+        ] {
+            let inputs = place(|_| 400., &[
+                (main, &[[-60., 70.], [60., 70.]]),
+                (&tags, &[[60., 73.7], [0., y], [x, 73.7]]),
+            ]);
+            assert!(map_roads::build(&inputs).0.shared_bores.is_empty(), "wrong join at {x}, {y} for {tags}");
+        }
+    }
+
+    #[test]
     fn nearby_tubes_without_evidence_of_a_shared_floor_stay_separate() {
         let main = "highway=trunk lanes=2 oneway=yes tunnel=yes layer=-1 name=Town maxspeed=60";
         for (tags, x, y) in [

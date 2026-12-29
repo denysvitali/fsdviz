@@ -958,6 +958,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [height(p), height(p) + KERB]);
     if deck.structure == Structure::Tunnel {
         bore(meshes, local, surface, deck, open, roads, [&outline, &asphalt, &walk], gallery);
+        if !roads.shared_bores.is_empty() { lining::median(mesh(meshes, Material::Concrete), local, deck, roads); }
         return pavement;
     }
     // The carriageway stays open at the ends.

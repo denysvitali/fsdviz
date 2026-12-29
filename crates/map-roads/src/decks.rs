@@ -3,6 +3,7 @@
 //! A long one can't be known to both units whose edge it crosses. So there are
 //! two profiles: `level` takes all there is, `common` only what every unit
 //! around a place has. On the edge itself the second one counts.
+mod bores;
 mod grades;
 mod terrain;
 use crate::grade::{Profile, EDGE};
@@ -83,13 +84,12 @@ struct Decks<'a> {
     inputs: &'a Inputs,
 }
 
-/// Some urban tunnels have one two-way passage but use separate ways
-/// for the lanes in each direction. Require the same actual name (a
-/// route number alone is insufficient) and a sustained overlap of the
-/// two carriageways, with the opposing lanes on each other's left.
+/// A divided, single-lane cut-and-cover needs a common opening too.
+/// For wider urban bores require the same actual name and sustained
+/// overlap, with the opposing lanes on each other's left.
 pub(super) fn shared_bores(inputs: &Inputs, net: &Network) -> Vec<[usize; 2]> {
     let mut candidates = vec![];
-    let mut pairs = vec![];
+    let mut pairs = bores::divided(inputs, net);
     for (i, r) in net.roads.iter().enumerate() {
         if !r.oneway || r.structure != Structure::Tunnel || !(30..=60).contains(&r.speed)
             || !matches!(r.class.as_str(), "trunk" | "motorway") || r.lanes > 2 || r.name.is_empty()
