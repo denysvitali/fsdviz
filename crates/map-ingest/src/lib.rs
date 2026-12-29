@@ -34,6 +34,7 @@ mod osm;
 mod photo;
 mod plazas;
 mod scan;
+mod stac;
 mod survey;
 
 pub use library::{fetch, Library};

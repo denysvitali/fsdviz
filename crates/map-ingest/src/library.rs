@@ -58,10 +58,12 @@ pub fn fetch(region: &Region, cache: &Path) -> Result<Vec<SourceInfo>, Error> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(CONNECTIONS).build().map_err(Error::at(cache))?;
     pool.install(|| {
         let path = Lock::path(cache, &region.id);
-        if let Some(lock) = Lock::read(&path).ok().filter(|l| l.config == config(region) && l.missing.is_empty()) {
-            if originals_match(region, &lock) && restore(&lock, cache)? { return Ok(lock.sources); }
+        let mut catalogue = crate::stac::Catalogue::new();
+        if let Some(lock) = Lock::read(&path).ok().filter(|l| l.config == config(region) && originals_match(region, l)) {
+            if lock.missing.is_empty() && restore(&lock, cache)? { return Ok(lock.sources); }
+            catalogue = lock.catalogue;
         }
-        let lock = resolve(region, cache)?;
+        let lock = resolve(region, cache, catalogue)?;
         lock.write(&path)?;
         Ok(lock.sources)
     })
@@ -125,7 +127,7 @@ fn settled(region: &Region, items: &[Item]) -> Region {
     Region { units, ..region.clone() }
 }
 
-fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
+fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue) -> Result<Lock, Error> {
     let store = Store::new(cache);
     let extract = fetch_osm(region, &store)?;
     let (items, _) = extract.items();
@@ -182,7 +184,7 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
         let (info, provider) = match source {
             crate::PhotoSource::Named(id) => {
                 let provider = Provider::named(id)?;
-                (provider.fetch(&store, &wanted)?, provider)
+                (provider.fetch(&store, &wanted, &mut catalogue)?, provider)
             }
             // The user's own file must be there.
             crate::PhotoSource::File(file) => (photo::adopt(&store, file, "photo")?, Provider::local(cache, file)?),
@@ -196,7 +198,7 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
             _ => sources.push(source.fetch(&store, &region.id, &region.units)?),
         }
     }
-    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units, &items))); }
+    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units, &items, &mut catalogue))); }
     let files = store.files();
     // Its tiles have no version: say which these are.
     for source in &mut sources {
@@ -207,7 +209,7 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
             source.version = hex(&all.finalize()[..6]);
         }
     }
-    Ok(Lock { config, sources, files, missing })
+    Ok(Lock { config, sources, files, missing, catalogue })
 }
 
 fn mapterhorn(id: &str, license: &str) -> SourceInfo {
@@ -483,7 +485,7 @@ mod tests {
         let store = Store::new(&temp.0);
         fetch_osm(&region, &store).unwrap();
         let sources = vec![SourceInfo { id: "osm".into(), version: String::new(), credit: String::new(), license: String::new(), url: String::new() }];
-        Lock { config: config(&region), sources, files: store.files(), missing: vec![] }.write(&Lock::path(&temp.0, "town")).unwrap();
+        Lock { config: config(&region), sources, files: store.files(), ..Default::default() }.write(&Lock::path(&temp.0, "town")).unwrap();
         region
     }
 

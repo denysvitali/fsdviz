@@ -33,6 +33,8 @@ pub struct Lock {
     pub files: BTreeMap<String, Entry>,
     /// Optional sources that didn't answer. The next fetch asks again.
     pub missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalogue: crate::stac::Catalogue,
 }
 
 impl Lock {

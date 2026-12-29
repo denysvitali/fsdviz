@@ -1,6 +1,7 @@
 //! Aerial photos with a pixel of at most 25 cm.
 use crate::cache::{hash, Check, Entry, Store};
 use crate::crs::Crs;
+use crate::stac;
 use crate::{Error, LocalFile, PhotoSource, SourceInfo};
 use map_format::TileId;
 use map_core::{Feature, Frame, Geometry, Photo, Sheet, MARGIN, P};
@@ -184,13 +185,18 @@ impl Provider {
     }
 
     /// Stages what these units need. Each is given with its roads.
-    pub fn fetch(&self, store: &Store, units: &[(Frame, Vec<(P, f64)>)]) -> Result<SourceInfo, Error> {
+    pub fn fetch(&self, store: &Store, units: &[(Frame, Vec<(P, f64)>)], catalogue: &mut stac::Catalogue) -> Result<SourceInfo, Error> {
         let mut version = String::new();
         let cells: BTreeSet<Cell> = units.iter().flat_map(|(frame, roads)| self.cells(&self.blocks(frame, roads))).collect();
         match self.service {
             Service::Swissimage => {
-                let mut flights = BTreeMap::new();
-                for (frame, _) in units { self.catalogue(store, frame, &mut flights)?; }
+                let mut flights = stac::Flights::new();
+                for (frame, _) in units {
+                    let reach = P::splat(frame.side / 2. + MARGIN + 100.);
+                    let ((south, west), (north, east)) = (frame.unproject(-reach), frame.unproject(reach));
+                    let url = format!("https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10/items?limit=100&bbox={west:.6},{south:.6},{east:.6},{north:.6}");
+                    stac::collect(catalogue, url, &mut flights, |url| store.json(url), flight)?;
+                }
                 let sheets: Vec<_> = flights.iter().filter(|f| cells.contains(f.0)).collect();
                 if sheets.is_empty() { return Err(Error("no coverage".into())); }
                 let wanted: Vec<_> = units.iter().map(|(frame, roads)| (frame.tile, self.blocks(frame, roads))).collect();
@@ -222,7 +228,7 @@ impl Provider {
 
     /// A sheet is 70 MB, most of it far from any road. Checks it as a whole,
     /// then keeps the tiles that each unit needs. Their hash is in the name.
-    fn keep(&self, store: &Store, cell: Cell, (year, url, sha): &(String, String, String), units: &[(TileId, BTreeSet<Cell>)]) -> Result<(), Error> {
+    fn keep(&self, store: &Store, cell: Cell, (year, url, sha): &stac::Flight, units: &[(TileId, BTreeSet<Cell>)]) -> Result<(), Error> {
         // All sheets are cut the same way.
         let grid = Chunks { x: cell.0 * self.side, y: cell.1 * self.side, width: self.side as u32, height: self.side as u32, w: 256, h: 256 };
         let whole = store.root.join(format!("photo/{}/{year}/{}.tif", self.id, self.name(cell)));
@@ -247,29 +253,10 @@ impl Provider {
         let _ = std::fs::remove_file(whole);
         Ok(())
     }
-
-    /// The latest flight over each cell: its year, address and hash.
-    fn catalogue(&self, store: &Store, frame: &Frame, flights: &mut BTreeMap<Cell, (String, String, String)>) -> Result<(), Error> {
-        let reach = P::splat(frame.side / 2. + MARGIN + 100.);
-        let ((south, west), (north, east)) = (frame.unproject(-reach), frame.unproject(reach));
-        let mut next = Some(format!(
-            "https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10/items?limit=100&bbox={west:.6},{south:.6},{east:.6},{north:.6}"
-        ));
-        while let Some(url) = next {
-            let page = store.json(&url)?;
-            for item in page["features"].as_array().ok_or_else(|| Error(format!("{url}: unexpected content")))? {
-                if let Some((cell, flight)) = flight(item) {
-                    if flights.get(&cell).is_none_or(|f| f.0 < flight.0) { flights.insert(cell, flight); }
-                }
-            }
-            next = page["links"].as_array().and_then(|l| l.iter().find(|l| l["rel"] == "next")).and_then(|l| l["href"].as_str()).map(Into::into);
-        }
-        Ok(())
-    }
 }
 
 /// "swissimage-dop10_2024_2716-1095" with its 10 cm image, if it has one.
-fn flight(item: &serde_json::Value) -> Option<(Cell, (String, String, String))> {
+fn flight(item: &serde_json::Value) -> Option<(Cell, stac::Flight)> {
     let id = item["id"].as_str()?;
     let mut parts = id.split('_').skip(1);
     let (year, (e, n)) = (parts.next()?, parts.next()?.split_once('-')?);
