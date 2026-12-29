@@ -359,44 +359,206 @@ fn slopes(site: &Site, openings: &Openings, props: &mut Vec<Prop>, barriers: &mu
     }
 }
 
-/// On divided motorways, follow the strip beside each carriageway. Require
-/// pavement on the inside and clear ground along the rail, so a slip road,
-/// a change of width or a mapped barrier breaks the run.
-fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>) {
-    let mainline = |r: &map_core::Road| r.class == "motorway" && r.oneway && r.lanes >= 2
-        && !r.unpaved && (r.speed == 0 || r.speed >= 80) && r.structure == map_core::Structure::Ground;
-    if !site.roads.roads.iter().any(mainline) { return; }
-    // A gate can be mapped at the inside of the shoulder even where
-    // the screen now stands outside. Don't run a rail through the gap.
-    let mut gates = Segments::new(&site.inputs.frame);
-    for f in site.inputs.features.iter().filter(|f| crate::street::is_gate(f)) {
-        if let Geometry::Point(p) = f.geometry { gates.push(p, p, 0); }
-        if let Some(line) = line_of(f) { gates.line(&line, 0); }
+/// Only the open mainline. Toll tapers can continue well past the change
+/// in speed or lane count. Paying for a road alone says nothing about it.
+fn mainline(site: &Site, i: usize) -> bool {
+    let r = &site.roads.roads[i];
+    r.class == "motorway" && r.oneway && (2..=5).contains(&r.lanes) && !r.roundabout && !r.unpaved
+        && (r.speed == 0 || r.speed >= 80) && r.structure == map_core::Structure::Ground
+        && !site.roads.toll_tapers.contains_key(&i)
+}
+
+/// Signed distance left of p where a segment crosses the normal. Count
+/// shared vertices just once, including across a split in an OSM way.
+fn across(p: P, along: P, a: P, b: P) -> Option<f64> {
+    let (u, v) = ((a - p).dot(along), (b - p).dot(along));
+    ((u > 0.) != (v > 0.)).then(|| along.perp_dot(a.lerp(b, u / (u - v)) - p))
+}
+
+/// The two rail offsets, positive outwards on each side. Look across
+/// the road, not for the nearest way: it is often our own continuation.
+fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, i: usize, p: P, along: P) -> [Option<f64>; 2] {
+    let empty = [None; 2];
+    if p.abs().max_element() > site.half + 45. || !pavement.contains(p) { return empty; }
+    let road = &site.roads.roads[i];
+    let m = site.inputs.frame.metre(p);
+    let left = along.perp();
+    let reach = road.width / 2. + 5. * m;
+    let (a, b) = (p - left * reach, p + left * (30. * m));
+    let bounds = [a.min(b), a.max(b)];
+    let mut opposite = None;
+    let mut between = f64::INFINITY;
+    let mut outside = f64::INFINITY;
+    for j in site.lines.around(bounds) {
+        let other = site.road(j);
+        if j as usize == i || other.layer != road.layer { continue; }
+        for w in other.line.windows(2) {
+            let Some(d) = across(p, along, w[0], w[1]) else { continue };
+            let dir = (w[1] - w[0]).normalize_or_zero();
+            if d > 0. && d <= 30. * m && dir.dot(along) < -0.95 && mainline(site, j as usize) {
+                if opposite.is_none_or(|(best, _)| d < best) { opposite = Some((d, dir)); }
+            } else if d.abs() > 0.01 * m || other.class.ends_with("_link") {
+                // No following the outside of a slip road, nor jumping
+                // over another lane to find a median beyond it.
+                if d >= 0. { between = between.min(d); }
+                if d <= 0. { outside = outside.min(-d - other.width / 2.); }
+            }
+        }
     }
-    for road in site.roads.roads.iter().filter(|r| mainline(r)) {
-        let m = site.inputs.frame.metre(road.line[0]);
-        for (side, by) in [(1., 1.), (-1., 3.2)] {
-            let edge = offset(&road.line, side * (road.width / 2. + by * m));
-            let parts = panels(&site.inputs.frame, &edge, false, PANEL);
-            let clear = |p: P| !site.asphalt.within(p, 0.28) && !site.walks.contains(p)
-                && !site.keep.within(p, 0.4) && !site.wet.contains(p) && !site.built(p, 0.25, 1.)
-                && openings.fences.nearest(p, 1.7).is_none() && !openings.at(p) && gates.nearest(p, 3.5 * m).is_none();
-            let free: Vec<_> = parts.iter().map(|&[a, b]| {
-                let p = (a + b) / 2.;
-                if p.abs().max_element() > site.half + 15. { return false; }
-                let left = (b - a).normalize_or_zero().perp();
-                if !site.asphalt.contains(p - left * (side * 1.7 * m)) || ![a, p, b].into_iter().all(clear) { return false; }
-                let origin = p - left * side * (road.width / 2. + by * m);
-                let Some((q, _, d)) = site.lines.nearest_of(origin, 30. * m, |i| {
-                    let other = site.road(i);
-                    other.id != road.id && mainline(other) && other.layer == road.layer
-                }) else { return false };
-                (q - origin).dot(left) > 0.95 * d && d > road.width + 2.2 * m
+    let Some((separation, other)) = opposite else { return empty };
+    let (mut right, mut near, mut far) = (f64::INFINITY, f64::INFINITY, 0_f64);
+    for [a, b] in pavement.edges(bounds) {
+        let Some(d) = across(p, along, a, b) else { continue };
+        if d < 0. { right = right.min(-d); }
+        if d > 0. && d < separation {
+            near = near.min(d);
+            far = far.max(d);
+        }
+    }
+    let outer = (right <= reach && right + 1.5 * m < outside).then_some(right + 0.65 * m);
+    let gap = far - near;
+    // Two independent rails only on a broad reservation. In a narrow
+    // one, use the middle and let one direction own it, independent of
+    // way ids and of the order in which the unit sees the roads.
+    let axis = along - other;
+    let owner = if axis.y.abs() > 1. { axis.y > 0. } else { axis.x > 0. };
+    let median = if between <= separation || near > reach || gap < 0.6 * m { None }
+        else if gap >= 3.25 * m { Some(near + 0.5 * m) }
+        else { owner.then_some((near + far) / 2.) };
+    [median, outer]
+}
+
+/// Extra obstacles on a motorway. The ordinary openings already include
+/// mapped fences, guard rails and both positions of a shifted screen.
+struct RailGaps {
+    gates: Segments,
+    blocked: Segments,
+    areas: Segments,
+    booths: Points,
+}
+
+impl RailGaps {
+    fn new(site: &Site, barriers: &[Barrier]) -> Self {
+        let new = || Segments::new(&site.inputs.frame);
+        let mut out = Self { gates: new(), blocked: new(), areas: new(), booths: Points::default() };
+        for (i, f) in site.inputs.features.iter().enumerate() {
+            if f.is("barrier", "toll_booth") && !hidden(f) {
+                if let Geometry::Point(p) = f.geometry { out.booths.push(p, 0); }
+            }
+            let wall = if crate::street::is_gate(f) { &mut out.gates }
+                else if yes(f, "barrier") && !hidden(f) { &mut out.blocked }
+                else { continue };
+            match &f.geometry {
+                Geometry::Point(p) => wall.push(*p, *p, 0),
+                Geometry::Line(nodes) => for w in nodes.windows(2) { wall.push(w[0].1, w[1].1, 0); },
+                Geometry::Area(a) => out.areas.area(&a.rings, (site.roads.decks.len() + i) as u32),
+            }
+        }
+        for b in barriers { out.blocked.line(&b.line, 0); }
+        for fan in &site.roads.toll_fans { out.booths.push(fan.centre, 0); }
+        for (i, deck) in site.roads.decks.iter().enumerate() {
+            if deck.structure == map_core::Structure::Tunnel {
+                out.areas.area(deck.outline.0.iter().flat_map(|p| &p.rings), i as u32);
+            }
+        }
+        out
+    }
+
+    /// Cover the whole beam, including its thickness. An opening can
+    /// lie between any two samples, even at a very shallow angle.
+    fn clear(&self, site: &Site, openings: &Openings, a: P, b: P, m: f64) -> bool {
+        let len = a.distance(b);
+        let mid = (a + b) / 2.;
+        if mid.abs().max_element() > site.half + 15. || self.booths.any(mid, 100. * m)
+            || self.gates.nearest(mid, 3.5 * m + len / 2.).is_some() { return false; }
+        let n = (len / (0.5 * m)).ceil().max(1.);
+        let radius = (len / (2. * n)).hypot(0.06 * m) + 0.02 * m;
+        (0..n as u32).all(|i| {
+            let p = a.lerp(b, (f64::from(i) + 0.5) / n);
+            // A tunnel may pass under both carriageways. Only a buried
+            // crossing leaves room for posts, never a portal or exposed roof.
+            let blocks = |i: u32| site.roads.decks.get(i as usize).is_none_or(|deck| {
+                !deck.buried(p, site.ground.at(p) - 0.75)
+            });
+            !site.asphalt.within(p, radius) && !site.walks.within(p, radius) && !site.wet.within(p, radius)
+                && !site.solids.within(p, radius) && !site.keep.within(p, 0.5 * m) && !openings.at(p)
+                && openings.fences.nearest(p, 1.7 * m).is_none() && self.blocked.nearest(p, 1.7 * m).is_none()
+                && self.areas.nearest_of(p, 1.7 * m, blocks).is_none() && !self.areas.containing(p).into_iter().any(blocks)
+        })
+    }
+}
+
+fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>) {
+    let roads = &site.roads.roads;
+    let eligible: Vec<_> = (0..roads.len()).filter(|&i| mainline(site, i)).collect();
+    if eligible.len() < 2 { return; }
+    let pavement = map_core::geom::Rows::new(&site.roads.asphalt);
+    let gaps = RailGaps::new(site, barriers);
+    // Join simple continuations for the tangent and the minimum length
+    // test. Split the finished beam back at every change of source way.
+    let mut ends = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for &i in &eligible {
+        for node in [roads[i].from, roads[i].to] { ends.entry(node).or_default().push(i); }
+    }
+    let next = |i: usize, forward: bool| {
+        let node = if forward { roads[i].to } else { roads[i].from };
+        let pair = ends.get(&node)?;
+        if pair.len() != 2 { return None; }
+        let &j = pair.iter().find(|&&j| j != i)?;
+        let other = &roads[j];
+        (other.layer == roads[i].layer && (if forward { other.from } else { other.to }) == node).then_some(j)
+    };
+    let mut seen = vec![false; roads.len()];
+    for &start in eligible.iter().filter(|&&i| next(i, false).is_none()).chain(&eligible) {
+        if seen[start] { continue; }
+        let mut parts = vec![];
+        let mut current = Some(start);
+        while let Some(i) = current.filter(|&i| !seen[i]) {
+            seen[i] = true;
+            parts.extend(panels(&site.inputs.frame, &roads[i].line, false, PANEL).into_iter().map(|part| (i, part)));
+            current = next(i, true);
+        }
+        if parts.is_empty() { continue; }
+        let mut samples: Vec<_> = (0..=parts.len()).map(|k| {
+            let (i, [a, b]) = parts[k.min(parts.len() - 1)];
+            let p = if k == parts.len() { b } else { a };
+            let [u, v] = [k.saturating_sub(1), k.min(parts.len() - 1)].map(|j| {
+                let [a, b] = parts[j].1;
+                (b - a).normalize_or_zero()
+            });
+            let along = (u + v).normalize_or_zero();
+            (p, along.perp(), rail_offsets(site, &pavement, i, p, along))
+        }).collect();
+        for side in 0..2 {
+            // Ease out before a wider shoulder and back after it, without
+            // ever cutting inward through the observed pavement edge.
+            for reverse in [false, true] {
+                for k in 1..samples.len() {
+                    let (i, j) = if reverse { (samples.len() - k, samples.len() - k - 1) } else { (k - 1, k) };
+                    if let (Some(a), Some(b)) = (samples[i].2[side], samples[j].2[side]) {
+                        samples[j].2[side] = Some(b.max(a - samples[i].0.distance(samples[j].0) * 0.15));
+                    }
+                }
+            }
+            let point = |k: usize| {
+                let (p, left, offsets) = samples[k];
+                Some(p + left * offsets[side]? * if side == 0 { 1. } else { -1. })
+            };
+            let ok: Vec<_> = (0..parts.len()).map(|k| {
+                let (Some(a), Some(b)) = (point(k), point(k + 1)) else { return false };
+                let length = samples[k].0.distance(samples[k + 1].0);
+                a.distance(b) <= length * 1.2 && gaps.clear(site, openings, a, b, site.inputs.frame.metre(a))
             }).collect();
-            for range in runs(&free) {
-                let run = &parts[range];
-                let line = run.iter().map(|p| p[0]).chain(run.last().map(|p| p[1])).collect();
-                barriers.push(Barrier { id: road.id, material: Material::Metal, line, height: 0.75, thickness: 0.12, tops: vec![] });
+            for range in runs(&ok) {
+                let mut first = range.start;
+                while first < range.end {
+                    let id = roads[parts[first].0].id;
+                    let mut end = first + 1;
+                    while end < range.end && roads[parts[end].0].id == id { end += 1; }
+                    let line = (first..=end).filter_map(point).collect();
+                    barriers.push(Barrier { id, material: Material::Metal, line, height: 0.75, thickness: 0.12, tops: vec![] });
+                    first = end;
+                }
             }
         }
     }

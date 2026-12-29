@@ -578,6 +578,131 @@ fn motorway_rails_leave_the_ramp_open() {
     }
 }
 
+mod motorway_rails {
+    use super::*;
+    use map_core::{geom, Barrier};
+
+    fn divided(separation: f64) -> Inputs {
+        let mut inputs = fixture::town();
+        inputs.features.clear();
+        let tags = [("highway", "motorway"), ("lanes", "2"), ("width", "8")];
+        // A short piece, with the opposing way split elsewhere. Neither
+        // way number nor the number of panels decides whether a run fits.
+        for (id, node, x, end, y) in [
+            (1, 11, -180., -2., 0.), (5, 12, -2., 1., 0.), (3, 13, 1., 180., 0.),
+            (4, 21, 180., 25., separation), (2, 22, 25., -180., separation),
+        ] {
+            add(&mut inputs, id, &tags, Geometry::Line(vec![(node, P::new(x, y)), (node + 1, P::new(end, y))]));
+        }
+        inputs
+    }
+
+    fn inferred(inputs: &Inputs) -> Vec<Barrier> {
+        let (roads, mut ground) = map_roads::build(inputs);
+        let env = build(inputs, &roads, &mut ground);
+        let rails: Vec<_> = env.barriers.into_iter().filter(|b| roads.roads.iter().any(|r| r.id == b.id)).collect();
+        for b in &rails {
+            assert_eq!((b.material, b.height, b.thickness), (Material::Metal, 0.75, 0.12));
+            assert!(b.tops.is_empty());
+            let beam = stroke(&b.line, b.thickness, Cap::Round);
+            assert!(beam.and(&roads.asphalt).is_empty() && beam.and(&roads.sidewalk).is_empty(), "{b:?}");
+            assert!(roads.decks.iter().all(|d| beam.and(&d.outline).is_empty()));
+            assert!(env.water.iter().all(|(s, _)| beam.and(s).is_empty()));
+            assert!(env.buildings.iter().all(|roof| beam.and(&roof.polygon.clone().into()).is_empty()));
+        }
+        rails
+    }
+
+    fn section(rails: &[Barrier], x: f64) -> Vec<f64> {
+        let mut ys: Vec<_> = rails.iter().flat_map(|b| b.line.windows(2)).filter_map(|w| {
+            ((w[0].x > x) != (w[1].x > x)).then(|| w[0].lerp(w[1], (x - w[0].x) / (w[1].x - w[0].x)).y)
+        }).collect();
+        ys.sort_by(f64::total_cmp);
+        ys
+    }
+
+    #[test]
+    fn one_beam_in_a_narrow_median_and_both_verges_across_short_ways() {
+        let mut inputs = divided(9.2);
+        // Surveyed pavement gradually widens on one side only.
+        add(&mut inputs, 6, &[("survey:surface", "road")], Geometry::Area(Polygon::quad([
+            P::new(-180., -4.), P::new(180., -7.), P::new(180., 4.), P::new(-180., 4.),
+        ])));
+        let rails = inferred(&inputs);
+        for i in -150..150 {
+            let x = f64::from(i) + 0.25;
+            let ys = section(&rails, x);
+            assert_eq!(ys.len(), 3, "at {x}: {ys:?}");
+            let edge = -5.5 - x / 120.;
+            assert!((0.3..1.).contains(&(edge - ys[0])) && (ys[1] - 4.6).abs() < 0.1 && (13.5..14.2).contains(&ys[2]), "at {x}: {ys:?}");
+        }
+        assert!(rails.iter().any(|b| b.id == Id::new(Kind::OsmWay, 5) && geom::length(&b.line) > 2.9));
+    }
+
+    #[test]
+    fn touching_pavements_leave_only_the_outer_rails() {
+        let rails = inferred(&divided(8.));
+        let ys = section(&rails, 0.);
+        assert_eq!(ys.len(), 2);
+        assert!(ys[0] < -4. && ys[1] > 12.);
+    }
+
+    #[test]
+    fn only_opposing_mainlines_on_the_same_level_form_a_pair() {
+        for tag in [("oneway", "-1"), ("layer", "1"), ("highway", "motorway_link"), ("maxspeed", "50"), ("bridge", "yes"), ("tunnel", "yes")] {
+            let mut inputs = divided(12.);
+            for f in inputs.features.iter_mut().filter(|f| matches!(f.id.number(), 2 | 4)) {
+                f.tags.insert(tag.0.into(), tag.1.into());
+            }
+            assert!(inferred(&inputs).is_empty(), "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn toll_approaches_clear_even_on_the_fast_continuations() {
+        let mut inputs = divided(12.);
+        for f in &mut inputs.features { f.tags.insert("toll".into(), "yes".into()); }
+        assert_eq!(section(&inferred(&inputs), 0.).len(), 4);
+        add(&mut inputs, 6, &[("barrier", "toll_booth")], Geometry::Point(P::ZERO));
+        let rails = inferred(&inputs);
+        assert!(rails.iter().all(|b| geom::project(&b.line, P::ZERO).1 > 66.));
+        assert_eq!(section(&rails, 150.).len(), 4);
+    }
+
+    #[test]
+    fn buried_cross_street_does_not_interrupt_the_motorway() {
+        let mut inputs = divided(12.);
+        add(&mut inputs, 6, &[("highway", "service"), ("tunnel", "yes")],
+            Geometry::Line(vec![(61, P::new(50., -65.)), (62, P::new(50., 65.))]));
+        let (mut roads, mut ground) = map_roads::build(&inputs);
+        let tunnel = &mut roads.decks[0];
+        tunnel.heights = tunnel.line.iter().map(|&p| ground.at(p) - 10.).collect();
+        let env = build(&inputs, &roads, &mut ground);
+        assert_eq!(section(&env.barriers, 50.).len(), 4);
+    }
+
+    #[test]
+    fn leave_gates_mapped_barriers_roofs_water_and_decks_open() {
+        let mut inputs = divided(12.);
+        add(&mut inputs, 6, &[("barrier", "gate")], Geometry::Point(P::new(-130., -4.)));
+        add(&mut inputs, 7, &[("barrier", "jersey_barrier")], Geometry::Line(vec![(41, P::new(-100., -5.)), (42, P::new(-80., -5.))]));
+        add(&mut inputs, 8, &[("barrier", "guard_rail")], Geometry::Line(vec![(43, P::new(-60., -5.)), (44, P::new(-40., -5.))]));
+        add(&mut inputs, 9, &[("building", "roof"), ("min_height", "5")], area(-20., -8., 10., 5.));
+        add(&mut inputs, 10, &[("natural", "water")], area(20., -14., 15., 10.));
+        for (id, x, structure) in [(11, 60., "bridge"), (12, 100., "tunnel")] {
+            add(&mut inputs, id, &[("highway", "secondary"), (structure, "yes")],
+                Geometry::Line(vec![(id * 10, P::new(x, -60.)), (id * 10 + 1, P::new(x, 0.))]));
+        }
+        let rails = inferred(&inputs);
+        for x in [-130., -90., -50., -15., 25., 60., 100.] {
+            assert!(section(&rails, x).iter().all(|&y| y > 0.), "at {x}");
+        }
+        for x in [-150., -70., 45., 140.] {
+            assert!(section(&rails, x).iter().any(|&y| y < -4.), "at {x}");
+        }
+    }
+}
+
 /// Parallel one-way toll lanes. Each node sits on its own centre line.
 fn plaza(spacing: f64) -> Inputs {
     let mut inputs = fixture::town();
