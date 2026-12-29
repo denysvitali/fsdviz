@@ -42,6 +42,12 @@ fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes:
             if p.top < h + 0.05 || p.bottom >= h + 4. || !geom::overlaps(path.bounds(), p.polygon.bounds()) { continue; }
             assert!(path.and(&Shape::from(p.polygon.clone())).is_empty(), "lane {} obstructed by {:?}", i + 1, p.id);
         }
+        let approach = geom::stroke(&[centre - along * 30., centre + along * 30.], 2.96, geom::Cap::Butt);
+        for b in &environment.barriers {
+            if !geom::overlaps(approach.bounds(), geom::bounds(&b.line)) { continue; }
+            let wall = geom::stroke(&b.line, b.thickness, geom::Cap::Butt);
+            assert!(wall.and(&approach).is_empty(), "lane {} obstructed by barrier {:?}", i + 1, b.id);
+        }
     }
 }
 
@@ -90,6 +96,10 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let (roads, mut ground) = map_roads::build(inputs);
     let paint = map_markings::build(inputs, &roads);
     let env = map_environment::build_with_paint(inputs, &roads, &mut ground, &paint.paint);
+    let medians = env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86).count();
+    if name == "it/a9-grandate" { assert!(medians > 0, "missing separation of opposing banks"); }
+    if name == "it/a1-milano-sud" { assert_eq!(medians, 0, "the tagged bank widths leave no safe gap"); }
+    println!("{name} {medians} median sections");
     if name.starts_with("it/") {
         let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite
             && m.evidence == Evidence::Detected && m.polygon.rings[0].len() == 3 && m.polygon.area() >= 2.

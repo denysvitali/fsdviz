@@ -62,10 +62,11 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
         roofs: buildings.iter().map(|b| if b.min_height > 0. { b.min_height } else { 0. }).collect(),
         half: frame.side / 2. + reach,
     };
-    let booths = tolls::build(&mut site, paint);
+    let (booths, dividers) = tolls::build(&mut site, paint);
     let mut props = street::props(&site);
     let mut overhead = lamps::build(&site, &mut props);
     let mut barriers = street::barriers(&site, &mut props);
+    barriers.extend(dividers);
     let (mut platforms, strips) = edges::build(&site, &mut props, &mut barriers);
     platforms.extend(booths);
     let mut crowd = Crowd::new(props);

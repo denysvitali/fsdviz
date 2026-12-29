@@ -329,3 +329,30 @@ fn a_shared_paved_forecourt_keeps_the_service_gate_and_all_five_lanes_clear() {
     }
     clear_lanes(&env, 4, 15.);
 }
+
+#[test]
+fn opposed_banks_get_a_divider_until_the_first_opening_only_with_room() {
+    for (spacing, opposed, expected) in [(18., true, 2), (14., true, 0), (18., false, 0)] {
+        let mut inputs = plaza();
+        let mut way = inputs.features[1].clone();
+        way.id = Id::new(Kind::OsmWay, 13);
+        let dir = if opposed { -1. } else { 1. };
+        way.geometry = Geometry::Line(vec![(11, at(-85. * dir, spacing)), (12, at(0., spacing)), (13, at(85. * dir, spacing))]);
+        inputs.features.push(way);
+        inputs.features.push(feature(Id::new(Kind::OsmNode, 12), &[("barrier", "toll_booth")], Geometry::Point(at(0., spacing))));
+        inputs.features.push(feature(Id::new(Kind::OsmWay, 20), &[("highway", "service")],
+            Geometry::Line(vec![(21, at(-35., 6.)), (22, at(-35., 12.))])));
+        inputs.features.push(feature(Id::new(Kind::OsmNode, 24), &[("barrier", "gate")], Geometry::Point(at(37., 9.))));
+        roof(&mut inputs, &[], 30.);
+        inputs.features.sort_by_key(|f| f.id);
+        let (_, env) = compile(&inputs);
+        let walls: Vec<_> = env.barriers.iter().filter(|w| w.material == Material::Concrete && w.height == 0.86).collect();
+        assert_eq!(walls.len(), expected, "spacing={spacing} opposed={opposed}");
+        for wall in walls {
+            let p = *wall.line.last().unwrap();
+            let x = (p - at(0., 0.)).dot(P::new(0.8, 0.6));
+            assert!((-33.5..35.6).contains(&x) && x.abs() > 28., "{x}");
+            assert!(p.distance(at(x, 9.)) < 0.01);
+        }
+    }
+}

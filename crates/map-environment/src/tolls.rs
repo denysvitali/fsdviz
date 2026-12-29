@@ -3,8 +3,10 @@
 use crate::tags::{colour, hidden, length, metres, yes};
 use crate::{index::Points, street::is_street, Site};
 use map_core::geom::{self, at, project};
-use map_core::{Building, Evidence, Feature, Geometry, Id, Inputs, Marking, Material, Paint, Platform, Polygon, Road, Roads, Roof, Shape, P};
+use map_core::{Barrier, Building, Evidence, Feature, Geometry, Id, Inputs, Marking, Material, Paint, Platform, Polygon, Road, Roads, Roof, Shape, P};
 use std::collections::BTreeSet;
+
+mod median;
 
 // Even a 110 m carriageway or a roof over opposing banks can cross a
 // unit edge. Keep the whole structure within the 250 m input margin.
@@ -409,11 +411,15 @@ impl<'a> Canopy<'a> {
         Shape::from(beam.clone()).minus(&Shape::from(self.building.polygon.clone())).is_empty()
     }
 
+    fn lip(self) -> f64 {
+        (self.depth * 0.14).min(0.14)
+    }
+
     /// Folded metal edges, not another roof. Follow the actual perimeter,
     /// including the returns of an irregular fascia.
     fn trim(self, site: &Site, parts: &mut Parts, metre: f64) {
         let roof = Shape::from(self.building.polygon.clone());
-        let lip = (self.depth * 0.14).min(0.14);
+        let lip = self.lip();
         let top = self.bottom + self.depth;
         let mut edges = roof.buffer(0.08 * metre);
         // A side of a canopy can end flush against the office wall.
@@ -434,7 +440,7 @@ impl<'a> Canopy<'a> {
     /// The first eave a driver reaches. Bolt a hooded, unlit housing
     /// directly to its face, entirely above the clear height. Neither a
     /// payment method nor a gate state can be read from the lane count.
-    fn housing(self, site: &Site, lane: Axis, parts: &mut Parts, seen: &mut Points, arrows: &[(P, u32)]) {
+    fn housing(self, site: &Site, lane: Axis, pitch: f64, parts: &mut Parts, seen: &mut Points, arrows: &[(P, u32)]) {
         if self.depth < 0.55 || !self.building.polygon.contains(lane.centre) { return; }
         let ring = &self.building.polygon.rings[0];
         let metre = lane.unit.length();
@@ -450,28 +456,35 @@ impl<'a> Canopy<'a> {
         }).min_by(|a, b| a.0.total_cmp(&b.0));
         let Some((back, a)) = edge else { return };
         if back > 22. || a.unit.dot(lane.unit) < 0.9 * metre.powi(2) || seen.any(a.centre, 2.4 * metre) { return; }
-        if self.bottom < site.ground.floor(a.centre) + map_core::Bore::STREET.low
-            || site.solids.nearest_of(a.centre, metre, |i| i != self.index).is_some()
-            || site.solids.containing(a.centre).iter().any(|&i| i != self.index) { return; }
+        if site.solids.containing(a.centre).iter().any(|&i| i != self.index) { return; }
         // Fit the back of the case to the eave. A return in the middle of
         // the span can obstruct the visor even when both corners are clear.
         let roof = Shape::from(self.building.polygon.clone());
-        if !self.covers(&a.rect(0.08, 0., 0.04, 1.54)) || !roof.and(&Shape::from(a.rect(-0.27, 0., 0.42, 1.54))).is_empty() { return; }
-        let mut case = Shape::from(a.rect(-0.1, 0., 0.32, 1.54)).minus(&roof).0;
+        let Some(width) = [(pitch * 0.78).min(4.1), 1.54].into_iter().find(|&w| {
+            self.covers(&a.rect(0.08, 0., 0.04, w))
+                && roof.and(&Shape::from(a.rect(-0.27, 0., 0.42, w))).is_empty()
+                && !seen.any(a.centre, (2.1 + w / 2.) * metre)
+                && site.solids.nearest_of(a.centre, (w / 2.).hypot(0.5) * metre, |i| i != self.index).is_none()
+                && [-0.5, 0., 0.5].iter().all(|y| self.bottom >= site.ground.floor(a.point(0., y * w)) + map_core::Bore::STREET.low)
+        }) else { return };
+        let mut case = Shape::from(a.rect(-0.1, 0., 0.32, width)).minus(&roof).0;
         if case.len() != 1 { return; }
         seen.push(a.centre, 0);
         let z = self.bottom + self.depth / 2.;
-        let h = (self.depth * 0.35).min(0.76);
+        let h = (self.depth / 2. - self.lip() - 0.01).min(0.8);
         let trim = lane.trim(arrows);
-        let inset = if trim == GRAPHITE { 0.09 } else { 0.2_f64.min(h * 0.55) };
         parts.add(case.remove(0), z - h, z + h, Material::Metal, trim);
-        parts.add(a.rect(-0.3, 0., 0.08, 1.54 - 2. * inset), z - h + inset, z + h - inset, Material::Wall, 0x17242a);
-        parts.add(a.rect(-0.37, 0., 0.22, 1.54), z + h - 0.06, z + h, Material::Metal, STEEL);
+        // Keep the display dark. Where the approach has a consistent
+        // colour the rest of the panel carries that colour.
+        let display = if trim == GRAPHITE { width - 0.2 } else { (1.6 * h).min(width - 0.2) };
+        parts.add(a.rect(-0.3, (width - 0.2 - display) / 2., 0.08, display), z - h + 0.1, z + h - 0.1, Material::Wall, 0x17242a);
+        parts.add(a.rect(-0.37, 0., 0.22, width), z + h - 0.06, z + h, Material::Metal, STEEL);
     }
 }
 
-pub fn build(site: &mut Site, paint: &[Paint]) -> Vec<Platform> {
+pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) {
     let arrows = std::cell::OnceCell::new();
+    let mut edges = vec![];
     let mut out = vec![];
     let mut seen = Points::default();
     let mut housings = Points::default();
@@ -528,6 +541,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> Vec<Platform> {
             island.build(&mut Parts { out: &mut out, id: f.id }, support);
         }
         let Some(roof) = roof else { continue };
+        if road.oneway && channels >= 3 && path.is_some() { edges.push((roof.index, axis.offset(half))); }
         let mut parts = Parts { out: &mut out, id: roof.building.id };
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }
         if regular && (channels == 1 || path.is_some()) {
@@ -544,11 +558,11 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> Vec<Platform> {
             for lane in 0..channels {
                 let mut approach = axis.offset(half - (f64::from(lane) + 0.5) * pitch);
                 if lane < back { approach.unit = -approach.unit; }
-                roof.housing(site, approach, &mut parts, &mut housings, arrows);
+                roof.housing(site, approach, pitch, &mut parts, &mut housings, arrows);
             }
         }
     }
-    out
+    (out, median::build(site, &edges))
 }
 
 #[cfg(test)]
