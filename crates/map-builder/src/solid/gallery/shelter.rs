@@ -251,8 +251,17 @@ impl Span {
         face([a[1], b[1], b[2], a[2]]);
         face([a[0], b[0], b[1], a[1]]);
         face([a[2], b[2], b[3], a[3]]);
-        if start { face(a); }
-        if end { face([b[3], b[2], b[1], b[0]]); }
+        // At a skewed end the inner corners need not stay on the
+        // outer edge after rounding. Match the underside, beam and wall
+        // vertex for vertex. The overview has a full-width underside.
+        let soffit = self.slab(HALF);
+        let mut cap = |[p, top, far, q]: [DVec3; 4], u, v| {
+            if part != 0 { return face([p, top, far, q]); }
+            face([top, far, q, v]);
+            face([top, v, u, p]);
+        };
+        if start { cap(a, soffit[0], soffit[1]); }
+        if end { cap([b[3], b[2], b[1], b[0]], soffit[2], soffit[3]); }
 
         let member = |m| [0, 1].map(|i| {
             let s = sections[i];
@@ -291,7 +300,7 @@ impl Span {
         if end { face([r[3], r[2], r[1], r[0]]); }
         let lining = mesh(meshes, Material::TunnelLining);
         clipped(lining, local, [l[0], r[0], r[1], l[1]]);
-        clipped(lining, local, self.slab(HALF));
+        clipped(lining, local, soffit);
     }
 }
 
@@ -369,6 +378,29 @@ mod tests {
             seams.push(edge);
         }
         assert_eq!(seams[0], seams[1]);
+    }
+
+    #[test]
+    fn the_skewed_end_caps_share_the_rounded_soffit_edges() {
+        let mut sections = span().sections;
+        sections[0].wall.x += 3.13;
+        sections[1].open.x -= 1.37;
+        let span = Span::new(sections, [true; 2], BAY, None);
+        let bounds = [P::new(-200., -120.), P::new(200., 280.)];
+        let local = Local { tile: map_core::fixture::town().frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        let mut meshes = Meshes::new();
+        span.draw(&mut meshes, &local, 0);
+        let [a, b, c, d] = span.slab(HALF).map(|p| local.at(p.truncate(), p.z));
+        for material in [Material::Concrete, Material::TunnelLining] {
+            let mesh = meshes.remove(&(material as i32)).unwrap().finish();
+            for (u, v) in [(a, b), (c, d)] {
+                let shared = mesh.indices.chunks_exact(3).filter(|tri| {
+                    let points = [tri[0], tri[1], tri[2]].map(|k| mesh.vertices[k as usize].at);
+                    points.contains(&u) && points.contains(&v)
+                });
+                assert_eq!(shared.count(), 1, "missing edge on {material:?}");
+            }
+        }
     }
 
     #[test]
