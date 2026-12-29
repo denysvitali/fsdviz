@@ -261,6 +261,20 @@ fn check_plazas() {
             let mut recovered = compile_banks(name, &inputs, &found);
             recovered.sort_unstable();
             assert_eq!(recovered, expected.into_iter().filter(|&n| n > 1).collect::<Vec<_>>(), "{name} masked labels");
+            if !expected.contains(&1) {
+                for &(id, p) in &gates {
+                    inputs.features = original.iter().filter(|f| f.id != id).cloned().collect();
+                    map_ingest::recognize_plazas(&mut inputs);
+                    let inferred: Vec<_> = inputs.features.iter().filter_map(|f| match f.geometry {
+                        Geometry::Point(q) if f.is("barrier", "toll_booth") && f.evidence == Evidence::Inferred => Some(q),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(inferred.len(), 1, "{name} masked just {id:?}");
+                    assert!(inferred[0].distance(p) < 6., "{name} found the wrong side at {id:?}");
+                    map_ingest::recognize_plazas(&mut inputs);
+                    assert_eq!(inputs.features.len(), original.len(), "{name} repeated a partial prediction");
+                }
+            }
             inputs.features = original;
             let n = inputs.features.len();
             map_ingest::recognize_plazas(&mut inputs);

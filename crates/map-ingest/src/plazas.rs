@@ -106,6 +106,26 @@ impl Site<'_> {
             && !self.roof.is("disused", "yes") && !self.roof.is("abandoned", "yes")
             && !self.roof.is("amenity", "fuel")
     }
+
+    /// One mapped stop can serve a whole plaza. Complete a pair only if
+    /// the stop belongs to one of two distinct, opposing toll roads.
+    fn opposite(&self, point: P) -> Option<&Bank<'_>> {
+        let [a, b] = self.banks.as_slice() else { return None };
+        if !self.near(point, 1.) || ![a, b].iter().all(|r| r.plausible()
+            && r.speed > 0 && r.way.is("toll", "yes") && r.way.is("oneway", "yes")) { return None; }
+        let offset = (b.at - a.at) / self.metre;
+        if a.along.dot(b.along) > -0.98 || offset.dot(a.along.perp()) < 8.
+            || offset.dot(a.along).abs() > 8. { return None; }
+        let matches = |r: &Bank| {
+            let delta = (point - r.at) / self.metre;
+            delta.length() <= 6. && delta.dot(r.along.perp()).abs() <= 1.
+        };
+        match (matches(a), matches(b)) {
+            (true, false) => Some(b),
+            (false, true) => Some(a),
+            _ => None,
+        }
+    }
 }
 
 fn candidates<'a>(frame: &Frame, features: &'a [Feature]) -> Vec<Site<'a>> {
@@ -177,14 +197,25 @@ fn predict(weights: Features, x: Features) -> f64 {
 }
 
 /// Infer missing toll nodes before roads, paint and scenery are built.
-/// Mapped booths anywhere along this canopy take precedence. A different
-/// carriageway under the same roof may legitimately be free.
+/// Keep each mapped booth. A different carriageway under the same roof
+/// may legitimately be free.
 pub fn recognize_plazas(inputs: &mut Inputs) {
     let mut extra = vec![];
     for site in candidates(&inputs.frame, &inputs.features) {
         if !site.eligible() || predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
-        if inputs.features.iter().any(|f| f.is("barrier", "toll_booth") && matches!(f.geometry, Geometry::Point(p) if site.near(p, 12.))) { continue; }
-        for bank in site.banks.iter().filter(|b| b.plausible()) {
+        let mut existing = inputs.features.iter().filter_map(|f| match f.geometry {
+            Geometry::Point(p) if f.is("barrier", "toll_booth") && site.near(p, 12.) => Some((p, f.evidence)),
+            _ => None,
+        });
+        let missing = match (existing.next(), existing.next()) {
+            (None, _) => site.banks.as_slice(),
+            (Some((p, Evidence::Mapped)), None) => {
+                let Some(other) = site.opposite(p) else { continue };
+                std::slice::from_ref(other)
+            }
+            _ => continue,
+        };
+        for bank in missing.iter().filter(|b| b.plausible()) {
             let (lat, lon) = inputs.frame.unproject(bank.at);
             extra.push(Feature {
                 id: Id::derived("toll_booth", lat, lon),
@@ -274,6 +305,30 @@ mod tests {
         inputs.features.remove(0);
         recognize_plazas(&mut inputs);
         assert_eq!(inputs.features.len(), 2);
+    }
+
+    #[test]
+    fn one_mapped_bank_can_only_complete_a_pair_of_opposing_toll_roads() {
+        for (tags, stop, count) in [
+            ("", P::new(2., 0.), 2), ("toll=no", P::ZERO, 1), ("oneway=no", P::ZERO, 1),
+            ("", P::new(0., 7.), 1), ("", P::new(10., 0.), 1), ("maxspeed=90", P::ZERO, 1),
+        ] {
+            let mut inputs = plaza("toll=yes");
+            inputs.features.push(feature(4, &format!("highway=motorway_link lanes=3 toll=yes oneway=yes maxspeed=40 {tags}"),
+                Geometry::Line(vec![(11, P::new(70., 15.)), (12, P::new(-70., 15.))])));
+            let original = feature(5, "barrier=toll_booth", Geometry::Point(stop));
+            inputs.features.push(original.clone());
+            recognize_plazas(&mut inputs);
+            let first = inputs.features.clone();
+            recognize_plazas(&mut inputs);
+            assert_eq!(first, inputs.features);
+            assert!(first.contains(&original));
+            assert_eq!(first.iter().filter(|f| f.is("barrier", "toll_booth")).count(), count, "{tags} {stop:?}");
+            if count == 2 {
+                assert!(first.iter().any(|f| f.evidence == Evidence::Inferred
+                    && matches!(f.geometry, Geometry::Point(p) if p.distance(P::new(0.,15.)) < 0.01)));
+            }
+        }
     }
 
     #[test]
