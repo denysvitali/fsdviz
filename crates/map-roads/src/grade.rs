@@ -178,7 +178,11 @@ impl Profile {
         let Sample { at, metre: m, .. } = self.samples[id];
         self.samples[id].pair = None;
         self.samples[id].portal = net.roads[structure.road].structure == Structure::Tunnel;
-        if let [arm] = ground {
+        // Both halves of a divided approach carry the same abutment.
+        // The terrain at their junction can be the bottom of the cut.
+        let divided = matches!(ground, [a, b] if net.divided_bank(*structure, **a, **b));
+        if ground.len() != 1 && !divided { return; }
+        for arm in ground {
             let mainline = self.samples[id].mainline && matches!(net.roads[structure.road].class.as_str(), "motorway" | "trunk");
             let reach = if mainline { 60. } else { 20. };
             // A change of way (often just a lane count) needn't end the
@@ -217,7 +221,7 @@ impl Profile {
             // terrain grid. Continue a plausible approach from farther
             // back, lowering only towards a tunnel and raising only
             // towards a bridge. Clearance cuts still apply afterwards.
-            if mainline {
+            if mainline || divided {
                 for pair in approach.windows(2).rev() {
                     let [(a, da), (b, db)] = [pair[0], pair[1]];
                     let z = self.samples[b].terrain;
@@ -228,7 +232,10 @@ impl Profile {
             }
             // Ground beyond the end isn't the road's.
             for &(k, d) in &approach {
-                if d < 20. { self.samples[k].head = Some((at, -arm.away)); }
+                if d < 20. {
+                    let direction = if divided && k == id { structure.away } else { -arm.away };
+                    self.samples[k].head = Some((at, direction));
+                }
             }
         }
     }

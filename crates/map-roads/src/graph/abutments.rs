@@ -4,21 +4,53 @@
 use super::{Arm, Network};
 use crate::grade::EDGE;
 use crate::index::{cross, Index};
-use map_core::{geom, Road, Structure};
+use map_core::{geom, Road, Structure, P};
+
+impl Network {
+    /// A two-way bridge can meet the two carriageways of a divided
+    /// street at the same node. Each must continue its share of the lanes.
+    pub(crate) fn divided_bank(&self, deck: Arm, a: Arm, b: Arm) -> bool {
+        let span = &self.roads[deck.road];
+        span.structure == Structure::Bridge && !span.oneway && a.start != b.start
+            && span.lanes == self.roads[a.road].lanes + self.roads[b.road].lanes
+            && [a, b].iter().all(|arm| {
+                let bank = &self.roads[arm.road];
+                bank.structure == Structure::Ground && bank.oneway && bank.class == span.class
+                    && arm.away.dot(deck.away) < -0.7
+            })
+    }
+}
+
+fn approach(net: &Network, arms: &[Arm]) -> Option<(Arm, Arm, Option<Arm>)> {
+    let deck = *arms.iter().find(|a| net.roads[a.road].structure != Structure::Ground)?;
+    let mut rest = arms.iter().copied().filter(|a| a.road != deck.road);
+    let bank = rest.next()?;
+    let span = &net.roads[deck.road];
+    let road = &net.roads[bank.road];
+    let other = match arms.len() {
+        2 if road.structure == Structure::Ground && span.class == road.class
+            && span.lanes.abs_diff(road.lanes) <= 1 && deck.away.dot(bank.away) <= -0.96 => None,
+        3 => {
+            let other = rest.next()?;
+            if !net.divided_bank(deck, bank, other) || bank.away.dot(other.away) < 0.9 { return None; }
+            Some(other)
+        }
+        _ => return None,
+    };
+    Some((deck, bank, other))
+}
 
 pub(super) fn fit(net: &mut Network) {
     let mut moves = vec![];
     let mut ground = None;
     for arms in net.arms.values() {
-        let [a, b] = arms[..] else { continue };
-        let (deck, bank) = if net.roads[a.road].structure == Structure::Ground { (b, a) } else { (a, b) };
+        let Some((deck, bank, other)) = approach(net, arms) else { continue };
         let span = &net.roads[deck.road];
         let approach = &net.roads[bank.road];
-        if span.structure == Structure::Ground || approach.structure != Structure::Ground
-            || span.class != approach.class || span.lanes.abs_diff(approach.lanes) > 1 || deck.away.dot(bank.away) > -0.96 { continue; }
+        let along = other.map_or(bank.away, |arm| (arm.away + bank.away).normalize());
         let index = ground.get_or_insert_with(|| Index::new(net.roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] })));
         if span.structure == Structure::Tunnel {
-            if let Some(extra) = portal(net, index, deck, bank) { moves.push((deck, bank, extra)); }
+            if let Some(extra) = portal(net, index, deck, bank) { moves.push((deck, bank, other, extra)); }
             continue;
         }
         // A climbing lane or shoulder lane often ends at the bridge.
@@ -28,25 +60,28 @@ pub(super) fn fit(net: &mut Network) {
         let mut extra = 0f64;
         for w in geom::slice(&line, 0., 24. * m).windows(2) {
             for (i, j) in index.segments(geom::bounds(w)) {
-                if i == bank.road { continue; }
+                if i == bank.road || other.is_some_and(|arm| i == arm.road) { continue; }
                 let lower = &net.roads[i];
                 if !highway(span) && !highway(lower) { continue; }
                 let segment = [lower.line[j], lower.line[j + 1]];
                 if cross([w[0], w[1]], segment).is_none() { continue; }
                 let dir = (segment[1] - segment[0]).normalize_or_zero();
-                let sin = bank.away.perp_dot(dir).abs();
+                let sin = along.perp_dot(dir).abs();
                 if sin < 0.4 { continue; }
                 let wall = lower.width / 2. + lower.left.sidewalk.max(lower.right.sidewalk) + EDGE;
-                let corner = span.width.max(approach.width) * 0.5 * bank.away.dot(dir).abs();
+                let corner = span.width.max(approach.width) * 0.5 * along.dot(dir).abs();
                 let distance = (line[0] - segment[0]).perp_dot(dir).abs();
                 if distance < wall + corner {
                     extra = extra.max((wall + corner + 0.6 * m - distance) / sin);
                 }
             }
         }
-        if (0.05 * m..=24. * m).contains(&extra) { moves.push((deck, bank, extra)); }
+        if (0.05 * m..=24. * m).contains(&extra) { moves.push((deck, bank, other, extra)); }
     }
-    for (deck, bank, extra) in moves { extend(net, deck, bank, extra); }
+    for (deck, bank, other, extra) in moves {
+        if let Some(b) = other { divide(net, deck, bank, b, extra); }
+        else { extend(net, deck, bank, extra); }
+    }
 }
 
 fn highway(road: &Road) -> bool {
@@ -92,8 +127,7 @@ fn portal(net: &Network, ground: &Index, bore: Arm, bank: Arm) -> Option<f64> {
 fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
     let road = net.outward(bank);
     let len = geom::length(&road);
-    let nodes = &net.nodes[bank.road];
-    let nearest = if bank.start { nodes[1].1 } else { len - nodes[nodes.len() - 2].1 };
+    let nearest = available(net, bank);
     // A wide street skew to a motorway can need most of its short
     // approach. Keep at least a metre before the next mapped node.
     let m = net.frame.metre(road[0]);
@@ -108,15 +142,46 @@ fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
     span.pop();
     span.extend(net.outward(deck));
     let bank_line = geom::slice(&road, extra, len);
-    for (arm, mut line, change) in [(deck, span, extra), (bank, bank_line, -extra)] {
-        let nodes = &mut net.nodes[arm.road];
-        if arm.start {
-            for (_, s) in &mut nodes[1..] { *s += change; }
-        } else {
-            line.reverse();
-            nodes.last_mut().unwrap().1 += change;
-        }
-        net.roads[arm.road].line = line;
-        net.refresh_arms(arm.road);
+    update(net, deck, span, extra);
+    update(net, bank, bank_line, -extra);
+}
+
+fn available(net: &Network, arm: Arm) -> f64 {
+    let nodes = &net.nodes[arm.road];
+    if arm.start { nodes[1].1 } else { geom::length(&net.roads[arm.road].line) - nodes[nodes.len() - 2].1 }
+}
+
+/// Carry the common bridge to the centre of the two approaches. Stop
+/// before either carriageway has diverged by more than half a lane,
+/// and leave at least half the run to its next mapped point for the taper.
+fn divide(net: &mut Network, deck: Arm, a: Arm, b: Arm, extra: f64) {
+    let mut span = net.outward(deck);
+    let m = net.frame.metre(span[0]);
+    let distance = extra.min(0.5 * available(net, a).min(available(net, b))).min(10. * m);
+    if distance < m { return; }
+    let [mut left, mut right] = [a, b].map(|arm| {
+        let road = net.outward(arm);
+        geom::slice(&road, distance, geom::length(&road))
+    });
+    if left[0].distance(right[0]) > 3. * m { return; }
+    let at = (left[0] + right[0]) * 0.5;
+    left[0] = at;
+    right[0] = at;
+    span.insert(0, at);
+    for (arm, line) in [(a, left), (b, right), (deck, span)] {
+        let change = geom::length(&line) - geom::length(&net.roads[arm.road].line);
+        update(net, arm, line, change);
     }
+}
+
+fn update(net: &mut Network, arm: Arm, mut line: Vec<P>, change: f64) {
+    let nodes = &mut net.nodes[arm.road];
+    if arm.start {
+        for (_, s) in &mut nodes[1..] { *s += change; }
+    } else {
+        line.reverse();
+        nodes.last_mut().unwrap().1 += change;
+    }
+    net.roads[arm.road].line = line;
+    net.refresh_arms(arm.road);
 }

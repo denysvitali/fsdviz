@@ -1767,3 +1767,23 @@ fn stacked_bridges_must_clear_the_fitted_deck_below_them() {
         for (i, way) in place.features.iter_mut().enumerate() { way.id = Id::new(Kind::OsmWay, i as u64 + 1); }
     }
 }
+
+#[test]
+fn a_bridge_ending_in_divided_approaches_carries_both_halves_over_the_cut() {
+    let mut place = Place::new(|p| 400. + ((p.x.abs() - 3.) * 0.6).clamp(0., 7.));
+    let end = [2.5, 0.];
+    place.way("highway=primary lanes=3", &[[-150., 0.], [-46., 0.]])
+        .way("highway=primary lanes=3 bridge=yes layer=1", &[[-46., 0.], end])
+        .way("highway=primary lanes=2 oneway=yes", &[end, [20., -2.], [130., -3.]])
+        .way("highway=primary lanes=1 oneway=yes", &[[130., 3.], [20., 2.], end])
+        .way("highway=trunk_link lanes=1 oneway=yes", &[[-85., -115.], [85., 115.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    let bridge = &roads.decks[0];
+    for i in -4..=4 {
+        let p = P::new(f64::from(i) * 85. / 115., f64::from(i));
+        assert!(bridge.asphalt.contains(p), "missing deck over the ramp at {p}");
+        let gap = bridge.height(p) - ground.floor(p);
+        assert!(gap > 4.7, "bridge leaves {gap} m at {p}");
+    }
+}
