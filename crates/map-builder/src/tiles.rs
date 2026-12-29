@@ -156,18 +156,20 @@ fn portal_bed(deck: &map_core::Deck, roads: &Roads, ground: &Ground, bounds: [P;
     bed
 }
 
-/// Surveyed approach pavement can continue beyond a mapped abutment.
-/// Let the deck own that overlap, otherwise a rising bank hides its paint.
-/// Keep the pavement of roads passing underneath.
-fn approach_overlap(asphalt: &Shape, decks: &[map_core::Deck], ground: &Ground) -> Shape {
-    let bounds = asphalt.bounds();
+/// Approach asphalt or raised paving can continue beyond an abutment.
+/// Let the deck own that overlap while keeping streets passing underneath.
+fn approach_overlap(paving: &Shape, decks: &[map_core::Deck], ground: &Ground, cut: Option<&map_core::Cut>, joint: f64) -> Shape {
+    if paving.is_empty() { return Shape::default(); }
+    let [lo, hi] = paving.bounds();
+    let bounds = [lo - joint, hi + joint];
     let mut overlaps = vec![];
     for deck in decks.iter().filter(|d| d.structure == Structure::Bridge && map_core::geom::overlaps(bounds, d.asphalt.bounds())) {
         let length = map_core::geom::length(&deck.line);
-        for piece in asphalt.and(&deck.asphalt).0 {
+        let apron = if joint > 0. { &deck.asphalt.buffer(joint) } else { &deck.asphalt };
+        for piece in paving.and(apron).0 {
             let station = map_core::geom::project(&deck.line, piece.centroid()).0;
             if station.min(length - station) > 12. { continue; }
-            let gap = |p| ground.floor(p) - deck.height(p);
+            let gap = |p| cut.map_or_else(|| ground.at(p), |c| c.at(ground, p)) - deck.height(p);
             let near = |&p: &P| gap(p).abs() < 1.5;
             if piece.rings[0].iter().all(near) {
                 overlaps.push(piece);
@@ -236,14 +238,21 @@ impl<'a> World<'a> {
             // Joined, or a kerb would stand along every hairline between them.
             let walks = raised_walks(paved.or(&gaps(&paved.or(asphalt), taken)).close(0.06).minus(asphalt).minus(open));
             let kerbs = walks.and(&asphalt.buffer(KERB));
-            let within = |area: &Shape| -> Layers {
+            let within = |area: &Shape, cut| -> Layers {
+                // A skew end can leave a few centimetres of the median
+                // across a lane. Trim the kerb on its own grade, including
+                // at the rim of a different street passing underneath.
+                let walks = walks.and(area);
+                // The two overlays round independently. Clear the rim as
+                // well, or a paper-thin remnant still gets a full riser.
+                let joint = approach_overlap(&walks, &roads.decks, ground, cut, 0.05).buffer(0.003);
                 vec![
                     // The hoods themselves: nothing, so that the tunnel shows.
                     (Material::Unspecified, 0., open.and(area)),
                     (Material::Asphalt, 0., asphalt.minus(open).and(area)),
-                    (Material::Kerb, RAISED, kerbs.and(area)),
-                    (Material::Grass, RAISED, beds.and(area)),
-                    (Material::Paving, RAISED, walks.and(area)),
+                    (Material::Kerb, RAISED, kerbs.and(area).minus(&joint)),
+                    (Material::Grass, RAISED, beds.and(area).minus(&joint)),
+                    (Material::Paving, RAISED, walks.minus(&joint)),
                 ]
             };
             let mut rest = area.clone();
@@ -255,9 +264,9 @@ impl<'a> World<'a> {
                 // The first layer reserves an exposed tunnel for its deck.
                 // Subtract the entire cut from the original terrain or the
                 // strip under that roof reappears as land inside the bore.
-                cuts.push((i, [within(&part), vec![(Material::Paving, 0., part)]].concat()));
+                cuts.push((i, [within(&part, Some(cut)), vec![(Material::Paving, 0., part)]].concat()));
             }
-            let mut layers = within(&rest);
+            let mut layers = within(&rest, None);
             layers.extend(environment.land.iter().rev().zip(land).map(|(l, s)| {
                 let s = if l.0 == Material::Ballast { &s.close(TRACKS) } else { s };
                 (l.0, 0., s.minus(open).and(&rest))
@@ -486,7 +495,7 @@ impl<'a> World<'a> {
         let layers = &cover.ground;
         let mut rest = cover.cuts.iter().fold(local.shape(), |rest, c| rest.minus(&c.1[c.1.len() - 1].2));
         if close && !layers[1].2.is_empty() {
-            let overlap = approach_overlap(&layers[1].2, &self.roads.decks, self.ground);
+            let overlap = approach_overlap(&layers[1].2, &self.roads.decks, self.ground, None, 0.);
             if !overlap.is_empty() { rest = rest.minus(&overlap); }
         }
         let base = |p| self.surface_height(surface, p);
@@ -1122,6 +1131,39 @@ mod tests {
     }
 
     #[test]
+    fn a_median_tip_cannot_raise_a_kerb_across_the_bridge_joint() {
+        let town = gallery_town(&[
+            ("", [[-90, 80], [-24, 80]]),
+            ("bridge=yes layer=1", [[-24, 80], [24, 80]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        roads.decks[0].heights.fill(400.);
+        ground.heights.fill(394.);
+        let approach = Polygon::rectangle([P::new(-90., 74.), P::new(-23.8, 86.)]);
+        let level = (0..ground.heights.len()).map(|i| (i, 400.)).collect();
+        ground.cuts = vec![map_core::Cut::new(0, approach.into(), level)];
+        roads.asphalt = Polygon::rectangle([P::new(-90., 76.25), P::new(-24., 83.75)]).into();
+        // A few centimetres across the lane, joined to a real island.
+        roads.island = Polygon::new(vec![vec![
+            P::new(-38., 83.75), P::new(-24., 83.75), P::new(-24., 80.),
+            P::new(-23.96, 83.75), P::new(-23.96, 85.), P::new(-38., 85.),
+        ]]).into();
+        // A walk passes underneath, also near the end of the deck.
+        roads.sidewalk = Polygon::rectangle([P::new(-18., 60.), P::new(-16., 100.)]).into();
+        let mut env = Environment::default();
+        let marks = Markings::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let tile = town.frame.tile.descendants(16).find(|&id| map_core::geom::overlaps(town.frame.bounds(id), [P::new(-24., 80.); 2])).unwrap();
+        let triangles = faces(&world, tile);
+        let crosses = |kind, a, b| triangles.iter().any(|(m, t)| *m == kind && hit(a, b, *t));
+        for y in [80.6, 81.8, 83.4] {
+            assert!(!crosses(Material::Kerb, DVec3::new(-25., y, 400.08), DVec3::new(-23., y, 400.08)));
+        }
+        assert!(crosses(Material::Kerb, DVec3::new(-30., 83., 400.08), DVec3::new(-30., 84., 400.08)));
+        assert!(crosses(Material::Paving, DVec3::new(-17., 80., 394.), DVec3::new(-17., 80., 394.2)));
+    }
+
+    #[test]
     fn a_bridge_keeps_both_the_approach_and_the_lower_cut_open() {
         let town = gallery_town(&[
             ("", [[-70, 80], [-20, 80]]),
@@ -1546,11 +1588,11 @@ mod tests {
         for i in 0..ground.heights.len() {
             ground.heights[i] = 0.035 - (ground.node(i).x - 60.) * 0.5;
         }
-        let cut = approach_overlap(&apron, &roads.decks, &ground);
+        let cut = approach_overlap(&apron, &roads.decks, &ground, None, 0.);
         assert!(cut.contains(P::new(61., 30.)));
         assert!(!cut.contains(P::new(69., 30.)));
         ground.heights.fill(-5.);
-        assert!(approach_overlap(&roads.asphalt, &roads.decks, &ground).is_empty());
+        assert!(approach_overlap(&roads.asphalt, &roads.decks, &ground, None, 0.).is_empty());
     }
 
     #[test]
