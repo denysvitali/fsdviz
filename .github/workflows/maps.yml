@@ -9,7 +9,7 @@ on:
     inputs:
       regions:
         description: Regions to rebuild, as a JSON array
-        default: '["ch-lugano", "ch-zurich"]'
+        default: '["ch-zurich"]'
       publish:
         description: Publish the result
         type: boolean
