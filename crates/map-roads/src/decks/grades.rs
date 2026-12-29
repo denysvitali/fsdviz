@@ -65,7 +65,7 @@ fn shared_pavement(decks: &Decks, lines: &[Line<'_>], junction: &[Point]) -> Vec
 }
 
 impl Chain {
-    fn highway(&self, net: &Network) -> bool {
+    pub(super) fn highway(&self, net: &Network) -> bool {
         self.roads.iter().any(|&(i, _)| matches!(tags::kind(&net.roads[i].class), "motorway" | "trunk"))
     }
 

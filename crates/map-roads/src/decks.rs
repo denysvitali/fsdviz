@@ -333,17 +333,55 @@ impl<'a> Decks<'a> {
                     if ends.iter().any(|e| e.distance(at) < 1. && [points[0], points[points.len() - 1]].iter().any(|p| p.distance(*e) < 1.)) { continue; }
                     let along = (w[1] - w[0]).normalize_or_zero();
                     let across = (segment[1] - segment[0]).normalize_or_zero();
-                    let sin = along.perp_dot(across).abs().max(0.3);
+                    let sin = along.perp_dot(across).abs();
                     // At a skew crossing the outside of the deck is still
                     // over a lane after its centreline has cleared the kerb.
                     let cos = along.dot(across).abs();
-                    let half = (width / 2. + (deck_width / 2. * cos).max(self.net.frame.metre(at))) / sin;
+                    let m = self.net.frame.metre(at);
+                    let highway = line < roads.len() && (chain.highway(self.net) || matches!(tags::kind(&other.class), "motorway" | "trunk"));
+                    let sin = if highway { sin } else { sin.max(0.3) };
                     let under = (deck_width + width * cos) / (2. * sin);
+                    if highway && under > LANDING * m {
+                        self.long_crossing(chain, line, at, &mut out);
+                        continue;
+                    }
+                    let half = (width / 2. + (deck_width / 2. * cos).max(m)) / sin;
                     out.push(Pass { station: chain.stations[k] + w[0].distance(at), half, under, line, at });
                 }
             }
             out
         }).collect()
+    }
+
+    /// A shallow crossing can outlast the cut made at the intersection.
+    /// Follow the street in both directions while the pavements overlap.
+    /// Project each strip of street onto the deck so the two grades can
+    /// rise together along the crossing.
+    fn long_crossing(&self, chain: &Chain, line: usize, centre: P, out: &mut Vec<Pass>) {
+        let street = &self.net.roads[line];
+        let start = geom::project(&street.line, centre).0;
+        let m = self.net.frame.metre(centre);
+        // Leave room for the rise on either side in the common profile.
+        let reach = (map_core::MARGIN - 2. * RISE) * m;
+        for end in [(start - reach).max(0.), (start + reach).min(geom::length(&street.line))] {
+            let mut a = start;
+            while (end - a).abs() > 1e-6 {
+                let b = a + (end - a).clamp(-STEP * m, STEP * m);
+                let Some((at, across)) = geom::at(&street.line, (a + b) / 2.) else { break };
+                let station = geom::project(&chain.line, at).0;
+                let Some((p, along)) = geom::at(&chain.line, station) else { break };
+                let sin = along.perp_dot(across).abs();
+                let cos = along.dot(across).abs();
+                let under = (b - a).abs() / 2.;
+                let half = under * cos + street.width / 2. * sin;
+                let k = chain.stations.partition_point(|&s| s < station).saturating_sub(1);
+                let width = self.net.roads[chain.road_at(k)].width;
+                let lateral = under * sin + street.width / 2. * cos;
+                if (at - p).dot(along).abs() > half || (at - p).perp_dot(along).abs() > width / 2. + lateral { break; }
+                out.push(Pass { station, half, under, line, at });
+                a = b;
+            }
+        }
     }
 
     /// A street can run in the slot between the two decks of a viaduct.
@@ -1272,20 +1310,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_skew_crossing_needs_clearance_past_the_centreline_intersections() {
-        let highway = "highway=motorway width=12 lanes=3";
-        let (network, ground) = crate::build(&roads(&[
-            (highway, &[[-160, 0], [-56, 0]]),
-            ("highway=motorway width=12 lanes=3 bridge=yes layer=1", &[[-56, 0], [72, 0]]),
-            (highway, &[[72, 0], [160, 0]]),
-            ("highway=secondary width=7 lanes=2", &[[-200, -120], [200, 120]]),
-        ]));
+    fn check_skew_crossing(inputs: Inputs) {
+        let (network, ground) = crate::build(&inputs);
         let deck = &network.decks[0];
-        let along = P::new(5., 3.).normalize();
-        for i in -16..=16 {
-            for side in [-2.8, 0., 2.8] {
-                let p = along * f64::from(i) + along.perp() * side;
+        let street = network.roads.iter().find(|r| r.class == "secondary").unwrap();
+        let (_, along) = geom::at(&street.line, 0.).unwrap();
+        let reach = (geom::length(&street.line) / 2.) as i32;
+        for i in -reach..=reach {
+            for side in [-0.4, 0., 0.4] {
+                let p = along * f64::from(i) + along.perp() * side * street.width;
                 if !deck.asphalt.contains(p) { continue; }
                 let gap = deck.height(p) - ground.floor(p);
                 assert!(gap >= 4.7, "only {gap:.2} m at {p}");
@@ -1294,6 +1327,28 @@ mod tests {
         for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
             assert!((h[1] - h[0]).abs() <= (GRADE + 0.001) * w[0].distance(w[1]));
         }
+    }
+
+    #[test]
+    fn a_skew_crossing_needs_clearance_past_the_centreline_intersections() {
+        let highway = "highway=motorway width=12 lanes=3";
+        check_skew_crossing(roads(&[
+            (highway, &[[-160, 0], [-56, 0]]),
+            ("highway=motorway width=12 lanes=3 bridge=yes layer=1", &[[-56, 0], [72, 0]]),
+            (highway, &[[72, 0], [160, 0]]),
+            ("highway=secondary width=7 lanes=2", &[[-200, -120], [200, 120]]),
+        ]));
+    }
+
+    #[test]
+    fn a_long_skew_crossing_clears_the_lane_all_the_way_to_the_far_corner() {
+        let highway = "highway=motorway width=24 lanes=6";
+        check_skew_crossing(roads(&[
+            (highway, &[[-320, 0], [-79, 0]]),
+            ("highway=motorway width=24 lanes=6 bridge=yes layer=1", &[[-79, 0], [119, 0]]),
+            (highway, &[[119, 0], [320, 0]]),
+            ("highway=secondary width=8 lanes=2", &[[-400, -120], [400, 120]]),
+        ]));
     }
 
     #[test]
