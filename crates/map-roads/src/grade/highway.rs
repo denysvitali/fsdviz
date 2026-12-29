@@ -30,14 +30,19 @@ impl Profile {
     /// pull a tunnel entrance up. Prefer retaining the high abutment where
     /// possible, leaving a little freedom on short bridge-to-tunnel links.
     pub(super) fn limit_grades(&self, heights: &mut [f64]) {
-        for turn in 0..160 {
+        // Sharing the correction between neighbours can leave a long
+        // climb too steep even after many passes. Finish by propagating
+        // the reachable height from the low end. Each pass then carries
+        // the bound at least one edge farther, even through a fork.
+        const BALANCE_PASSES: usize = 160;
+        for turn in 0..BALANCE_PASSES + self.samples.len() {
             let mut worst = 0f64;
             let mut adjust = |&Run { a, b, limit }: &Run| {
                 let (lo, hi) = if heights[a] < heights[b] { (a, b) } else { (b, a) };
                 let excess = heights[hi] - heights[lo] - limit;
                 if excess < 1e-5 { return; }
                 let high = &self.samples[hi];
-                let up = if self.cuts[lo] > 0.4 || self.samples[lo].portal {
+                let up = if turn >= BALANCE_PASSES || self.cuts[lo] > 0.4 || self.samples[lo].portal {
                     0.
                 } else if high.head.is_some_and(|(p, _)| p == high.at) && !high.portal {
                     0.9
@@ -189,5 +194,37 @@ impl Constraint {
     fn move_by(&self, heights: &mut [f64], change: f64) {
         let step = (change / self.norm2).clamp(-1.5, 1.5);
         for i in 0..3 { heights[self.ids[i]] += self.weights[i] * step; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_core::{fixture, Geometry};
+
+    #[test]
+    fn a_deep_cut_spreads_its_rise_over_the_full_ramp() {
+        let mut inputs = fixture::town();
+        let along = P::from_angle(0.68);
+        inputs.features.retain(|f| f.is("highway", "motorway"));
+        let ramp = &mut inputs.features[0];
+        ramp.tags.insert("highway".into(), "motorway_link".into());
+        ramp.geometry = Geometry::Line((0..=180).map(|i| (i + 1, along * (i as f64 * 2.))).collect());
+        // The road climbs out of an underpass just where the bank rises.
+        let t = &mut inputs.terrain;
+        for (i, h) in t.heights.iter_mut().enumerate() {
+            let p = t.origin + P::new((i % t.columns) as f64, (i / t.columns) as f64) * t.step;
+            *h = (400. + 0.2 * (p.dot(along) - 55.).clamp(0., 50.)) as f32;
+        }
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+        profile.cut(&[(profile.node(1).unwrap(), 0.)], 6., 22.);
+        let levels = profile.levels();
+        assert!(levels[profile.node(1).unwrap()] < 395.);
+        assert!(levels[profile.node(181).unwrap()] > 409.);
+        for &Run { a, b, limit } in &profile.runs {
+            let rise = (levels[a] - levels[b]).abs();
+            assert!(rise <= limit + 0.001, "rise {rise} exceeds {limit}");
+        }
     }
 }
