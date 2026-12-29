@@ -11,6 +11,10 @@ use crate::{prop, Site, CLEAR};
 use map_core::geom::{at, project};
 use map_core::{Deck, Evidence, Feature, Geometry, Model, Prop, Structure, Wire, P, RAISED};
 
+#[cfg(test)]
+mod tests;
+mod tunnel;
+
 /// Who maps a street's lamps maps those around, metres.
 const MAPPED: f64 = 50.;
 /// One that lights something else, such as a park, only this near.
@@ -131,7 +135,7 @@ pub fn build(site: &Site, out: &mut Vec<Prop>) -> Vec<Wire> {
             out.push(prop(Model::Lamp, q, yaw(d), [height, height * 0.2], Evidence::Inferred));
         }
     }
-    for f in &site.inputs.features { below_ground(site, f, out); }
+    tunnel::build(site, out);
     wires
 }
 
@@ -173,23 +177,6 @@ fn parapet(site: &Site, deck: &Deck, p: P, side: P) -> Option<(P, f64)> {
     let above = site.roads.decks.iter().any(|d| d.structure == Structure::Bridge && d.outline.contains(q) && d.height(q) > level + 1.5);
     (clear && !above && !site.built(q, 0.2, 9.)).then_some(())?;
     Some((q, on(q)?.height(q) + RAISED))
-}
-
-/// Lights below the ceiling of a tunnel that is longer than an underpass. Lower
-/// than any other that hangs: the renderer tells them by that.
-fn below_ground(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
-    const APART: f64 = 14.;
-    const FEWEST: usize = 5;
-    let (Geometry::Line(nodes), Some(_)) = (&f.geometry, f.tag("highway")) else { return };
-    if f.tag("tunnel").is_none_or(|t| matches!(t, "no" | "building_passage")) || path(f).is_some() { return; }
-    let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
-    let roofed = |d: &Deck, p: P| d.outline.contains(p) && d.buried(p, site.ground.at(p));
-    let lights: Vec<Prop> = stations(&site.inputs.frame, &line, APART).into_iter().filter_map(|s| {
-        let (p, along) = at(&line, s)?;
-        let deck = deck_of(site, f, p, Structure::Tunnel).filter(|d| carries_street(site, d))?;
-        [p, p + along * 2., p - along * 2.].iter().all(|&q| roofed(deck, q)).then(|| Prop { foot: Some(deck.height(p)), ..prop(Model::LampSuspended, p, yaw(along), [deck.ceiling(p, site.ground.at(p)) - deck.height(p) - 0.02, 0.7], Evidence::Inferred) })
-    }).collect();
-    if lights.len() >= FEWEST { out.extend(lights); }
 }
 
 /// The foot of the nearest wall, and the way out of it.
