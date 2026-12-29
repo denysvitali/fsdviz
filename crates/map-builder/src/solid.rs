@@ -441,19 +441,19 @@ pub fn bank_limit(deck: &Deck, p: P) -> f64 {
 /// Where a bank or the coping on its edge could break through the deck.
 #[derive(Default)]
 pub struct BridgeBed {
-    coping: Shape,
-    pub bank: Shape,
+    pub clearance: Shape,
+    pub split: bool,
 }
 
 impl BridgeBed {
     pub fn new(deck: &Deck, surface: &Surface) -> Self {
         if deck.structure != Structure::Bridge { return Self::default(); }
-        // A bank vertex outside the deck is not height limited. Split the
-        // terrain where a triangle could reach over the edge, just inside
-        // the outline so both halves use the same limited edge heights.
-        let high = rim(deck).any(|([a, b], _)| stations(surface, a, b).into_iter().any(|p| surface.at(p) > bank_limit(deck, p)));
-        let bank = if high { deck.outline.buffer(-0.01) } else { Shape::default() };
-        Self { coping: deck.outline.buffer(THICK + 0.01), bank }
+        // Split a high bank exactly at the outline. Limit the height on
+        // both sides of that line, including the thickness of a coping.
+        // Even a centimetre between a cut and a skew joint can carry a
+        // triangle from the high ground across the approach.
+        let split = rim(deck).any(|([a, b], _)| stations(surface, a, b).into_iter().any(|p| surface.at(p) > bank_limit(deck, p)));
+        Self { clearance: deck.outline.buffer(THICK + 0.01), split }
     }
 }
 
@@ -473,8 +473,8 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     let tunnels: Vec<(&Deck, Vec<[P; 2]>)> = decks.iter().filter(|d| d.structure == Structure::Tunnel).map(|d| (*d, ends_of(d).collect())).collect();
     let bridges: Vec<_> = decks.iter().filter(|d| d.structure == Structure::Bridge)
         .flat_map(|d| ends_of(d).map(move |end| (*d, end))).collect();
-    let covered: Vec<_> = roads.decks.iter().zip(beds).filter(|(_, bed)| !bed.coping.is_empty())
-        .map(|(d, bed)| (d, &bed.coping, bed.coping.bounds())).filter(|(_, _, b)| geom::overlaps(*b, area)).collect();
+    let covered: Vec<_> = roads.decks.iter().zip(beds).filter(|(_, bed)| !bed.clearance.is_empty())
+        .map(|(d, bed)| (d, &bed.clearance, bed.clearance.bounds())).filter(|(_, _, b)| geom::overlaps(*b, area)).collect();
     for cut in &cuts {
         let landings: Vec<_> = landings.iter().filter(|l| l.cut == cut.id).collect();
         for ring in cut.shape.and(&local.shape()).0.iter().flat_map(|p| &p.rings) {

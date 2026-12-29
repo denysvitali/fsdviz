@@ -494,12 +494,15 @@ impl<'a> World<'a> {
         for layer in &layers[..2] { pavement(meshes, &mut rest, layer, &base); }
         // A coarse river bank can poke through the deck at either end.
         // Keep the land and its edge together, below the running surface.
-        let bridges: Vec<_> = self.roads.decks.iter().filter(|d| d.structure == Structure::Bridge)
-            .map(|d| (d.outline.bounds(), d)).filter(|(b, _)| map_core::geom::overlaps(*b, local.rim)).collect();
+        let bridges: Vec<_> = self.roads.decks.iter().zip(&self.bridge_beds).filter(|(d, _)| d.structure == Structure::Bridge)
+            .map(|(d, bed)| {
+                let shape = if close && bed.split { &bed.clearance } else { &d.outline };
+                (shape.bounds(), shape, d)
+            }).filter(|(b, _, _)| map_core::geom::overlaps(*b, local.rim)).collect();
         let height = |p: P| {
             let mut h = base(p);
-            for &(bounds, deck) in &bridges {
-                if map_core::geom::overlaps(bounds, [p, p]) && deck.outline.contains(p) {
+            for &(bounds, shape, deck) in &bridges {
+                if map_core::geom::overlaps(bounds, [p, p]) && shape.contains(p) {
                     h = h.min(solid::bank_limit(deck, p));
                 }
             }
@@ -524,8 +527,8 @@ impl<'a> World<'a> {
         if close {
             for ((deck, gallery), bridge) in self.roads.decks.iter().zip(&self.galleries).zip(&self.bridge_beds) {
                 let mut bed = portal_bed(deck, self.roads, self.ground, local.rim);
-                if !bridge.bank.is_empty() && map_core::geom::overlaps(bridge.bank.bounds(), local.rim) {
-                    bed = bed.or(&bridge.bank);
+                if bridge.split && map_core::geom::overlaps(deck.outline.bounds(), local.rim) {
+                    bed = bed.or(&deck.outline);
                 }
                 if !gallery.covered.is_empty() && map_core::geom::overlaps(gallery.covered.bounds(), local.rim) {
                     bed = bed.or(&gallery.covered.buffer(0.1).and(&deck.outline.buffer(-0.01)));
