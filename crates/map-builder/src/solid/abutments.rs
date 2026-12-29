@@ -1,10 +1,11 @@
 //! Bearings at a bridge landing. The lower cut already gives us the
 //! position of the retaining face, even when the two roads meet obliquely.
-use super::{ends_of, mesh, on_rim, split, stations, wall, Builder, Local, Meshes, Surface, SLAB};
+use super::{bank_limit, ends_of, mesh, on_rim, split, stations, wall, Builder, Local, Meshes, Surface, SLAB, THICK};
 use map_core::{geom, Deck, Environment, Feature, Geometry, Inputs, Material, Polygon, Road, Roads, Shape, Structure, P};
 
 pub struct Abutments {
     parts: Vec<(usize, Shape)>,
+    pub beds: Vec<BridgeBed>,
     pub soil: geom::Rows,
     pub aerial: geom::Rows,
 }
@@ -190,9 +191,77 @@ fn crossings(inputs: &Inputs, roads: &Roads, bounds: [P; 2]) -> Shape {
     Shape::union(occupied)
 }
 
+/// Where a bank or the coping on its edge could break through the deck.
+#[derive(Default)]
+pub struct BridgeBed {
+    pub clearance: Shape,
+    pub split: bool,
+    verge: Shape,
+}
+
+impl BridgeBed {
+    fn new(deck: &Deck, surface: &Surface) -> Self {
+        if deck.structure != Structure::Bridge { return Self::default(); }
+        // Split a high bank exactly at the outline. Limit the height on
+        // both sides of that line, including the thickness of a coping.
+        // Even a centimetre between a cut and a skew joint can carry a
+        // triangle from the high ground across the approach.
+        let split = deck.outline.0.iter().flat_map(|p| &p.rings).any(|r| {
+            r.iter().zip(r.iter().cycle().skip(1)).any(|(&a, &b)| stations(surface, a, b).into_iter().any(|p| surface.at(p) > bank_limit(deck, p)))
+        });
+        Self { clearance: deck.outline.buffer(THICK + 0.01), split, verge: Shape::default() }
+    }
+
+    /// The verge is inset by half the thickness of the coping. Leave
+    /// a centimetre at the rim for the two overlays' rounding.
+    fn centre(p: P, out: P) -> P { p + out * (THICK / 2. + 0.01) }
+
+    pub(super) fn split_wall(&self, panels: &mut Vec<P>, edge: [P; 2], out: P) {
+        for p in self.clearance.clip(&edge, true).into_iter().flatten() { split(panels, edge[0], p); }
+        // A long wall panel can run off the verge, even when its
+        // neighbour in the next tile is entirely inside. Cut both at
+        // the actual limit of the free bank, measured along the coping.
+        let line = edge.map(|p| Self::centre(p, out));
+        for p in self.verge.clip(&line, true).into_iter().flatten() {
+            let t = geom::project(&line, p).0;
+            split(panels, edge[0], edge[0] + out.perp() * t);
+        }
+    }
+
+    pub(super) fn on_verge(&self, p: P, out: P) -> bool {
+        self.verge.contains(Self::centre(p, out))
+    }
+
+    /// A bank can climb a whole storey in the first cell behind the cut.
+    /// Retain the rise left after allowing a 1 in 3 slope towards the road.
+    /// Never reach across a mapped path or up to the underside of a span.
+    pub(super) fn crest(&self, surface: &Surface, p: P, out: P) -> Option<f64> {
+        let centre = Self::centre(p, out);
+        let inside = |length| {
+            let side = out.perp() * length;
+            self.verge.clip(&[centre - side, centre + side], false).is_empty()
+        };
+        // Return to the ordinary parapet where the bank ends.
+        if !inside(0.02) { return None; }
+        let bank = |p| {
+            let line = [Self::centre(p, out), p + out * surface.step()];
+            let reach = self.verge.clip(&line, false).iter().flatten()
+                .map(|q| q.distance(p)).fold(surface.step(), f64::min);
+            stations(surface, p, p + out * reach).into_iter()
+                .map(|q| surface.at(q) - p.distance(q) / 3.).fold(surface.at(p), f64::max)
+        };
+        let top = bank(p);
+        // Span a single notch between neighbouring rows of the same bank.
+        let along = out.perp() * surface.step();
+        if !inside(surface.step()) { return Some(top); }
+        Some(top.max((bank(p - along) + bank(p + along)) / 2.))
+    }
+}
+
 impl Abutments {
     pub fn new(inputs: &Inputs, roads: &Roads, surface: &Surface, env: &Environment, taken: &Shape) -> Self {
         let mut parts = vec![];
+        let mut beds: Vec<_> = roads.decks.iter().map(|d| BridgeBed::new(d, surface)).collect();
         let mut landings = vec![];
         // Reach across the graded shoulder and its fade on both roads.
         let reach = 5. * surface.step();
@@ -209,28 +278,37 @@ impl Abutments {
             if seat.is_empty() { continue; }
             let mut part = behind_cut(&seat, d, surface);
             if part.is_empty() { continue; }
+            let mut bank = seat.buffer(reach);
             let fixed = [taken, &roads.asphalt, &roads.sidewalk, &roads.island, &roads.toll_slabs].into_iter()
                 .chain(roads.decks.iter().filter(|deck| !std::ptr::eq(*deck, d)).map(|deck| &deck.outline))
-                .chain(surface.ground.cuts.iter().map(|c| &c.shape))
                 .chain(land.iter().filter(|(m, _)| matches!(m, Material::Asphalt | Material::Paving | Material::Gravel | Material::Rail
                     | Material::Ballast | Material::Pitch | Material::Water)).map(|l| &l.1));
-            for shape in fixed { part = part.minus(shape); }
-            if part.is_empty() { continue; }
-            part = part.minus(&crossings(inputs, roads, part.bounds()));
+            for shape in fixed { bank = bank.minus(shape); }
+            if bank.is_empty() { continue; }
+            bank = bank.minus(&crossings(inputs, roads, bank.bounds()));
             for platform in &env.platforms {
-                if geom::overlaps(part.bounds(), platform.polygon.bounds()) { part = part.minus(&platform.polygon.clone().into()); }
+                if geom::overlaps(bank.bounds(), platform.polygon.bounds()) { bank = bank.minus(&platform.polygon.clone().into()); }
             }
+            let outside_cuts = |mut area: Shape| {
+                for cut in &surface.ground.cuts { area = area.minus(&cut.shape); }
+                area
+            };
             // Leave a small setback even after rounding. A narrow scrap
             // between two exclusions cannot carry a bearing.
-            part = part.buffer(-0.1);
+            part = outside_cuts(part.and(&bank)).buffer(-0.1);
             part.0.retain(|p| p.area() > 0.8 && p.area() > 0.18 * geom::length(&p.rings[0]));
             if !part.is_empty() {
                 // Don't let a distant abutment outside another unit's
                 // margin decide how the near bank looks in this one.
-                landings.extend(seat.0.into_iter().filter(|end| {
+                let ends = Shape(seat.0.into_iter().filter(|end| {
                     let [lo, hi] = end.bounds();
                     part.0.iter().any(|p| geom::overlaps(p.bounds(), [lo - reach, hi + reach]))
-                }));
+                }).collect());
+                // Set the wall back from paving, paths and other
+                // structures, but let it meet its own cut and slab.
+                let verge = bank.and(&ends.buffer(reach)).buffer(-0.05).and(&d.outline);
+                beds[i].verge = outside_cuts(verge).buffer(-THICK / 2.);
+                landings.extend(ends.0);
                 parts.push((i, part));
             }
         }
@@ -242,7 +320,7 @@ impl Abutments {
                 aerial = aerial.minus(layer);
             }
         }
-        Self { parts, soil: geom::Rows::new(&area), aerial: geom::Rows::new(&aerial) }
+        Self { parts, beds, soil: geom::Rows::new(&area), aerial: geom::Rows::new(&aerial) }
     }
 
     pub fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads) {
