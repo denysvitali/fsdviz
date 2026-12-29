@@ -17,6 +17,7 @@ pub mod frame;
 pub mod geom;
 pub mod ground;
 pub mod inputs;
+pub mod toll_photo;
 pub mod world;
 
 pub use frame::{Frame, P};
