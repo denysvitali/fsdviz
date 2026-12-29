@@ -37,19 +37,20 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, gat
         let centre = road.width * 0.5 - (f64::from(k) + 0.5) * pitch;
         let mut candidates = vec![];
         let mut d = near.max(12.) + 0.5;
-        while d + rise + 0.5 < far {
-            for lateral in -6..=6 {
+        // The arms of the last chevron can extend over a way split.
+        while d < far {
+            for lateral in -8..=8 {
                 let left = centre + f64::from(lateral) * 0.2;
                 let Some(colour) = at(d, left) else { continue };
                 // Bright vehicles, longitudinal paint and canopy stripes
                 // also have colour. Require a hollow V on clear pavement.
-                if at(d + rise, left).is_some() || at(d - 0.9, left).is_some() { continue; }
+                if at(d + rise + 0.45, left).is_some() || at(d - 1.8, left).is_some() { continue; }
                 let mut support = 0;
                 for side in [-1., 1.] {
                     let arm = (1..=6).filter(|&i| {
                         let t = f64::from(i) / 6.;
                         let y = left + half * side * t;
-                        at(d + rise * t, y) == Some(colour) && at(d + rise * t - 1., y) != Some(colour)
+                        at(d + rise * t, y) == Some(colour) && at(d + rise * t - 1.8, y) != Some(colour)
                     }).count();
                     if arm < 4 { break; }
                     support += arm;

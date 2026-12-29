@@ -15,7 +15,7 @@ pub fn build(inputs: &Inputs) -> (Roads, Ground) {
     let bare = Ground::new(&inputs.frame, &inputs.terrain);
     let mut net = graph::build(inputs);
     let mut out = Roads::default();
-    tolls::measure(inputs, &mut net, &mut out.notes);
+    tolls::measure(inputs, &mut net, &mut out);
     let mut profile = grade::Profile::new(&net, inputs, &bare);
     let (decks, mut ground) = decks::build(inputs, &mut net, &mut profile, &bare, &mut out.notes);
     out.decks = decks;

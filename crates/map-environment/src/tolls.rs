@@ -102,7 +102,9 @@ impl Axis {
 /// A bank has regular lanes all the way across. A parking strip, a
 /// shared turn lane or different tagged widths invalidate that assumption.
 fn bank(inputs: &Inputs, road: &Road) -> bool {
-    if !matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
+    let separate = road.class == "service" && road.oneway && road.lanes == 1
+        && feature(inputs, road.id).is_some_and(|w| w.is("toll", "yes"));
+    if !separate && !matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
         || road.roundabout || road.unpaved || road.speed > 80
         || road.carriageway() != [road.width / 2., -road.width / 2.] { return false; }
     let Some(f) = feature(inputs, road.id) else { return true };
@@ -135,7 +137,7 @@ struct Passage {
 }
 
 impl Passage {
-    fn new(site: &Site, i: u32, station: f64, axis: Axis) -> Option<Self> {
+    fn new(site: &Site, i: u32, station: f64, axis: Axis, channels: u32, width: f64) -> Option<Self> {
         let metre = axis.unit.length();
         let road = site.road(i);
         let known = |i| feature(site.inputs, site.road(i).id).is_some_and(|w| w.is("covered", "yes"));
@@ -169,13 +171,13 @@ impl Passage {
         // Keep a full three metres clear along each actual offset path,
         // including the mitres at bends. Reserve other ways at full width,
         // even when the centre of the opposing bank is many lanes away.
-        let reach = road.width / 2. + (HALF_ROAD + 6.) * metre;
+        let reach = width / 2. + (HALF_ROAD + 6.) * metre;
         let bounds = [axis.centre - reach, axis.centre + reach];
         let window = Shape::from(Polygon::rectangle(bounds));
         let mut paths = vec![];
         for j in site.lines.around(bounds) {
             let r = site.road(j);
-            if project(&r.line, axis.centre).1 > (road.width + r.width) / 2. + 6. * metre { continue; }
+            if project(&r.line, axis.centre).1 > (width + r.width) / 2. + 6. * metre { continue; }
             for line in window.clip(&r.line, true) {
                 if ways.contains(&j) {
                     for k in 0..r.lanes {
@@ -185,6 +187,14 @@ impl Passage {
                 } else {
                     paths.extend(geom::stroke(&line, r.width, geom::Cap::Butt).0);
                 }
+            }
+        }
+        // Extra payment channels must be clear in addition to the
+        // through lanes, even when their centre lines differ.
+        if channels > road.lanes {
+            for k in 0..channels {
+                let y = width / metre * (0.5 - (f64::from(k) + 0.5) / f64::from(channels));
+                paths.push(axis.rect(0., y, 12., 3.02));
             }
         }
         Some(Self { covered, half: half / metre, traffic: Shape::union(paths) })
@@ -462,17 +472,21 @@ pub fn build(site: &mut Site) -> Vec<Platform> {
         if let (Some((a, _)), Some((b, _))) = (at(&road.line, station - 3. * metre), at(&road.line, station + 3. * metre)) {
             direction = (b - a).try_normalize().unwrap_or(direction);
         }
-        let axis = Axis { centre, unit: direction * metre };
-        let half = road.width / (2. * metre);
+        let fan = site.roads.toll_fans.iter().find(|fan| fan.booth == f.id);
+        let (axis, channels, width) = match fan {
+            Some(fan) => (Axis { centre: fan.centre, unit: fan.along * metre }, fan.channels, fan.pitch * f64::from(fan.channels)),
+            None => (Axis { centre, unit: direction * metre }, road.lanes, road.width),
+        };
+        let half = width / (2. * metre);
         let roof = Canopy::at(site, centre);
-        let pitch = 2. * half / f64::from(road.lanes);
+        let pitch = 2. * half / f64::from(channels);
         let mut islands: Vec<_> = Island::verge(site, axis, half, pitch).into_iter().collect();
         let regular = half <= HALF_ROAD && (2.8..=6.01).contains(&pitch) && bank(site.inputs, road);
-        let path = if regular && road.lanes >= 2 && pitch >= 3.68 { Passage::new(site, i, station, axis) } else { None };
+        let path = if regular && channels >= 2 && pitch >= 3.68 { Passage::new(site, i, station, axis, channels, width) } else { None };
         if let Some(path) = &path {
             let covered = f.is("covered", "yes") || path.covered;
-            for lane in 1..road.lanes {
-                let fraction = 0.5 - f64::from(lane) / f64::from(road.lanes);
+            for lane in 1..channels {
+                let fraction = 0.5 - f64::from(lane) / f64::from(channels);
                 let divider = axis.offset(2. * half * fraction);
                 if !covered && !roof.is_some_and(|r| r.building.polygon.contains(divider.centre)) { continue; }
                 if let Some(island) = Island::between(site, divider, path, pitch) { islands.push(island); }
@@ -489,9 +503,9 @@ pub fn build(site: &mut Site) -> Vec<Platform> {
         let Some(roof) = roof else { continue };
         let mut parts = Parts { out: &mut out, id: roof.building.id };
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }
-        if regular && (road.lanes == 1 || path.is_some()) {
+        if regular && (channels == 1 || path.is_some()) {
             let Some(back) = backward(site.inputs, road) else { continue };
-            for lane in 0..road.lanes {
+            for lane in 0..channels {
                 let mut approach = axis.offset(half - (f64::from(lane) + 0.5) * pitch);
                 if lane < back { approach.unit = -approach.unit; }
                 roof.housing(site, approach, &mut parts, &mut housings);

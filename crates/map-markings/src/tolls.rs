@@ -11,7 +11,8 @@ const REACH: f64 = 66.;
 pub fn paint(scene: &Scene, canvas: &mut Canvas) {
     let roads = &scene.roads.roads;
     let approach = |r: &Road| (r.oneway || r.lanes >= 3) && r.structure == Structure::Ground && !r.unpaved
-        && matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
+        && (matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
+            || r.class == "service" && r.lanes == 1 && scene.feature(r.id).is_some_and(|w| w.is("toll", "yes")))
         && r.speed <= 80 && (r.divider != Divider::None || r.lanes == 1
             && !scene.feature(r.id).is_some_and(|w| w.is("lane_markings", "no")));
     for f in &scene.inputs.features {
@@ -20,6 +21,22 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
         let Some((start, at)) = scene.locate(p, 0.6).into_iter().next() else { continue };
         let road = &roads[start];
         if !approach(road) { continue; }
+        if let Some(fan) = scene.roads.toll_fans.iter().find(|bank| bank.booth == f.id) {
+            // The graph still describes the through lanes. The additional
+            // guides are confined to their measured, paved approaches.
+            let bank = Road {
+                width: fan.pitch * f64::from(fan.channels), lanes: fan.channels, forward: fan.channels,
+                ..road.clone()
+            };
+            let delta = fan.along * REACH;
+            if let Some(track) = Track::new(&[fan.centre - delta, fan.centre + delta]) {
+                for sign in [-1., 1.] {
+                    guides(scene, canvas, &track, &bank, REACH, sign, [0., 54.]);
+                }
+                canvas.block(None, fan.apron.clone().into());
+                continue;
+            }
+        }
         for mut sign in [-1., 1.] {
             let (mut i, mut gate) = (start, at);
             let mut seen = vec![];
@@ -54,7 +71,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
 
 fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: f64, sign: f64, [near, far]: [f64; 2]) {
     let pitch = road.width / f64::from(road.lanes);
-    if !(2.8..=5.5).contains(&pitch) { return; }
+    if !(2.8..=6.01).contains(&pitch) { return; }
     let half = road.width / 2.;
     let station = |d| gate + sign * d;
     let ink = Ink { material: Material::PaintWhite, kind: Marking::Lane, evidence: Evidence::Inferred, confidence: 0., deck: None };

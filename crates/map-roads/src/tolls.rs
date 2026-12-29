@@ -1,8 +1,10 @@
 //! Recover the pitch between payment lanes where only the lane count or
 //! carriageway width is known. Require a row of repeated stripes across
 //! the bank. A single line, or a vehicle, is insufficient.
+mod apron;
+
 use crate::{graph::Network, tags};
-use map_core::{geom, Divider, Evidence, Geometry, Inputs, Note, Road, Shape, Structure, P};
+use map_core::{geom, Divider, Evidence, Geometry, Inputs, Note, Road, Roads, Shape, Structure, P};
 
 struct Row {
     station: f64,
@@ -109,75 +111,107 @@ fn pieces(net: &Network, origin: usize, at: f64) -> Vec<(usize, f64)> {
     out
 }
 
-/// Cap widening at the nearer eave or parallel carriageway. The calibrated
-/// width is centred on the mapped road, just like a tagged one.
-fn room(inputs: &Inputs, net: &Network, at: P, along: P, parts: &[(usize, f64)]) -> f64 {
+/// Distance to the nearer eave or parallel carriageway on each side.
+fn room(inputs: &Inputs, net: &Network, at: P, along: P, parts: &[(usize, f64)]) -> [f64; 2] {
     let across = along.perp();
-    let road = &net.roads[parts[0].0];
-    let mut half = tags::width_limit(&road.class, road.lanes) * 0.5;
+    let mut sides = [60_f64; 2];
     for f in &inputs.features {
         let Geometry::Area(a) = &f.geometry else { continue };
         if !f.is("building", "roof") || !a.contains(at) { continue; }
         for cut in Shape::from(a.clone()).clip(&[at - across * 90., at + across * 90.], true) {
             if geom::project(&cut, at).1 > 0.01 { continue; }
-            half = half.min(at.distance(cut[0])).min(at.distance(cut[cut.len()-1]));
+            for p in [cut[0], cut[cut.len() - 1]] {
+                let i = usize::from((p - at).dot(across) < 0.);
+                sides[i] = sides[i].min(at.distance(p));
+            }
         }
     }
     for (i, other) in net.roads.iter().enumerate() {
         if other.structure != Structure::Ground || parts.iter().any(|p| p.0 == i) { continue; }
         let (s, d) = geom::project(&other.line, at);
-        if d >= half + other.width * 0.5 { continue; }
+        if d >= sides[0].max(sides[1]) + other.width * 0.5 { continue; }
         let Some((p, dir)) = geom::at(&other.line, s) else { continue };
         if (p - at).dot(along).abs() < 4. && dir.dot(along).abs() > 0.9 {
-            half = half.min(d - other.width * 0.5);
+            let i = usize::from((p - at).dot(across) < 0.);
+            sides[i] = sides[i].min(d - other.width * 0.5);
         }
     }
-    2. * half
+    sides
 }
 
-pub fn measure(inputs: &Inputs, net: &mut Network, notes: &mut Vec<Note>) {
+fn stripes(photo: &map_core::Photo, net: &Network, parts: &[(usize, f64)], limit: f64) -> Vec<Row> {
+    let mut rows = vec![];
+    for &(j, gate) in parts {
+        let line = &net.roads[j].line;
+        let len = geom::length(line);
+        for station in (-54..=54).step_by(3).map(f64::from) {
+            if station.abs() < 18. || !(0. ..len).contains(&(gate + station)) { continue; }
+            let Some((p, dir)) = geom::at(line, gate + station) else { continue };
+            let hits = map_core::toll_photo::dividers(photo, p, dir, limit);
+            let offsets = hits.into_iter().map(|hit| hit.left).collect();
+            rows.push(Row { station, offsets });
+        }
+    }
+    rows
+}
+
+pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
     let Some(photo) = &inputs.photo else { return };
+    let mut gates = vec![];
     for f in &inputs.features {
-        let Geometry::Point(point) = f.geometry else { continue };
+        let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
-        let Some((i, at, _)) = net.roads.iter().enumerate().filter(|(_, r)| valid(r)).filter_map(|(i,r)| {
-            let (s, d) = geom::project(&r.line, point);
+        let Some((i, at, _)) = net.roads.iter().enumerate().filter(|(_, r)| valid(r)).filter_map(|(i, r)| {
+            let (s, d) = geom::project(&r.line, p);
             (d < 0.6).then_some((i, s, d))
-        }).min_by(|a,b| a.2.total_cmp(&b.2)) else { continue };
+        }).min_by(|a, b| a.2.total_cmp(&b.2)) else { continue };
+        gates.push((i, at, f.id));
+    }
+    // Resolve the widest bank first. It constrains the opposite apron.
+    gates.sort_by_key(|&(i, _, id)| (std::cmp::Reverse(net.roads[i].lanes), id));
+    for (i, at, id) in gates {
         let r = &net.roads[i];
-        let count = (r.lanes >= 3).then_some(r.lanes);
-        let width = (r.width_evidence == Evidence::Mapped).then_some(r.width);
-        if count.is_some() == width.is_some() || !matches!(r.width_evidence, Evidence::Mapped | Evidence::Inferred) { continue; }
+        if !matches!(r.width_evidence, Evidence::Mapped | Evidence::Inferred) { continue; }
+        let Some((p, along)) = geom::at(&r.line, at) else { continue };
         let parts = pieces(net, i, at);
-        // Never split a mapped lane. A default lane count carries no such
-        // guarantee, but the width must then be known on every piece.
-        if count.is_none() && !r.oneway { continue; }
+        let mut tagged_count = false;
+        let mut local = true;
         if parts.iter().any(|&(j, gate)| {
             let way = &net.roads[j];
-            // Don't change a long road outside the next tile's margin.
-            if gate.abs().max((geom::length(&way.line) - gate).abs()) > 175. { return true; }
-            let Some(tagged) = inputs.features.iter().find(|w| w.id == way.id) else { return true };
-            tagged.is("lane_markings", "no") || count.is_none() &&
-                tagged.tags.keys().any(|k| k.split(':').any(|part| part == "lanes"))
+            // Never change a long road beyond the next tile's margin.
+            local &= gate.abs().max((geom::length(&way.line) - gate).abs()) <= 175.;
+            let Some(f) = inputs.features.iter().find(|w| w.id == way.id) else { return true };
+            tagged_count |= f.tags.keys().any(|k| k.split(':').any(|part| part == "lanes"));
+            f.is("lane_markings", "no")
         }) { continue; }
-        let Some((p, along)) = geom::at(&r.line, at) else { continue };
-        let limit = width.unwrap_or_else(|| room(inputs, net, p, along, &parts).min(f64::from(r.lanes) * 5.5));
-        if limit < 10.2 { continue; }
-        let parts = pieces(net, i, at);
-        let mut rows = vec![];
-        for &(j, gate) in &parts {
-            let line = &net.roads[j].line;
-            let len = geom::length(line);
-            for station in (-54..=54).step_by(3).map(f64::from) {
-                if station.abs() < 18. || !(0. ..len).contains(&(gate + station)) { continue; }
-                let Some((p, dir)) = geom::at(line, gate + station) else { continue };
-                let hits = map_core::toll_photo::dividers(photo, p, dir, limit);
-                let offsets = hits.into_iter().filter(|hit| hit.confidence >= 0.95).map(|hit| hit.left).collect();
-                rows.push(Row { station, offsets });
+        let count = (r.lanes >= 3).then_some(r.lanes);
+        let width = (r.width_evidence == Evidence::Mapped).then_some(r.width);
+        let mut layout = None;
+        let limit = if let Some(width) = width {
+            // Never split a mapped lane, even on just one piece.
+            if !r.oneway || tagged_count || count.is_some() { continue; }
+            width
+        } else {
+            if r.lanes < 2 { continue; }
+            let sides = room(inputs, net, p, along, &parts);
+            if sides[0].min(sides[1]) < r.width / 2. { continue; }
+            if let Some(measured) = apron::detect(inputs, net, &parts, id, sides) {
+                match measured {
+                    apron::Measurement::Fan(fan) => {
+                        let text = format!("{} payment channels around {} through lanes", fan.channels, r.lanes);
+                        out.toll_fans.push(fan);
+                        out.notes.push(Note { stage: "toll-photo", at: p, text });
+                        continue;
+                    }
+                    apron::Measurement::Width(w) => layout = Some(Layout { lanes: r.lanes, width: w, score: 0. }),
+                }
             }
-        }
-        let Some(layout) = fit(&rows, count, width, limit) else { continue };
-        if width.is_none() && layout.width < r.width + 0.5 { continue; }
+            if count.is_none() { continue; }
+            (2. * sides[0].min(sides[1])).min(tags::width_limit(&r.class, r.lanes)).min(f64::from(r.lanes) * 6.)
+        };
+        if !local || limit < 10.2 { continue; }
+        let Some(layout) = layout.or_else(|| fit(&stripes(photo, net, &parts, limit), count, width, limit)) else { continue };
+        if layout.width > limit + 0.01 || width.is_none() && layout.width < r.width + 0.5 { continue; }
         for (j, _) in parts {
             let way = &mut net.roads[j];
             if count.is_none() {
@@ -189,7 +223,8 @@ pub fn measure(inputs: &Inputs, net: &mut Network, notes: &mut Vec<Note>) {
                 way.width_evidence = Evidence::Detected;
             }
         }
-        notes.push(Note { stage: "toll-photo", at: point, text: format!("{} lanes across {:.1} m from repeated dividers", layout.lanes, layout.width) });
+        let text = format!("{} lanes across {:.1} m from repeated dividers", layout.lanes, layout.width);
+        out.notes.push(Note { stage: "toll-photo", at: p, text });
     }
 }
 

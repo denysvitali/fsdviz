@@ -276,7 +276,14 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
         let left = lefts[lefts.len() / 2];
         let kind = if line.yellow {
             let inner = (road.left.inner_bus || road.right.inner_bus) && left.abs() < road.width / 2. - 2.;
-            if inner || road.left.bus || road.right.bus { Marking::Bus } else { Marking::Cycle }
+            if inner || road.left.bus || road.right.bus {
+                Marking::Bus
+            } else if rules::fast(road) && road.left.cycle == 0. && road.right.cycle == 0. {
+                // Payment lanes and temporary works can both use yellow.
+                if left.abs() > road.width / 2. - 1.2 { Marking::Edge } else { Marking::Lane }
+            } else {
+                Marking::Cycle
+            }
         } else if left.abs() > road.width / 2. - 1.2 { Marking::Edge } else { Marking::Lane };
         // A deck inferred from lane widths often ends on the stripe itself.
         // Keep the whole stripe just inside it when it follows that edge.

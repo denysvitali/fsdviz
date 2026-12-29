@@ -202,11 +202,26 @@ impl Deck {
     }
 }
 
+/// A measured payment plaza with additional channels beside the mapped
+/// through lanes. These channels describe the site, not traffic permissions.
+#[derive(Clone, Debug)]
+pub struct TollFan {
+    pub booth: Id,
+    pub centre: P,
+    /// Unit vector with the traffic.
+    pub along: P,
+    pub channels: u32,
+    /// Centre-to-centre, including the island.
+    pub pitch: f64,
+    pub apron: Polygon,
+}
+
 /// The road stage's result. The surfaces are at ground level, merged over all
 /// roads and disjoint from one another. Decks are extra.
 #[derive(Clone, Debug, Default)]
 pub struct Roads {
     pub roads: Vec<Road>,
+    pub toll_fans: Vec<TollFan>,
     pub sites: Vec<Site>,
     pub decks: Vec<Deck>,
     pub asphalt: Shape,

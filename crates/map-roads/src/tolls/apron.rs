@@ -1,0 +1,184 @@
+//! A way under a roof can carry the count of *through* lanes, with many
+//! more physical payment channels alongside. Look for repeated painted
+//! island noses on the open apron, then require independent longitudinal
+//! paint in the aerial image. Keep the through lanes in the road graph.
+use crate::graph::Network;
+use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
+
+/// A strip wider than a lane line and brighter than the asphalt on
+/// either side. Look both ways since part of a plaza can be in shadow.
+fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<f64> {
+    let mut peaks = vec![];
+    let left = along.perp();
+    for k in -(reach[1] * 5.).floor() as i32..=(reach[0] * 5.).floor() as i32 {
+        let y = f64::from(k) * 0.2;
+        let mut score = 0;
+        for d in 30..=90 {
+            for sign in [-1., 1.] {
+                let p = centre + left * y + along * (f64::from(d) * 0.5 * sign);
+                let value = |x| photo.at(p + left * x).map(|[r, g, b]| r.min(g).min(b));
+                let Some(middle) = value(0.) else { continue };
+                if middle < 185. { continue; }
+                let (Some(a), Some(b)) = (value(1.6), value(-1.6)) else { continue };
+                let base = a.max(b);
+                if middle < base + 20. { continue; }
+                let (Some(l), Some(r)) = (value(-0.4), value(0.4)) else { continue };
+                if l.min(r) >= base + 12. { score += 1; }
+            }
+        }
+        if score >= 5 { peaks.push((score, y)); }
+    }
+    peaks.sort_by_key(|v| std::cmp::Reverse(v.0));
+    let mut out = vec![];
+    for (_, y) in peaks {
+        if out.iter().all(|&x: &f64| (x - y).abs() > 2.8) { out.push(y); }
+    }
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Grid {
+    pitch: f64,
+    shift: f64,
+    // Number of extra channels left and right of the tagged through lanes.
+    extra: [i32; 2],
+}
+
+impl Grid {
+    fn channels(self, lanes: u32) -> u32 {
+        lanes + (self.extra[0] + self.extra[1]) as u32
+    }
+}
+
+/// Fit the common spacing to both sides. Allow some displacement between
+/// image and centreline, but always align the final bank with traffic.
+/// The outermost island alone is insufficient evidence for another lane.
+fn fit(peaks: &[f64], reach: [f64; 2], lanes: u32) -> Option<Grid> {
+    if peaks.len() < 6 { return None; }
+    let mut best = None;
+    let mut highest = 0.;
+    for k in 78..=119 {
+        let pitch = f64::from(k) * 0.05;
+        let half = f64::from(lanes) * 0.5;
+        if reach.iter().any(|&r| r < half * pitch) { continue; }
+        for s in -13..=13 {
+            let shift = f64::from(s) * 0.2;
+            let quality = |index: f64| {
+                let y = shift + index * pitch;
+                let error = peaks.iter().map(|p| (y - p).abs() / 1.35).fold(1., f64::min);
+                1. - error * error
+            };
+            let mut extra = [0; 2];
+            if lanes <= 3 {
+                for (i, sign) in [1., -1.].into_iter().enumerate() {
+                    for steps in 1..=10 {
+                        let at = half + f64::from(steps);
+                        if at * pitch > reach[i] || quality(sign * at) < 0.12 { break; }
+                        extra[i] = steps;
+                    }
+                }
+                if extra.contains(&0) { continue; }
+            }
+            let layout = Grid { pitch, shift, extra };
+            let channels = layout.channels(lanes);
+            if !(6..=24).contains(&channels) { continue; }
+            let start = half + f64::from(extra[0]);
+            let mut sum = 0.;
+            let mut n = 0;
+            for i in 0..=channels {
+                let q = quality(start - f64::from(i));
+                if q > 0. { n += 1; }
+                sum += q;
+            }
+            let score = sum - shift.abs() * 0.15;
+            if n * 4 >= 3 * (channels + 1) && sum >= 0.57 * f64::from(channels + 1) && score > highest {
+                best = Some(layout);
+                highest = score;
+            }
+        }
+    }
+    best
+}
+
+/// At least three different boundaries also need a repeated classifier
+/// response on the approach away from the wide portions of the noses.
+fn confirmed(photo: &Photo, centre: P, along: P, grid: Grid, lanes: u32) -> bool {
+    let n = grid.channels(lanes);
+    let mid = grid.shift + f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5;
+    let width = grid.pitch * f64::from(n);
+    let mut seen = vec![0; n as usize - 1];
+    for sign in [-1., 1.] {
+        for i in (35..=59).step_by(2) {
+            let point = centre + along * (sign * f64::from(i)) + along.perp() * mid;
+            let lines = map_core::toll_photo::dividers(photo, point, along, width);
+            for (k, count) in seen.iter_mut().enumerate() {
+                let y = width / 2. - (k + 1) as f64 * grid.pitch;
+                if lines.iter().any(|l| (l.left - y).abs() < 1.) { *count += 1; }
+            }
+        }
+    }
+    seen.iter().filter(|&&c| c >= 2).count() >= (n as usize / 3).max(3)
+}
+
+pub(super) enum Measurement {
+    Width(f64),
+    Fan(TollFan),
+}
+
+pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, reach: [f64; 2]) -> Option<Measurement> {
+    let (i, station) = parts[0];
+    let road = &net.roads[i];
+    let photo = inputs.photo.as_ref()?;
+    if !road.oneway || road.speed > 60 || reach[0] + reach[1] < 24. { return None; }
+    let (centre, along) = geom::at(&road.line, station)?;
+    let roof = inputs.features.iter().find_map(|w| match &w.geometry {
+        Geometry::Area(a) if w.is("building", "roof") && a.contains(centre) => Some(a),
+        _ => None,
+    })?;
+    // Follow the eave, independent of the bend on either approach.
+    let ring = &roof.rings[0];
+    let edge = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| b - a)
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?.try_normalize()?;
+    let normal = edge.perp() * edge.perp().dot(along).signum();
+    if normal.dot(along) < 0.98 { return None; }
+    let peaks = noses(photo, centre, normal, reach);
+    let grid = fit(&peaks, reach, road.lanes)?;
+    if !confirmed(photo, centre, normal, grid, road.lanes) { return None; }
+    let channels = grid.channels(road.lanes);
+    let width = grid.pitch * f64::from(channels);
+    if channels == road.lanes { return Some(Measurement::Width(width)); }
+
+    // Additional payment channels are possible only at a single stop,
+    // with an unbranched approach on each side. Never spread them across
+    // individually mapped gates or an unrelated building.
+    let mid = centre + along.perp() * (f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5);
+    let endpoint = |sign: f64| {
+        let (p, dir, d) = parts.iter().filter_map(|&(j, gate)| {
+            let line = &net.roads[j].line;
+            let s = (gate + 90. * sign).clamp(0., geom::length(line));
+            let (p, dir) = geom::at(line, s)?;
+            Some((p, dir, (s - gate) * sign))
+        }).max_by(|a, b| a.2.total_cmp(&b.2))?;
+        if d < 62. || along.dot(dir) < 0.92 || (p - centre).dot(along.perp()).abs() > 12. { return None; }
+        let half = dir.perp() * (0.5 * road.width);
+        Some([p + half, p - half])
+    };
+    let [a, b] = endpoint(-1.)?;
+    let [c, d] = endpoint(1.)?;
+    let side = along.perp() * (width * 0.5);
+    let open = along * 38.;
+    let apron = Polygon::new(vec![vec![
+        a, b, mid - open - side, mid + open - side, d, c, mid + open + side, mid - open + side,
+    ]]);
+    for f in &inputs.features {
+        match &f.geometry {
+            Geometry::Point(p) if f.id != id && f.is("barrier", "toll_booth") && apron.contains(*p) => return None,
+            Geometry::Area(a) if f.tag("building").is_some_and(|v| v != "roof" && v != "no")
+                && geom::overlaps(a.bounds(), apron.bounds())
+                && !Shape::from(a.clone()).and(&apron.clone().into()).is_empty() => return None,
+            _ => {}
+        }
+    }
+    Some(Measurement::Fan(TollFan { booth: id, centre: mid, along, channels, pitch: grid.pitch, apron }))
+}

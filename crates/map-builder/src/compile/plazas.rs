@@ -1,0 +1,147 @@
+//! Exercise road interpretation, paint and street furniture on the same
+//! lanes. The ordinary tests use a synthetic site in central Zurich.
+use map_core::{fixture, geom, Environment, Evidence, Feature, Geometry, Ground, Id, Inputs, Kind, Marking, Material, Photo, Polygon, Shape, P};
+use map_ingest::{Library, Region};
+use std::path::Path;
+
+fn synthetic(noses: bool, stripes: bool) -> Inputs {
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(410.);
+    let feature = |id, geometry, tags: &str| Feature {
+        id, source: 0, geometry, evidence: Evidence::Mapped,
+        tags: tags.split_whitespace().filter_map(|t| t.split_once('=')).map(|(k,v)| (k.into(),v.into())).collect(),
+    };
+    inputs.features = vec![
+        feature(Id::new(Kind::OsmNode, 2), Geometry::Point(P::ZERO), "barrier=toll_booth"),
+        feature(Id::new(Kind::OsmWay, 3), Geometry::Line(vec![(1, -P::X * 110.), (2, P::ZERO), (3, P::X * 110.)]),
+            "highway=motorway oneway=yes toll=yes lanes=2 maxspeed=40"),
+        feature(Id::new(Kind::OsmWay, 4), Geometry::Area(Polygon::rectangle([P::new(-6., -22.), P::new(6., 22.)])),
+            "building=roof layer=1 min_height=6 height=7"),
+    ];
+    let pixels: Vec<_> = (0..1300 * 500).map(|i| {
+        let x = (f64::from(i % 1300 - 650) / 10.).abs();
+        let y = f64::from(i / 1300 - 250) / 10.;
+        let near = (y - (y / 5.).round() * 5.).abs();
+        let tip = noses && (20. ..32.).contains(&x) && near < (32. - x) * 0.1;
+        let line = stripes && (35. ..55.).contains(&x) && near <= 0.11;
+        if (tip || line) && y.abs() < 21.5 { [235, 232, 228] } else { [124, 122, 119] }
+    }).collect();
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    inputs.photo = Some(Photo::new(1300, &pixels, P::new(650., 250.), matrix, 0.1, 0));
+    inputs
+}
+
+/// Check the entire driveable width, not just dots along a centreline.
+fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes: u32, pitch: f64) {
+    for i in 0..lanes {
+        let y = (f64::from(lanes) * 0.5 - f64::from(i) - 0.5) * pitch;
+        let centre = origin + along.perp() * y;
+        let path = geom::stroke(&[centre - along * 5., centre + along * 5.], 2.96, geom::Cap::Butt);
+        let h = ground.floor(centre);
+        for p in &environment.platforms {
+            if p.top < h + 0.05 || p.bottom >= h + 4. || !geom::overlaps(path.bounds(), p.polygon.bounds()) { continue; }
+            assert!(path.and(&Shape::from(p.polygon.clone())).is_empty(), "lane {} obstructed by {:?}", i + 1, p.id);
+        }
+    }
+}
+
+#[test]
+fn measured_channels_share_the_apron_with_two_through_lanes() {
+    let inputs = synthetic(true, true);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert_eq!(roads.roads[0].lanes, 2);
+    assert_eq!(roads.toll_fans.len(), 1);
+    let bank = &roads.toll_fans[0];
+    assert_eq!(bank.channels, 8);
+    assert!((bank.pitch - 5.).abs() < 0.1);
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build(&inputs, &roads, &mut ground);
+    for k in -3..=3 {
+        let y = f64::from(k) * bank.pitch;
+        assert!(roads.asphalt.contains(P::new(4., y)));
+        assert!(env.platforms.iter().any(|p| p.id == bank.booth && p.bottom < 410. && p.polygon.contains(P::new(0., y))), "no island {k}");
+        assert!(paint.paint.iter().any(|p| p.kind == Marking::Lane && p.polygon.contains(P::new(-18., y))), "no divider {k}");
+    }
+    clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
+    clear(&env, &ground, P::ZERO, P::X, 2, roads.roads[0].width / 2.);
+}
+
+#[test]
+fn neither_a_row_of_vehicles_nor_thin_white_lines_are_islands() {
+    for (noses, stripes) in [(false, true), (true, false)] {
+        let inputs = synthetic(noses, stripes);
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_fans.is_empty());
+        assert!(!roads.asphalt.contains(P::new(0., 12.)));
+    }
+}
+
+#[test]
+#[ignore = "requires the four fetched toll regions in FSDVIZ_MAP_CACHE"]
+fn check_plazas() {
+    let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE");
+    for (name, expected) in [
+        ("it/a1-milano-sud", [9, 22]), ("it/a9-grandate", [2, 11]),
+        ("at/bosruck", [5, 6]), ("si/hrusica", [1, 4]),
+    ] {
+        let region = Region::read(&Path::new("../../regions").join(format!("{name}.toml"))).unwrap();
+        let library = Library::open(&region, Path::new(&cache)).unwrap();
+        let mut counts = vec![];
+        for &unit in library.units() {
+            let mut inputs = library.inputs(unit).unwrap();
+            let gates: Vec<_> = inputs.features.iter().filter_map(|f| match f.geometry {
+                Geometry::Point(p) if f.is("barrier", "toll_booth")
+                    && inputs.frame.fraction(p).iter().all(|k| (0. ..1.).contains(k)) => Some((f.id, p)),
+                _ => None,
+            }).collect();
+            if gates.is_empty() { continue; }
+            // Test the fallback with labels hidden, then restore the exact
+            // source for checking mapped booths, lanes and clearance.
+            let original = std::mem::take(&mut inputs.features);
+            inputs.features = original.iter().filter(|f| !f.is("barrier", "toll_booth")).cloned().collect();
+            map_ingest::recognize_plazas(&mut inputs);
+            let found: Vec<_> = inputs.features.iter().filter_map(|f| match f.geometry {
+                Geometry::Point(p) if f.is("barrier", "toll_booth") => Some(p),
+                _ => None,
+            }).collect();
+            inputs.features = original;
+            let n = inputs.features.len();
+            map_ingest::recognize_plazas(&mut inputs);
+            assert_eq!(inputs.features.len(), n, "{name} duplicated a booth");
+            let (roads, mut ground) = map_roads::build(&inputs);
+            let paint = map_markings::build(&inputs, &roads);
+            let env = map_environment::build(&inputs, &roads, &mut ground);
+            if name == "it/a1-milano-sud" {
+                let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
+                assert!(arrows().filter(|p| p.rgb != 0).count() >= 3, "missing blue chevrons");
+                assert!(arrows().filter(|p| p.material == Material::PaintYellow).count() >= 3, "missing yellow chevrons");
+            }
+            for (id, p) in gates {
+                let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
+                let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
+                assert_eq!(road.structure, map_core::Structure::Ground);
+                counts.push(road.lanes);
+                if road.lanes > 1 {
+                    assert!(found.iter().any(|b| b.distance(p) < 6.), "{name} missed {id:?}");
+                }
+                if name == "it/a9-grandate" && road.lanes == 2 {
+                    let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing A9 payment channels");
+                    assert_eq!(fan.channels, 8);
+                    assert!((5.5..6.).contains(&fan.pitch));
+                }
+                assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");
+                clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes));
+                let nearby = paint.paint.iter().filter(|m| matches!(m.kind, Marking::Edge | Marking::Lane)
+                    && m.polygon.centroid().distance(q) < 60.).count();
+                assert!(nearby >= road.lanes as usize, "{name} missing toll paint");
+                println!("{name} {} mapped lanes, {nearby} nearby guides", road.lanes);
+            }
+            for fan in &roads.toll_fans {
+                clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch);
+                println!("{name} {} payment channels at {:.2} m", fan.channels, fan.pitch);
+            }
+        }
+        counts.sort_unstable();
+        assert_eq!(counts, expected, "{name}");
+    }
+}

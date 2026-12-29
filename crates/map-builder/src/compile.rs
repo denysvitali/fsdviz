@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[cfg(test)]
+mod plazas;
+
 /// Cells along a terrain tile's edge, by level.
 const DISTANT: usize = 128;
 const FILLER: usize = 64;
