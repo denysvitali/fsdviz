@@ -27,8 +27,13 @@ const GAP: f64 = 0.2;
 /// Don't infer a low contact line through a train when the mapped rail
 /// bed rises into the bridge. Keep the approaches on both sides.
 const LOW: f64 = 4.6;
+/// Allow a steep tram grade if the preferred taper would run out of room.
+const GRADE: f64 = 0.12;
 /// Include the outside shoulder, a mast foot and the tips of metal arms.
 const EDGE: f64 = 0.35;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Network { Street, Rail, Rack }
 
 struct Bridge<'a> {
     deck: &'a Deck,
@@ -58,18 +63,21 @@ struct Knot {
     heights: [f64; 2],
     /// The rail bed or road, where a slab is overhead.
     level: Option<f64>,
+    /// Highest contact line reachable within GRADE from both approaches.
+    reach: f64,
     /// No room for the segment to the next point.
     stop: bool,
 }
 
 impl Knot {
     fn new(p: P) -> Self {
-        Self { p, heights: [CONTACT, CARRIER], level: None, stop: false }
+        Self { p, heights: [CONTACT, CARRIER], level: None, reach: CONTACT, stop: false }
     }
 
     fn limit(&mut self, level: f64, room: f64) {
         self.level = Some(level);
         self.heights = self.heights.map(|h| h.min(room));
+        self.reach = self.heights[0];
     }
 
     /// Taper the reduction above the track in both directions. The upper
@@ -78,10 +86,28 @@ impl Knot {
         let d = self.p.distance(from.p);
         // Under the span, smooth in absolute altitude. Otherwise a rise
         // of the terrain into the shoulder would pull the wire up too.
-        let drop = from.level.zip(self.level).map_or(0., |(a, b)| a - b);
+        let mut drop = 0.;
+        if let Some((a, b)) = from.level.zip(self.level) {
+            drop = a - b;
+            self.reach = self.reach.min(from.reach + drop + d * GRADE);
+        }
         for (i, rate) in [0.035, 0.075].into_iter().enumerate() {
             self.heights[i] = self.heights[i].min((from.heights[i] + drop + d * rate).max(LOW));
         }
+    }
+
+    /// If the wire had to rise to stay above LOW, start the climb
+    /// earlier. The reach bound keeps it below every intervening slab.
+    fn lift(&mut self, from: Self) {
+        let Some((a, b)) = from.level.zip(self.level) else { return };
+        let least = from.heights[0] + (a - b) - self.p.distance(from.p) * GRADE;
+        self.heights[0] = self.heights[0].max(least).min(self.reach);
+        self.heights[1] = self.heights[1].max(self.heights[0]);
+    }
+
+    fn both_ways(part: &mut [Self], step: fn(&mut Self, Self)) {
+        for i in 1..part.len() { let from = part[i - 1]; step(&mut part[i], from); }
+        for i in (1..part.len()).rev() { let from = part[i]; step(&mut part[i - 1], from); }
     }
 }
 
@@ -257,7 +283,8 @@ impl<'a> Crossings<'a> {
         changed.then_some(path)
     }
 
-    fn conductors(&mut self, base: WireBase, line: Vec<P>, railway: bool, out: &mut Vec<Wire>) {
+    fn conductors(&mut self, base: WireBase, line: Vec<P>, network: Network, out: &mut Vec<Wire>) {
+        let railway = network != Network::Street;
         let mut wire = |kind, line, heights| out.push(Wire { kind, line, heights, base, evidence: Evidence::Inferred });
         let Some(mut path) = self.profile(base, &line, railway) else {
             if railway { wire(WireKind::Cable, line.clone(), vec![CARRIER; line.len()]); }
@@ -266,6 +293,16 @@ impl<'a> Crossings<'a> {
             return;
         };
         for part in path.chunk_by_mut(|a, _| !a.stop) {
+            Knot::both_ways(part, Knot::approach);
+            // The terrain can include the bridge itself. Don't follow
+            // that cliff, but allow an intentionally steep rack railway.
+            if network != Network::Rack {
+                for i in 1..part.len() {
+                    if part[i - 1].reach.min(part[i].reach) < LOW { part[i - 1].stop = true; }
+                }
+            }
+        }
+        for part in path.chunk_by_mut(|a, _| !a.stop) {
             let n = part.len();
             if n < 2 { continue; }
             // Don't leave an isolated stub above a narrow median.
@@ -273,8 +310,7 @@ impl<'a> Crossings<'a> {
                 for k in part { k.stop = true; }
                 continue;
             }
-            for i in 1..n { part[i].approach(part[i - 1]); }
-            for i in (1..n).rev() { part[i - 1].approach(part[i]); }
+            if network != Network::Rack { Knot::both_ways(part, Knot::lift); }
             if railway {
                 let single = |k: &Knot| k.heights[1] <= k.heights[0];
                 for top in part.chunk_by(|a, b| !single(a) || !single(b)).filter(|t| t.len() >= 2) {
@@ -384,6 +420,7 @@ fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Fea
             axes.line(&run.axis, i as u32);
             WireBase::Ground
         };
+        let network = if !railway { Network::Street } else if yes(f, "rack") { Network::Rack } else { Network::Rail };
         for wire in &run.wires {
             contacts.line(wire, i as u32);
             let points = pieces(wire, site.inputs.frame.metre(wire[0]));
@@ -391,7 +428,7 @@ fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Fea
             for part in points.windows(2).collect::<Vec<_>>().chunk_by(|a, b| [a, b].iter().all(|w| !site.built((w[0] + w[1]) / 2., 0., CONTACT))) {
                 if site.built((part[0][0] + part[0][1]) / 2., 0., CONTACT) { continue; }
                 let line: Vec<P> = part[0][..1].iter().copied().chain(part.iter().map(|w| w[1])).collect();
-                crossings.conductors(base, line, railway, out);
+                crossings.conductors(base, line, network, out);
             }
         }
     }
