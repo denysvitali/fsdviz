@@ -544,7 +544,7 @@ impl Profile {
     /// on the connecting street, where the cuts can share a landing.
     fn separate_crossings(&self, sunk: &mut Sunk, levels: &[f64], index: &Nearby) {
         let widest = self.samples.iter().map(|s| s.reach).fold(0., f64::max);
-        for (i, a) in self.samples.iter().enumerate().filter(|(_, s)| s.portal || s.underneath && !s.highway) {
+        for (i, a) in self.samples.iter().enumerate().filter(|(_, s)| s.portal || s.underneath && !s.mainline) {
             let Some(id) = sunk.cut[i] else { continue };
             let reach = a.reach + SHARED * a.metre;
             let upper = index.within(a.at, reach + widest).filter(|&j| {
@@ -555,7 +555,10 @@ impl Profile {
             }).map(|j| levels[j]).reduce(f64::min);
             let Some(top) = upper else { continue };
             let lower = self.spread_while(&[(i, 0.)], START, |j| {
-                sunk.cut[j] == Some(id) && (a.portal || !self.samples[j].highway) && levels[j] < (levels[i] + top) / 2.
+                // Follow the lower street or ramp up to its junction.
+                let next = &self.samples[j];
+                let same = !next.mainline && next.highway == a.highway;
+                sunk.cut[j] == Some(id) && (a.portal || same) && levels[j] < (levels[i] + top) / 2.
             });
             for j in lower.into_keys() { sunk.cut[j] = Some(sunk.ends.len()); }
             sunk.ends.push(vec![]);

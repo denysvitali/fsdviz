@@ -228,7 +228,9 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile, pairs: &Floors
             if bridge && c.highway(net) {
                 for pass in &decks.passes[index] {
                     let Some(road) = net.roads.get(pass.line) else { continue };
-                    if !matches!(tags::kind(&road.class), "motorway" | "trunk") {
+                    // A ramp can loop under its own mainline and join
+                    // the approach farther along, just like a local road.
+                    if !matches!(road.class.as_str(), "motorway" | "trunk") {
                         profile.underneath(pass.line, pass.at, pass.under);
                     }
                 }
