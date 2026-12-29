@@ -31,6 +31,7 @@ pub struct Run {
     kind: Structure,
     stations: Vec<(u64, f64)>,
     pub ends: [[Place; 4]; 2],
+    split: [bool; 2],
 }
 
 type Vertex = (Structure, u64);
@@ -42,6 +43,8 @@ pub fn runs(items: &[Item]) -> Vec<Run> {
     let mut main = Graph::new();
     let mut links = Graph::new();
     let mut legs = BTreeMap::<Vertex, Vec<(u8, bool, u64)>>::new();
+    let mut directions = BTreeSet::new();
+    let mut two_way = BTreeSet::new();
     for item in items {
         let Shape::Line(line) = &item.shape else { continue };
         let Some(kind) = highway(item.tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))) else { continue };
@@ -53,8 +56,18 @@ pub fn runs(items: &[Item]) -> Vec<Run> {
             Some("-1") => Some(true),
             _ => None,
         };
+        if !link && kind == Structure::Tunnel && reverse.is_none()
+            && (item.tags["highway"] == "trunk" || item.tags.get("oneway").is_some_and(|v| matches!(v.as_str(), "no" | "false" | "0"))) {
+            two_way.extend(line.first().into_iter().chain(line.last()).map(|p| p.0));
+        }
         for w in line.windows(2) {
             if w[0].0 == w[1].0 { continue; }
+            if link && kind == Structure::Tunnel && lanes == Some(1) {
+                if let Some(back) = reverse {
+                    let i = usize::from(back);
+                    directions.insert((w[i].0, w[1 - i].0));
+                }
+            }
             for i in [0, 1] {
                 let (key, next) = ((kind, w[i].0), w[1 - i].0);
                 graph.entry(key).or_insert_with(|| (w[i].1, BTreeSet::new())).1.insert(next);
@@ -77,9 +90,55 @@ pub fn runs(items: &[Item]) -> Vec<Run> {
     }).collect();
     let mut out = vec![];
     follow(&main, None, &spurs, &mut out);
+    for run in out.iter_mut().filter(|run| !run.ramp && run.kind == Structure::Tunnel) {
+        for (i, id) in [run.stations[0].0, run.stations.last().unwrap().0].into_iter().enumerate() {
+            if !two_way.contains(&id) { continue; }
+            if let Some(ends) = twin_portals(id, &main, &links, &directions) {
+                run.ends[i] = ends;
+                run.split[i] = true;
+            }
+        }
+    }
     follow(&links, Some(&main), &BTreeMap::new(), &mut out);
     out.sort_by_key(|run| run.ramp);
     out
+}
+
+/// A two-way bore can split into a pair of short one-way tubes just
+/// before daylight. The ground above the fork isn't an entrance. Take
+/// the surface and cover separately at each mouth, even across way splits.
+fn twin_portals(id: u64, main: &Graph, links: &Graph, directions: &BTreeSet<(u64, u64)>) -> Option<[Place; 4]> {
+    let key = |n| (Structure::Tunnel, n);
+    let (place, branches) = links.get(&key(id))?;
+    if main[&key(id)].1.len() != 1 || branches.len() != 2 { return None; }
+    let frame = Frame::new(TileId::containing(place[0].to_radians(), place[1].to_radians(), UNIT));
+    let point = |p: Place| frame.project(p[0], p[1]);
+    let mut mouths = [None; 2];
+    for &start in branches {
+        let exit = directions.contains(&(id, start));
+        let mut line = vec![point(*place)];
+        let (mut prev, mut next) = (id, start);
+        let mut length = 0.;
+        loop {
+            let (a, b) = if exit { (prev, next) } else { (next, prev) };
+            if main.contains_key(&key(next)) || !directions.contains(&(a, b)) || directions.contains(&(b, a)) { return None; }
+            let (at, beyond) = &links[&key(next)];
+            let p = point(*at);
+            length += line.last()?.distance(p);
+            if length > 60. { return None; }
+            line.push(p);
+            if beyond.len() == 1 {
+                if length < 10. { return None; }
+                let (lat, lon) = frame.unproject(geom::at(&line, length - 10.)?.0);
+                mouths[usize::from(exit)] = Some([*at, [lat, lon]]);
+                break;
+            }
+            if beyond.len() != 2 { return None; }
+            (prev, next) = (next, *beyond.iter().find(|&&n| n != prev)?);
+        }
+    }
+    let [[a, b], [c, d]] = [mouths[0]?, mouths[1]?];
+    Some([a, b, c, d])
 }
 
 fn follow(graph: &Graph, main: Option<&Graph>, spurs: &BTreeMap<Vertex, u64>, out: &mut Vec<Run>) {
@@ -135,7 +194,7 @@ impl Run {
                 [lat, lon]
             })
         });
-        Some(Self { ramp, kind, stations, ends })
+        Some(Self { ramp, kind, stations, ends, split: [false; 2] })
     }
 
     fn heights(&self, terrain: &[f64], out: &mut BTreeMap<(Structure, u64), f64>) {
@@ -143,6 +202,10 @@ impl Run {
         let depth = Bore::STREET.depth();
         let mut ends = [0, 4].map(|i| {
             let surface = terrain[i];
+            if self.split[i / 4] {
+                let portal = |j: usize| terrain[j].min(terrain[j].max(terrain[j + 1]) - depth);
+                return (portal(i) + portal(i + 2)) / 2.;
+            }
             if self.kind == Structure::Bridge {
                 let approach = (terrain[i + 1] + terrain[i + 2] + terrain[i + 3]) / 3.;
                 return surface.max(approach - 0.7);
@@ -204,6 +267,38 @@ mod tests {
         run.heights(&[400., 400., 400., 400., 880., 885., 890., 895.], &mut heights);
         // The extract stopped inside the mountain.
         assert!(heights.values().all(|&z| (z - (400. - Bore::STREET.depth())).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_fork_inside_the_hill_takes_its_level_from_the_two_actual_portals() {
+        let tube = |from, to, x: f64, y: f64, back: bool| {
+            let frame = fixture::town().frame;
+            let nodes = [(from, x), (to, x + 12.)].map(|(id, x)| {
+                let (lat, lon) = frame.unproject(map_core::P::new(x, if id == 5 { 0. } else { y }));
+                (id, [lat, lon])
+            });
+            let tags = [("highway", "trunk_link"), ("tunnel", "yes"), ("lanes", "1"), ("oneway", if back { "-1" } else { "yes" })];
+            Item::way(from * 100 + to, tags.map(|(k, v)| (k.into(), v.into())).into(), nodes.to_vec()).unwrap()
+        };
+        for back in [true, false] {
+            let paths = runs(&[
+                way(1, 5, "trunk"),
+                tube(5, 6, 500., 4., false), tube(6, 7, 512., 4., false),
+                tube(5, 8, 500., -4., back), tube(8, 9, 512., -4., back),
+            ]);
+            let [run] = paths.as_slice() else { panic!("expected one long bore") };
+            let [lat, lon] = run.ends[1][0];
+            let end = fixture::town().frame.project(lat, lon);
+            if !back {
+                // Two exits might lead to unrelated destinations.
+                assert!((end.x - 500.).abs() < 0.01);
+                continue;
+            }
+            assert!((end.x - 524.).abs() < 0.01);
+            let mut heights = BTreeMap::new();
+            run.heights(&[400., 407., 408., 410., 402., 412., 403., 414.], &mut heights);
+            assert!((heights[&(Structure::Tunnel, 5)] - 402.5).abs() < 0.01);
+        }
     }
 
     #[test]
