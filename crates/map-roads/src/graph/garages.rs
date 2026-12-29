@@ -136,7 +136,7 @@ fn basement(f: &Feature, nodes: &[(u64, P)], areas: &[([P; 2], Shape)]) -> bool 
 
 /// A parking point can identify the room inside a closed roundabout,
 /// but says nothing about how far the garage extends along its arms.
-/// Keep those tunnels: the same way can also serve a surface lot.
+/// Keep the arms because they can also serve a surface lot.
 fn basement_circle(inputs: &Inputs, f: &Feature, nodes: &[(u64, P)]) -> bool {
     if !f.is("junction", "roundabout") || nodes.len() < 4 || nodes.first() != nodes.last() { return false; }
     let Some(layer) = f.tag("layer").filter(|s| s.parse::<i32>().is_ok_and(|l| l < 0)) else { return false };
@@ -146,23 +146,28 @@ fn basement_circle(inputs: &Inputs, f: &Feature, nodes: &[(u64, P)]) -> bool {
     let aisle = |g: &Feature| g.is("service", "parking_aisle") && g.is("tunnel", "yes") && same(g);
     if !aisle(f) { return false; }
     let ring: Vec<_> = nodes.iter().map(|n| n.1).collect();
-    if geom::length(&ring) > super::WHOLE * inputs.frame.metre(ring[0]) { return false; }
+    let metre = inputs.frame.metre(ring[0]);
+    if geom::length(&ring) > super::WHOLE * metre { return false; }
+    // A point on the road can mark the entrance instead. Exclude the
+    // boundary on either side of the small errors from projection.
     if !inputs.features.iter().any(|g| matches!(g.geometry, Geometry::Point(p)
-        if g.is("amenity", "parking") && g.is("parking", "underground") && same(g) && geom::ring_contains(&ring, p))) {
+        if g.is("amenity", "parking") && g.is("parking", "underground") && same(g)
+            && geom::ring_contains(&ring, p) && geom::project(&ring, p).1 > 0.001 * metre)) {
         return false;
     }
 
     // A street passing underneath the point can have its own roundabout.
-    // Require separate connections, all to aisles on this same floor.
+    // Require separate aisles ending on the circle, all on this floor.
     let circle: HashSet<_> = nodes.iter().map(|n| n.0).collect();
     let mut arms = HashSet::new();
     for g in &inputs.features {
         let Geometry::Line(line) = &g.geometry else { continue };
         if g.id == f.id || !tags::drivable(&g.tags) { continue; }
-        for (node, _) in line.iter().filter(|n| circle.contains(&n.0)) {
-            if !candidate(g) || tags::set(&g.tags, "junction") || !aisle(g) { return false; }
-            arms.insert(*node);
-        }
+        let mut joins = line.iter().enumerate().filter(|(_, n)| circle.contains(&n.0));
+        let Some((i, &(node, _))) = joins.next() else { continue };
+        if line.len() < 2 || i != 0 && i + 1 != line.len() || joins.next().is_some() { return false; }
+        if !candidate(g) || tags::set(&g.tags, "junction") || !aisle(g) { return false; }
+        arms.insert(node);
     }
     arms.len() >= 2
 }
@@ -277,7 +282,8 @@ mod tests {
     use map_core::{fixture, Evidence, Frame, Kind, Structure};
 
     fn add(inputs: &mut Inputs, text: &str, geometry: Geometry) -> Id {
-        let id = Id::new(Kind::OsmWay, inputs.features.len() as u64 + 1);
+        let kind = if matches!(geometry, Geometry::Point(_)) { Kind::OsmNode } else { Kind::OsmWay };
+        let id = Id::new(kind, inputs.features.len() as u64 + 1);
         let tags = text.split_whitespace().filter_map(|s| s.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
         inputs.features.push(Feature { id, source: 0, evidence: Evidence::Mapped, tags, geometry });
         id
@@ -341,6 +347,8 @@ mod tests {
         // An entrance near a circle, or a garage on another floor, does not own it.
         inputs.features.pop();
         add(&mut inputs, parking, Geometry::Point(P::new(4., 14.)));
+        add(&mut inputs, parking, Geometry::Point(P::new(-5., 10.)));
+        add(&mut inputs, parking, Geometry::Point(P::new(-2.5, 7.5)));
         add(&mut inputs, "amenity=parking_entrance parking=underground layer=-1 maxheight=2.2", Geometry::Point(P::new(0., 10.)));
         add(&mut inputs, "amenity=parking parking=underground layer=-2 maxheight=2.2", Geometry::Point(P::new(0., 10.)));
         assert!(indoor(&inputs).is_empty());
@@ -352,6 +360,21 @@ mod tests {
             inputs.features.pop();
         }
         inputs.features.retain(|f| f.id != south);
+        assert!(indoor(&inputs).is_empty());
+    }
+
+    #[test]
+    fn a_through_aisle_cannot_supply_both_arms_of_a_parking_circle() {
+        let mut inputs = fixture::town();
+        inputs.features.clear();
+        let aisle = "highway=service service=parking_aisle tunnel=yes layer=-1 maxheight=2.2";
+        way(&mut inputs, &format!("{aisle} junction=roundabout"), &[[0., -6.], [6., 0.], [0., 6.], [-6., 0.], [0., -6.]]);
+        add(&mut inputs, "amenity=parking parking=underground layer=-1 maxheight=2.2", Geometry::Point(P::new(2., 0.)));
+        way(&mut inputs, aisle, &[[0., -50.], [0., -6.], [0., 6.], [0., 50.]]);
+        assert!(indoor(&inputs).is_empty());
+        inputs.features.pop();
+        way(&mut inputs, aisle, &[[0., -50.], [0., -6.], [0., -5.]]);
+        way(&mut inputs, aisle, &[[0., 6.], [0., 50.]]);
         assert!(indoor(&inputs).is_empty());
     }
 
