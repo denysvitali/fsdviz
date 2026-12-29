@@ -1,5 +1,6 @@
 //! Short yellow legends in Swiss bus and cycle lanes. At 10 cm resolution
 //! strokes blur together. Measure the footprint and redraw the stencil.
+mod lanes;
 use crate::{Canvas, Ink, Scene, Spot, Track};
 use map_core::{geom, Country, Evidence, Geometry, Marking, Material, Photo, Shape, Structure, P};
 
@@ -49,6 +50,7 @@ fn score(photo: &Photo, spot: Spot, kind: Marking) -> f32 {
 struct Candidate {
     spot: Spot,
     tangent: P,
+    approach: bool,
     kind: Marking,
     deck: Option<usize>,
     strength: f32,
@@ -103,7 +105,14 @@ fn search(scene: &Scene, photo: &Photo, track: &Track, lane: Lane, [right, left]
                             Lane::Road { half, .. } if at.distance(p) > half => heading(track, s, direction, spot.along),
                             _ => along,
                         };
-                        local.push(Candidate { spot, tangent, kind, deck, strength: strength - angle.abs() as f32 * 0.15 });
+                        let approach = match lane {
+                            Lane::Road { half, bus, .. } => match kind {
+                                Marking::Bus => !bus,
+                                _ => at.distance(p) > half,
+                            },
+                            Lane::Path => false,
+                        };
+                        local.push(Candidate { spot, tangent, approach, kind, deck, strength: strength - angle.abs() as f32 * 0.15 });
                     }
                 }
             }
@@ -172,15 +181,18 @@ pub(super) fn paint(scene: &Scene, canvas: &mut Canvas) {
     }
     found.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     let mut painted: Vec<P> = vec![];
-    for Candidate { spot, kind, deck, strength, .. } in found {
+    let mut approaches = vec![];
+    for Candidate { spot, kind, deck, strength, approach, .. } in found {
         if painted.iter().any(|p| p.distance(spot.at) < 1.25) || !canvas.paved(deck, spot.at) {
             continue;
         }
         let ink = Ink { kind, deck, evidence: Evidence::Detected, confidence: f64::from(strength), material: Material::PaintYellow };
         if canvas.legend(ink, stencil(spot, kind)) {
             painted.push(spot.at);
+            if approach { approaches.push((spot, ink)); }
         }
     }
+    for (spot, ink) in approaches { lanes::paint(photo, canvas, spot, ink); }
 }
 
 fn stencil(spot: Spot, kind: Marking) -> Shape {
@@ -244,7 +256,7 @@ fn rotated_samples_do_not_skew_opposing_bikes() {
     let path = P::from_angle(1.69);
     let mut local = [path, -path].map(|tangent| Candidate {
         spot: Spot { at: tangent.perp(), along: tangent.rotate(P::from_angle(if tangent == path { 0.24 } else { 0. })) },
-        tangent, kind: Marking::Cycle, deck: None, strength: 0.9,
+        tangent, kind: Marking::Cycle, approach: false, deck: None, strength: 0.9,
     });
     let mut found = vec![];
     orient(&mut local, false, &mut found);
@@ -258,11 +270,11 @@ fn lettering_and_bike_share_the_lane_axis_on_a_flared_approach() {
     let lane = P::from_angle(3.29);
     let bike = Candidate {
         spot: Spot { at: P::ZERO, along: P::from_angle(3.45) },
-        tangent: P::from_angle(3.45), kind: Marking::Cycle, deck: None, strength: 0.96,
+        tangent: P::from_angle(3.45), kind: Marking::Cycle, approach: false, deck: None, strength: 0.96,
     };
     let word = Candidate {
         spot: Spot { at: lane * 1.45, along: P::from_angle(3.31) },
-        tangent: P::from_angle(3.55), kind: Marking::Bus, deck: None, strength: 0.75,
+        tangent: P::from_angle(3.55), kind: Marking::Bus, approach: false, deck: None, strength: 0.75,
     };
     let mut found = vec![];
     orient(&mut [word, bike], true, &mut found);

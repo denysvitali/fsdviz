@@ -2,9 +2,11 @@
 //!
 //! Paint is laid in order of importance and never overlaps: a zebra's bars,
 //! their background, measured islands and give-way teeth, stop lines, arrows,
-//! then the lines along the road, which keep out of crossings and junctions.
+//! then measured lines and finally inferred lines outside junctions.
 mod canvas;
 mod crossings;
+mod curves;
+mod cycle_paths;
 mod hatching;
 mod islands;
 mod junctions;
@@ -124,6 +126,10 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
     stops::roundabouts(&scene, &mut canvas);
     islands::rims(&scene, &mut canvas);
     legends::paint(&scene, &mut canvas);
+    cycle_paths::paint(&scene, &mut canvas);
+    for (i, crossings) in on.iter().enumerate() {
+        for &(station, _) in crossings { curves::paint(&scene, &mut canvas, i, station); }
+    }
     hatching::paint(&scene, &mut canvas);
     let sights: Vec<Option<lines::Sight>> = roads.roads.iter().enumerate().map(|(i, road)| {
         let track = scene.tracks[i].as_ref()?;
@@ -134,6 +140,14 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         stops::arrows(&scene, &mut canvas, i, crossings, &sights);
         start..canvas.paint.len()
     }).collect();
+    // A junction interrupts inferred lane lines. A measured divider can
+    // continue past the mouth of a side road.
+    for (i, sight) in sights.iter().enumerate() {
+        if scene.junctions.cuts[i] == [0.; 2] { continue; }
+        if let (Some(track), Some(sight)) = (&scene.tracks[i], sight) {
+            lines::paint_seen(&mut canvas, &scene, i, track, sight, arrow_rows[i].clone(), true);
+        }
+    }
     for (roads, zone) in &scene.junctions.zones {
         for deck in [scene.decks[roads[0]], scene.decks[roads[1]]] { canvas.block(deck, zone.clone()); }
     }
@@ -142,7 +156,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         let Some(track) = &scene.tracks[i] else { continue };
         if !geom::overlaps(geom::bounds(&road.line), scene.within) { continue; }
         let sight = sights[i].as_ref();
-        if let Some(sight) = sight { lines::paint_seen(&mut canvas, &scene, i, track, sight, arrow_rows[i].clone()); }
+        if let Some(sight) = sight { lines::paint_seen(&mut canvas, &scene, i, track, sight, arrow_rows[i].clone(), false); }
         for line in lines::expected(scene.countries[i], road) {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);

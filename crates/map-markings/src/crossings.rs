@@ -57,7 +57,11 @@ impl Surface {
                         (line[n - 1], line[n - 2])
                     };
                     let face = Spot { at, along: (next - at).normalize_or_zero() };
-                    let split = face.rectangle([0., 40.], [-40., 40.]).into();
+                    // The paved deck can project beyond its last node.
+                    // Keep the entire bridge side reserved, and follow the
+                    // actual end of the asphalt where it overlaps the approach.
+                    let split = Shape::from(face.rectangle([0., 40.], [-40., 40.]))
+                        .or(&scene.roads.decks[d].asphalt);
                     return Self { deck: Some(d), split: Some(split) };
                 }
             }

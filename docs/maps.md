@@ -41,7 +41,7 @@ Sources, earlier work and the store go to `~/.cache/fsdviz-maps`, or `FSDVIZ_MAP
 
 Configured road surveys and aerial photos are required. A failed fetch stops publication and leaves the last snapshot online. For Swiss roads, swissBOUNDARIES3D identifies the municipalities around each unit. The importer reads the land cover layer from their [official survey archives](https://data.geo.admin.ch/ch.swisstopo-vd.amtliche-vermessung/meta.txt) with HTTP range requests and checks both files against the ZIP directory. Each region keeps only the nearby land cover polygons in its offline cache.
 
-OpenStreetMap supplies the road graph and lane tags. Surveyed polygons locate the kerbs, including the full curve at a junction. A wide street alone cannot add a lane. For a Swiss bus lane continuing into the middle of a street, the compiler checks the adjoining way, consistent kerb widths and both dividers in the aerial photo. On Swiss roads with bus or cycle lanes and on mapped cycle paths, it checks high-resolution imagery for yellow BUS and bicycle stencils. On a cycle lane without a bus tag, BUS requires a bicycle immediately behind it. At crossings it traces painted islands and rows of give-way triangles before looking for arrows and stop lines.
+OpenStreetMap supplies the road graph and lane tags. Surveyed polygons locate the kerbs, including the full curve at a junction. A wide street alone cannot add a lane. For a Swiss bus lane continuing into the middle of a street, the compiler checks the adjoining way, consistent kerb widths and both dividers in the aerial photo. On Swiss roads with bus or cycle lanes and on mapped cycle paths, it checks high-resolution imagery for yellow BUS and bicycle stencils. On a cycle lane without a bus tag, BUS requires a bicycle immediately behind it. A mapped asphalt cycle track retains its own surveyed kerbs and can carry a measured centre stripe. The compiler checks the area around bicycle and BUS symbols for lane boundaries and arrows where the road widens. At crossings it traces painted islands and rows of give-way triangles before looking for arrows and stop lines.
 
 Trees come from laser scans where `scan` in the region file names one: [scan.rs](../crates/map-ingest/src/scan.rs) keeps a half-metre raster of each square kilometre and finds the crowns in it. Along the Lugano waterfront four in five of the hand-checked pilot's trees have one within 2.5 m, with a median height error of 0.4 m. What a scan covers gets no guessed trees. A tree that is green in winter with a wide, shallow crown on a bare trunk becomes an umbrella pine (`umbrella` in [plants.rs](../crates/map-environment/src/plants.rs)), some 250 of 42,000 around Lugano. That goes by shape alone: no mapped species confirms it there. Such a copy is a conifer with `Instances.crown`, so older viewers still show a tree.
 
@@ -281,6 +281,7 @@ After fetching and building a region, run the offline paint audit against the sa
 target/release/map-builder compare ch-ticino-south --store "$STORE" --to /tmp/paint-review \
   46.00594,8.96106,76 46.00584,8.96084,18 46.006195,8.961078,9 \
   46.0059234,8.961315,10 46.005955,8.96104,10 46.005888,8.960930,10 \
+  46.005924,8.961202,30 46.006105,8.961145,20 \
   45.998775,8.948725,50 46.03154,8.92222,72 45.95354,8.95838,100
 ```
 

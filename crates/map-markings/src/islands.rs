@@ -69,8 +69,8 @@ fn teeth(white: &Grid) -> Vec<(Spot, usize, f64)> {
 
 /// A painted splitter encloses multiple asphalt gaps between diagonal
 /// bars. Trace the connected paint, keeping those holes in its outline.
-fn hatches(white: &Grid) -> Vec<Polygon> {
-    let mut bright: Vec<_> = white.v.iter().map(|&v| v >= 190.).collect();
+fn hatches(white: &Grid, minimum: f32, max_width: f64) -> Vec<Polygon> {
+    let mut bright: Vec<_> = white.v.iter().map(|&v| v >= minimum).collect();
     let cols = white.cols;
     let mut out = vec![];
     for start in 0..bright.len() {
@@ -98,7 +98,7 @@ fn hatches(white: &Grid) -> Vec<Polygon> {
         }));
         for p in shape.0 {
             let [a, b] = p.bounds();
-            if !(5. ..=15.).contains(&(b.x - a.x)) || !(1.5..=8.).contains(&(b.y - a.y)) { continue; }
+            if !(5. ..=15.).contains(&(b.x - a.x)) || !(1.5..=max_width).contains(&(b.y - a.y)) { continue; }
             let rings: Vec<_> = p.rings.into_iter().filter(|r| geom::ring_area(r).abs() > 0.45).map(|mut r| {
                 r.push(r[0]);
                 let mut line = geom::simplify(&r, 0.12);
@@ -256,9 +256,32 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas, road: usize, spot: Spot) {
     let patch = Patch::of(photo, spot, [16., r.width / 2. + 15.]);
     let white = patch.map(|[r, g, b]| r.min(g).min(b));
     for (row, count, pitch) in teeth(&patch.map(contrast)) { paint_row(canvas, photo, Country::CH, spot, row, count, pitch); }
+    paint_hatches(canvas, spot, hatches(&white, 190., 8.));
+}
+
+// In a flared lane the bicycle pocket can abut a triangular splitter.
+// Align the grid with the pocket to keep thin borders connected. Permit
+// faded white paint only around two substantial pockets of bare asphalt.
+pub(super) fn beside_cycle(photo: &map_core::Photo, canvas: &mut Canvas, bike: Spot) {
+    let spot = Spot { at: bike.point(0., -4.), ..bike };
+    let patch = Patch::of(photo, spot, [11., 4.5]);
+    let white = patch.map(|[r, g, b]| if r.min(g) - b > 15. { 0. } else { r.min(g).min(b) });
+    for minimum in [190., 184., 178., 174., 172., 168.] {
+        let hatches: Vec<_> = hatches(&white, minimum, 9.).into_iter().filter(|p| {
+            let [a, b] = p.bounds();
+            a.x < 0. && b.x > 0. && b.y > 2.8 && p.rings.iter().skip(1).filter(|r| geom::ring_area(r).abs() > 1.).count() >= 2
+        }).collect();
+        if !hatches.is_empty() {
+            paint_hatches(canvas, spot, hatches);
+            break;
+        }
+    }
+}
+
+fn paint_hatches(canvas: &mut Canvas, spot: Spot, hatches: Vec<Polygon>) {
     let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: 0.8 };
     let point = |p: P| spot.point(p.x, p.y);
-    for hatch in hatches(&white) {
+    for hatch in hatches {
         let polygon = Polygon::new(hatch.rings.into_iter().map(|r| r.into_iter().map(point).collect()).collect());
         let outline = Polygon::new(vec![polygon.rings[0].clone()]);
         if canvas.put(ink, polygon, 0.8) {
@@ -411,12 +434,24 @@ mod tests {
             (0. ..=10.).contains(&s) && (0. ..=edge).contains(&y)
                 && (y < 0.22 || edge - y < 0.22 || s > 9.7 || bars && (s - 0.6 * y - 5.).abs() < 0.3)
         });
-        let polygons = hatches(&island(true));
+        let polygons = hatches(&island(true), 190., 8.);
         assert_eq!(polygons.len(), 1);
         assert_eq!(polygons[0].rings.len(), 3);
         assert!(polygons[0].contains(P::new(0.5, 0.8)));
         assert!(!polygons[0].contains(P::new(2., 0.8)));
-        assert!(hatches(&island(false)).is_empty());
+        assert!(hatches(&island(false), 190., 8.).is_empty());
+    }
+
+    #[test]
+    fn a_wide_faded_splitter_needs_the_cycle_pocket_search() {
+        let white = sample(|x, y| {
+            let s = x + 5.;
+            let t = y + 4.1;
+            (0. ..=10.).contains(&s) && (0. ..=0.82 * s).contains(&t)
+                && (t < 0.25 || 0.82 * s - t < 0.25 || s > 9.7 || (s + t * 0.5 - 7.).abs() < 0.3)
+        });
+        assert!(hatches(&white, 174., 8.).is_empty());
+        assert_eq!(hatches(&white, 174., 9.).len(), 1);
     }
 
     #[test]

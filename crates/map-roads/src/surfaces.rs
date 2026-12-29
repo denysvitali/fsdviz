@@ -31,7 +31,7 @@ struct Survey {
 }
 
 impl Survey {
-    fn new(inputs: &Inputs, net: &Network, circles: &Circuits) -> Self {
+    fn new(inputs: &Inputs, net: &Network, circles: &Circuits, cycles: &Shape) -> Self {
         let of = |kind: &str| {
             let ground = |f: &&Feature| f.is("survey:surface", kind) && tags::structure(&f.tags) == Structure::Ground;
             Shape::union(inputs.features.iter().filter(ground).filter_map(|f| match &f.geometry { Geometry::Area(p) => Some(p.clone()), _ => None }))
@@ -55,7 +55,10 @@ impl Survey {
         // inwards than the usual allowance either side of a centreline.
         let road = if road.is_empty() { road } else {
             let flares = net.arms.values().filter_map(|arms| Fork::new(net, arms)).flat_map(|fork| fork.surveyed(&road, &walk, &island));
-            road.and(&Shape::union(driven.chain(returns).chain(circles.interiors().cloned()).chain(flares)))
+            // A separate asphalt cycle track has surveyed kerbs too, but
+            // its centreline is deliberately outside the driving network.
+            let tracks = cycles.buffer(1.);
+            road.and(&Shape::union(driven.chain(returns).chain(circles.interiors().cloned()).chain(flares).chain(tracks.0)))
         };
         Self { road: road.minus(&walk).minus(&island), walk, island }
     }
@@ -648,9 +651,9 @@ fn between(net: &Network) -> Between {
     out
 }
 
-/// Paths and squares for pedestrians, paved ones only.
-fn walks(inputs: &Inputs) -> Vec<Polygon> {
-    let mut out = vec![];
+/// Paved paths and squares. Separate asphalt cycle tracks stay at road level.
+fn paths(inputs: &Inputs) -> (Shape, Shape) {
+    let (mut walks, mut cycles) = (vec![], vec![]);
     for f in &inputs.features {
         let class = f.tag("highway").unwrap_or("");
         if !matches!(class, "footway" | "pedestrian" | "path" | "cycleway") || tags::structure(&f.tags) != Structure::Ground || tags::unpaved(&f.tags)
@@ -660,6 +663,7 @@ fn walks(inputs: &Inputs) -> Vec<Polygon> {
         }
         let paved = f.tag("surface").is_some() || matches!(class, "pedestrian" | "cycleway") || f.is("footway", "sidewalk");
         if !paved { continue; }
+        let out = if class == "cycleway" && f.is("surface", "asphalt") && f.evidence == Evidence::Mapped { &mut cycles } else { &mut walks };
         match &f.geometry {
             Geometry::Area(p) => out.push(p.clone()),
             Geometry::Line(nodes) => {
@@ -671,7 +675,7 @@ fn walks(inputs: &Inputs) -> Vec<Polygon> {
             Geometry::Point(_) => {}
         }
     }
-    out
+    (Shape::union(walks), Shape::union(cycles))
 }
 
 /// Two rounded halves with a level gap between them for whoever crosses.
@@ -844,7 +848,8 @@ fn shoulders(road: &map_core::Road, tags: &map_core::Tags, m: f64) -> [f64; 2] {
 
 pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     let circles = Circuits::new(inputs, net);
-    let survey = Survey::new(inputs, net, &circles);
+    let (paths, cycles) = paths(inputs);
+    let survey = Survey::new(inputs, net, &circles, &cycles);
     let mut edges = photo_edges(inputs, net, &survey);
     let mainlines: BTreeMap<_, _> = inputs.features.iter().filter(|f| f.is("highway", "motorway")).map(|f| (f.id, &f.tags)).collect();
     for (road, edge) in net.roads.iter().zip(&mut edges) {
@@ -913,7 +918,8 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     let roads = Index::new(net.roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] }));
     let mut asphalt = Shape(asphalt.0.into_iter().filter(|p| {
         if p.area() > 60. * net.frame.metre(p.rings[0][0]).powi(2) || !whole(p, &net.frame) { return true; }
-        // A small painted centre is road even without a line through it.
+        // A short cycle track or painted centre can have no driving line.
+        if !cycles.is_empty() && !cycles.and(&p.clone().into()).is_empty() { return true; }
         if !mapped.is_empty() && !mapped.and(&p.clone().into()).is_empty() { return true; }
         roads.segments(p.bounds()).into_iter().any(|(r, j)| {
             let w = [net.roads[r].line[j], net.roads[r].line[j + 1]];
@@ -974,8 +980,10 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     islands.extend(refuges.0);
     let island = Shape::union(islands).minus(&asphalt);
 
+    // Outside the survey use the mapped width. Never turn a refuge,
+    // median or surveyed sidewalk into a piece of road.
+    let asphalt = if cycles.is_empty() { asphalt } else { asphalt.or(&cycles.minus(&survey.walk).minus(&island)) };
     // Join a path to the sidewalk or kerb it runs along.
-    let paths = Shape::union(walks(inputs));
     let walks = Shape::union(paved.sidewalk).or(&paths).minus(&Shape::union(between.apart));
     let walks = walks.or(&survey.walk);
     let seams = close(&walks.or(&asphalt), &paths, paths.bounds());

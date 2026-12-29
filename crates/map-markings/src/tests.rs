@@ -117,7 +117,10 @@ fn a_zebra_straddles_a_bridge_end_but_never_the_road_below() {
         asphalt: Polygon::rectangle([P::new(-20., -4.), P::new(30., 4.)]).into(),
         ..Default::default()
     };
-    for (i, s, x) in [(0, 19.5, -0.5), (1, 0.5, 0.5)] {
+    for (i, s, x, end) in [(0, 19.5, -0.5, 0.), (1, 0.5, 0.5, 0.), (1, 0.5, 0.5, 1.2)] {
+        let deck = geom::stroke(&[P::new(-20., 0.), P::new(end, 0.)], roads.roads[0].width, geom::Cap::Butt);
+        roads.decks[0].outline = deck.clone();
+        roads.decks[0].asphalt = deck;
         roads.sites = vec![site(i, s)];
         let m = build(&inputs(Country::CH), &roads);
         check(&m, &roads);
@@ -126,7 +129,7 @@ fn a_zebra_straddles_a_bridge_end_but_never_the_road_below() {
         assert_eq!(bars.len(), 12);
         for bar in bars {
             let [lo, hi] = bar.polygon.bounds();
-            let (a, b) = if bar.deck.is_some() { (x - 2., 0.) } else { (0., x + 2.) };
+            let (a, b) = if bar.deck.is_some() { (x - 2., end) } else { (end, x + 2.) };
             assert!((lo.x - a).abs() < 0.01 && (hi.x - b).abs() < 0.01);
         }
     }
@@ -1136,4 +1139,26 @@ fn yellow_lines_and_crossings_are_not_legends() {
     let mut canvas = Canvas::new(&roads, scene.within);
     legends::paint(&scene, &mut canvas);
     assert!(canvas.paint.is_empty());
+}
+
+#[test]
+fn measured_dividers_pass_a_side_street_only_where_paint_is_visible() {
+    let roads = town(vec![
+        road(&[[-20., 0.], [0., 0.]]), road(&[[0., 0.], [20., 0.]]), road(&[[0., 0.], [0., 20.]])
+    ], vec![]);
+    for gap in [0., 2.] {
+        let image: Vec<_> = (0..500 * 500).map(|i| {
+            let x = (f64::from(i % 500) - 249.5) * 0.1;
+            let y = (249.5 - f64::from(i / 500)) * 0.1;
+            [if y.abs() < 0.1 && x.abs() >= gap { 230 } else { 120 }; 3]
+        }).collect();
+        let mut input = inputs(Country::CH);
+        input.photo = Some(map_core::Photo::new(500, &image, P::splat(250.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+        let m = build(&input, &roads);
+        check(&m, &roads);
+        for x in [-1., 1.] {
+            let hit = of(&m, Marking::Lane).into_iter().find(|p| p.polygon.contains(P::new(x, 0.)));
+            assert_eq!(hit.map(|p| p.evidence), (gap == 0.).then_some(Evidence::Detected));
+        }
+    }
 }

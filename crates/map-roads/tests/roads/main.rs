@@ -640,6 +640,37 @@ fn a_street_goes_on_across_a_surveyed_square() {
 }
 
 #[test]
+fn a_separate_asphalt_cycle_track_keeps_its_surveyed_kerbs() {
+    let mut place = Place::new(flat);
+    place.way("highway=secondary oneway=yes lanes=2 cycleway:left=separate", &[[-60., -9.], [60., -9.]])
+        .way("highway=cycleway surface=asphalt oneway=no", &[[-50., 0.], [50., 0.]])
+        .area("survey:surface=road", &[[-40., -1.75], [40., -1.75], [40., 1.75], [-40., 1.75]])
+        .area("survey:surface=walk", &[[-50., 1.75], [50., 1.75], [50., 4.], [-50., 4.]])
+        .area("survey:surface=island", &[[9., -2.], [11., -2.], [11., -0.5], [9., -0.5]]);
+    let (roads, _) = place.build();
+    assert_eq!(roads.roads.len(), 1);
+    for y in [-1.65, 0., 1.65] { assert!(roads.asphalt.contains(P::new(0., y))); }
+    assert!(roads.sidewalk.contains(P::new(0., 2.)));
+    assert!(roads.island.contains(P::new(10., -1.)));
+    assert!(!roads.asphalt.contains(P::new(0., -2.)));
+}
+
+#[test]
+fn only_mapped_ground_cycle_tracks_supply_asphalt() {
+    let mut place = Place::new(flat);
+    for (y, extra) in [(0., ""), (5., "cycleway=crossing"), (10., "bridge=yes"), (15., "tunnel=yes"), (20., "indoor=yes")] {
+        place.way(&format!("highway=cycleway width=3 surface=asphalt {extra}"), &[[-7., y], [7., y]]);
+    }
+    place.way("highway=footway surface=asphalt", &[[-7., 25.], [7., 25.]])
+        .way("highway=cycleway surface=paving_stones", &[[-7., 30.], [7., 30.]])
+        .area("survey:surface=walk", &[[-2., 1.], [2., 1.], [2., 2.], [-2., 2.]]);
+    let (roads, _) = place.build();
+    assert!(roads.asphalt.contains(P::new(-5., 1.4)));
+    assert!(roads.sidewalk.contains(P::new(0., 1.4)));
+    for y in [5., 10., 15., 20., 25., 30.] { assert!(!roads.asphalt.contains(P::new(0., y))); }
+}
+
+#[test]
 fn sidewalks_stop_at_buildings() {
     let mut place = Place::new(flat);
     place.way("highway=residential sidewalk=both width=6", &[[-60., 0.], [60., 0.]])

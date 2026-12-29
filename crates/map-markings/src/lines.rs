@@ -298,8 +298,24 @@ impl Sight {
     }
 }
 
-/// Paints the lines as measured.
-pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Track, sight: &Sight, arrows: std::ops::Range<usize>) {
+/// A stripe crossing a road split must be visible on both sides along
+/// a through road. Never use a gap filled under a car as evidence.
+fn through(scene: &Scene, index: usize, track: &Track, line: &ridges::Line, start: bool) -> bool {
+    let road = &scene.roads.roads[index];
+    let (node, s, sign) = if start { (road.from, 0., -1.) } else { (road.to, track.length(), 1.) };
+    let visible = |a: f64, b: f64| line.pieces.iter().filter(|p| p.seen)
+        .map(|p| (p.to.min(b) - p.from.max(a)).max(0.)).sum::<f64>();
+    if visible(s - 12., s) < 3. || visible(s, s + 12.) < 3. { return false; }
+    let heading = track.along(s) * sign;
+    scene.junctions.arms[&node].iter().any(|&(j, first)| {
+        let Some(next) = &scene.tracks[j] else { return false };
+        let away = if first { next.along(0.) } else { -next.along(next.length()) };
+        j != index && scene.decks[j] == scene.decks[index] && heading.dot(away) > 0.95
+    })
+}
+
+/// Paint each measured piece once, either before or after blocking junctions.
+pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Track, sight: &Sight, arrows: std::ops::Range<usize>, junction: bool) {
     let road = &scene.roads.roads[index];
     // Roof edges can look like another white line through a turn lane.
     // Reject one only where a neighbouring divider and an arrow agree.
@@ -347,8 +363,16 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
             material: if line.yellow { Material::PaintYellow } else { Material::PaintWhite }, kind, deck: scene.decks[index],
             evidence: if seen { Evidence::Detected } else { Evidence::Inferred }, confidence: line.confidence * if seen { 1. } else { 0.5 },
         };
+        let [start, end] = scene.junctions.cuts[index];
+        let strong = kind == Marking::Lane && !line.yellow && line.confidence >= 0.9 && !rules::fast(road);
+        let at_start = strong && start > 0. && through(scene, index, track, line, true);
+        let at_end = strong && end > 0. && through(scene, index, track, line, false);
         for p in &line.pieces {
             let (from, to) = (p.from.max(0.), p.to.min(track.length()));
+            let enters = start > 0. && from < start;
+            let exits = end > 0. && to > track.length() - end;
+            let early = p.seen && (enters || exits) && (!enters || at_start) && (!exits || at_end);
+            if early != junction { continue; }
             for k in (from / PIECE).floor() as i64..=(to / PIECE).floor() as i64 {
                 let (a, b) = ((k as f64 * PIECE).max(from), ((k + 1) as f64 * PIECE).min(to));
                 if b - a < 0.3 || !scene.near(track.at((a + b) / 2., 0.)) { continue; }
