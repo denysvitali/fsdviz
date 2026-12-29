@@ -88,6 +88,12 @@ fn owns(local: &Local, [a, b]: [P; 2]) -> bool {
     if on_rim(local, a, b) { local.owns(p + (b - a).normalize_or_zero().perp() * 0.01) } else { local.owns(p) }
 }
 
+// Ground and concrete are clipped and rounded separately. Return a
+// narrow ledge beneath both sides of the joint to close hairline gaps.
+fn ledge(part: &Shape) -> Shape {
+    part.buffer(0.025).minus(&part.buffer(-0.025))
+}
+
 impl Gallery {
     pub fn new(galleries: &Galleries, deck: &Deck, roads: &Roads, surface: &Surface, taken: &Shape, land: &[(Material, Shape)]) -> Self {
         if deck.structure != Structure::Tunnel { return Self::default(); }
@@ -122,6 +128,30 @@ impl Gallery {
         result
     }
 
+    /// A lower bore can remove the ground over a buried part of the
+    /// gallery. Give just that part a slab too, on the gallery's grade.
+    pub fn roof(&self, index: usize, decks: &[Deck], hoods: &mut [Shape]) {
+        if self.panels.is_empty() { return; }
+        let deck = &decks[index];
+        let mut extra = vec![];
+        for (other, hood) in decks.iter().zip(hoods.iter()) {
+            if std::ptr::eq(deck, other) || hood.is_empty() { continue; }
+            for piece in hood.and(&deck.outline).0 {
+                let p = piece.centroid();
+                if other.height(p) + other.bore.depth() < deck.height(p) { extra.push(piece); }
+            }
+        }
+        if !extra.is_empty() { hoods[index] = hoods[index].or(&Shape(extra)); }
+    }
+
+    pub(super) fn seal(&self, out: &mut Builder, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape) {
+        if self.panels.is_empty() { return; }
+        let joint = ledge(hood).and(&deck.outline);
+        cells(&joint, local.rim, surface.step(), &mut |piece| out.fan(true, piece, |p| {
+            local.at(p, deck.ceiling(p, surface.at(p)) + Bore::COVER - 0.1)
+        }));
+    }
+
     /// A straight rim can lose a collinear vertex between ways. Keep
     /// both the opening and its fascia on the gallery side of that cut.
     pub(super) fn cuts(&self, deck: &Deck, surface: &Surface, a: P, b: P) -> Vec<P> {
@@ -147,6 +177,7 @@ impl Gallery {
         let rock = mesh(meshes, Material::Rock);
         rock.edge();
         cells(part, local.rim, surface.step(), &mut |piece| rock.fan(true, piece, |p| local.at(p, floor(p))));
+        cells(&ledge(part), local.rim, surface.step(), &mut |piece| rock.fan(true, piece, |p| local.at(p, floor(p) - 0.05)));
         let beyond = |a: P, b: P| (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.02;
         curtain(rock, local, surface, part, |a, b| !deck.outline.contains(beyond(a, b)), |p| [floor(p), surface.at(p)]);
     }
@@ -270,6 +301,31 @@ mod tests {
         let bay = Polygon::rectangle([P::new(76., 75.57), P::new(76.3, 77.)]);
         d.asphalt = d.asphalt.or(&bay.into());
         assert!(!Gallery::default().add(&d, &surface, edge));
+    }
+
+    #[test]
+    fn the_open_cut_of_a_lower_tunnel_exposes_the_gallery_roof() {
+        let town = fixture::town();
+        let ground = Ground::new(&town.frame, &town.terrain);
+        let gallery = tunnel(vec![P::new(20., 80.), P::new(140., 80.)]);
+        let mut crossing = tunnel(vec![P::new(80., 20.), P::new(80., 140.)]);
+        let mut opening = Gallery::default();
+        let edge = [P::new(72., 75.), P::new(78., 75.)];
+        assert!(opening.add(&gallery, &Surface { ground: &ground, stride: 1 }, edge));
+        let exposed = Shape::from(Polygon::rectangle([P::new(20., 75.), P::new(65., 85.)]));
+        for drop in [0., 15.] {
+            crossing.heights.fill(400. - drop);
+            let decks = [gallery.clone(), crossing.clone()];
+            let mut roofs = [exposed.clone(), crossing.outline.clone()];
+            Gallery::default().roof(0, &decks, &mut roofs);
+            assert!(!roofs[0].contains(P::splat(80.)));
+            opening.roof(0, &decks, &mut roofs);
+            assert_eq!(roofs[0].contains(P::splat(80.)), drop > 0.);
+            assert!(roofs[0].contains(P::new(55., 80.)));
+            assert!(!roofs[0].contains(P::new(70., 80.)));
+            assert!(!roofs[0].contains(P::new(80., 90.)));
+            assert_eq!(roofs[1].area(), crossing.outline.area());
+        }
     }
 
     #[test]

@@ -552,7 +552,7 @@ fn joined(deck: &Deck, near: &[&Deck], a: P, b: P) -> bool {
 /// Walls and ceiling of a tunnel, all the way, and from outside whatever of it
 /// the ground doesn't cover (`hood`).
 #[expect(clippy::too_many_arguments)]
-fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], [outline, asphalt, walk]: [&Shape; 3], sides: &[[P; 2]], gallery: &Gallery) {
+fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], [outline, asphalt, walk]: [&Shape; 3], gallery: &Gallery) {
     let tile = local.shape();
     let ceiling = |p: P| deck.ceiling(p, surface.at(p));
     let top = |p: P| ceiling(p) + Bore::COVER;
@@ -575,7 +575,10 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
         let foot = |p| deck.height(p).min(surface.at(p) - 0.1);
         wall(lining, local, [b, a], [foot(b), foot(a)], [top(b), top(a)], 0);
     };
-    if !gallery.walls(local, &mut side) { run(sides, &mut side); }
+    if !gallery.walls(local, &mut side) {
+        let sides: Vec<_> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
+        run(&sides, &mut side);
+    }
     lining.edge();
     if let Some(profile) = profile {
         profile.draw(lining, local, surface, asphalt, walk);
@@ -601,6 +604,7 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     if hood.is_empty() { return; }
     out.edge();
     cells(&hood, local.rim, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, top(p))));
+    gallery.seal(out, local, surface, deck, &hood);
     for ring in hood.0.iter().flat_map(|p| &p.rings) {
         for i in 0..ring.len() {
             let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
@@ -692,6 +696,10 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     // across the lanes. Only a real strip of sidewalk has a kerb.
     let sidewalk = |a: P, b: P| walk.contains((a + b) / 2. + (b - a).normalize_or_zero().perp() * 0.03);
     curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [height(p), height(p) + KERB]);
+    if deck.structure == Structure::Tunnel {
+        bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], gallery);
+        return pavement;
+    }
     // The ends stay open for traffic.
     let sides: Vec<[P; 2]> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
     let run = |emit: &mut dyn FnMut(P, P)| {
@@ -703,10 +711,6 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
             }
         }
     };
-    if deck.structure == Structure::Tunnel {
-        bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], &sides, gallery);
-        return pavement;
-    }
     flat(mesh(meshes, Material::Concrete), &outline, -SLAB, false);
     // One bridge has no edge where its decks meet.
     let bounds = deck.outline.bounds();

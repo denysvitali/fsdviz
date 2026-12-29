@@ -130,11 +130,11 @@ impl<'a> World<'a> {
         let pools = Pools::place(inputs, environment);
         let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
         let surface = Surface { ground, stride: 1 };
-        let hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
+        let mut hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
         let sides = Galleries::new(inputs, roads, ground);
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
         let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
-        let galleries = roads.decks.iter().map(|d| solid::Gallery::new(&sides, d, roads, &surface, &taken, &environment.land)).collect();
+        let galleries: Vec<_> = roads.decks.iter().map(|d| solid::Gallery::new(&sides, d, roads, &surface, &taken, &environment.land)).collect();
         let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
         let paved = landmarks.paving(paved, &environment.buildings);
@@ -183,6 +183,7 @@ impl<'a> World<'a> {
             (t, Cover { ground: layers, cuts })
         }).collect();
         let barriers = solid::Barriers::new(inputs, &environment.barriers, ground, &roads.decks, &hoods);
+        for (i, g) in galleries.iter().enumerate() { g.roof(i, &roads.decks, &mut hoods); }
         Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, planted, landmarks, pools, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
@@ -813,6 +814,9 @@ mod tests {
                         let over = |lo, hi| triangles.iter().any(|(_, t)| hit(at(lo), at(hi), *t));
                         assert!(!over(0.05, low - 0.01), "intrusion at {x} + {dx}, offset {offset}");
                         assert!(over(low - 0.01, 5.3), "no roof at {x} + {dx}, offset {offset}");
+                        let slab = low + map_core::Bore::COVER;
+                        assert!(triangles.iter().any(|(m, t)| *m != Material::TunnelLining && hit(at(slab - 0.01), at(20.), *t)),
+                            "no cover over the lining at {x} + {dx}, offset {offset}");
                     }
                     let up = hits(x + dx, 1.61, 7.);
                     assert_eq!(up, [Material::TunnelLining], "uphill at {x} + {dx}");
