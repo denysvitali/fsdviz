@@ -81,6 +81,14 @@ followed by `map build ch-transit@1/48` and `map validate`.
 | `ch-transit` | Switzerland | A1 A2 A4 A14 |
 | `at-transit` | Austria | A1 A2 A9 A10 A11 A13 A14 |
 | `si-transit` | Slovenia | A1 A2 A3 A4 A5 |
+| `it-transit-nw` | Nord-Ovest | A1 A4 A9 A58 |
+| `it-transit-ne` | Nord-Est | A1 A1var A4 A22 A23 |
+| `it-transit-centre` | Centro | A1 A1dir A1var |
+| `it-transit-south` | Sud | A1 A2 A2dir A2dirNA A2dirRC |
+
+The four Italian corridors use [regional extracts](https://download.geofabrik.de/europe/italy.html),
+which overlap at their borders. They use OSM and terrain data. Fetch the
+individual plaza regions for the local orthophotos and photo-derived paint.
 
 Check the columns against the pinned country extract after updating its
 URL and checksum. Add `--emit` to print replacement columns for review.
