@@ -158,11 +158,20 @@ impl SceneLayer for WorldLayer {
 #[test]
 fn only_lasting_slowness_costs_detail() {
     let mut p = Patience::default();
-    for t in 0..100 { p.watch(t % 20 != 0, 80., f64::from(t) * 100.); }
+    // End the intermittent pressure with a recovery at 10 s.
+    for t in 0..=100 { p.watch(t % 20 != 0, 100., f64::from(t) * 100.); }
     assert_eq!(p.level, Detail::Full);
-    for t in 100..130 { p.watch(true, 80., f64::from(t) * 100.); }
-    assert_eq!(p.level, Detail::Balanced);
-    for t in 130..300 { p.watch(true, 80., f64::from(t) * 100.); }
+    // The first frame measured at Balanced starts a new clock at 2.6 s.
+    for elapsed in (0..=8000).step_by(100) {
+        p.watch(true, 100., 10_100. + f64::from(elapsed));
+        let expected = match elapsed {
+            ..2500 => Detail::Full,
+            2500..4100 => Detail::Balanced,
+            4100..7600 => Detail::Low,
+            _ => Detail::Off,
+        };
+        assert_eq!(p.level, expected, "after {elapsed} ms of sustained pressure");
+    }
     p.watch(false, 16., 40_000.);
     assert_eq!(p.level, Detail::Off);
 }
