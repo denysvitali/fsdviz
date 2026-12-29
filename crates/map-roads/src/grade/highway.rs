@@ -10,6 +10,12 @@ const CROSSFALL: f64 = 0.075;
 /// Outside lane to check as a fraction of the half width.
 const TRACK: f64 = 0.66;
 
+/// Reserve the same outside lane for a highway that we fit on the mesh.
+/// Otherwise its outermost track can lift a parallel street out of its cut.
+fn outside_track(lanes: u32) -> f64 {
+    TRACK.max(1. - 1. / f64::from(lanes.max(1)))
+}
+
 /// Even a short run can clip two triangles between consecutive probes
 /// close to a grid corner. Split the sampling intervals at all three
 /// families of grid lines and visit the interior of every piece.
@@ -196,7 +202,11 @@ impl Profile {
         let mut layers: BTreeSet<_> = self.samples.iter().enumerate().filter(|(_, s)| s.highway)
             .map(|(i, _)| sunk.cut[i]).collect();
         if !portals.is_empty() { layers.insert(None); }
-        let width = |s: &super::Sample| if s.bank { s.half } else { s.half * TRACK };
+        let width = |s: &super::Sample| {
+            if s.bank { s.half }
+            else if s.highway { s.half * outside_track(s.lanes) }
+            else { s.half * TRACK }
+        };
         let paths = vec![std::cell::OnceCell::new(); sunk.ends.len()];
         for layer in layers {
             let owner = ground.cuts.iter().position(|c| Some(c.id) == layer);
@@ -248,8 +258,9 @@ impl Profile {
             // can undercount the toll gates.
             let bank = start.bank && end.bank;
             let half = start.half.min(end.half);
-            let lanes = start.lanes.min(end.lanes).max(1) as i32;
-            let outside = 1. - 1. / f64::from(lanes);
+            let lanes = start.lanes.min(end.lanes);
+            let outside = outside_track(lanes);
+            let lanes = lanes as i32;
             let (tracks, reach) = if bank {
                 let fill = (start.half.max(end.half) / (4. * start.metre)).ceil() as i32;
                 (fill.max(lanes - 1).max(1), 0.96)
@@ -663,6 +674,29 @@ mod tests {
             let x = f64::from(x);
             assert!(ground.floor(P::new(x, 3.3)) > 399.);
             assert!(ground.floor(P::new(x, 6.6)) < 395.);
+        }
+    }
+
+    #[test]
+    fn a_four_lane_ramp_leaves_the_parallel_street_in_its_cut() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(405.);
+        let mut ramp = way(1, "motorway_link", "15", vec![(1, P::new(-80., 0.)), (2, P::new(80., 0.))]);
+        ramp.tags.insert("lanes".into(), "4".into());
+        inputs.features = vec![
+            ramp,
+            way(2, "tertiary", "7", vec![(3, P::new(-75., 9.4)), (4, P::new(75., 9.4))]),
+        ];
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+        profile.cut(&[(profile.node(3).unwrap(), 0.)], 5., 150.);
+        let ground = profile.shape(&bare);
+        for x in -50..=50 {
+            let lane = P::new(f64::from(x), 1.5 * 3.75);
+            let street = P::new(f64::from(x), 9.4);
+            assert!(ground.cuts.iter().all(|c| !c.contains(lane)));
+            assert!((ground.floor(lane) - 405.).abs() < 0.05);
+            assert!((ground.floor(street) - 400.).abs() < 0.05);
         }
     }
 
