@@ -2,8 +2,8 @@
 //! another bore. Limit the total grade throughout the connected decks,
 //! including the grade of the underlying reference profile.
 use super::{interpolate, Chain, Decks, Pass, CLEAR, GRADE, RISE, STEP};
-use crate::{grade::Profile, graph::Network, tags};
-use map_core::{geom, Bore, Ground, Structure, MARGIN};
+use crate::{grade::{Profile, EDGE}, graph::Network, tags};
+use map_core::{geom, Bore, Ground, Structure, MARGIN, P};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Point = (usize, usize); // local chain and sample
@@ -97,28 +97,88 @@ fn bridges<'a>(decks: &'a Decks) -> impl Iterator<Item = (usize, &'a Pass, usize
     })
 }
 
-/// Stations on the two alignments that share a tunnel floor, by chain.
+/// A ramp and a neighbouring lane can share one bridge for the
+/// crossing, even when their ways never meet. Look for overlapping
+/// crossings of the same span, on either side of the flyover.
+fn neighbouring_ramps(decks: &Decks) -> BTreeSet<(usize, usize)> {
+    let mut pairs = BTreeSet::new();
+    let mut on = BTreeMap::<_, Vec<(usize, P, f64)>>::new();
+    for (c, pass, o) in bridges(decks) {
+        for (span, i, half) in [(c, o, pass.half), (o, c, pass.under)] {
+            let crossings = on.entry(span).or_default();
+            for &(j, at, other) in crossings.iter() {
+                if i != j && pass.at.distance(at) <= half + other { pairs.insert((i.min(j), i.max(j))); }
+            }
+            crossings.push((i, pass.at, half));
+        }
+    }
+    let ramp = |c: usize| decks.chains[c].roads.iter().any(|&(r, _)| {
+        matches!(decks.net.roads[r].class.as_str(), "motorway_link" | "trunk_link")
+    });
+    pairs.retain(|&(a, b)| ramp(a) || ramp(b));
+    pairs
+}
+
+/// A way split can change the layer. Use both ends of each matching
+/// segment and interpolate where the outside edges separate.
+fn shared_stations(decks: &Decks, a: usize, b: usize) -> Vec<(f64, f64)> {
+    let (source, target) = (&decks.chains[a], &decks.chains[b]);
+    let projected = source.line.iter().zip(&source.stations).map(|(&p, &s)| {
+        let (t, d) = geom::project(&target.line, p);
+        (s, t, d)
+    });
+    if decks.sign(a) < 0. {
+        return projected.filter_map(|(s, t, d)| (d <= 8.).then_some((s, t))).collect();
+    }
+    let mut out = vec![];
+    let projected: Vec<_> = projected.collect();
+    for (i, w) in projected.windows(2).enumerate() {
+        let [(s0, t0, d0), (s1, t1, d1)] = [w[0], w[1]];
+        if t0 == t1 { continue; }
+        let middle = (t0 + t1) / 2.;
+        let j = target.stations.partition_point(|&at| at < middle).saturating_sub(1).min(target.line.len() - 2);
+        let left = &decks.net.roads[source.road_at(i)];
+        let right = &decks.net.roads[target.road_at(j)];
+        if !left.oneway || !right.oneway || left.layer != right.layer
+            || tags::kind(&left.class) != tags::kind(&right.class)
+            || !(left.class.ends_with("_link") || right.class.ends_with("_link")) { continue; }
+        let u = (source.line[i + 1] - source.line[i]).normalize_or_zero();
+        let v = (target.line[j + 1] - target.line[j]).normalize_or_zero();
+        if u.dot(v).abs() < 0.94 { continue; }
+        let reach = (left.width + right.width) / 2. + 2. * EDGE;
+        if d0 <= reach { out.push((s0, t0)); }
+        if (d0 <= reach) != (d1 <= reach) {
+            let f = (reach - d0) / (d1 - d0);
+            out.push((s0 + f * (s1 - s0), t0 + f * (t1 - t0)));
+        }
+        if d1 <= reach { out.push((s1, t1)); }
+    }
+    out.dedup();
+    out
+}
+
+/// Stations on the two alignments that share one surface, by chain.
 type Floors = BTreeMap<usize, BTreeMap<usize, Vec<(f64, f64)>>>;
 
-/// A portal on one side can lie between two samples on the other.
+/// A portal or a change of grade on one side can lie between two samples on the other.
 /// Insert the projected station there so the grade and crossfall bounds
 /// work in both directions, including back from a fixed approach.
-pub(super) fn align_bores(decks: &mut Decks, shared: &[[usize; 2]]) -> Floors {
+pub(super) fn align(decks: &mut Decks, shared: &[[usize; 2]]) -> Floors {
     let mut pairs = Floors::new();
-    if shared.is_empty() { return pairs; }
-    let mut chain = vec![None; decks.net.roads.len()];
-    for (i, c) in decks.chains.iter().enumerate() {
-        for &(r, _) in &c.roads { chain[r] = Some(i); }
+    let mut neighbours = neighbouring_ramps(decks);
+    if !shared.is_empty() {
+        let mut chain = vec![None; decks.net.roads.len()];
+        for (i, c) in decks.chains.iter().enumerate() {
+            for &(r, _) in &c.roads { chain[r] = Some(i); }
+        }
+        for &[a, b] in shared {
+            let (Some(i), Some(j)) = (chain[a], chain[b]) else { continue };
+            if i != j { neighbours.insert((i.min(j), i.max(j))); }
+        }
     }
-    for &[a, b] in shared {
-        let (Some(i), Some(j)) = (chain[a], chain[b]) else { continue };
-        if i == j || pairs.get(&i).is_some_and(|v| v.contains_key(&j)) { continue; }
+    for (i, j) in neighbours {
         for (u, v) in [(i, j), (j, i)] {
-            let source = &decks.chains[u];
-            let target = &decks.chains[v];
-            for (&p, &s) in source.line.iter().zip(&source.stations) {
-                let (t, d) = geom::project(&target.line, p);
-                if d > 8. { continue; }
+            for (s, t) in shared_stations(decks, u, v) {
                 pairs.entry(u).or_default().entry(v).or_default().push((s, t));
                 pairs.entry(v).or_default().entry(u).or_default().push((t, s));
             }

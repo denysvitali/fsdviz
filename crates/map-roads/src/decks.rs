@@ -125,7 +125,7 @@ pub(super) fn shared_bores(inputs: &Inputs, net: &Network) -> Vec<[usize; 2]> {
 
 pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, pairs: &[[usize; 2]], notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
     let mut decks = Decks::new(net, inputs);
-    let floors = grades::align_bores(&mut decks, pairs);
+    let floors = grades::align(&mut decks, pairs);
     let groups = grades::groups(&decks, profile, &floors);
     let mut ground = profile.shape(bare);
     let wants = decks.wants(&ground);
@@ -941,7 +941,11 @@ impl<'a> Decks<'a> {
                 None => ground.floor(pass.at),
                 Some(o) => {
                     let line = &self.chains[o];
-                    let heights = if levels[o].is_empty() { &common[o] } else { &levels[o] };
+                    // Highway bridges are fitted together below. A local
+                    // crest on a lower ramp may still have to come down
+                    // under another bridge. Don't inherit it by way order.
+                    let stack = !tunnel && (chain.highway(self.net) || line.highway(self.net));
+                    let heights = if stack || levels[o].is_empty() { &common[o] } else { &levels[o] };
                     interpolate(&line.stations, heights, geom::project(&line.line, pass.at).0)
                 }
             };
@@ -1457,6 +1461,14 @@ mod tests {
         assert!((high.height(join) - low.height(join)).abs() < 1e-6);
     }
 
+    fn valley(inputs: &mut Inputs) {
+        let t = &mut inputs.terrain;
+        for (i, h) in t.heights.iter_mut().enumerate() {
+            let p = t.origin + P::new((i % t.columns) as f64, (i / t.columns) as f64) * t.step;
+            *h = 400. - (20. - p.length()).clamp(0., 12.) as f32;
+        }
+    }
+
     #[test]
     fn a_low_abutment_limits_both_decks_below_a_flyover() {
         let motorway = "highway=motorway lanes=2";
@@ -1473,11 +1485,7 @@ mod tests {
             (street, &[[110, 110], [170, 170]]),
         ]);
         // All six approaches are on the rim of the same valley.
-        let t = &mut inputs.terrain;
-        for (i, h) in t.heights.iter_mut().enumerate() {
-            let p = t.origin + P::new((i % t.columns) as f64, (i / t.columns) as f64) * t.step;
-            *h = 400. - (20. - p.length()).clamp(0., 12.) as f32;
-        }
+        valley(&mut inputs);
         let (network, ground) = crate::build(&inputs);
         assert_eq!(network.decks.len(), 3);
         for deck in &network.decks {
@@ -1498,6 +1506,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_flyover_lowers_both_lanes_of_a_shared_ramp_together() {
+        let motorway = "highway=motorway lanes=2";
+        let ramp = "highway=motorway_link lanes=1 oneway=yes width=4";
+        let bridge = "highway=motorway_link lanes=1 oneway=yes width=4 bridge=yes layer=1";
+        let mut inputs = roads(&[
+            (motorway, &[[-160, 0], [-32, 0]]),
+            ("highway=motorway lanes=2 bridge=yes layer=2", &[[-32, 0], [140, 0]]),
+            (motorway, &[[140, 0], [210, 0]]),
+            (ramp, &[[-2, -210], [-2, -140]]), (bridge, &[[-2, -140], [-2, 140]]), (ramp, &[[-2, 140], [-2, 210]]),
+            (ramp, &[[2, 210], [2, 140]]), (bridge, &[[2, 140], [2, -140]]), (ramp, &[[2, -140], [2, -210]]),
+            (ramp, &[[8, 210], [8, 140]]), (bridge, &[[8, 140], [8, -140]]), (ramp, &[[8, -140], [8, -210]]),
+        ]);
+        valley(&mut inputs);
+        let (network, _) = crate::build(&inputs);
+        let [left, right, separate, upper] = &network.decks[..] else { panic!("expected four bridge ways") };
+        for (x, lower) in [(-2., left), (2., right), (8., separate)] {
+            let at = P::new(x, 0.);
+            assert!(upper.height(at) - lower.height(at) >= 4.7);
+        }
+        for y in [-16., -4., 0., 4., 16.] {
+            let at = P::new(0., y);
+            assert!((left.height(at) - right.height(at)).abs() < 0.03);
+        }
+        // The next ramp has a gap between its parapet and the shared deck.
+        assert!(separate.height(P::ZERO) > right.height(P::ZERO) + 0.5);
+    }
+
+    #[test]
+    fn the_order_of_two_spans_cannot_raise_a_flyover() {
+        let crossing = |start| {
+            let street = "highway=secondary lanes=2";
+            let motorway = "highway=motorway lanes=2";
+            let mut inputs = roads(&[
+                (street, &[[-270, 0], [-200, 0]]),
+                (start, &[[-200, 0], [-155, 0]]),
+                ("highway=secondary lanes=2 bridge=yes layer=1", &[[-155, 0], [200, 0]]),
+                (street, &[[200, 0], [270, 0]]),
+                (motorway, &[[0, -200], [0, -130]]),
+                ("highway=motorway lanes=2 bridge=yes layer=2", &[[0, -130], [0, 130]]),
+                (motorway, &[[0, 130], [0, 200]]),
+            ]);
+            // The lower street has a ridge on either side of the crossing.
+            // Its first way changes the processing order, away from both.
+            terrain(&mut inputs, |x| 400. + (10. - 0.5 * (x.abs() - 105.).abs()).max(0.));
+            let (network, _) = crate::build(&inputs);
+            let upper = network.decks.iter().find(|d| d.layer == 2).unwrap();
+            let lower = network.decks.iter().find(|d| d.layer != 2).unwrap();
+            assert!(upper.height(P::ZERO) - lower.height(P::ZERO) >= 4.7);
+            upper.height(P::ZERO)
+        };
+        let a = crossing("highway=secondary lanes=2 bridge=yes layer=1");
+        let b = crossing("highway=secondary lanes=2 bridge=yes layer=3");
+        assert!((a - b).abs() < 1e-6, "flyover changed from {a} to {b}");
     }
 
     fn check_skew_crossing(inputs: Inputs) {
