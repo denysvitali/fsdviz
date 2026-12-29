@@ -68,12 +68,21 @@ impl Door {
         wall.length() <= 5.5 && wall.normalize_or_zero().perp().dot(self.into) > 0.4
             && (-0.5..3.).contains(&v.dot(self.into)) && v.dot(self.into.perp()).abs() < 2.4
     }
+
+    /// The half-metre setback can expose grass or a drop at the end
+    /// of a raised drive. Only the floor may cross this short gap.
+    fn apron(&self, [a, b]: [P; 2], home: &Shape, [road, walk]: [&Shape; 2]) -> Shape {
+        let [p, q] = [a, b].map(|v| v - self.into * 1.25);
+        if !road.contains((p + q) / 2.) { return Shape::default(); }
+        Shape::from(Polygon::quad([p, q, b, a])).minus(road).minus(walk).minus(home)
+    }
 }
 
 struct Front<'a> {
     out: &'a mut Builder,
     local: &'a Local,
     ground: &'a map_core::Ground,
+    streets: [&'a Shape; 2],
     bottom: f64,
     top: f64,
     colour: u32,
@@ -237,8 +246,13 @@ impl Front<'_> {
             let ground = self.ground;
             let grade = |p| (ground.floor(p) + 0.03).clamp(foot, head - 2.2);
             self.band([a, b], [self.bottom; 2], [grade(a), grade(b)], self.colour);
+            let at = |p| self.local.at(p, grade(p));
             self.out.edge();
-            self.out.tinted_fan(true, &corners, |p| self.local.at(p, grade(p)), 0x737577);
+            self.out.tinted_fan(true, &corners, at, 0x737577);
+            for piece in door.apron([a, b], home, self.streets).0 {
+                let (points, faces) = piece.triangulate();
+                for f in faces { self.out.face(f.map(|i| at(points[i as usize])), 0x737577); }
+            }
             self.ledge(&corners, head, false);
             self.face([d, c], foot, head, SHADOW);
             // A rounded driveway end has several facets. Only close
@@ -295,7 +309,7 @@ impl Front<'_> {
 pub(super) fn walls(out: &mut Builder, local: &Local, surface: &Surface, around: &Around, building: &Building, [bottom, base, top]: [f64; 3]) {
     let home = Shape::from(building.polygon.clone());
     let levels = building.levels.min(((top - base) / 2.3) as u32).min(16);
-    let mut front = Front { out, local, ground: surface.ground, bottom, top, colour: building.wall_rgb };
+    let mut front = Front { out, local, ground: surface.ground, streets: around.streets, bottom, top, colour: building.wall_rgb };
     let doors = Door::entrances(around, surface, &home, [bottom, top]);
     let ramps: Vec<_> = building.polygon.rings.iter().skip(1).filter(|_| levels >= 2)
         .filter_map(|hole| Ramp::mapped(around.inputs, &home, hole)).collect();
@@ -420,7 +434,7 @@ mod tests {
             ground.heights[i] = 405. + (ground.node(i).x - 20.) * 0.12;
         }
         let mut builder = Builder::default();
-        let mut front = Front { out: &mut builder, local: &local(&inputs), ground: &ground, bottom: 399.7, top: 409.4, colour: 0xbcbab0 };
+        let mut front = Front { out: &mut builder, local: &local(&inputs), ground: &ground, streets: [&street, &empty], bottom: 399.7, top: 409.4, colour: 0xbcbab0 };
         let ring = [mouth[0], P::new(20., 10.8), mouth[1], P::new(28., 12.)];
         for i in 0..2 { front.entrance(&home, &ring, i, &opening[0]); }
         let t = builder.finish();
@@ -430,6 +444,20 @@ mod tests {
         for (x, z) in [(1800, 5000), (2000, 5030), (2200, 5200)] {
             assert!(t.vertices.iter().any(|v| v.at[0] == x && v.at[2] == z));
         }
+    }
+
+    #[test]
+    fn only_the_gap_between_the_drive_and_the_door_gets_an_apron() {
+        let area = |x0, y0, x1, y1| Shape::from(Polygon::rectangle([P::new(x0, y0), P::new(x1, y1)]));
+        let home = area(10., 10.5, 30., 30.);
+        let road = area(18., 0., 22., 10.);
+        let walk = area(17., 0., 18.5, 11.);
+        let door = Door::fit(&home, P::new(20., 10.), P::Y, 405.);
+        let mouth = [P::new(18., 10.5), P::new(22., 10.5)];
+        let gap = door.apron(mouth, &home, [&road, &walk]);
+        assert!((gap.area() - 1.75).abs() < 0.01);
+        for other in [&road, &walk, &home] { assert!(gap.and(other).is_empty()); }
+        assert!(door.apron(mouth, &home, [&area(18., 0., 22., 7.), &walk]).is_empty());
     }
 
     #[test]
