@@ -218,8 +218,12 @@ fn boxed(p: vec2f, lo: vec2f, hi: vec2f, aa: vec2f) -> f32 {
 
 // ------------------------------------------------------------------- light
 
-// Warm light on the underside of clouds when the sun is low. The
-// viewer supplies the sun's true elevation, including through dusk.
+// The viewer supplies the sun's true elevation, including through dusk.
+fn high_sun() -> f32 {
+    return (1.0 - frame.dome.w) * smoothstep(0.15, 0.57, frame.sun.y);
+}
+
+// Warm light on the underside of clouds when the sun is low.
 fn evening() -> f32 {
     return (1.0 - smoothstep(0.11, 0.37, frame.sun.y)) * (1.0 - frame.dome.w);
 }
@@ -245,7 +249,13 @@ fn sky(d: vec3f, blur: f32) -> vec3f {
     // Deepest blue across the sun. Leave the bright cloud tops alone.
     let blue = smoothstep(0.025, 0.28, photo.b - photo.r) * (1.0 - frame.dome.w);
     let clean = blue * (1.0 - pow(abs(dot(frame.sun.xyz, d)), 2.0));
-    let dome = photo * (1.0 - clean * vec3f(0.32, 0.13, 0.04));
+    // The sky plate was exposed for the clouds. A camera exposed
+    // for the street sees more light, particularly along the horizon.
+    // Match this light in glass and on the water, as well as overhead.
+    let noon = high_sun();
+    let air = noon * (1.0 - smoothstep(0.0, 0.86, abs(d.y)));
+    let dome = photo * (1.0 - clean * vec3f(0.23, 0.08, 0.02))
+        * (1.0 + 0.68 * noon + 0.65 * air) + air * vec3f(0.037, 0.07, 0.112);
     // The underside of a cloud sees a longer path through the air than
     // its top. The unclouded sky above it stays blue.
     let low = evening() * (1.0 - smoothstep(0.12, 0.75, abs(d.y)));
@@ -264,7 +274,7 @@ fn haze_colour(d: vec3f) -> vec3f {
     let forward = toward * toward * toward;
     let sunset = evening() * (1.0 - smoothstep(0.02, 0.48, abs(d.y)));
     let horizon = vec3f(0.048, 0.042, 0.021) + 0.16 * forward * forward;
-    return frame.haze.rgb + frame.sunlight.rgb * forward * (horizon + sunset * vec3f(0.18, 0.12, 0.08));
+    return frame.haze.rgb * (1.0 + 0.51 * high_sun()) + frame.sunlight.rgb * forward * (horizon + sunset * vec3f(0.18, 0.12, 0.08));
 }
 
 // The share of the air's colour over `d` metres.
@@ -273,10 +283,12 @@ fn haze(ray: vec3f, d: f32) -> f32 {
     // travel through more of it, particularly looking towards the sun.
     let forward = max(0.0, dot(ray, frame.sun.xyz));
     let low = 1.0 - smoothstep(0.0, 0.54, abs(ray.y));
-    // A bright far horizon should not lift blacks in the first few
-    // hundred metres. The dust builds up across successive ridgelines.
-    let clear = mix(0.48, 1.0, smoothstep(0.0, 1.4, d * frame.skylight.w));
-    let depth = clear * (0.90 + 0.16 * low + 0.36 * smoothstep(0.02, 0.095, d * frame.skylight.w)) + low * clear * 0.76 * forward * forward * forward;
+    // A clear foreground, then a denser layer over the town. The
+    // edge of a ridge a few hundred metres away should read through air.
+    let ratio = d * frame.skylight.w;
+    let layer = smoothstep(0.0009, 0.028, ratio);
+    let density = 0.50 + 0.33 * layer + 0.36 * smoothstep(0.025, 0.26, ratio);
+    let depth = density * (1.0 + low * (0.35 + 0.85 * forward * forward * forward));
     // Integrate a falling aerosol density up to the ridge. The uniform
     // already accounts for the height of the eye above the terrain, so
     // the downward path to the valley needs no further correction.
@@ -684,15 +696,15 @@ fn tone(c: vec3f) -> vec3f {
     let y = max(luma(c), 0.0);
     // Keep the hue all the way through the toe. The middle of the curve
     // crosses neutral grey and its slope puts contrast back in pale stone.
-    let day = c * (1.14 - 0.051 / (y + 0.095));
+    let day = c * (1.165 - 0.058 / (y + 0.098));
     let night = c * (1.0 - 0.009 / (y + 0.05));
     let x = mix(day, night, frame.dome.w);
     let peak = max(x.r, max(x.g, x.b));
-    let knee = mix(0.62, 0.76, frame.dome.w);
+    let knee = mix(0.58, 0.76, frame.dome.w);
     if (peak < knee) { return x; }
     let range = 1.0 - knee;
     let top = 1.0 - range * range / (peak + range - knee);
-    let white = mix(0.36, 0.15, frame.dome.w);
+    let white = mix(0.31, 0.15, frame.dome.w);
     return mix(x * (top / peak), vec3f(top), 1.0 - 1.0 / (white * (peak - top) + 1.0));
 }
 

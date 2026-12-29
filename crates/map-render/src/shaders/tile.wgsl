@@ -450,8 +450,8 @@ fn grass(p: vec2f, foot: f32) -> vec3f {
     let dry = smoothstep(0.018, 0.91, meadow(p, foot) + 0.55 * patches(q, 1.3, foot) + 0.32 * patches(p, 0.31, foot));
     let shade = 1.0 + 0.43 * patches(q, 8.2, foot) + 0.26 * patches(p, 0.54, foot);
     relief = luma(photo) * 0.56;
-    let blade = mix(vec3f(luma(photo)), photo, 0.77);
-    return shade * blade * mix(vec3f(0.57, 0.64, 0.41), vec3f(1.52, 0.92, 0.83), dry);
+    let blade = mix(vec3f(luma(photo)), photo, 0.66);
+    return shade * blade * mix(vec3f(0.46, 0.61, 0.52), vec3f(1.46, 0.97, 0.86), dry);
 }
 
 // Six tapered blades around each root. The same planted patch survives a
@@ -596,7 +596,7 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
     let tiny = turn * waves(transpose(turn) * q, 0.31, size).xy;
     let gust = 0.78 + 0.76 * noise(q / 6.2, size / 6.2);
     let slope = select(wind * (0.33 * swell.xy + 0.37 * ripples.xy + 0.26 * fine + 0.17 * tiny),
-        gust * (0.097 * swell.xy + 0.162 * ripples.xy + 0.063 * fine + 0.030 * tiny), pool);
+        gust * (0.14 * swell.xy + 0.23 * ripples.xy + 0.085 * fine + 0.042 * tiny), pool);
     let view = normalize(in.rel);
     let n = normalize(vec3f(-slope.x, 1.0, -slope.y));
     var mirror = reflect(view, n);
@@ -604,8 +604,15 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
     // Distant, almost edge-on waves hide their back slopes.
     mirror = normalize(mix(mirror, vec3f(view.x, -view.y, view.z), 0.58 * (1.0 - smoothstep(0.0, 0.12, -view.y))));
     let seen = above_water(in.rel, mirror, spread);
-    let glance = 1.0 - saturate(dot(-view, n));
-    let fresnel = 0.021 + 0.88 * pow(glance, 5.2);
+    // Fresnel reflectance for unpolarised light. Use the same index
+    // ratio for the angles on both sides and the path to the floor.
+    const eta = 0.75;
+    let air = saturate(dot(-view, n));
+    let inside = sqrt(1.0 - eta * eta * (1.0 - air * air));
+    let a = vec2f(air, eta * air);
+    let b = vec2f(eta * inside, inside);
+    let r = (a - b) / (a + b);
+    let fresnel = 0.5 * dot(r, r);
     let sun = sunlit(in.rel, vec3f(0.0, 1.0, 0.0));
     // Waves too small to see from up there spread it.
     let alignment = saturate(dot(mirror, frame.sun.xyz));
@@ -631,11 +638,11 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
     // concentrated light stay under the glossy reflection and go away
     // under a shadow. Integrate the finer patterns away at a distance.
     if (pool) {
-        let through = refract(view, n, 0.750);
+        let through = refract(view, n, eta);
         let path = 1.8 / max(0.25, -through.y);
         let offset = through.xz * path;
         let bottom = p + offset;
-        let travel = refract(-frame.sun.xyz, vec3f(0.0, 1.0, 0.0), 0.750);
+        let travel = refract(-frame.sun.xyz, vec3f(0.0, 1.0, 0.0), eta);
         let source = bottom - travel.xz * (1.8 / max(0.25, -travel.y));
         let pattern = source + 0.28 * noise4(source / 3.1, size / 3.1).yz;
         let floor_pixel = footprint(vec3f(source.x, 0.0, source.y));
@@ -644,20 +651,20 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
         let shimmer = waves(turn * pattern, 1.55, filter_size).z;
         // Moonlight and diffuse light from the banks cannot focus the
         // same way as unfiltered sunlight passing through the surface.
-        let light = (0.78 * focus + 0.24 * shimmer) * smoothstep(0.03, 1.6, luma(frame.sunlight.rgb));
+        let light = (1.12 * focus + 0.38 * shimmer) * smoothstep(0.03, 1.6, luma(frame.sunlight.rgb));
         let marks = pool_floor(in, offset, foot);
         let ink = marks.x;
         // Pale ceramic shows through bright pools most clearly when
         // looking down. At grazing angles the body keeps its blue tint.
-        let glaze = saturate(2.4 * luma(colour)) * (0.06 + 0.42 * smoothstep(0.10, 0.94, 1.0 - glance));
-        let tile = mix(colour * vec3f(0.66, 1.41, 1.14), vec3f(0.73, 0.85, 0.90), glaze);
-        let floor = mix(tile, colour * vec3f(0.075, 0.066, 0.093), ink);
-        body = floor * (1.0 - 0.28 * marks.y + 0.39 * patches(bottom, 2.8, foot) + light * sun);
-        body += vec3f(0.157, 0.147, 0.147) * max(light, 0.0) * sun * (1.0 - 0.81 * ink);
+        let glaze = saturate(2.4 * luma(colour)) * (0.085 + 0.53 * smoothstep(0.05, 0.83, air));
+        let tile = mix(colour * vec3f(0.72, 1.25, 1.01), vec3f(0.72, 0.89, 0.96), glaze);
+        let floor = mix(tile, colour * vec3f(0.116, 0.129, 0.164), ink);
+        body = floor * (1.0 - 0.28 * marks.y + 0.57 * patches(bottom, 2.8, foot) + light * sun);
+        body += vec3f(0.215, 0.188, 0.164) * max(light, 0.0) * sun * (1.0 - 0.81 * ink);
         // Haze on the way back up lets even the black markings take
         // some colour from the water, more at shallow viewing angles.
-        let clear = exp(-path * vec3f(0.19, 0.145, 0.128));
-        body = mix(colour * vec3f(0.54, 1.11, 0.87), body, clear);
+        let clear = exp(-path * vec3f(0.34, 0.207, 0.168));
+        body = mix(colour * vec3f(0.49, 0.92, 0.82), body, clear);
     }
     let lamps = street_lamps(in.rel, n);
     var highlights = frame.sunlight.rgb * glint;

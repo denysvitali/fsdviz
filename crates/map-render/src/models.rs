@@ -15,7 +15,7 @@ mod street;
 pub struct Vertex {
     pub metres: [f32; 3],
     /// Added to `metres`: shares of the width, height and width. The last is
-    /// a card's half size as a share of the width, or a suspended lamp's
+    /// a card's size as a share of the width, or a suspended lamp's
     /// lens offset below its mount (negative metres).
     pub share: [i16; 4],
     /// The last turns a card.
@@ -275,7 +275,7 @@ impl Mesh {
     }
 
     /// A tapered tube of bark through points in shares, with radii in shares
-    /// of the width.
+    /// of the width. A twig can taper to a single point.
     fn limb(&mut self, points: &[Vec3], radii: &[f32], sides: usize, rgb: u32) {
         let turns = (radii[0] * 6. * 7.).round().clamp(1., 4.);
         let mut run = 0.;
@@ -286,6 +286,12 @@ impl Mesh {
             let other = along.cross(across);
             if i > 0 { run += ((*p - points[i - 1]) * SIZE).length(); }
             let first = self.vertices.len() as u32;
+            if radii[i] == 0. {
+                let base = last.expect("a twig starts with a ring");
+                self.vertex(At(Vec3::ZERO, *p), along, rgb, BARK, [0., run * METRE / 255.], 1.);
+                for k in 0..sides as u32 { self.solid.extend([base + k, base + k + 1, first]); }
+                return;
+            }
             for k in 0..=sides {
                 let share = k as f32 / sides as f32;
                 let (sin, cos) = (share * TAU).sin_cos();
@@ -431,7 +437,7 @@ impl Mesh {
             c.at.y += 0.09 * c.at.x - 0.05 * c.at.z;
             self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random));
         }
-        let outer = [if large { 130 } else { 90 }, 26, 0, 0][lod];
+        let outer = [if large { 110 } else { 90 }, 26, 0, 0][lod];
         for (i, c) in Crown::fringe(&sprays, outer, random).iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random)); }
         let sides = [9, 6, 4, 3][lod];
         let bark = BARKS[form % 3];
@@ -448,11 +454,23 @@ impl Mesh {
             let to = Vec3::new(c.at.x * 0.7, fork.y + (c.at.y - fork.y) * 0.85, c.at.z * 0.7);
             self.branch([fork - Vec3::Y * girth * 0.5, to], [girth * 0.66, girth * 0.17], -0.05, sides * 2 / 3, bark, random)
         }).collect();
-        if lod > 0 { return; }
-        for c in &sprays[main..main * 4] {
-            let to = Vec3::new(c.at.x * 0.86, fork.y + (c.at.y - fork.y) * 0.95, c.at.z * 0.86);
-            let from = paths.iter().flat_map(|p| [p[1], p[2]]).min_by(|a, b| a.distance(to).total_cmp(&b.distance(to))).unwrap();
-            self.branch([from, to], [girth * 0.24, 0.003], 0.03, 4, bark, random);
+        let mut joints: Vec<_> = paths.iter().flat_map(|p| p[1..].iter().copied()).collect();
+        if lod == 0 {
+            for c in &sprays[main..main * 4] {
+                let to = Vec3::new(c.at.x * 0.86, fork.y + (c.at.y - fork.y) * 0.95, c.at.z * 0.86);
+                let from = paths.iter().flat_map(|p| [p[1], p[2]]).min_by(|a, b| a.distance(to).total_cmp(&b.distance(to))).unwrap();
+                let branch = self.branch([from, to], [girth * 0.24, 0.003], 0.03, 3, bark, random);
+                joints.extend_from_slice(&branch[1..]);
+            }
+        }
+        // Each isolated spray needs a stem even when seen edge-on against
+        // the sky. Fork a three-triangle twig from the nearest joint.
+        for c in &sprays {
+            let distance = |p: Vec3| ((p - c.at) * SIZE).length_squared();
+            let from = *joints.iter().min_by(|&&a, &&b| distance(a).total_cmp(&distance(b))).unwrap();
+            if distance(from) < (0.27 * c.size * SIZE.x).powi(2) { continue; }
+            self.limb(&[from, c.at], &[girth * 0.14, 0.], 3, bark);
+            joints.push(from.lerp(c.at, 0.62));
         }
     }
 
@@ -650,7 +668,8 @@ impl Crown {
             let from = &sprays[i % sprays.len()];
             let side = Vec3::new(random.range(-1., 1.), random.range(-1., 1.), random.range(-1., 1.));
             let out = (from.out + side * 0.55).normalize_or(Vec3::Y);
-            let at = from.at + out * from.size * random.range(0.42, 0.6) * Vec3::new(1., SIZE.x / SIZE.y, 1.);
+            // Overlap the inner leaves, including on a tall, narrow tree.
+            let at = from.at + out * from.size * random.range(0.28, 0.40) * Vec3::new(1., SIZE.x / SIZE.y, 1.);
             Spray { at, out, size: from.size * random.range(0.36, 0.5), roll: random.next(), open: 1. }
         }).collect()
     }
@@ -691,6 +710,36 @@ mod tests {
             }
         }
         assert_eq!(MODELS.map(|m| m as i32), std::array::from_fn(|i| i as i32 + 1));
+    }
+
+    #[test]
+    fn leaves_on_nearby_trees_touch_a_stem_or_a_larger_cluster() {
+        for form in 0..LEAVES_OF.len() {
+            for lod in 0..=1 {
+                let mut mesh = Mesh::default();
+                mesh.build(Model::TreeBroadleaf, form, lod);
+                let at = |i: u32| {
+                    let [x, y, z, _] = mesh.vertices[i as usize].share;
+                    SIZE * Vec3::new(x.into(), y.into(), z.into()) / 32767.
+                };
+                let leaves: Vec<_> = mesh.holed.chunks_exact(6).map(|q| {
+                    let size = f32::from(mesh.vertices[q[0] as usize].share[3]) * SIZE.x / 32767.;
+                    (at(q[0]), size)
+                }).collect();
+                for &(p, size) in &leaves {
+                    if leaves.iter().any(|&(q, other)| other > 1.5 * size && p.distance(q) < 0.44 * other) { continue; }
+                    let near = |a: Vec3, b: Vec3| {
+                        let d = b - a;
+                        let t = ((p - a).dot(d) / d.length_squared().max(1e-8)).clamp(0., 1.);
+                        p.distance(a + t * d) < size * 0.36
+                    };
+                    assert!(mesh.solid.chunks_exact(3).any(|t| {
+                        let [a, b, c] = [t[0], t[1], t[2]].map(at);
+                        near(a, b) || near(b, c) || near(c, a)
+                    }), "floating leaves at {p:?}, form {form}, level {lod}");
+                }
+            }
+        }
     }
 
     #[test]

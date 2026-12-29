@@ -76,11 +76,15 @@ fn vs_model(in: ModelIn) -> ModelOut {
     }
     if (part == BARK) {
         out.uv = vec2f(in.style.yz) / vec2f(60.0, 16.0);
-        out.rgb *= (0.85 + 0.3 * fract(seed * 5.7)) * (0.45 + 0.55 * daylight);
+        // The root flare sees less sky and picks up splashes from
+        // the ground. Scale the damp patch in metres on every tree.
+        let root = smoothstep(0.0, 0.54, p.y);
+        let tint = mix(vec3f(0.36, 0.41, 0.33), vec3f(1.0), root);
+        out.rgb *= tint * (0.85 + 0.3 * fract(seed * 5.7)) * (0.45 + 0.55 * daylight);
     }
     if (leaves) {
         // Some trees are darker, some yellower.
-        out.rgb *= mix(vec3f(0.82, 0.99, 1.05), vec3f(1.12, 1.02, 0.82), fract(seed * 7.31)) * (0.87 + 0.28 * fract(seed * 31.7));
+        out.rgb *= mix(vec3f(0.76, 0.90, 1.24), vec3f(1.11, 1.0, 0.86), fract(seed * 7.31)) * (0.87 + 0.28 * fract(seed * 31.7));
         let cell = part - LEAVES;
         let corner = vec2f(in.style.yz) / 255.0 - 0.5;
         if (in.share.w == 0.0) {
@@ -172,7 +176,7 @@ fn solid(in: ModelOut) -> vec3f {
     let part = u32(in.part.x + 0.5);
     var n = normalize(in.normal);
     var albedo = in.rgb;
-    var gloss = 0.0;
+    var roughness = 0.0;
     var open = in.open;
     let aa = max(fwidth(in.uv.x), fwidth(in.uv.y));
     let site = (frame.ground * vec4f(in.rel, 1.0)).xyz;
@@ -181,7 +185,7 @@ fn solid(in: ModelOut) -> vec3f {
         case BARK: {
             albedo *= textureSampleGrad(bark_map, tiled, in.uv, dpdx(in.uv), dpdy(in.uv)).r / 0.22;
         }
-        case METAL: { gloss = 0.16; }
+        case METAL: { roughness = 0.42; }
         case LENS: {
             // Street and ceiling lights emit. A signal without an observed state
             // shows three dark, tinted lenses, with daylight on the glass.
@@ -192,24 +196,17 @@ fn solid(in: ModelOut) -> vec3f {
             let sheen = 1.0 - smoothstep(0.06, 0.27, distance(in.uv, vec2f(0.37, 0.68)));
             return ((0.24 - 0.19 * rim) * albedo + 0.025 + 0.16 * sheen) * frame.skylight.rgb;
         }
-        case SIGN: { albedo = crossing_sign(in.uv * 2.0 - 1.0, aa * 2.0); gloss = 0.05; }
+        case SIGN: { albedo = crossing_sign(in.uv * 2.0 - 1.0, aa * 2.0); roughness = 0.52; }
         case WOOD: { albedo *= 0.88 + 0.5 * (noise(vec2f((site.x + site.z) * 3.0, site.y * 40.0), foot * 20.0) - 0.5); }
         default: {}
     }
     if (dot(n, in.rel) > 0.0) { n = -n; }
     let metal = select(0.0, bare_metal(albedo), part == METAL);
-    var c = material_light(albedo, n, n, in.rel, open, select(0.0, 0.42, gloss > 0.0), metal);
+    var c = material_light(albedo, n, n, in.rel, open, roughness, metal);
     // A crown hides the sky from the overhead camera but also scatters
     // light onto the bark. Transmitted daylight is richest in green.
     if (part == BARK) { c += albedo * frame.skylight.rgb * vec3f(0.31, 0.32, 0.21) * (1.0 - frame.dome.w); }
     if (part == SIGN) { c += albedo * returned(in.rel); }
-    gloss *= 1.0 - smoothstep(0.0, 0.19, metal);
-    if (gloss > 0.0) {
-        let mirror = reflect(normalize(in.rel), n);
-        let seen = sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 4.0);
-        let top = smoothstep(-0.24, 0.5, mirror.y);
-        c += mix(frame.groundlight.rgb * 0.23, mix(seen, vec3f(luma(seen)), 0.6), top) * gloss;
-    }
     return c;
 }
 
@@ -218,6 +215,17 @@ fn fs_model(in: ModelOut) -> @location(0) vec4f {
     dithered(in.clip);
     if (in_the_way(in.rel, in.clip.xy)) { discard; }
     return finished(solid(in), in.rel);
+}
+
+// On the edge of a broadleaf spray the bright, outward-facing
+// leaves hide the next spray. Leave gaps between them. The same
+// coverage casts the shadow and breaks up the reflection.
+fn leaf_alpha(in: ModelOut, leaf: vec4f) -> f32 {
+    if (in.part.x >= 11.5) { return leaf.a; }
+    let xy = in.uv * 2.0 - 1.0;
+    let rim = smoothstep(0.02, 0.66, dot(xy, xy));
+    let cluster = smoothstep(0.025, 0.33, leaf.g);
+    return leaf.a * mix(1.0, cluster, 0.17 + 0.83 * rim) * (1.0 - smoothstep(0.94, 1.0, max(abs(xy.x), abs(xy.y))));
 }
 
 fn holed(in: ModelOut) -> vec4f {
@@ -232,18 +240,29 @@ fn holed(in: ModelOut) -> vec4f {
         let facing = dot(n, frame.sun.xyz);
         // Thin leaves glow when the sun stands behind them.
         let behind = max(dot(normalize(in.rel), frame.sun.xyz), 0.0);
-        let light = saturate(0.79 * facing + 0.21);
+        // Small leaves turn away from the mean normal of the spray.
+        // Even on the far side a few turn back towards the sun.
+        let angle = clamp(leaf.g - 0.22, -0.2, 0.2);
+        let light = saturate(0.63 * facing + 0.29 + 0.83 * angle);
         // Light lost going through each layer makes the centre of a crown
         // dark even when the leaves around its rim are translucent.
-        let outer = in.open * in.open;
-        let through = (1.0 - light) * (0.07 + 1.2 * pow(behind, 4.0)) * outer;
-        let sun = mix(0.09, in.part.y, sunlit(in.spot, frame.sun.xyz));
+        let outer = in.open * (0.25 + 0.75 * in.open);
+        let through = (1.0 - light) * (0.08 + 1.2 * pow(behind, 4.0)) * outer;
+        // The leaves on a branch sample different parts of a shadow.
+        // The mottling shrinks with the detail in the filtered leaf texture.
+        let spread = vec3f(leaf.g - leaf.r, leaf.g - 0.22, leaf.b - leaf.g);
+        let sun = mix(0.12, in.part.y, sunlit(in.spot + 0.58 * spread, frame.sun.xyz));
         let beam = frame.sunlight.rgb * sun * (light + vec3f(1.34, 1.07, 0.34) * through);
-        let shade = ambient(n) * mix(0.85, 1.2, frame.dome.w);
-        let c = albedo * outer * (beam + shade) + lamplit(albedo * in.open, lamplight(in.rel, n));
+        // Wax on the upper leaves reflects the sky. The sheltered
+        // leaves under the crown are lit through the ones above.
+        let high = saturate(0.5 + 0.5 * n.y);
+        let wax = mix(0.012, 0.048, high * high) * (1.0 - frame.dome.w);
+        let canopy = frame.skylight.rgb * (wax * outer * sun);
+        let shade = ambient(n) * mix(0.94, 1.2, frame.dome.w);
+        let c = albedo * outer * (beam + shade) + canopy + lamplit(albedo * in.open, lamplight(in.rel, n));
         // Each mip already holds the fraction of the texel covered
         // by leaves. Keep it as the spray shrinks into the distance.
-        return vec4f(c, leaf.a);
+        return vec4f(c, leaf_alpha(in, leaf));
     }
     let n = normalize(select(in.normal, -in.normal, dot(in.normal, in.rel) > 0.0));
     let view = normalize(in.rel);
@@ -281,12 +300,12 @@ fn fs_cut(in: ModelOut) -> @location(0) vec4f {
 @fragment
 fn fs_model_shadow(in: ModelOut) {
     if (in.part.x < 7.5) { return; }
-    if (in.part.x > 15.5 || textureSampleLevel(leaf_map, tiled, in.cell, 1.0).a < 0.42) { discard; }
+    if (in.part.x > 15.5 || leaf_alpha(in, textureSampleLevel(leaf_map, tiled, in.cell, 1.0)) < 0.42) { discard; }
 }
 
 @fragment
 fn fs_reflected_model(in: ModelOut) -> @location(0) vec4f {
-    if (in.part.x >= 7.5 && (in.part.x > 15.5 || textureSampleLevel(leaf_map, tiled, in.cell, 2.0).a < 0.42)) { discard; }
+    if (in.part.x >= 7.5 && (in.part.x > 15.5 || leaf_alpha(in, textureSampleLevel(leaf_map, tiled, in.cell, 2.0)) < 0.42)) { discard; }
     let lens = in.part.x == f32(LENS) && in.rgb.b >= 0.4;
     let glow = select(vec3f(0.0), in.rgb * vec3f(5.0, 4.5, 3.9) * in.part.y, lens);
     return reflected_colour(in.rel, normalize(in.normal), in.rgb * in.open, glow);
