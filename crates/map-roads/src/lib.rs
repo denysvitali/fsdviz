@@ -9,7 +9,7 @@ mod surfaces;
 mod tags;
 mod tolls;
 
-pub use galleries::Galleries;
+pub use galleries::{Galleries, Shelter, ShelterSection};
 use map_core::{Ground, Inputs, Roads, Structure};
 pub use tags::{drivable, width_limit};
 

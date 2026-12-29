@@ -1,5 +1,5 @@
-//! Daylight beside a road in an avalanche gallery. The roof and the road
-//! still belong to the same deck as any continuous stretch of tunnel.
+//! Avalanche galleries. A gallery in a tunnel shares the tunnel's roof.
+//! On a surface road or bridge the roof stands on its own supports.
 use crate::index::{cross, Index};
 use crate::tags;
 use map_core::{geom, Bore, Deck, Ground, Inputs, Road, Roads, Structure, Terrain, P};
@@ -13,7 +13,6 @@ enum Opening {
 }
 
 fn opening(inputs: &Inputs, road: &Road) -> Option<Opening> {
-
     let features = &inputs.features;
     let f = &features[features.binary_search_by_key(&road.id, |f| f.id).ok()?];
     if f.is("location", "underground") { return None; }
@@ -65,11 +64,39 @@ pub(crate) fn bridges(inputs: &Inputs, roads: &mut [Road]) {
     }
 }
 
-/// A deck's first road identifies it within its unit. Only index decks
-/// containing a mapped gallery, so ordinary tunnels cost one lookup.
+/// A continuous roof over a surface road or bridge. The sections run
+/// along the road in order, before clipping to individual render tiles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shelter {
+    /// Index into `Roads::roads`.
+    pub road: usize,
+    /// Whether the columns are to the left looking along the road.
+    pub open_left: bool,
+    pub sections: Vec<ShelterSection>,
+}
+
+/// Support centrelines in unit coordinates, allowing up to 0.40 m
+/// across each support. All three heights are absolute, in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShelterSection {
+    /// Distance along `Road::line` in the unit's frame.
+    pub station: f64,
+    pub open: P,
+    pub wall: P,
+    /// Start the columns and solid wall here, including on a bridge.
+    pub open_z: f64,
+    pub wall_z: f64,
+    /// Underside of the roof. The slab adds `Bore::COVER` above it.
+    pub ceiling: f64,
+}
+
+/// Open tunnel sides and free-standing roofs for one unit.
 #[derive(Default)]
 pub struct Galleries {
+    // A deck's first road identifies it within its unit. Only index
+    // decks containing a mapped gallery, so ordinary tunnels cost one lookup.
     cells: HashMap<(usize, i32, i32), Vec<(usize, f64)>>,
+    shelters: Vec<Shelter>,
 }
 
 fn cell(p: P) -> (i32, i32) {
@@ -130,6 +157,11 @@ impl Galleries {
         }
         out.cells.retain(|_, segments| segments.iter().any(|&(_, sign)| sign != 0.));
         out
+    }
+
+    /// Roofs that need their own slab. Tunnel decks never appear here.
+    pub fn shelters(&self) -> &[Shelter] {
+        &self.shelters
     }
 
     /// Whether the side edge with midpoint `p` in this unit should admit daylight.
@@ -270,6 +302,8 @@ mod tests {
         assert_eq!(sides(&g, d, 0., 0.), [false, true]);
         assert_eq!(sides(&g, d, 41., 0.), [false; 2]);
         assert_eq!(sides(&Galleries::default(), d, 0., 0.), [false; 2]);
+        assert!(g.shelters().is_empty());
+        assert!(Galleries::default().shelters().is_empty());
     }
 
     #[test]
