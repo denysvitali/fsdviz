@@ -473,7 +473,7 @@ impl Profile {
         let (sunk, banks) = self.sunk(&levels);
         let mut ground = bare.clone();
         let mut sheet = Sheet::new(&ground);
-        self.press(&mut sheet, &ground, &levels, |i| !sunk.apart[i]);
+        self.press(&mut sheet, &ground, &levels, &sunk, |i| !sunk.apart[i]);
         // Under a cut only the banks count.
         let mut holes = vec![false; ground.heights.len()];
         for (i, s) in self.samples.iter().enumerate().filter(|s| sunk.apart[s.0]) {
@@ -541,7 +541,7 @@ impl Profile {
             let mine = |i: usize| sunk.cut[i] == Some(id);
             let mut floor = ground.clone();
             let mut sheet = Sheet::new(&floor);
-            self.press(&mut sheet, &floor, &levels, mine);
+            self.press(&mut sheet, &floor, &levels, &sunk, mine);
             sheet.lay(&mut floor);
             self.settle(&mut floor, &sheet, &levels, mine, &[], &[]);
             let mut heights: HashMap<_, _> = sheet.touched.iter().map(|&k| (k, floor.heights[k])).collect();
@@ -623,7 +623,7 @@ impl Profile {
     }
 
     /// Weighs the levels of some samples at the nodes around them.
-    fn press(&self, sheet: &mut Sheet, ground: &Ground, levels: &[f64], mine: impl Fn(usize) -> bool) {
+    fn press(&self, sheet: &mut Sheet, ground: &Ground, levels: &[f64], sunk: &Sunk, mine: impl Fn(usize) -> bool) {
         let mut visit = |at: P, half: f64, reach: f64, weight: f64, head: Option<(P, P)>, level: f64| {
             let m = self.frame.metre(at);
             ground.around(at, reach + (SHOULDER + FADE) * m, |i, d| {
@@ -640,10 +640,16 @@ impl Profile {
             });
         };
         for (id, s) in self.samples.iter().enumerate().filter(|s| mine(s.0)) {
-            // The triangle carrying a deck end may have its far corner a
-            // full cell beyond that end. Keep its weight up until then.
+            // The triangle carrying a deck end can reach beyond it.
+            // A cut has its own nodes under the roof. Keep the whole
+            // cell diagonal at road height there, or the bank above
+            // can lift one lane while the centre meets the deck.
             let head = s.head.map(|(p, out)| {
-                if s.mainline && s.at == p { (p + out * ground.step, out) } else { (p, out) }
+                if s.at != p { return (p, out); }
+                let reach = if s.mainline { ground.step }
+                    else if s.portal && sunk.apart[id] { ground.step * std::f64::consts::SQRT_2 }
+                    else { 0. };
+                (p + out * reach, out)
             });
             visit(s.at, s.half, s.reach, s.weight * s.priority, head, levels[id]);
             // Halfway to the next, so that the sum hardly depends on where
@@ -800,6 +806,44 @@ pub fn cycle_paths(inputs: &Inputs, asphalt: &Shape, ground: &mut Ground) {
     }
     for (k, h) in joins {
         if let Some(h) = h { ground.heights[k] = h; }
+    }
+}
+
+#[test]
+fn a_cut_keeps_the_whole_drive_level_at_the_deck_end() {
+    use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind};
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(405.);
+    let bare = Ground::new(&inputs.frame, &inputs.terrain);
+    let way = |id, nodes| Feature {
+        id: Id::new(Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped,
+        tags: [("highway".into(), "service".into()), ("width".into(), "5".into())].into(),
+        geometry: Geometry::Line(nodes),
+    };
+    // Vary the direction and position within a grid cell. A corner
+    // carrying the edge of the lane can be well behind the mouth.
+    for (cell, along) in [(P::new(0., -0.25), P::Y), (P::splat(0.8), P::from_angle(120_f64.to_radians()))] {
+        let end = cell * bare.step;
+        let mut covered = way(2, vec![(1, end - along * 60.), (2, end)]);
+        covered.tags.insert("tunnel".into(), "yes".into());
+        let above = end - along * 10.;
+        let cross = along.perp() * 70.;
+        let mut upper = way(4, vec![(4, above - cross), (5, above + cross)]);
+        upper.tags.insert("highway".into(), "primary".into());
+        inputs.features = vec![covered, way(3, vec![(2, end), (3, end + along * 100.)]), upper];
+        let net = crate::graph::build(&inputs);
+        let mut profile = Profile::new(&net, &inputs, &bare);
+        profile.cut(&[(profile.node(2).unwrap(), 0.)], 5., 30.);
+        let ground = profile.shape(&bare);
+        assert!((ground.floor(above) - 405.).abs() < 0.05);
+        for forward in [0., 0.5, 2.] {
+            for offset in [-2.25, -1.25, 0., 1.25, 2.25] {
+                let p = end + along * forward + along.perp() * offset;
+                let floor = ground.floor(p);
+                assert!((floor - 400.).abs() < 0.05, "{p}: {floor}");
+                assert!(ground.at(p) > 404.9);
+            }
+        }
     }
 }
 
