@@ -186,13 +186,24 @@ jobs:
             ./map-builder fetch "$REGION" 2>&1 | sed -u "s|^Without |::warning title=$REGION::&|" && break
             [ "$pause" -gt 0 ] && sleep "$pause" || exit 1
           done
+          files=(maps)
+          case "${REGION%@*}" in
+            ??-transit|??-transit-*)
+              # The part can check all but its outer edges in isolation.
+              ./map-builder highways "$REGION" --jobs 2 --to .maps/highways.pb | tee -a "$GITHUB_STEP_SUMMARY"
+              files+=(highways.pb)
+              ;;
+            it-a1-milano-sud|it-a9-grandate|it-a58-paullo|at-bosruck|si-hrusica)
+              ./map-builder highways "$REGION" --jobs 2 | tee -a "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
           ./map-builder build "$REGION"
           ./map-builder validate | tee -a "$GITHUB_STEP_SUMMARY"
           ./map-builder inspect | tee -a "$GITHUB_STEP_SUMMARY"
           ./map-builder prune 1
           # An artifact's name can't have the slash of a part.
           name="region-${REGION//\//-of-}"
-          tar -C .maps -cf "$name.tar" maps
+          tar -C .maps -cf "$name.tar" "${files[@]}"
           echo "NAME=$name" >> "$GITHUB_ENV"
       - name: Compare finished road markings with SWISSIMAGE
         if: matrix.region == 'ch-ticino-south' || startsWith(matrix.region, 'ch-ticino-south@')
@@ -263,6 +274,10 @@ jobs:
               tar -C "${file%.tar}" -xf "$file"
               rm "$file"
             done
+            reports=(in/region-*/highways.pb)
+            if ((${#reports[@]})); then
+              ./map-builder highway-seams "${reports[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
             ./map-builder merge in/region-*/maps ${DROP:+--drop "$DROP"} --store maps | tee -a "$GITHUB_STEP_SUMMARY"
             ./map-builder prune 2 --store maps
           fi

@@ -21,6 +21,8 @@ const USAGE: &str = "\
 map-builder fetch REGION...              download and pin the sources
 map-builder build REGION...              compile cached sources, offline
 map-builder highways REGION...           check cached highway coverage, seams and grades
+  --to FILE                              save the outside edges of one part
+map-builder highway-seams FILE...        check joins across all parts of each corridor
 map-builder fixture                      build the synthetic town
 map-builder validate                     check every object of a channel
 map-builder compare REGION LAT,LON,M... --to DIR   audit paint against cached orthophotos
@@ -120,7 +122,8 @@ fn run() -> Result<()> {
                 for s in map_ingest::fetch(&region, &o.cache)? { println!("{}: {} {}", region.id, s.id, s.version); }
             }
         }
-        "highways" => compile::highways::check(&regions(rest)?, &o.cache, o.jobs)?,
+        "highways" => compile::highways::check(&regions(rest)?, &o.cache, o.jobs, o.to.as_ref().map(|s| s.root.as_path()))?,
+        "highway-seams" => compile::highways::parts::check(rest)?,
         "build" => {
             let job = compile::Job { store: &o.store, memory: o.cache.join("built"), threads: o.jobs };
             let mut sources = BTreeMap::new();

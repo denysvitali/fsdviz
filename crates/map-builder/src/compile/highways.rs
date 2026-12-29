@@ -7,15 +7,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 mod clearance;
+pub mod parts;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, prost::Message)]
 struct Crossing {
+    #[prost(double, tag = "1")]
     along: f64,
+    #[prost(double, tag = "2")]
     height: f64,
+    #[prost(double, tag = "3")]
     width: f64,
+    #[prost(uint32, tag = "4")]
     lanes: u32,
+    #[prost(uint32, tag = "5")]
     forward: u32,
-    structure: Structure,
+    #[prost(enumeration = "Structure", tag = "6")]
+    structure: i32,
 }
 
 #[derive(Default)]
@@ -137,7 +144,7 @@ impl Unit {
                     let extra = taper.map_or(0., |t| t.extra(geom::project(&road.line, p).0 / geom::length(&road.line).max(0.01)));
                     self.edges.entry((other, road.id)).or_default().push(Crossing {
                         along, height: level(u), width: (road.width + 2. * extra) * frame.scale(p),
-                        lanes: road.lanes, forward: road.forward, structure: road.structure,
+                        lanes: road.lanes, forward: road.forward, structure: road.structure as i32,
                     });
                 }
             }
@@ -188,7 +195,7 @@ fn seams(units: &BTreeMap<TileId, Unit>) -> (usize, Vec<String>) {
                 checked += 1;
                 let (dx, dz) = ((a.along - b.along).abs() * tile.metres(), (a.height - b.height).abs());
                 if a.lanes != b.lanes || a.forward != b.forward || a.structure != b.structure || (a.width - b.width).abs() > 0.05 {
-                    let describe = |c: Crossing| format!("{:?} {}/{} lanes forward, {:.3} m wide", c.structure, c.forward, c.lanes, c.width);
+                    let describe = |c: Crossing| format!("{:?} {}/{} lanes forward, {:.3} m wide", c.structure(), c.forward, c.lanes, c.width);
                     errors.push(format!("{tile} / {other} way {} changes from {} to {}", id.number(), describe(a), describe(b)));
                 }
                 if dx > 0.05 || dz > 0.05 {
@@ -200,7 +207,8 @@ fn seams(units: &BTreeMap<TileId, Unit>) -> (usize, Vec<String>) {
     (checked, errors)
 }
 
-pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
+pub fn check(regions: &[Region], cache: &Path, threads: usize, report: Option<&Path>) -> Result<()> {
+    if report.is_some() && regions.len() != 1 { return Err("write a highway report for one region or part at a time".into()); }
     let mut units = BTreeMap::new();
     for region in regions {
         let library = Library::open(region, cache)?;
@@ -221,13 +229,13 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
     let mut steep = vec![];
     let mut junctions = 0;
     let mut crossings = 0;
-    for (tile, unit) in units {
+    for (tile, unit) in &units {
         junctions += unit.junctions;
         crossings += unit.crossings;
         errors.extend(unit.errors.iter().map(|e| format!("{tile} {e}")));
-        steep.extend(unit.steep);
-        ways.extend(unit.ways);
-        for (structure, (count, length)) in unit.pieces {
+        steep.extend(unit.steep.iter().cloned());
+        ways.extend(unit.ways.iter().copied());
+        for (&structure, &(count, length)) in &unit.pieces {
             let total = pieces.entry(structure).or_default();
             total.0 += count;
             total.1 += length;
@@ -244,6 +252,7 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
     for e in &errors { eprintln!("{e}"); }
     if !errors.is_empty() { return Err(format!("{} highway geometry errors", errors.len()).into()); }
     if ways.is_empty() { return Err("no highways in the selected units".into()); }
+    if let Some(path) = report { parts::save(&regions[0].id, &units, path)?; }
     Ok(())
 }
 
@@ -292,7 +301,7 @@ mod tests {
         let b = TileId { x: a.x + 1, ..a };
         let mut units = BTreeMap::from([(a, Unit::default()), (b, Unit::default())]);
         let id = Id(7);
-        let at = |along, height| Crossing { along, height, width: 7.5, lanes: 2, forward: 2, structure: Structure::Tunnel };
+        let at = |along, height| Crossing { along, height, width: 7.5, lanes: 2, forward: 2, structure: Structure::Tunnel as i32 };
         units.get_mut(&a).unwrap().edges.insert((b, id), vec![at(0.4, 440.), at(0.2, 410.), at(0.2, 410.)]);
         assert_eq!(seams(&units).1.len(), 1);
         units.get_mut(&b).unwrap().edges.insert((a, id), vec![at(0.2, 410.04), at(0.4, 440.)]);
@@ -303,7 +312,7 @@ mod tests {
             Crossing { lanes: 3, ..original },
             Crossing { forward: 1, ..original },
             Crossing { width: 7.56, ..original },
-            Crossing { structure: Structure::Bridge, ..original },
+            Crossing { structure: Structure::Bridge as i32, ..original },
         ] {
             units.get_mut(&b).unwrap().edges.get_mut(&(a, id)).unwrap()[1] = changed;
             assert_eq!(seams(&units).1.len(), 1);

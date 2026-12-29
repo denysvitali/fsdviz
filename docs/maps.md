@@ -119,6 +119,24 @@ slabs, tunnel linings and the bore's minimum height, including signed low
 tunnels. This geometric check complements the lane-by-lane asphalt and
 headroom checks on the finished render tiles.
 
+In the Maps workflow each transit part runs this check before building.
+A small file carries the outside edges into the merge job. The job
+compares the two sides of every join across parts of the same corridor
+and rejects missing or duplicate parts before publication. These files
+stay out of the map store. To do the same locally with all parts fetched,
+
+```sh
+reports=$(mktemp -d)
+for i in $(seq 1 19); do
+  map highways "si-transit@$i/19" --to "$reports/$i.pb" || break
+done
+map highway-seams "$reports"/*.pb
+```
+
+Run the checks for neighbouring regions separately if their tiles overlap.
+The joint check above covers internal part boundaries, leaving borders
+between distinct extracts for separate review.
+
 Local grades over 15% are listed with coordinates and way IDs for review. A steep reading can come
 from just one terrain triangle. Long bridges and tunnels use terrain at
 both banks or portals, even across extracts. Fetch again after changing
