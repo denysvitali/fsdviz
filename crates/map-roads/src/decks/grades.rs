@@ -36,6 +36,13 @@ impl Chain {
     }
 }
 
+/// A local bridge or underpass can obstruct the motorway it crosses.
+fn affects_highway(decks: &Decks, c: usize) -> bool {
+    decks.chains[c].highway(decks.net) || decks.passes[c].iter().any(|pass| {
+        decks.net.roads.get(pass.line).is_some_and(|r| matches!(tags::kind(&r.class), "motorway" | "trunk"))
+    })
+}
+
 /// Stop at actual abutments and mouths. A short secondary road sharing a
 /// deck with a motorway exit has to move with the exit at the fork.
 pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'a>> {
@@ -48,8 +55,8 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
     }
     let mut out = vec![];
     let mut seen = vec![false; decks.chains.len()];
-    for (root, chain) in decks.chains.iter().enumerate() {
-        if seen[root] || !chain.highway(net) { continue; }
+    for root in 0..decks.chains.len() {
+        if seen[root] || !affects_highway(decks, root) { continue; }
         let mut todo = vec![root];
         let mut links = BTreeMap::<_, Vec<Point>>::new();
         let mut lines = vec![];
@@ -101,7 +108,7 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
 /// the connected decks, where the junction itself is free to move.
 pub(super) fn crossings(decks: &Decks, ground: &Ground, common: &mut [Vec<f64>], local: &mut [Vec<f64>]) {
     for (c, chain) in decks.chains.iter().enumerate() {
-        if !chain.highway(decks.net) { continue; }
+        if !affects_highway(decks, c) { continue; }
         let sign = decks.sign(c);
         let clearance = if sign < 0. { decks.bores[c].depth() } else { CLEAR };
         let last = chain.stations.len() - 1;

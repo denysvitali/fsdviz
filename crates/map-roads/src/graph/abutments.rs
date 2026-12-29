@@ -23,7 +23,6 @@ pub(super) fn fit(net: &mut Network) {
         }
         // A climbing lane or shoulder lane often ends at the bridge.
         // Clear the wider bank, but leave large flares alone.
-        if !highway(span) { continue; }
         let line = net.outward(deck);
         let m = net.frame.metre(line[0]);
         let mut extra = 0f64;
@@ -31,6 +30,7 @@ pub(super) fn fit(net: &mut Network) {
             for (i, j) in index.segments(geom::bounds(w)) {
                 if i == bank.road { continue; }
                 let lower = &net.roads[i];
+                if !highway(span) && !highway(lower) { continue; }
                 let segment = [lower.line[j], lower.line[j + 1]];
                 if cross([w[0], w[1]], segment).is_none() { continue; }
                 let dir = (segment[1] - segment[0]).normalize_or_zero();
@@ -44,7 +44,7 @@ pub(super) fn fit(net: &mut Network) {
                 }
             }
         }
-        if (0.05 * m..=8. * m).contains(&extra) { moves.push((deck, bank, extra)); }
+        if (0.05 * m..=24. * m).contains(&extra) { moves.push((deck, bank, extra)); }
     }
     for (deck, bank, extra) in moves { extend(net, deck, bank, extra); }
 }
@@ -94,7 +94,15 @@ fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
     let len = geom::length(&road);
     let nodes = &net.nodes[bank.road];
     let nearest = if bank.start { nodes[1].1 } else { len - nodes[nodes.len() - 2].1 };
-    if nearest < extra + 1. { return; }
+    // A wide street skew to a motorway can need most of its short
+    // approach. Keep at least a metre before the next mapped node.
+    let m = net.frame.metre(road[0]);
+    let extra = match net.roads[deck.road].structure {
+        Structure::Bridge => extra.min(nearest - m),
+        _ if nearest < extra + m => return,
+        _ => extra,
+    };
+    if extra < 0.05 * m { return; }
     let mut span = geom::slice(&road, 0., extra);
     span.reverse();
     span.pop();

@@ -1654,3 +1654,41 @@ fn a_long_exit_clears_the_surface_street_across_its_entire_width() {
         assert!(gap >= Bore::STREET.depth(), "only {gap} m between road surfaces at {p}");
     }
 }
+
+#[test]
+fn a_wide_primary_bridge_clears_a_skew_motorway_exit_at_the_corner() {
+    let mut place = Place::new(flat);
+    let street = "highway=primary lanes=5 width=18.8";
+    place.way(street, &[[-140., 0.], [-15., 0.]])
+        .way(street, &[[-15., 0.], [-3., 0.]])
+        .way(&format!("{street} bridge=yes layer=1"), &[[-3., 0.], [56., 0.]])
+        .way(street, &[[56., 0.], [160., 0.]])
+        .way("highway=motorway_link lanes=1 width=4", &[[-90., -90.], [90., 90.]]);
+    let (roads, ground) = place.build();
+    let bridge = &roads.decks[0];
+    for i in -8..=8 {
+        let p = P::splat(f64::from(i));
+        assert!(bridge.asphalt.contains(p), "missing deck at {p}");
+        assert!(bridge.height(p) - ground.floor(p) > 4.6, "clearance at {p}");
+    }
+}
+
+#[test]
+fn a_local_span_across_the_motorway_must_leave_room_for_both_road_surfaces() {
+    for (tags, bridge) in [("bridge=yes layer=1", true), ("tunnel=yes layer=-1", false)] {
+        let mut place = Place::new(flat);
+        // Only the covered section is tagged as a road. Tracks beyond
+        // it do not provide approach samples or fixed heights.
+        place.way(&format!("highway=service {tags}"), &[[-24., 0.], [24., 0.]])
+            .way("highway=motorway lanes=3", &[[-9., -180.], [-9., 180.]])
+            .way("highway=motorway_link lanes=1", &[[4., 180.], [4., -180.]]);
+        let (roads, ground) = place.build();
+        let deck = &roads.decks[0];
+        for x in [-14., -9., -4., 2., 4., 6.] {
+            let p = P::new(x, 0.);
+            let gap = deck.height(p) - ground.floor(p);
+            if bridge { assert!(gap > 5., "bridge at {p}: {gap}"); }
+            else { assert!(-gap > Bore::SERVICE.depth(), "tunnel at {p}: {gap}"); }
+        }
+    }
+}
