@@ -156,8 +156,8 @@ fn portal(net: &Network, ground: &Index, bore: Arm, bank: Arm) -> Option<f64> {
         })).then_some(n)
 }
 
-/// Move only the shared end of two ways. Keep the original path and the
-/// stations of every other mapped node, including a nearby second bridge.
+/// Move the shared end of two ways. Keep the original path and the
+/// position of every other mapped node, including a nearby second bridge.
 fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
     let road = net.outward(bank);
     let len = geom::length(&road);
@@ -168,13 +168,13 @@ fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
         net.roads[bank.road].layer = net.roads[deck.road].layer;
         return;
     }
-    let nearest = available(net, bank);
     // A wide street skew to a motorway can need most of its short
-    // approach. Keep at least a metre before the next mapped node.
+    // approach. Keep bridges short of the next mapped node. A tunnel
+    // mouth has to clear the whole crossing even on a winding approach.
     let m = net.frame.metre(road[0]);
     let extra = match net.roads[deck.road].structure {
-        Structure::Bridge => extra.min(nearest - m),
-        _ if nearest < extra + m => return,
+        Structure::Bridge => extra.min(available(net, bank) - m),
+        _ if len < extra + m => return,
         _ => extra,
     };
     if extra < 0.05 * m { return; }
@@ -183,8 +183,27 @@ fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
     span.pop();
     span.extend(net.outward(deck));
     let bank_line = geom::slice(&road, extra, len);
+    // Junctions split the approach, but shape points and crossings
+    // can lie inside it. Rebase their stations on the extended bore.
+    let mut covered = vec![];
+    if extra > available(net, bank) {
+        let old = geom::length(&net.roads[deck.road].line);
+        let join = if bank.start { net.roads[bank.road].from } else { net.roads[bank.road].to };
+        net.nodes[bank.road].retain(|&(node, station)| {
+            let d = if bank.start { station } else { len - station };
+            if node == join || d >= extra { return true; }
+            covered.push((node, if deck.start { extra - d } else { old + d }));
+            false
+        });
+        if bank.start == deck.start { covered.reverse(); }
+    }
     update(net, deck, span, extra);
     update(net, bank, bank_line, -extra);
+    if !covered.is_empty() {
+        let nodes = &mut net.nodes[deck.road];
+        let at = if deck.start { 1 } else { nodes.len() - 1 };
+        nodes.splice(at..at, covered);
+    }
 }
 
 fn available(net: &Network, arm: Arm) -> f64 {

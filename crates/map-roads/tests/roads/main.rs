@@ -1461,6 +1461,32 @@ fn a_private_recess_at_a_motorway_fork_stays_below_the_surface() {
 }
 
 #[test]
+fn a_bend_in_the_open_cut_cannot_leave_a_hole_in_the_motorway() {
+    for (back, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut place = Place::new(flat);
+        let mut approach = [[-130., 12.], [-15., 1.], [-5., 0.2], [-3., 0.], [-1., 0.]];
+        let mut bore = [[-1., 0.], [50., 0.]];
+        if back { approach.reverse(); }
+        if reverse { bore.reverse(); }
+        place.way("highway=unclassified name=Approach", &approach)
+            .way("highway=unclassified name=Bore tunnel=yes layer=-1", &bore)
+            .way("highway=unclassified", &[[50., 0.], [180., 0.]])
+            .way("highway=motorway lanes=3 width=12", &[[0., -130.], [0., 130.]])
+            .node("highway=crossing crossing=marked", -5., 0.2);
+        let (roads, ground) = place.build();
+        let bore = named(&roads, "Bore")[0];
+        assert!(geom::length(&bore.line) > 56.);
+        let [site] = roads.sites.as_slice() else { panic!("missing mapped crossing") };
+        assert_eq!(roads.roads[site.road].id, bore.id);
+        assert!(geom::at(&bore.line, site.station).unwrap().0.distance(P::new(-5., 0.2)) < 0.01);
+        for x in [-5., 0., 5.] {
+            let p = P::new(x, 0.);
+            assert!(ground.floor(p) - height(bore, p) >= 4.7, "no clearance at {p:?}");
+        }
+    }
+}
+
+#[test]
 fn an_oblique_underpass_keeps_its_open_cut_clear_of_the_ramp_above() {
     for (skew, half, extend) in [(0.36, 10., true), (-0.36, 10., true), (0.36, 30., false)] {
         let mut place = Place::new(flat);
