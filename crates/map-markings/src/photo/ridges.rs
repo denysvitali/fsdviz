@@ -108,18 +108,64 @@ impl Strip {
                     out.white.v[i] *= 1. - tint;
                 }
             }
+            if gauge.is_some() {
+                Self::paired(white.row(r), &mut out.white.v[r * cols..(r + 1) * cols], out.lit[r]);
+            }
         }
         out
+    }
+
+    /// For two motorway stripes 30–50 cm apart each can fall on the
+    /// other's background sample. Require two white crests, a dark dip
+    /// between and similar asphalt outside them. Follow each independently
+    /// so a broken line can run right alongside a continuous one.
+    fn paired(white: &[f32], score: &mut [f32], lit: f32) {
+        let peak = |i: usize| white[i] > 80. && white[i] > white[i - 1] && white[i] >= white[i + 1];
+        let end = white.len() - FLANK;
+        for i in FLANK..end {
+            if !peak(i) { continue; }
+            for j in i + 3..(i + FLANK + 1).min(end) {
+                if !peak(j) { continue; }
+                let (a, b) = (white[i - 4], white[j + 4]);
+                let (low, high) = (a.min(b), a.max(b));
+                let crest = white[i].min(white[j]);
+                if low < 55. || high > 1.24 * lit.min(low) || crest < 1.46 * high { continue; }
+                if white[i + 1..j].iter().all(|&v| v > 0.9 * crest) { continue; }
+                // Preserve the centroid for a line between two samples.
+                score[i - 2..=j + 2].fill(0.);
+                for c in [i, j] {
+                    score[c] = STRONG;
+                    for k in [c - 1, c + 1] {
+                        score[k] = 2. * (white[k] - high).max(0.) / (white[c] - high);
+                    }
+                }
+            }
+        }
     }
 
     fn row(&self, station: f64) -> Option<usize> {
         usize::try_from((station / ROW).round() as i64 - self.first).ok().filter(|&r| r < self.light.rows)
     }
 
+    /// When an adjacent stripe occupies a background sample, check
+    /// outside its crest. This matters even in the gaps between dashes.
+    fn flank(&self, r: usize, left: f64, by: f64) -> f32 {
+        let at = |offset: f64| self.light.between(r as f64, (left + offset) / STEP + (self.light.cols - 1) as f64 / 2.);
+        let near = at(by);
+        if self.gauge.is_some() {
+            let c = self.column(left);
+            if (3..=FLANK).any(|d| self.white.at(r, if by < 0. { c - d } else { c + d }) >= 0.8 * STRONG) {
+                let far = at(by.signum() * 0.83);
+                if far > 0.55 * self.lit[r] && near > 1.1 * far { return far; }
+            }
+        }
+        near
+    }
+
     /// Whether plain asphalt is visible, in the sun or in even shade.
     fn plain(&self, r: usize, left: f64) -> bool {
-        let at = |by: f64| self.light.between(r as f64, (left + by) / STEP + (self.light.cols - 1) as f64 / 2.);
-        let [a, v, b] = [-0.45, 0., 0.45].map(at);
+        let v = self.light.between(r as f64, left / STEP + (self.light.cols - 1) as f64 / 2.);
+        let [a, b] = [-0.45, 0.45].map(|by| self.flank(r, left, by));
         v > 18. && v < 1.25 * self.lit[r] && (v - a).abs() < 3. + 0.1 * v && (v - b).abs() < 3. + 0.1 * v
     }
 
@@ -140,9 +186,13 @@ impl Strip {
         clear as f64 / rows.len().max(1) as f64
     }
 
-    fn cell(&self, station: f64, left: f64) -> Option<(usize, usize)> {
+    fn column(&self, left: f64) -> usize {
         let c = (left / STEP + (self.light.cols - 1) as f64 / 2.).round() as usize;
-        Some((self.row(station)?, c.clamp(FLANK, self.light.cols - 1 - FLANK)))
+        c.clamp(FLANK, self.light.cols - 1 - FLANK)
+    }
+
+    fn cell(&self, station: f64, left: f64) -> Option<(usize, usize)> {
+        Some((self.row(station)?, self.column(left)))
     }
 
     /// The darker of the asphalt on both sides.
@@ -435,9 +485,9 @@ impl Strip {
         pieces.sort_by(|a, b| a.from.total_cmp(&b.from));
         // Beside a kerb the asphalt ends on one side.
         let mut sides: Vec<f64> = points.iter().filter_map(|p| {
-            let at = |by: f64| f64::from(self.light.between(self.row(p[0])? as f64, (p[1] + by) / STEP + (self.light.cols - 1) as f64 / 2.)).into();
-            let (a, b): (Option<f64>, Option<f64>) = (at(-0.55), at(0.55));
-            Some((a? / b?.max(1.)).ln())
+            let r = self.row(p[0])?;
+            let [a, b] = [-0.55, 0.55].map(|by| f64::from(self.flank(r, p[1], by)));
+            Some((a / b.max(1.)).ln())
         }).collect();
         // A resurfaced lane can leave a shade change along its divider.
         // Require sustained paint where the lane layout supports it. Yellow

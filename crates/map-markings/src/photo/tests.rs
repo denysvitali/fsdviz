@@ -481,3 +481,38 @@ fn motorway_guardrail_casts_a_thin_shadow_beside_the_glint() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!((lines[0].left(20.) + 3.8).abs() < 0.1);
 }
+
+#[test]
+fn broken_motorway_stripes_keep_their_gaps_next_to_a_solid_line() {
+    // A solid line runs alongside a broken one with a 6 m dash
+    // every 18 m. Blur spreads each over about three pixels.
+    for sign in [-1., 1.] {
+        let strip = ridges::Strip::new(0., 82., 6., Some([6., 12.]), |s, left| {
+            let x = sign * left - 1.66 - 0.002 * s;
+            let white = |dx: f64| (1. - ((dx.abs() - 0.08) / 0.14).max(0.)).max(0.);
+            let dash = if (s - 3.).rem_euclid(18.) < 6. { white(x - 0.38) } else { 0. };
+            Some([(120. + 112. * white(x).max(dash)) as f32; 3])
+        });
+        let mut lines = strip.lines(&|_, _, _| false, &|_| false, &|_, _, _| false);
+        lines.sort_by(|a, b| a.left(40.).abs().total_cmp(&b.left(40.).abs()));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!((sign * lines[0].left(40.) - 1.74).abs() < 0.07);
+        assert!(lines[0].pieces.iter().any(|p| p.from < 1. && p.to > 81.));
+        assert!((sign * lines[1].left(40.) - 2.12).abs() < 0.07);
+        assert_eq!(lines[1].pieces.len(), 5, "{lines:?}");
+        for (i, dash) in lines[1].pieces.iter().enumerate() {
+            assert!((dash.from - (i as f64 * 18. + 3.)).abs() < 0.5);
+            assert!((dash.to - dash.from - 6.).abs() < 0.5);
+        }
+    }
+}
+
+#[test]
+fn one_broad_stripe_with_two_slightly_brighter_edges_stays_whole() {
+    let strip = ridges::Strip::new(0., 40., 6., Some([6., 12.]), |_, left| {
+        let v = if (left.abs() - 0.2).abs() < 0.05 { 218. } else if left.abs() < 0.27 { 213. } else { 115. };
+        Some([v; 3])
+    });
+    let lines = strip.lines(&|_, _, _| false, &|_| false, &|_, _, _| false);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
