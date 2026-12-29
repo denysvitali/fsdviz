@@ -58,7 +58,9 @@ impl Light {
             Kind::Street => (0.50 + h * 0.035, (h * 3.2).min(24.), [1.2, 0.5]),
             Kind::Wall => (0.55, (h * 3.2).min(18.), [0.9, 0.7]),
             Kind::Lantern => (0.55, (h * 3.4).min(16.), [0.85, 0.85]),
-            Kind::Tunnel => (0.45, 13., [1., 0.7]),
+            // Tighter pools overlap at motorway spacing without reaching as
+            // far into a neighbouring bore.
+            Kind::Tunnel => (0.45, 12., [1., 0.8]),
             Kind::Shop => (0.17, 6.5, [1., 0.6]),
         };
         let foot = self.at.xz();
@@ -207,6 +209,30 @@ mod tests {
         // Nothing behind the wall, and no panic at the edge.
         let at = field(&[Light { kind: Kind::Wall, ..lamp }, Light { at: Vec3::new(191., 0., -191.), ..lamp }]);
         assert!(at(-4., 0.)[0] == 0 && at(5., 0.)[0] > 60);
+    }
+
+    #[test]
+    fn two_motorway_bores_light_the_lanes_in_one_update() {
+        // Diagonal so even the farthest lamps lie inside the picture.
+        let toward = Vec2::from_angle(std::f32::consts::FRAC_PI_4);
+        let at = |s: f32, side: f32| toward * s + toward.perp() * side;
+        let mut sum = vec![[0.; 4]; SIZE * SIZE];
+        let mut work = 0;
+        let end = REACH as i32 - 4;
+        for side in [-8., 8.] {
+            for s in (-end..=end).step_by(8) {
+                let p = at(s as f32, side);
+                work += Light { at: Vec3::new(p.x, 4.9, p.y), high: 4.9, toward, kind: Kind::Tunnel }.bake(&mut sum);
+            }
+        }
+        assert!(work <= AT_ONCE, "{work} texels");
+        assert!(sum.iter().all(|t| t[0] < 0.7));
+        for s in -150..=150 {
+            for side in [6., 10.] {
+                let p = at(s as f32, side) / STEP + SIZE as f32 * 0.5;
+                assert!(sum[p.y as usize * SIZE + p.x as usize][0] > 0.25, "dark gap at {s} m");
+            }
+        }
     }
 
     #[test]

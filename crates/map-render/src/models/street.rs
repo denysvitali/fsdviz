@@ -227,10 +227,16 @@ impl Mesh {
                 self.lathe(&[[0., 0.5, 0., 0.7], [0., 0.41, 0., 0.7], [0., 0.4, 0., 0.7], [0., 0.2, 0., 0.9], [0., 0., 0., 1.]], &[0x3f4344, 0x1d2022, 0x585b5b, 0x505353], n, METAL);
             }
             Model::LampSuspended => {
+                let first = self.vertices.len();
                 let zinc = 0x7d8587;
+                // The width of a copy is its length along the road. Keep the
+                // small 70 cm wire lamp and lengthen the housing under a roof.
+                let size = s(0.1, 0., 0.5);
+                let lens = -0.275;
                 self.bar(At(y(-0.13), y(1.)), s(0., 1., 0.), [0.02; 2], 4, IRON, METAL);
-                self.cuboid(At(y(-0.2), y(1.)), m(0.15, 0.065, 0.34), zinc, METAL);
-                self.cuboid(At(y(-0.275), y(1.)), m(0.115, 0.012, 0.29), 0xfff4d8, LENS);
+                self.cuboid(At(y(-0.2), y(1.)), size + m(0.08, 0.065, -0.01), zinc, METAL);
+                self.cuboid(At(y(lens), y(1.)), size + m(0.045, 0.012, -0.06), 0xfff4d8, LENS);
+                for v in &mut self.vertices[first..] { v.share[3] = (lens * 32767.).round() as i16; }
             }
             Model::LampWall => {
                 self.cuboid(At(Vec3::new(0., -0.35, -0.02), y(1.)), m(0.06, 0.16, 0.03), IRON, METAL);

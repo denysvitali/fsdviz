@@ -15,7 +15,8 @@ mod street;
 pub struct Vertex {
     pub metres: [f32; 3],
     /// Added to `metres`: shares of the width, height and width. The last is
-    /// a card's half size as a share of the width.
+    /// a card's half size as a share of the width, or a suspended lamp's
+    /// lens offset below its mount (negative metres).
     pub share: [i16; 4],
     /// The last turns a card.
     pub normal: [i8; 4],
@@ -621,7 +622,7 @@ fn smooth(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3Swizzles;
+    use glam::{Vec2, Vec3Swizzles};
 
     #[test]
     fn every_model_has_every_level_and_keeps_its_size() {
@@ -637,16 +638,32 @@ mod tests {
                 let ids = &lib.indices[p.first as usize..(p.first + p.solid + p.holed) as usize];
                 let points: Vec<Vec3> = ids.iter().map(|&i| {
                     let v = &lib.vertices[i as usize];
+                    assert_eq!(v.share[3] < 0, model == Model::LampSuspended);
                     let share = Vec3::new(f32::from(v.share[0]), f32::from(v.share[1]), f32::from(v.share[2])) / 32767.;
                     Vec3::from(v.metres) + share * Vec3::new(width, height, width)
                 }).collect();
                 // Sprays of leaves reach past their middles.
-                let top = ids.iter().zip(&points).map(|(&i, p)| p.y + f32::from(lib.vertices[i as usize].share[3]) / 32767. * width * 0.4).fold(0., f32::max);
+                let top = ids.iter().zip(&points).map(|(&i, p)| p.y + f32::from(lib.vertices[i as usize].share[3].max(0)) / 32767. * width * 0.4).fold(0., f32::max);
                 assert!((0.8..1.25).contains(&(top / height)), "{model:?} {top}");
                 assert!(points.iter().all(|p| p.xz().length() < width.max(1.) * 0.8 + 0.6), "{model:?}");
             }
         }
         assert_eq!(MODELS.map(|m| m as i32), std::array::from_fn(|i| i as i32 + 1));
+    }
+
+    #[test]
+    fn tunnel_lenses_grow_along_the_road_and_wire_lamps_keep_their_size() {
+        for lod in 0..LODS {
+            let mut mesh = Mesh::default();
+            mesh.build(Model::LampSuspended, 0, lod);
+            let lens = |width: f32| mesh.vertices.iter().filter(|v| v.style[0] == LENS).map(|v| {
+                let offset = Vec3::from(v.metres).xz();
+                let share = Vec2::new(f32::from(v.share[0]), f32::from(v.share[2])) / 32767.;
+                (offset + share * width).abs() * 2.
+            }).fold(Vec2::ZERO, Vec2::max);
+            assert!(lens(0.7).distance(Vec2::new(0.23, 0.58)) < 0.001);
+            assert!(lens(1.6).distance(Vec2::new(0.41, 1.48)) < 0.001);
+        }
     }
 
     /// In a solid the triangles face away from the middle.

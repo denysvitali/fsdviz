@@ -93,12 +93,24 @@ fn vs_model(in: ModelIn) -> ModelOut {
         out.normal = out.normal + (right * r.x + up * r.y) / max(size, 0.01) * 1.3 + toward * 0.25;
         out.cell = (vec2f(f32(cell % 4u), f32(cell / 4u)) + vec2f(corner.x, -corner.y) * 0.99 + 0.5) * vec2f(0.25, 0.5);
     }
-    out.part = vec2f(f32(part), seed);
+    // Long suspended lamps hang in tunnels and stay lit in daylight.
+    // The negative offset locates the lens in the same mesh as a wire lamp.
+    let ceiling = in.share.w < 0.0 && width > 1.0;
+    out.part = vec2f(f32(part), select(frame.sunlight.w, 1.0, ceiling));
     // A lit lens is never smaller than about a pixel.
-    if (part == LENS) { out.rel += out.normal * (length(out.rel) * frame.look.z * 0.6 * frame.sunlight.w); }
+    if (part == LENS) {
+        let pixel = length(out.rel) * frame.look.z;
+        if (ceiling) {
+            // Seen almost edge on. Thicken the diffuser downwards, keeping
+            // all its faces joined and the housing against the ceiling.
+            out.rel.y -= step(in.metres.y, in.share.w) * clamp(pixel * 0.8, 0.035, 0.20);
+        } else {
+            out.rel += out.normal * (pixel * 0.6 * frame.sunlight.w);
+        }
+    }
     out.clip = frame.clip * vec4f(out.rel, 1.0);
-    // Not where the car went or saw a free road.
-    if (frame.seen[0].w > 0.0 && seen_at(in.foot).y > 0.5) { out.clip = vec4f(0.0, 0.0, 2.0, 1.0); }
+    // A free road rules out a post, but the car passes under ceiling lights.
+    if (!ceiling && frame.seen[0].w > 0.0 && seen_at(in.foot).y > 0.5) { out.clip = vec4f(0.0, 0.0, 2.0, 1.0); }
     return out;
 }
 
@@ -147,7 +159,7 @@ fn solid(in: ModelOut) -> vec3f {
         case METAL: { gloss = 0.16; }
         case LENS: {
             // Lamps are near white. What signals show the map doesn't know.
-            let on = frame.sunlight.w * step(0.4, albedo.b);
+            let on = in.part.y * step(0.4, albedo.b);
             return albedo * ((0.55 + 0.5 * (1.0 - length(in.uv - 0.5))) * mix(1.0, 0.25, frame.dome.w) + vec3f(5.0, 4.5, 3.9) * on);
         }
         case SIGN: { albedo = crossing_sign(in.uv * 2.0 - 1.0, aa * 2.0); gloss = 0.05; }
