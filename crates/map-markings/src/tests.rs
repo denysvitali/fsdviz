@@ -946,6 +946,46 @@ fn toll_dividers_keep_measured_offsets_gaps_and_pigment() {
 }
 
 #[test]
+fn white_payment_chevrons_need_open_centres_repetition_and_adjacent_rows() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 42), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[123, 124, 125]; 1200 * 400];
+    for (i, c) in pixels.iter_mut().enumerate() {
+        let x = ((i % 1200) as f64 - 600.) * 0.1;
+        let y = (200. - (i / 1200) as f64) * 0.1;
+        for k in -2..=2 {
+            let offset = (y - 5.6 * f64::from(k) - 0.35).abs();
+            if offset > 1.15 { continue; }
+            // Both directions have three matching dividers. Beside
+            // them are transverse bars and an isolated pair of Vs.
+            let count = if k == 2 { 2 } else { 4 };
+            for j in 0..count {
+                let rise = if k == 1 { 0. } else { 0.8 * offset };
+                let d = x.signum() * (23. + 2.5 * f64::from(j)) + rise;
+                if (x - d).abs() < 0.35 { *c = [237, 235, 234]; }
+            }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(1200, &pixels, P::new(600., 200.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 6, forward: 6, speed: 40, width: 33.6,
+        ..motorway(&[[-60., 0.], [60., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let chevrons = of(&m, Marking::Hatch);
+    assert_eq!(chevrons.len(), 24);
+    for v in chevrons {
+        assert!(v.polygon.centroid().y < 1.);
+        assert_eq!(v.evidence, Evidence::Detected);
+        assert_eq!(v.material, Material::PaintWhite);
+        assert_eq!(v.polygon.rings[0].len(), 6);
+    }
+}
+
+#[test]
 fn painted_payment_islands_need_several_tapers_across_the_same_bank() {
     let mut input = inputs(Country::IT);
     input.features.push(Feature {

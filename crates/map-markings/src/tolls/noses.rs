@@ -1,5 +1,6 @@
 //! White triangles leading up to the ends of payment islands. A trailer,
 //! a stripe or a bright roof on its own is not a painted lane separator.
+mod striped;
 use crate::{Canvas, Evidence, Ink, Marking, Material, Track};
 use map_core::{Photo, Polygon, Road};
 
@@ -61,7 +62,9 @@ pub(super) fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Ro
     if road.lanes < 4 || pitch < 4. || end - start < 8. { return vec![]; }
     let point = |d, y| track.at(gate + sign * d, y);
     let centre = |k: usize| road.width / 2. - (k + 1) as f64 * pitch;
+    let mut out = striped::paint(photo, canvas, track, road, [gate, sign], [start, end]);
     let candidates: Vec<_> = (0..road.lanes as usize - 1).map(|k| {
+        if out[k].is_some() { return None; }
         let count = (pitch * 2.4).floor() as i32;
         (-count..=count).filter_map(|i| {
             let shift = f64::from(i) * 0.2;
@@ -72,7 +75,6 @@ pub(super) fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Ro
             fit(&rows, start, shift)
         }).max_by(|a, b| a.score().total_cmp(&b.score()))
     }).collect();
-    let mut out = vec![None; candidates.len()];
     for (k, candidate) in candidates.iter().enumerate() {
         let Some(mut nose) = *candidate else { continue };
         // Require a row of at least three similarly aligned islands.
