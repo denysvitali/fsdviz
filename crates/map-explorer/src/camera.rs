@@ -50,6 +50,8 @@ const CEILING: f64 = 40_000.;
 /// Where a link to a street begins, and how far ahead one looks there.
 const OVERLOOK: f64 = 350.;
 const GAZE: f64 = 48.;
+/// The sine of the angle down below which a point is as good as at the horizon.
+const LEVEL: f64 = 0.15;
 /// Never closer to the ground than this.
 const CLEARANCE: f64 = 0.6;
 /// The WGS84 ellipsoid.
@@ -153,6 +155,11 @@ pub struct Camera {
     /// The height is still to come from the ground below.
     drop: bool,
     arrival: Option<Arrival>,
+    /// Zooms to what is pointed at rather than to a street, and pans, twists
+    /// and tilts alike at any height. Only shortcuts still land on a street.
+    pub free: bool,
+    /// Somebody chose the pitch from above, so zooming leaves it alone.
+    tilted: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +181,7 @@ impl Camera {
     pub fn new(place: &Place, drop: bool) -> Self {
         let mut camera = Self {
             lat: 0., lon: 0., height: 0., heading: 0., pitch: 0., size: [960, 540], velocity: [0.; 2], floor: 0., owed: 0.,
-            touch: Touch::default(), home: None, ride: None, glide: None, drop: false, arrival: None,
+            touch: Touch::default(), home: None, ride: None, glide: None, drop: false, arrival: None, free: false, tilted: false,
         };
         camera.go(place, drop);
         camera
@@ -187,6 +194,7 @@ impl Camera {
         (self.heading, self.pitch) = (p.heading.to_radians(), p.pitch.to_radians().clamp(-FRAC_PI_2, FRAC_PI_2));
         (self.touch, self.ride, self.glide, self.home, self.owed, self.drop) = (Touch::default(), None, None, None, 0., drop);
         self.velocity = [0.; 2];
+        self.tilted = false;
         self.arrival = (!drop).then_some(Arrival::Altitude(p.height));
         // Until the ground is known, near enough to want all it will need.
         if drop { self.height = 1500.; }
@@ -328,7 +336,7 @@ impl Camera {
     /// The ground at a point of the picture. In the sky it looks further down.
     fn pick(&self, at: [f64; 2], world: World) -> ((f64, f64, f64), f64) {
         let mut low = 0.;
-        while self.aim([at[0], at[1] - low]).y > -0.15 && low < 4. { low += 0.05; }
+        while self.aim([at[0], at[1] - low]).y > -LEVEL && low < 4. { low += 0.05; }
         let d = self.aim([at[0], at[1] - low]);
         let hit = world.ground.hit(self.eye(), self.outward(d), 60_000.);
         (hit.unwrap_or_else(|| {
@@ -380,6 +388,7 @@ impl Camera {
         self.glide = None;
         self.arrival = None;
         self.velocity = [0.; 2];
+        self.tilted = false;
         let pull = apart(self.over(world).max(EYE), height);
         self.touch = Touch { pull, target: Some(height), haste: 2.6, settles: true, ..Default::default() };
     }
@@ -435,6 +444,7 @@ impl Camera {
             self.lean(last, next);
             return;
         }
+        if self.free && self.touch.target.is_none() { return self.fly(from, to, ln, twist, world); }
         let ln = if ln > 0. && over >= TOP || ln < 0. && over <= EYE + 0.01 { 0. } else { ln };
         let still = ln == 0. && from == to && twist == 0.;
         if still { return; }
@@ -446,12 +456,53 @@ impl Camera {
         }
     }
 
+    /// All of [`Self::free`]: the pan keeps the height, and the zoom goes
+    /// along the line to the point under the fingers.
+    fn fly(&mut self, from: [f64; 2], to: [f64; 2], ln: f64, twist: f64, world: World) {
+        let was = self.clone();
+        if from != to || twist != 0. { self.shift(from, to, twist, 1.); }
+        if ln != 0. && (ln < 0. || self.height - self.floor < TOP) {
+            let (anchor, low) = self.touch.anchor.unwrap_or_else(|| self.pick(to, world));
+            self.touch.anchor = Some((anchor, low));
+            let tall = (self.height - anchor.2).max(0.1);
+            // Off the street a little faster, or it would take many pinches.
+            let next = tall * (if ln > 0. { grip(tall).sqrt() * ln } else { ln }).exp();
+            if !self.tilted { self.lean(tall, next); }
+            let d = self.aim([to[0], to[1] - low]);
+            let back = next / (-d.y).max(LEVEL);
+            (self.lat, self.lon, self.height) = (anchor.0, anchor.1, anchor.2 + next);
+            self.step(-d.x * back, -d.z * back);
+        }
+        self.stay_out(&was, world);
+    }
+
+    /// Not into the ground or a house: along the wall, up or down it, or not
+    /// at all. Who is inside may leave.
+    fn stay_out(&mut self, was: &Self, world: World) {
+        let wish = self.clone();
+        let places = [(wish.lat, wish.lon), (wish.lat, was.lon), (was.lat, wish.lon), (was.lat, was.lon)];
+        let inside = world.town.solid(was.lat, was.lon, was.height - was.floor);
+        for (lat, lon) in places {
+            (self.lat, self.lon) = (lat, lon);
+            let [x, y] = was.to(lat, lon);
+            // A slope may have risen above the eye on the way.
+            let top = wish.height.max(was.height) + 0.7 + x.hypot(y) * 0.3;
+            if let Some(g) = world.ground.below(lat, lon, top) { self.floor = g; }
+            self.height = wish.height.max(self.floor + EYE).min(CEILING);
+            // Down on the ground the next bit goes on from there.
+            if self.height > wish.height { self.touch.anchor = None; }
+            if inside || !world.town.solid(lat, lon, self.height - self.floor) { break; }
+            (self.height, self.floor) = (was.height, was.floor);
+        }
+        if self.height - self.floor <= STANDING { self.tilted = false; }
+    }
+
     /// Pans and twists by a share, about what lies there at the ground's level.
     fn shift(&mut self, from: [f64; 2], to: [f64; 2], twist: f64, share: f64) {
         let tall = self.height - self.floor;
         let below = |c: &Self, at| {
             let d = c.aim(at);
-            [d.x, d.z].map(|v| v / (-d.y).max(0.15) * tall)
+            [d.x, d.z].map(|v| v / (-d.y).max(LEVEL) * tall)
         };
         let (a, b) = (below(self, from), below(self, to));
         self.step((a[0] - b[0]) * share, (a[1] - b[1]) * share);
@@ -566,8 +617,15 @@ impl Camera {
 
     fn turn(&mut self, right: f64, up: f64, world: World) {
         let over = self.over(world);
-        let orbit = between(over, 8., 60.);
-        let level = (FRAC_PI_2 - 1e-3) * (1. - orbit) - 0.1 * orbit;
+        let was = self.free.then(|| self.clone());
+        let mut orbit = between(over, 8., 60.);
+        let mut level = (FRAC_PI_2 - 1e-3) * (1. - orbit) - 0.1 * orbit;
+        if self.free {
+            // Towards the horizon there is no middle to go around.
+            orbit *= (-self.pitch / 0.3).clamp(0., 1.);
+            level = FRAC_PI_2 - 1e-3;
+            self.tilted |= up != 0. && over > ROOFS / 2.;
+        }
         let pitch = (self.pitch + up).clamp(-FRAC_PI_2 + 1e-3, level.max(self.pitch));
         if let Some(ride) = &mut self.ride {
             (ride.yaw, ride.turning) = (wrap(ride.yaw + right), false);
@@ -586,10 +644,12 @@ impl Camera {
             let floor = self.floor_below(world);
             let least = if over > LOW { world.town.roofs(self.lat, self.lon).clamp(LOW, over) } else { CLEARANCE };
             self.height = self.height.max(floor + least);
+            if let Some(was) = was { self.stay_out(&was, world); }
         }
     }
 
     pub fn level(&mut self, world: World) {
+        self.tilted = false;
         self.pitch = -tilt(self.over(world).max(EYE));
         if let Some(ride) = &mut self.ride { ride.yaw = 0.; }
     }
@@ -698,14 +758,14 @@ impl Camera {
             self.zoom(at, at, part, 0., world);
             let t = &mut self.touch;
             // Waits for the streets to load, but not at either end.
-            let waits = part < 0. && self.ride.is_none() && t.land.is_none() && t.pull != 0. && self.height == before;
+            let waits = (!self.free || t.target.is_some()) && part < 0. && self.ride.is_none() && t.land.is_none() && t.pull != 0. && self.height == before;
             if t.pull != 0. && !waits { t.pull -= part; }
             if waits && before - self.floor <= EYE + 0.05 { t.pull = 0.; }
             if t.pull == 0. { t.anchor = None; }
         } else if t.settles {
             t.settles = false;
             let over = self.height - self.floor;
-            if self.ride.is_none() && over > EYE + 0.05 && over < LOW { (self.touch.pull, self.touch.haste, self.touch.target) = (-1., 5., None); }
+            if !self.free && self.ride.is_none() && over > EYE + 0.05 && over < LOW { (self.touch.pull, self.touch.haste, self.touch.target) = (-1., 5., None); }
         }
     }
 
@@ -961,6 +1021,83 @@ mod tests {
         let stopped = c.eye();
         p.run(&mut c, 0.5, STILL);
         assert!(c.eye().distance(stopped) < 1e-6);
+    }
+
+    fn free(mut c: Camera) -> Camera {
+        c.free = true;
+        c
+    }
+
+    #[test]
+    fn free_it_comes_down_where_it_is_pointed_and_not_on_a_street() {
+        let p = Place3::new();
+        let mut c = free(above(0.3, 0.55, 120.));
+        for _ in 0..12 {
+            c.wheel([0.; 2], -0.4);
+            p.run(&mut c, 0.3, STILL);
+        }
+        p.run(&mut c, 2., STILL);
+        let v = TILE.fraction(c.lat, c.lon)[1];
+        assert!((v - 0.55).abs() * TILE.metres() < 2., "{v}");
+        assert!(wrap(c.heading - FRAC_PI_2).abs() < 1e-6);
+        assert!((c.height - p.0.top(c.lat, c.lon).unwrap() - EYE).abs() < 0.05);
+        assert!(!c.update(1. / 60., &STILL, p.world(), None), "still moving");
+        // A tap on the shortcut is what asks for one.
+        c.reach(120., p.world());
+        p.run(&mut c, 4., STILL);
+        assert!(c.height - c.floor > 100.);
+    }
+
+    #[test]
+    fn free_it_stays_at_any_height_and_pans_there() {
+        let p = Place3::new();
+        for over in [3.5, 12., 60.] {
+            let mut c = free(above(0.3, 0.55, over));
+            c.grab();
+            let (start, held) = (c.clone(), c.pick([0., -0.5], p.world()).0);
+            c.pinch([0., -0.5], [0.3, -0.4], 0., 0.2, p.world());
+            c.touch.flow = Flow::default();
+            c.release();
+            p.run(&mut c, 2., STILL);
+            assert!((c.height - start.height).abs() < 0.3 + over * 0.1, "{over} m: {}", c.height - start.height);
+            assert!(wrap(c.heading - start.heading + 0.2).abs() < 1e-6);
+            let now = c.pick([0.3, -0.4], p.world()).0;
+            let [x, y] = c.to(held.0, held.1);
+            let [u, v] = c.to(now.0, now.1);
+            assert!((x - u).hypot(y - v) < 0.5 + over * 0.2, "{over} m: {x} {y}, {u} {v}");
+        }
+    }
+
+    #[test]
+    fn free_it_tilts_past_the_horizon_and_zooming_leaves_that_alone() {
+        let p = Place3::new();
+        let mut c = free(above(0.3, 0.55, 200.));
+        c.look(0., -0.4, p.world());
+        let pitch = c.pitch;
+        for _ in 0..30 { c.pinch([0.; 2], [0.; 2], 0.05, 0., p.world()); }
+        assert!((c.pitch - pitch).abs() < 1e-9 && c.height - c.floor < 60.);
+        for _ in 0..20 { c.look(0., 0.1, p.world()); }
+        assert!(c.pitch > 0.5);
+        c.level(p.world());
+        assert!(c.pitch < 0.);
+    }
+
+    #[test]
+    fn free_it_rises_from_a_street_and_never_enters_a_house() {
+        let p = Place3::new();
+        let mut c = free(camera(0.5, 0.47, 276.6));
+        // The house is ahead, then behind.
+        for heading in [0., PI] {
+            c.heading = heading;
+            for ln in [0.05, -0.05] {
+                for _ in 0..90 {
+                    c.pinch([0.; 2], [0.; 2], ln, 0., p.world());
+                    c.update(1. / 60., &STILL, p.world(), None);
+                    assert!(!p.1.solid(c.lat, c.lon, c.height - c.floor), "{heading} {ln}");
+                }
+            }
+            assert!(c.height - c.floor > 40., "{}", c.height - c.floor);
+        }
     }
 
     #[test]

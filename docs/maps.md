@@ -413,6 +413,7 @@ Exit status 0 means no findings, 2 requests visual review, and 1 indicates a fai
 
 - **Height decides the pitch**: level on the street, steeper above. What a drag chose besides wears off while zooming.
 - **Above 90 m** the ground sticks to the fingers. **Below** it trades that for the nearest street to the point ([town.rs](../crates/map-explorer/src/town.rs)) and is above it at 22 m, clear of roofs. From there it goes straight down, turning along the street. It waits at 22 m until the streets are loaded.
+- **`setFree(true)`** is for pages that don't want streets chosen for them, such as [many.town](https://many.town): the zoom goes to the very point, pans, twists and tilts work alike at any height, and a chosen tilt stays. Only the shortcuts still land on a street.
 - Zooming out remembers the spot on the street. Zooming back in without moving the map returns there.
 - On a ride, the camera follows the car from any height.
 

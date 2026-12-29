@@ -212,6 +212,12 @@ impl Explorer {
         self.scene.act(|c, world| c.pinch([x, y], [to_x, to_y], spread.max(1e-3).ln(), twist, world));
     }
 
+    /// Whether fingers and the wheel go anywhere, not down to a street.
+    #[wasm_bindgen(js_name = setFree)]
+    pub fn set_free(&mut self, free: bool) {
+        self.scene.camera.free = free;
+    }
+
     /// The wheel at a point, or a trackpad's pinch: farther above 0.
     pub fn wheel(&mut self, x: f64, y: f64, by: f64) {
         self.scene.act(|c, _| c.wheel([x, y], by));
