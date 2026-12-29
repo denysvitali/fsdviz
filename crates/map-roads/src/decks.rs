@@ -9,7 +9,7 @@ use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};
 use crate::surfaces::band;
 use crate::tags;
-use map_core::{geom, Bore, Deck, Geometry, Ground, Inputs, Note, Polygon, Shape, Structure, P};
+use map_core::{geom, Bore, Deck, Geometry, Ground, Inputs, Note, Polygon, Road, Shape, Structure, P};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// From one running surface to the next above it. A truck, its headroom and
@@ -62,6 +62,11 @@ struct Pass {
     under: f64,
     line: usize,
     at: P,
+}
+
+fn joined_at(a: &Road, b: &Road, at: P) -> bool {
+    [(a.from, a.line[0]), (a.to, a.line[a.line.len() - 1])].iter()
+        .any(|&(node, p)| (node == b.from || node == b.to) && p.distance(at) < 1.)
 }
 
 struct Decks<'a> {
@@ -276,7 +281,16 @@ impl<'a> Decks<'a> {
                     None => break,
                 }
             }
-            chains.push(Chain::new(net, roads));
+            // A loop ramp can cross itself on a different level. Each
+            // passage needs its own outline and an unambiguous station
+            // at the crossing. The grade still connects at the way split.
+            if Chain::crosses_itself(net, &roads) {
+                for part in roads.chunk_by(|a, b| net.roads[a.0].layer == net.roads[b.0].layer) {
+                    chains.push(Chain::new(net, part.to_vec()));
+                }
+            } else {
+                chains.push(Chain::new(net, roads));
+            }
         }
         // Lower bridges first, then tunnels from the top.
         let order = |c: &Chain| {
@@ -327,8 +341,7 @@ impl<'a> Decks<'a> {
                     let at = w[0].lerp(w[1], s);
                     // A ramp can meet a continuous span at an interior
                     // way split, including a bridge entering a tunnel.
-                    if [(me.from, me.line[0]), (me.to, me.line[me.line.len() - 1])].iter()
-                        .any(|&(node, p)| (node == other.from || node == other.to) && p.distance(at) < 1.) { continue; }
+                    if joined_at(me, other, at) { continue; }
                     let width = other.width;
                     let ends = [chain.line[0], chain.line[chain.line.len() - 1]];
                     if ends.iter().any(|e| e.distance(at) < 1. && [points[0], points[points.len() - 1]].iter().any(|p| p.distance(*e) < 1.)) { continue; }
@@ -529,7 +542,7 @@ impl<'a> Decks<'a> {
             for group in groups { group.fit(&mut common, &[], &ceilings); }
         }
         let pinned_common = self.flush_all(joins, ground, &mut common);
-        for group in groups { group.fit(&mut common, &pinned_common, &ceilings); }
+        grades::fit(self, groups, &mut common, &pinned_common, &ceilings);
         let mut shared = vec![vec![]; self.chains.len()];
         for (((chain, levels), common), fixed) in self.chains.iter().zip(&mut levels).zip(common).zip(&mut shared) {
             // Use one blend weight at a fork, even for a narrow exit off a
@@ -560,7 +573,7 @@ impl<'a> Decks<'a> {
         }
         let pinned_local = self.flush_all(joins, ground, &mut levels);
         for (fixed, pinned) in shared.iter_mut().zip(pinned_local) { fixed.extend(pinned); }
-        for group in groups { group.fit(&mut levels, &shared, &ceilings); }
+        grades::fit(self, groups, &mut levels, &shared, &ceilings);
         levels
     }
 
@@ -1190,6 +1203,26 @@ impl<'a> Decks<'a> {
 }
 
 impl Chain {
+    fn crosses_itself(net: &Network, roads: &[(usize, bool)]) -> bool {
+        let first = &net.roads[roads[0].0];
+        if first.structure != Structure::Bridge || roads.iter().all(|&(r, _)| net.roads[r].layer == first.layer) {
+            return false;
+        }
+        let index = Index::new(roads.iter().map(|&(r, _)| net.roads[r].line.as_slice()));
+        for (i, &(r, _)) in roads.iter().enumerate() {
+            let a = &net.roads[r];
+            for w in a.line.windows(2) {
+                for (j, k) in index.segments(geom::bounds(w)) {
+                    let b = &net.roads[roads[j].0];
+                    if j >= i || b.layer == a.layer { continue; }
+                    let Some((t, _)) = cross([w[0], w[1]], [b.line[k], b.line[k + 1]]) else { continue };
+                    if !joined_at(a, b, w[0].lerp(w[1], t)) { return true; }
+                }
+            }
+        }
+        false
+    }
+
     fn sample(&self, s: f64) -> usize {
         self.stations.partition_point(|&x| x < s - 1e-6)
     }
@@ -1386,6 +1419,66 @@ mod tests {
             for x in left.max(-167)..=right.min(172) {
                 let p = P::new(f64::from(x), 3.);
                 assert!((a.height(p) - b.height(p)).abs() < 0.05, "split floor at {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_loop_ramp_has_two_surfaces_where_it_crosses_itself() {
+        let ramp = "highway=motorway_link lanes=1 oneway=yes";
+        let inputs = roads(&[
+            (ramp, &[[-210, 0], [-100, 0]]),
+            ("highway=motorway_link lanes=1 bridge=yes layer=1", &[[-100, 0], [75, 0], [100, 25], [100, 75], [75, 100], [50, 100]]),
+            ("highway=motorway_link lanes=1 bridge=yes layer=2", &[[50, 100], [25, 100], [0, 75], [0, -100]]),
+            (ramp, &[[0, -100], [0, -210]]),
+        ]);
+        let (network, _) = crate::build(&inputs);
+        let [low, high] = &network.decks[..] else { panic!("expected both levels of the loop") };
+        assert!(low.asphalt.contains(P::ZERO) && high.asphalt.contains(P::ZERO));
+        assert!(high.height(P::ZERO) - low.height(P::ZERO) >= 4.7);
+        let join = P::new(50., 100.);
+        assert!((high.height(join) - low.height(join)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_low_abutment_limits_both_decks_below_a_flyover() {
+        let motorway = "highway=motorway lanes=2";
+        let street = "highway=secondary lanes=2";
+        let mut inputs = roads(&[
+            (motorway, &[[-180, 0], [-26, 0]]),
+            ("highway=motorway lanes=2 bridge=yes layer=3", &[[-26, 0], [130, 0]]),
+            (motorway, &[[130, 0], [210, 0]]),
+            (motorway, &[[0, -210], [0, -140]]),
+            ("highway=motorway lanes=2 bridge=yes layer=2", &[[0, -140], [0, 140]]),
+            (motorway, &[[0, 140], [0, 210]]),
+            (street, &[[-170, -170], [-110, -110]]),
+            ("highway=secondary lanes=2 bridge=yes layer=1", &[[-110, -110], [110, 110]]),
+            (street, &[[110, 110], [170, 170]]),
+        ]);
+        // All six approaches are on the rim of the same valley.
+        let t = &mut inputs.terrain;
+        for (i, h) in t.heights.iter_mut().enumerate() {
+            let p = t.origin + P::new((i % t.columns) as f64, (i / t.columns) as f64) * t.step;
+            *h = 400. - (20. - p.length()).clamp(0., 12.) as f32;
+        }
+        let (network, ground) = crate::build(&inputs);
+        assert_eq!(network.decks.len(), 3);
+        for deck in &network.decks {
+            for k in [0, deck.line.len() - 1] {
+                assert!((deck.heights[k] - ground.floor(deck.line[k])).abs() < 1e-6);
+            }
+            let grade = if deck.layer == 1 { 0.14 } else { GRADE };
+            for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+                assert!((h[1] - h[0]).abs() <= (grade + 0.001) * w[0].distance(w[1]));
+            }
+        }
+        for pair in network.decks.windows(2) {
+            for x in [-2., 0., 2.] {
+                for y in [-2., 0., 2.] {
+                    let p = P::new(x, y);
+                    let gap = pair[1].height(p) - pair[0].height(p);
+                    assert!(gap >= 4.7, "gap {gap} at {p} above layer {}", pair[0].layer);
+                }
             }
         }
     }

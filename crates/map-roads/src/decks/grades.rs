@@ -4,7 +4,7 @@
 use super::{interpolate, Chain, Decks, Pass, CLEAR, GRADE, RISE, STEP};
 use crate::{grade::Profile, graph::Network, tags};
 use map_core::{geom, Bore, Ground, Structure, MARGIN};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Point = (usize, usize); // local chain and sample
 
@@ -86,6 +86,17 @@ fn affects_highway(decks: &Decks, c: usize) -> bool {
     })
 }
 
+/// Only the upper bridge records a crossing. The lower one can still
+/// need a grade fit, even if it carries a local road.
+fn bridges<'a>(decks: &'a Decks) -> impl Iterator<Item = (usize, &'a Pass, usize)> {
+    decks.passes.iter().enumerate().filter(|(c, _)| decks.sign(*c) > 0.).flat_map(move |(c, passes)| {
+        passes.iter().filter_map(move |pass| {
+            let o = pass.line.checked_sub(decks.net.roads.len())?;
+            (decks.chains[c].highway(decks.net) || decks.chains[o].highway(decks.net)).then_some((c, pass, o))
+        })
+    })
+}
+
 /// Stations on the two alignments that share a tunnel floor, by chain.
 type Floors = BTreeMap<usize, BTreeMap<usize, Vec<(f64, f64)>>>;
 
@@ -131,8 +142,9 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile, pairs: &Floors
     }
     let mut out = vec![];
     let mut seen = vec![false; decks.chains.len()];
+    let below: BTreeSet<_> = bridges(decks).map(|(_, _, o)| o).collect();
     for root in 0..decks.chains.len() {
-        if seen[root] || !affects_highway(decks, root) { continue; }
+        if seen[root] || !(below.contains(&root) || affects_highway(decks, root)) { continue; }
         let mut todo = vec![root];
         let mut links = BTreeMap::<_, Vec<Point>>::new();
         let mut lines = vec![];
@@ -237,7 +249,6 @@ pub(super) fn crossings(
     for (c, chain) in decks.chains.iter().enumerate() {
         if !affects_highway(decks, c) { continue; }
         let sign = decks.sign(c);
-        let last = chain.stations.len() - 1;
         for pass in &decks.passes[c] {
             if (pass.line >= decks.net.roads.len()) != stacks { continue; }
             let target = if pass.line < decks.net.roads.len() {
@@ -248,10 +259,8 @@ pub(super) fn crossings(
             };
             // Include both stations straddling each kerb. Leave a little
             // room for the crossfall between the sampled positions.
-            let start = chain.stations.partition_point(|&x| x < pass.station - pass.half).saturating_sub(1);
-            let end = chain.stations.partition_point(|&x| x <= pass.station + pass.half).min(last);
-            for k in start..=end {
-                if k == 0 && decks.heads.contains(&chain.from) || k == last && decks.heads.contains(&chain.to) { continue; }
+            for k in across(chain, pass.station, pass.half) {
+                if k == 0 && decks.heads.contains(&chain.from) || k + 1 == chain.stations.len() && decks.heads.contains(&chain.to) { continue; }
                 wants.push((c, k, target + 0.12));
             }
         }
@@ -262,6 +271,51 @@ pub(super) fn crossings(
         let sign = decks.sign(c);
         if sign < 0. { ceilings[c].push((k, -target)); }
         for h in [&mut common[c][k], &mut local[c][k]] { *h = sign * target.max(sign * *h); }
+    }
+}
+
+fn across(chain: &Chain, station: f64, half: f64) -> std::ops::RangeInclusive<usize> {
+    let start = chain.stations.partition_point(|&x| x < station - half).saturating_sub(1);
+    let end = chain.stations.partition_point(|&x| x <= station + half).min(chain.stations.len() - 1);
+    start..=end
+}
+
+/// A bridge can run out of rise from its abutment, or a lower ramp
+/// can rise as it is fitted to a fork. Reserve the underside of the
+/// fitted upper deck and carry the limit along the lower approaches.
+pub(super) fn fit(
+    decks: &Decks, groups: &[Group<'_>], levels: &mut [Vec<f64>],
+    shared: &[Vec<usize>], ceilings: &[Vec<(usize, f64)>],
+) {
+    for group in groups { group.fit(levels, shared, ceilings); }
+    // A ramp lowered under a flyover can itself cross another bridge.
+    // Use the layer at the crossing, which can change along a chain.
+    let mut layers = BTreeMap::<_, Vec<_>>::new();
+    for (c, pass, o) in bridges(decks) {
+        let chain = &decks.chains[c];
+        let k = chain.stations.partition_point(|&s| s < pass.station).saturating_sub(1).min(chain.line.len() - 2);
+        let layer = decks.net.roads[chain.road_at(k)].layer;
+        layers.entry(layer).or_default().push((c, pass, o));
+    }
+    for crossings in layers.into_values().rev() {
+        let mut limits = None;
+        for (c, pass, o) in crossings {
+            let lower = &decks.chains[o];
+            let at = geom::project(&lower.line, pass.at).0;
+            let cap = limiting_height(&decks.chains[c], &levels[c], pass, 1.) - CLEAR;
+            let interval = across(lower, at, pass.under);
+            if levels[o][interval.clone()].iter().any(|&z| z > cap) {
+                let limits = limits.get_or_insert_with(|| ceilings.to_vec());
+                limits[o].extend(interval.map(|k| (k, cap)));
+            }
+        }
+        if let Some(limits) = limits {
+            for group in groups {
+                if group.lines.iter().any(|l| limits[l.index].len() > ceilings[l.index].len()) {
+                    group.fit(levels, shared, &limits);
+                }
+            }
+        }
     }
 }
 
