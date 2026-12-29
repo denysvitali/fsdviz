@@ -89,7 +89,24 @@ fn measured_width_continues_when_the_speed_limit_changes_at_the_gate() {
     assert!(env.platforms.iter().filter(|p| p.bottom < 410.).count() >= 7);
     clear(&env, &ground, P::ZERO, P::X, 8, 5., 3.);
 
-    inputs.features[1].tags.insert("maxspeed".into(), "110".into());
+    let guides = |inputs: &Inputs, roads: &map_core::Roads| {
+        let paint = map_markings::build(inputs, roads);
+        for x in [-24., 24.] {
+            for i in -3..=3 {
+                let tip = P::new(x, f64::from(i) * 5.);
+                assert!(paint.paint.iter().any(|p| p.kind == Marking::Hatch && p.evidence == Evidence::Detected
+                    && p.polygon.contains(tip)), "missing painted tip at {tip:?}");
+            }
+        }
+    };
+    guides(&inputs, &roads);
+    // The exit can come first in the source ordering.
+    inputs.features[3].id = Id::new(Kind::OsmWay, 2);
+    inputs.features.sort_by_key(|f| f.id);
+    guides(&inputs, &map_roads::build(&inputs).0);
+
+    let way = inputs.features.iter_mut().find(|f| f.id == Id::new(Kind::OsmWay, 3)).unwrap();
+    way.tags.insert("maxspeed".into(), "110".into());
     let (roads, _) = map_roads::build(&inputs);
     assert!(roads.roads.iter().all(|r| r.width_evidence != Evidence::Detected));
 }

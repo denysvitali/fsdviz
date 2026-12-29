@@ -16,13 +16,21 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
     let approach = |r: &Road| (r.oneway || r.lanes >= 3) && r.structure == Structure::Ground && !r.unpaved
         && (matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
             || r.class == "service" && r.lanes == 1 && scene.feature(r.id).is_some_and(|w| w.is("toll", "yes")))
-        && r.speed <= 80 && (r.divider != Divider::None || r.lanes == 1
+        && (r.divider != Divider::None || r.lanes == 1
             && !scene.feature(r.id).is_some_and(|w| w.is("lane_markings", "no")));
     for f in &scene.inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.toll_stop() { continue; }
         let p = scene.roads.toll_point(f.id, p);
-        let Some((start, at)) = scene.locate(p, 0.6).into_iter().next() else { continue };
+        let mut ways = scene.locate(p, 0.6).into_iter();
+        let Some((mut start, mut at)) = ways.next() else { continue };
+        // A split exactly at the toll stop can put the faster exit
+        // first in the spatial lookup. Start on the slow entry either way.
+        if roads[start].speed > 80 {
+            let Some((i, s)) = ways.next() else { continue };
+            if ways.next().is_some() || !departure(&roads[i], &roads[start], at) { continue; }
+            (start, at) = (i, s);
+        }
         let road = &roads[start];
         if !approach(road) { continue; }
         if let Some(fan) = scene.roads.toll_fans.iter().find(|bank| bank.booth == f.id) {
@@ -71,7 +79,8 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let mut next = roads.iter().enumerate().filter(|&(j, o)| j != i && (o.from == node || o.to == node) && o.layer == r.layer);
                 let Some((j, other)) = next.next() else { break };
                 let bank = scene.roads.toll_tapers.get(&j).and_then(|t| t.bank).unwrap_or(0.);
-                if next.next().is_some() || !approach(other) || other.oneway != r.oneway || other.lanes != r.lanes
+                let fast = other.speed > 80 && !(sign > 0. && i == start && departure(r, other, distance));
+                if fast || next.next().is_some() || !approach(other) || other.oneway != r.oneway || other.lanes != r.lanes
                     || (other.width + 2. * bank - road.width).abs() > 0.25 { break; }
                 let Some(t) = &scene.tracks[j] else { break };
                 // A two-way approach can be mapped in the opposite order
@@ -93,6 +102,11 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             if reach > 0. { guides(scene, canvas, &track, road, gate, side, [0., reach.min(REACH)]); }
         }
     }
+}
+
+fn departure(entry: &Road, exit: &Road, distance: f64) -> bool {
+    distance <= 0.6 && entry.speed <= 80 && entry.oneway && exit.oneway
+        && entry.lanes >= 3 && entry.lanes == exit.lanes && entry.to == exit.from && entry.layer == exit.layer
 }
 
 fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: f64, sign: f64, [near, far]: [f64; 2]) {
