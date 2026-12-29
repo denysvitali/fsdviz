@@ -1,7 +1,7 @@
 //! Audit the road compiler directly, including way splits before clipping,
 //! and both sides of unit boundaries. No render tiles or store required.
 use super::{spread, Library, Region, Result};
-use map_core::{geom, Frame, Geometry, Ground, Id, Inputs, Road, Roads, Structure, TollTaper, P};
+use map_core::{geom, Frame, Geometry, Ground, Id, Inputs, Road, Roads, Structure, TollFan, TollTaper, P};
 use map_format::TileId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -30,6 +30,7 @@ struct Unit {
     pieces: BTreeMap<Structure, (usize, f64)>,
     ways: BTreeSet<Id>,
     edges: BTreeMap<(TileId, Id), Vec<Crossing>>,
+    banks: BTreeMap<Id, u32>,
     junctions: usize,
     crossings: usize,
     steep: Vec<(f64, String)>,
@@ -98,6 +99,9 @@ impl Unit {
             }
             unit.road(frame, r, ground, roads.toll_tapers.get(&i));
         }
+        for fan in &roads.toll_fans {
+            unit.bank(frame, fan, |p| ground.floor(p));
+        }
         // Check only shared graph nodes. Two stacked roads can cross
         // on the map without joining, even within a single tunnel.
         for (node, mut arms) in nodes {
@@ -121,6 +125,37 @@ impl Unit {
         unit
     }
 
+    fn edge(&mut self, frame: Frame, p: P, id: Id, crossing: impl Fn(f64) -> Crossing) {
+        let [x, y] = frame.fraction(p);
+        for (dx, dy, along) in [(-1, 0, y), (1, 0, y), (0, -1, x), (0, 1, x)] {
+            let tile = frame.tile;
+            let edge = if dx == 0 { y } else { x };
+            if (edge - if dx + dy < 0 { 0. } else { 1. }).abs() > 1e-9 { continue; }
+            let other = TileId { x: tile.x.saturating_add_signed(dx), y: tile.y.saturating_add_signed(dy), ..tile };
+            self.edges.entry((other, id)).or_default().push(crossing(along));
+        }
+    }
+
+    /// A single mapped link can feed an entire row of toll lanes. Its
+    /// centreline can agree while a channel vanishes at the tile edge.
+    /// Keep the booth ID distinct from the road ID in part reports.
+    fn bank(&mut self, frame: Frame, bank: &TollFan, floor: impl Fn(P) -> f64) {
+        if frame.fraction(bank.centre).iter().all(|x| (0. ..1.).contains(x)) {
+            self.banks.insert(bank.booth, bank.channels);
+        }
+        for [a, b] in bank.paths() {
+            let Some([s, t]) = clip(a, b, frame.side / 2.) else { continue };
+            if a.distance(b) * (t - s) < 1e-6 { continue; }
+            for u in [s, t] {
+                let p = a.lerp(b, u);
+                self.edge(frame, p, bank.booth, |along| Crossing {
+                    along, height: floor(p), width: bank.pitch * f64::from(bank.channels) * frame.scale(p),
+                    lanes: bank.channels, forward: bank.channels, structure: Structure::Ground as i32,
+                });
+            }
+        }
+    }
+
     fn road(&mut self, frame: Frame, road: &Road, ground: &Ground, taper: Option<&TollTaper>) {
         let (mut length, mut worst) = (0., (0., P::ZERO));
         for (w, h) in road.line.windows(2).zip(road.heights.windows(2)) {
@@ -134,19 +169,14 @@ impl Unit {
             if span < 1e-6 { continue; }
             length += span;
             for u in [s, t] {
-                let [x, y] = frame.fraction(a.lerp(b, u));
-                for (dx, dy, along) in [(-1, 0, y), (1, 0, y), (0, -1, x), (0, 1, x)] {
-                    let tile = frame.tile;
-                    let edge = if dx == 0 { y } else { x };
-                    if (edge - if dx + dy < 0 { 0. } else { 1. }).abs() > 1e-9 { continue; }
-                    let other = TileId { x: tile.x.saturating_add_signed(dx), y: tile.y.saturating_add_signed(dy), ..tile };
-                    let p = a.lerp(b, u);
+                let p = a.lerp(b, u);
+                self.edge(frame, p, road.id, |along| {
                     let extra = taper.map_or(0., |t| t.extra(geom::project(&road.line, p).0 / geom::length(&road.line).max(0.01)));
-                    self.edges.entry((other, road.id)).or_default().push(Crossing {
+                    Crossing {
                         along, height: level(u), width: (road.width + 2. * extra) * frame.scale(p),
                         lanes: road.lanes, forward: road.forward, structure: road.structure as i32,
-                    });
-                }
+                    }
+                });
             }
             if span < 0.3 { continue; }
             let n = (span / 3.).ceil();
@@ -188,7 +218,7 @@ fn seams(units: &BTreeMap<TileId, Unit>) -> (usize, Vec<String>) {
             };
             let (a, b) = (sorted(a.clone()), sorted(b.cloned().unwrap_or_default()));
             if a.len() != b.len() {
-                errors.push(format!("{tile} / {other} way {} has {} vs {} crossings", id.number(), a.len(), b.len()));
+                errors.push(format!("{tile} / {other} {} has {} vs {} crossings", id.describe(), a.len(), b.len()));
                 continue;
             }
             for (a, b) in a.into_iter().zip(b) {
@@ -196,10 +226,10 @@ fn seams(units: &BTreeMap<TileId, Unit>) -> (usize, Vec<String>) {
                 let (dx, dz) = ((a.along - b.along).abs() * tile.metres(), (a.height - b.height).abs());
                 if a.lanes != b.lanes || a.forward != b.forward || a.structure != b.structure || (a.width - b.width).abs() > 0.05 {
                     let describe = |c: Crossing| format!("{:?} {}/{} lanes forward, {:.3} m wide", c.structure(), c.forward, c.lanes, c.width);
-                    errors.push(format!("{tile} / {other} way {} changes from {} to {}", id.number(), describe(a), describe(b)));
+                    errors.push(format!("{tile} / {other} {} changes from {} to {}", id.describe(), describe(a), describe(b)));
                 }
                 if dx > 0.05 || dz > 0.05 {
-                    errors.push(format!("{tile} / {other} way {} differs by {dx:.3} m across and {dz:.3} m vertically", id.number()));
+                    errors.push(format!("{tile} / {other} {} differs by {dx:.3} m across and {dz:.3} m vertically", id.describe()));
                 }
             }
         }
@@ -227,9 +257,11 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize, report: Option<&P
     let mut ways = BTreeSet::new();
     let mut pieces = BTreeMap::<_, (usize, f64)>::new();
     let mut steep = vec![];
+    let mut banks = BTreeMap::new();
     let mut junctions = 0;
     let mut crossings = 0;
     for (tile, unit) in &units {
+        banks.extend(unit.banks.iter().map(|(&id, &n)| (id, n)));
         junctions += unit.junctions;
         crossings += unit.crossings;
         errors.extend(unit.errors.iter().map(|e| format!("{tile} {e}")));
@@ -243,6 +275,9 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize, report: Option<&P
     }
     println!("{} highway ways, {checked} edge crossings, {junctions} shared nodes", ways.len());
     println!("{crossings} bridge and tunnel crossings checked for clearance");
+    if !banks.is_empty() {
+        println!("{} payment channels in {} reconstructed toll banks", banks.values().sum::<u32>(), banks.len());
+    }
     for (structure, (count, metres)) in pieces { println!("   {structure:?}  {count} pieces, {:.2} km", metres / 1000.); }
     // The terrain is an estimate. Report high gradients for inspection
     // separately from hard failures in coverage or continuity.
@@ -293,6 +328,32 @@ mod tests {
         assert!(report.errors[0].contains("1.500 m"));
         roads.roads[exit].heights[0] -= 1.5;
         assert!(Unit::inspect(&inputs, &roads, &ground).errors.is_empty());
+    }
+
+    #[test]
+    fn toll_channels_must_match_even_when_the_through_road_is_unchanged() {
+        let a = map_core::fixture::town().frame.tile;
+        let b = TileId { x: a.x + 1, ..a };
+        let unit = |tile, side, channels| {
+            let mut u = Unit::default();
+            let frame = Frame::new(tile);
+            let centre = P::X * (side * frame.side / 2. - 10.);
+            let fan = TollFan {
+                booth: Id::new(map_core::Kind::OsmNode, 55), register: None, centre, along: P::X, channels, pitch: 5.,
+                edges: map_core::TollEdges::Median, approach: [38.; 2], merges: [None; 2], bars: vec![], noses: vec![],
+                apron: map_core::Polygon::rectangle([centre - 48., centre + 48.]),
+            };
+            u.bank(frame, &fan, |_| 400.);
+            u
+        };
+        let mut units = BTreeMap::from([(a, unit(a, 1., 4)), (b, unit(b, -1., 4))]);
+        assert_eq!(seams(&units), (4, vec![]));
+        assert_eq!(units[&a].banks.len(), 1);
+        assert!(units[&b].banks.is_empty());
+        units.insert(b, unit(b, -1., 3));
+        assert!(seams(&units).1[0].contains("osm node 55 has 4 vs 3 crossings"));
+        units.insert(b, Unit::default());
+        assert_eq!(seams(&units).1.len(), 1);
     }
 
     #[test]
