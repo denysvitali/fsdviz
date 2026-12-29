@@ -1,5 +1,6 @@
 //! Ways cut into roads between shared nodes, with bends as they are driven.
 mod abutments;
+mod garages;
 use crate::index::Index;
 use crate::tags;
 use map_core::{geom, Country, Evidence, Frame, Geometry, Inputs, Polygon, Road, Structure, P};
@@ -181,7 +182,9 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
     // earlier service way can erase a motorway, or split it at every point.
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
     let mut ways: Vec<Cut> = vec![];
+    let indoor = garages::indoor(inputs);
     for f in inputs.features.iter().filter(|f| tags::drivable(&f.tags)) {
+        if indoor.contains(&f.id) { continue; }
         let Geometry::Line(line) = &f.geometry else { continue };
         let mut nodes: Vec<(u64, P)> = vec![];
         for &(id, p) in line {
