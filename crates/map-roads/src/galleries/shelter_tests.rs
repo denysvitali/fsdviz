@@ -82,6 +82,20 @@ fn a_roofed_bridge_lands_on_its_own_aprons_above_the_cross_street() {
 }
 
 #[test]
+fn a_reversed_open_span_does_not_roof_the_rest_of_a_bridge() {
+    let bridge = "bridge=yes layer=1";
+    let middle = format!("{bridge} {OPEN} oneway=-1 maxheight=5.6");
+    let (inputs, roads, ground) = site(&[(bridge, -80, -20, 0), (&middle, -20, 20, 0), (bridge, 20, 80, 0)], 0.);
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [run] = g.shelters() else { panic!("one roofed span") };
+    assert_eq!(roads.decks.len(), 1);
+    assert_eq!(roads.decks[0].structure, Structure::Bridge);
+    assert!(!run.open_left);
+    assert!(run.sections.first().unwrap().open.x > 19.9 && run.sections.last().unwrap().open.x < -19.9);
+    assert!(run.sections.iter().all(|s| s.open.x.abs() < 20. && s.open.y > 0. && s.ceiling >= 405.6));
+}
+
+#[test]
 fn a_cross_street_or_overpass_interrupts_the_roof() {
     for other in ["highway=secondary", "highway=secondary bridge=yes layer=1"] {
         let inputs = plan(&[(OPEN, &[[-100, 0], [100, 0]]), (other, &[[0, -80], [0, 80]])]);
@@ -197,6 +211,52 @@ fn a_shared_node_does_not_excuse_overlapping_carriageways() {
     let (inputs, roads, ground) = site(&[(OPEN, -60, 60, 0), (OPEN, 60, -58, 0)], 0.);
     assert_eq!(roads.roads.len(), 2);
     assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+}
+
+#[test]
+fn consecutive_gallery_ways_share_the_angle_of_a_bend_in_either_direction() {
+    let tags = "highway=primary width=7.5 sidewalk=separate tunnel=avalanche_protector";
+    for reverse in [false, true] {
+        let right = format!("{tags} avalanche_protector:right=open");
+        let left = format!("{tags} avalanche_protector:left=open");
+        let next = if reverse { [[60, 9], [0, 0]] } else { [[0, 0], [60, 9]] };
+        let mut inputs = plan(&[(&right, &[[-12, 0], [0, 0]]), (if reverse { &left } else { &right }, &next)]);
+        inputs.terrain.heights.fill(400.);
+        let (roads, ground) = crate::build(&inputs);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let [first, second] = g.shelters() else { panic!("two adjoining roofs") };
+        let a = first.sections.last().unwrap();
+        let b = if reverse { second.sections.last() } else { second.sections.first() }.unwrap();
+        let axis = (a.open - a.wall).normalize().perp();
+        for (p, q) in [(a.open, b.open), (a.wall, b.wall)] {
+            assert!(p.distance(q) < 0.1 && (q - p).dot(axis) > 0.05);
+        }
+    }
+}
+
+#[test]
+fn a_curved_approach_stops_at_the_face_of_the_next_deck() {
+    for deck in ["tunnel=yes", "bridge=yes"] {
+        let road = "highway=primary width=7.5 shoulder=no sidewalk=separate";
+        let mut inputs = plan(&[
+            (&format!("{road} {OPEN}"), &[[-12, 0], [0, 0]]),
+            (&format!("{road} {deck}"), &[[0, 0], [60, 9]]),
+        ]);
+        inputs.terrain.heights.fill(400.);
+        let (roads, ground) = crate::build(&inputs);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let [run] = g.shelters() else { panic!("one approach to {deck}") };
+        let next = &roads.decks[0];
+        let end = run.sections.last().unwrap();
+        let along = (next.line[1] - next.line[0]).normalize();
+        assert!((end.open - end.wall).dot(along).abs() < 1e-5, "{deck}");
+        for pair in run.sections.windows(2) {
+            let [a, b] = [pair[0], pair[1]];
+            let [u, v] = [a, b].map(|s| (s.open - s.wall).normalize() * 0.2);
+            let span: map_core::Shape = Polygon::quad([a.open + u, b.open + v, b.wall - v, a.wall - u]).into();
+            assert!(span.and(&next.outline).is_empty(), "{deck}");
+        }
+    }
 }
 
 #[test]

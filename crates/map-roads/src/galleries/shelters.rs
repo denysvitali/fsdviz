@@ -132,7 +132,8 @@ impl Site<'_> {
                 continue;
             }
             let normal = (q - p).normalize_or_zero();
-            let Some((left, mut s)) = self.section(inputs, station, p, normal) else {
+            let face = if i == 0 || i + 1 == points.len() { self.joint(inputs, i == 0, normal) } else { normal };
+            let Some((left, mut s)) = self.section(inputs, station, p, normal, face) else {
                 flush(&mut run, out);
                 continue;
             };
@@ -144,6 +145,24 @@ impl Site<'_> {
             run.sections.push(s);
         }
         flush(&mut run, out);
+    }
+
+    /// A gallery may be split into ways in a bend. At a simple join
+    /// both roofs must end at the same angle or their inner edges cross.
+    fn joint(&self, inputs: &Inputs, start: bool, normal: P) -> P {
+        let r = self.road;
+        let (node, end) = if start { (r.from, r.line[0]) } else { (r.to, r.line[r.line.len() - 1]) };
+        let mut hits = self.scene.index.near(end, 0.01).into_iter().filter(|h| h.line != self.i);
+        let Some(hit) = hits.next() else { return normal };
+        let other = &self.scene.roads.roads[hit.line];
+        if hits.next().is_some() { return normal; }
+        let away = if other.from == node { hit.along } else if other.to == node { -hit.along } else { return normal };
+        let peer = if start { -away.perp() } else { away.perp() };
+        if normal.dot(peer) < 0.94 { return normal; }
+        // A deck already has a fixed end face. Fit the ground roof to it.
+        if r.structure == Structure::Ground && other.structure != Structure::Ground { return peer; }
+        if other.structure != r.structure || other.layer != r.layer || candidate(inputs, other).is_none() { return normal; }
+        (normal + peer).normalize_or_zero()
     }
 
     /// Cast through the actual pavement. The first exit can be farther
@@ -164,7 +183,7 @@ impl Site<'_> {
         Some(p + dir * offset)
     }
 
-    fn section(&self, inputs: &Inputs, station: f64, p: P, normal: P) -> Option<(bool, ShelterSection)> {
+    fn section(&self, inputs: &Inputs, station: f64, p: P, normal: P, face: P) -> Option<(bool, ShelterSection)> {
         let scene = self.scene;
         let h = |p| scene.height(self.i, p);
         let sign = match self.opening {
@@ -172,8 +191,11 @@ impl Site<'_> {
             Opening::Downhill => downhill(scene.ground, p, normal * inputs.frame.metre(p))?,
         };
         if !self.asphalt.contains(p) { return None; }
-        let left = self.support(self.road, p, normal, self.road.left.sidewalk)?;
-        let right = self.support(self.road, p, -normal, self.road.right.sidewalk)?;
+        // Measure across our own pavement before moving the supports
+        // along its edge to the join. An oblique ray can hit the cap.
+        let fit = |q: P| if face == normal { q } else { p + face * ((q - p).dot(normal) / normal.dot(face)) };
+        let left = fit(self.support(self.road, p, normal, self.road.left.sidewalk)?);
+        let right = fit(self.support(self.road, p, -normal, self.road.right.sidewalk)?);
         let (open, wall) = if sign > 0. { (left, right) } else { (right, left) };
         inputs.terrain.at(open)?;
         inputs.terrain.at(wall)?;
