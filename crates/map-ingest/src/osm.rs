@@ -109,6 +109,7 @@ fn code([w, s, e, n]: Bounds, lat: f64, lon: f64) -> u8 {
 const NOWHERE: u8 = 0xf;
 
 type Tagged = (i64, Vec<(String, String)>);
+type Way = (Tagged, Vec<i64>);
 
 fn tags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
     let dull = |k: &str| matches!(k, "created_by" | "source" | "note" | "fixme" | "attribution") || k.starts_with("source:") || k.starts_with("note:");
@@ -124,7 +125,8 @@ fn each_node(block: &PrimitiveBlock, mut f: impl FnMut(i64, i32, i32, &mut dyn F
 
 struct Ways {
     codes: Vec<(i64, u8)>,
-    kept: Vec<(Tagged, Vec<i64>)>,
+    kept: Vec<Way>,
+    outside: Vec<Way>,
 }
 
 struct Relation {
@@ -134,16 +136,38 @@ struct Relation {
 }
 
 fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
-    let mut out = Ways { codes: vec![], kept: vec![] };
+    let mut out = Ways { codes: vec![], kept: vec![], outside: vec![] };
     for way in block.groups().flat_map(|g| g.ways()) {
         let code = way.refs().filter_map(|n| nodes.get(n)).fold(NOWHERE, |a, b| a & b);
         out.codes.push((way.id(), code));
         if code == 0 {
             let tags = tags(way.tags());
             if !tags.is_empty() { out.kept.push(((way.id(), tags), way.refs().collect())); }
+        } else if crate::bores::mainline(way.tags()) {
+            out.outside.push(((way.id(), tags(way.tags())), way.refs().collect()));
         }
     }
     out
+}
+
+/// Keep the rest of any motorway bore in the box, even when neither
+/// portal lies in it. The point pass below then reads just those nodes.
+fn complete_bores(kept: &mut Vec<Way>, outside: Vec<Way>) {
+    let ends = |w: &Way| w.1.first().copied().into_iter().chain(w.1.last().copied());
+    let mut by_node = HashMap::<i64, Vec<usize>>::new();
+    for (i, way) in outside.iter().enumerate() {
+        for node in ends(way) { by_node.entry(node).or_default().push(i); }
+    }
+    let mut todo: Vec<_> = kept.iter().filter(|((_, tags), _)| crate::bores::mainline(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+        .flat_map(ends).collect();
+    let mut seen = vec![false; outside.len()];
+    while let Some(n) = todo.pop() {
+        for i in by_node.remove(&n).into_iter().flatten() {
+            if std::mem::replace(&mut seen[i], true) { continue; }
+            todo.extend(ends(&outside[i]));
+        }
+    }
+    kept.extend(outside.into_iter().zip(seen).filter_map(|(w, keep)| keep.then_some(w)));
 }
 
 fn relations(block: &PrimitiveBlock, ways: &Codes) -> Vec<Relation> {
@@ -181,6 +205,7 @@ pub fn extract(pbf: &Path, bounds: Bounds) -> Result<Extract, Error> {
     pool.install(|| {
         let (mut node_codes, mut way_codes) = (Codes::default(), Codes::default());
         let (mut points, mut kept, mut multipolygons) = (vec![], vec![], vec![]);
+        let mut outside = vec![];
         for batch in batches(BlobReader::seekable_from_path(pbf).map_err(failed)?) {
             let batch = batch?;
             let nodes: Vec<_> = batch.par_iter().map(|(_, block)| {
@@ -203,9 +228,11 @@ pub fn extract(pbf: &Path, bounds: Bounds) -> Result<Extract, Error> {
             for ((blob, _), found) in batch.iter().zip(found) {
                 way_codes.push(*blob, &found.codes)?;
                 kept.extend(found.kept);
+                outside.extend(found.outside);
             }
             multipolygons.par_extend(batch.par_iter().flat_map_iter(|(_, block)| relations(block, &way_codes)));
         }
+        complete_bores(&mut kept, outside);
         let mut reader = BlobReader::seekable_from_path(pbf).map_err(failed)?;
         let mut again = |offsets: Vec<ByteOffset>, f: &mut dyn FnMut(&PrimitiveBlock)| -> Result<(), Error> {
             for batch in batches(offsets.into_iter().map(|o| reader.blob_from_offset(o))) {
@@ -316,6 +343,14 @@ impl Extract {
 pub mod tests {
     use super::*;
     use map_core::world::{Id, Kind};
+
+    #[test]
+    fn a_tunnel_extract_follows_only_its_connected_pieces() {
+        let bore = |id, a, b| ((id, tags([("highway", "motorway"), ("tunnel", "yes")].into_iter())), vec![a, b]);
+        let mut kept = vec![bore(1, 10, 20), ((2, tags([("highway", "motorway")].into_iter())), vec![1, 2])];
+        complete_bores(&mut kept, vec![bore(3, 5, 10), bore(4, 30, 20), bore(5, 40, 30), bore(6, 2, 3)]);
+        assert_eq!(kept.iter().map(|((id, _), _)| *id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    }
 
     /// The file format's fields that matter, written by hand: a header blob
     /// and one with everything.

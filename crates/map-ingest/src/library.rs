@@ -1,5 +1,5 @@
 use crate::areas::{self, Item};
-use crate::border;
+use crate::{border, bores};
 use crate::cache::{hash, hex, Check, Lock, Store};
 use crate::dem::{self, Layer};
 use crate::osm::{self, Extract};
@@ -11,13 +11,13 @@ use map_format::{geo, TileId, UNIT};
 use md5::Md5;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 /// Raise it when an [`Extract`] holds something else than before.
-const EXTRACT: u32 = 1;
+const EXTRACT: u32 = 2;
 /// The coarsest tiles that viewers draw.
 const BACKDROP: u8 = 12;
 /// Downloads at a time.
@@ -132,7 +132,8 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
         }
     };
     let far: BTreeSet<TileId> = distant(region).into_iter().flat_map(dem::relief_tiles).collect();
-    let near: BTreeSet<TileId> = region.units.iter().flat_map(|u| dem::terrain_tiles(*u)).collect();
+    let mut near: BTreeSet<TileId> = region.units.iter().flat_map(|u| dem::terrain_tiles(*u)).collect();
+    near.extend(bores::runs(&items).into_iter().flat_map(|r| r.mouths.into_iter().flatten()).flat_map(dem::point_tiles));
     Layer::Terrain.fetch(&store, &near.union(&far).copied().collect())?;
     sources.extend(optional("imagery", Layer::Imagery.fetch(&store, &far).map(|()| mapterhorn("imagery", "https://mapterhorn.com/attribution"))));
     let units: Vec<_> = region.units.iter().map(|&u| {
@@ -256,6 +257,7 @@ pub struct Library {
     lock: Lock,
     /// By source, sorted by id, each id once.
     items: Vec<(u32, Evidence, Item)>,
+    bore_heights: BTreeMap<u64, f64>,
     photos: Vec<(u32, Provider)>,
     backdrop: Vec<TileId>,
     distant: BTreeSet<TileId>,
@@ -274,6 +276,7 @@ impl Library {
         }
         let source = |id: &str| lock.sources.iter().position(|s| s.id == id).map(|i| i as u32);
         let (found, broken) = Extract::read(&cache.join(extract_path(region)))?.items();
+        let bore_heights = bores::profiles(&found, cache, &lock)?;
         if broken > 0 { eprintln!("{}: {broken} multipolygons aren't closed or reach beyond the extract", region.id); }
         let region = &settled(region, &found);
         let mut items: Vec<_> = found.into_iter().map(|i| (0, Evidence::Mapped, i)).collect();
@@ -297,7 +300,7 @@ impl Library {
             let source = source(&id).ok_or_else(|| Error(format!("{}: missing aerial photos {id}", region.id)))?;
             photos.push((source, Provider::read(cache, photo)?));
         }
-        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, photos, backdrop: backdrop(region), distant: distant(region) })
+        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, bore_heights, photos, backdrop: backdrop(region), distant: distant(region) })
     }
 
     /// Those of the region's units that have streets.
@@ -322,10 +325,19 @@ impl Library {
         Ok((frame, features))
     }
 
+    fn bore_heights(&self, features: &[Feature]) -> BTreeMap<u64, f64> {
+        if self.bore_heights.is_empty() { return BTreeMap::new(); }
+        features.iter().filter(|f| f.tag("tunnel").is_some()).filter_map(|f| match &f.geometry {
+            Geometry::Line(nodes) => Some(nodes),
+            _ => None,
+        }).flatten().filter_map(|(id, _)| Some((*id, *self.bore_heights.get(id)?))).collect()
+    }
+
     pub fn inputs(&self, unit: TileId) -> Result<Inputs, Error> {
         let (frame, features) = self.features(unit)?;
         let photo = photo::load(&self.cache, &self.lock.files, &frame, &photo::roads(&frame, &features), &self.photos)?;
         Ok(Inputs {
+            bore_heights: self.bore_heights(&features),
             frame, country: self.region.country, borders: self.region.neighbour.map(|n| (n, border::outside(&frame))).into_iter().collect(), features, photo,
             terrain: dem::terrain(&self.cache, &self.lock.files, unit)?,
             sources: self.lock.sources.iter().map(|s| s.id.clone()).collect(),
@@ -339,6 +351,11 @@ impl Library {
         let mut all = Sha256::new();
         all.update(format!("{VERSION} {unit} {:?} ", self.region.country));
         for source in &self.lock.sources { text(&mut all, &source.id); }
+        // Includes the effect of way splits and terrain at remote portals.
+        for (node, height) in self.bore_heights(&features) {
+            all.update(node.to_le_bytes());
+            all.update(height.to_le_bytes());
+        }
         for f in &features {
             all.update(f.id.0.to_le_bytes());
             all.update([f.source as u8, f.evidence as u8, f.tags.len() as u8]);

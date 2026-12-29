@@ -379,6 +379,31 @@ fn neighbouring_units_agree() {
     assert_eq!(ra.sites[0].id, rb.sites[0].id);
 }
 
+#[test]
+fn motorway_bores_follow_the_portals_through_a_mountain_and_across_units() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let edge = west.side / 2.;
+    let mut place = Place::new(|p| 850. + 0.15 * p.x);
+    let stations = [-1600., -550., 550., 1600.];
+    for pair in stations.windows(2) {
+        place.way("highway=motorway tunnel=yes lanes=2 layer=-1", &[[edge + pair[0], 0.], [edge + pair[1], 0.]]);
+    }
+    for unit in [west, east] {
+        let mut inputs = place.inputs_for(unit);
+        // Neither unit sees the whole bore. The portal grade is one percent.
+        assert_eq!(inputs.features.len(), 2);
+        inputs.bore_heights = stations.map(|x| (id(edge + x, 0.), 425. + 0.01 * x)).into();
+        let (roads, _) = map_roads::build(&inputs);
+        let [deck] = roads.decks.as_slice() else { panic!("expected one bore") };
+        for x in [-300., -60., 0., 60., 300.] {
+            let (lat, lon) = west.unproject(P::new(edge + x, 0.));
+            let z = deck.height(unit.project(lat, lon));
+            assert!((z - (425. + 0.01 * x)).abs() < 0.01, "{x} has height {z}");
+        }
+    }
+}
+
 /// Each unit sees something at the far end of a deck that the other can't.
 #[test]
 fn long_decks_agree_on_the_edge() {

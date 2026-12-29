@@ -148,6 +148,26 @@ pub fn terrain(cache: &Path, files: &Files, unit: TileId) -> Result<Terrain, Err
     Ok(sample(unit, |u, v| mosaic.at(u, v)))
 }
 
+/// The four pixels a sample may touch, including at a tile corner.
+pub fn point_tiles([lat, lon]: [f64; 2]) -> impl Iterator<Item = TileId> {
+    let [x, y] = map_format::geo::mercator(lat.to_radians(), lon.to_radians(), FINE);
+    let near = |p: f64| {
+        let r = 0.5 / SIDE as f64;
+        (p - r) as u32..=(p + r) as u32
+    };
+    near(x).flat_map(move |i| near(y).filter_map(move |j| TileId::new(FINE, i, j)))
+}
+
+/// A few samples outside the unit's own terrain, such as remote portals.
+pub fn points(cache: &Path, files: &Files, places: &[[f64; 2]]) -> Result<Vec<f64>, Error> {
+    let tiles = places.iter().copied().flat_map(point_tiles);
+    let mosaic = Mosaic::read(cache, files, Layer::Terrain, tiles, height)?;
+    Ok(places.iter().map(|[lat, lon]| {
+        let [x, y] = map_format::geo::mercator(lat.to_radians(), lon.to_radians(), FINE);
+        f64::from(mosaic.at(x, y))
+    }).collect())
+}
+
 /// Heights by position in tiles of [`FINE`].
 fn sample(unit: TileId, at: impl Fn(f64, f64) -> f32 + Sync) -> Terrain {
     let side = Frame::new(unit).side;

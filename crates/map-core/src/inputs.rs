@@ -65,6 +65,9 @@ pub struct Inputs {
     /// Sorted by id, each id once.
     pub features: Vec<Feature>,
     pub terrain: Terrain,
+    /// Estimated road height at OSM nodes along long motorway tunnels.
+    /// A unit can be kilometres from the nearest portal.
+    pub bore_heights: BTreeMap<u64, f64>,
     pub photo: Option<Photo>,
     /// Ids of the snapshot's sources, in the order features refer to them.
     pub sources: Vec<String>,

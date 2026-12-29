@@ -78,7 +78,7 @@ impl Place {
         let heights = (0..columns * columns).map(|i| (self.height)(back(origin + P::new((i % columns) as f64, (i / columns) as f64) * step)) as f32).collect();
         Inputs {
             frame, country: Country::CH, borders: vec![], features, terrain: Terrain { origin, step, columns, heights },
-            photo: None, sources: vec!["synthetic".into()],
+            bore_heights: Default::default(), photo: None, sources: vec!["synthetic".into()],
         }
     }
 

@@ -245,7 +245,9 @@ impl<'a> Decks<'a> {
     fn levels(&self, ground: &Ground) -> Vec<Vec<f64>> {
         let alone = self.solve(|c, ends, _| self.common(c, ends, ground, None), ground);
         let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone)), ground);
-        let mut levels = self.solve(|c, ends, levels| self.level(c, ends, ground, levels), ground);
+        let mut levels = self.solve(|c, ends, levels| {
+            if self.reference(c).is_some() { common[c].clone() } else { self.level(c, ends, ground, levels) }
+        }, ground);
         for ((chain, levels), common) in self.chains.iter().zip(&mut levels).zip(common) {
             // Use one blend weight at a fork, even for a narrow exit off a
             // wide carriageway. Between nodes allow for the whole road width.
@@ -291,8 +293,14 @@ impl<'a> Decks<'a> {
             let chain = &self.chains[c];
             let end = |node: u64, p: P| on.get(&node).copied().filter(|_| !self.heads.contains(&node)).unwrap_or_else(|| ground.floor(p));
             let mut ends = [end(chain.from, chain.line[0]), end(chain.to, chain.line[chain.line.len() - 1])];
-            // A garage's far end is as deep as its entrance, not at the surface.
-            if self.sign(c) < 0. {
+            if let Some(reference) = self.reference(c) {
+                // An end of the local chain can be an ordinary way split
+                // under the mountain. Only an actual mouth meets the ground.
+                for (i, node) in [chain.from, chain.to].into_iter().enumerate() {
+                    if !self.heads.contains(&node) && !on.contains_key(&node) { ends[i] = reference[i]; }
+                }
+            } else if self.sign(c) < 0. {
+                // A garage's far end is as deep as its entrance.
                 let blind = [chain.from, chain.to].map(|n| self.net.arms[&n].len() == 1);
                 for (i, p) in [(0, chain.line[0]), (1, chain.line[chain.line.len() - 1])] {
                     if blind[i] && !blind[1 - i] { ends[i] = ends[1 - i].min(ground.floor(p) - self.bores[c].depth()); }
@@ -310,6 +318,14 @@ impl<'a> Decks<'a> {
 
     fn sign(&self, c: usize) -> f64 {
         if self.net.roads[self.chains[c].roads[0].0].structure == Structure::Tunnel { -1. } else { 1. }
+    }
+
+    fn reference(&self, c: usize) -> Option<[f64; 2]> {
+        let chain = &self.chains[c];
+        let h = &self.inputs.bore_heights;
+        if h.is_empty() || self.sign(c) > 0. { return None; }
+        let ends = [*h.get(&chain.from)?, *h.get(&chain.to)?];
+        chain.roads.iter().all(|&(i, _)| matches!(self.net.roads[i].class.as_str(), "motorway" | "trunk")).then_some(ends)
     }
 
     /// Where the ground has to give way. Only looks at the ends of decks and
@@ -437,16 +453,23 @@ impl<'a> Decks<'a> {
         let sign = self.sign(c);
         let n = chain.stations[chain.stations.len() - 1];
         let terrain = |p: P| self.inputs.terrain.at(p).unwrap_or(0.);
-        let off = [ends[0] - terrain(chain.line[0]), ends[1] - terrain(chain.line[chain.line.len() - 1])];
+        let reference = self.reference(c);
+        let at = reference.unwrap_or_else(|| [terrain(chain.line[0]), terrain(chain.line[chain.line.len() - 1])]);
+        let off = [ends[0] - at[0], ends[1] - at[1]];
+        // Blend local cuts into the grade between portals. On a long
+        // tunnel a terrain sample 420 m ahead can be on the mountainside.
+        let blend = if reference.is_some() { 2. * RISE } else { RISE };
+        let fade = |d: f64| { let t = (d / blend.min(n)).min(1.); 1. - t * t * (3. - 2. * t) };
         let mut base = vec![0.; chain.line.len()];
         for (i, marks) in chain.marks.iter().enumerate() {
             let (first, last) = (marks[0].min(marks[marks.len() - 1]), marks[0].max(marks[marks.len() - 1]));
             for (&s, base) in chain.stations[first..=last].iter().zip(&mut base[first..=last]) {
-                let (back, a) = self.end(c, i, s - chain.stations[first], false);
-                let (ahead, b) = self.end(c, i, chain.stations[last] - s, true);
+                let ((back, a), (ahead, b)) = if let Some([a, b]) = reference {
+                    ((s, a), (n - s, b))
+                } else {
+                    (self.end(c, i, s - chain.stations[first], false), self.end(c, i, chain.stations[last] - s, true))
+                };
                 let whole = (back + ahead).max(1e-6);
-                // The ground at an end isn't quite the terrain.
-                let fade = |d: f64| { let t = (d / RISE.min(n)).min(1.); 1. - t * t * (3. - 2. * t) };
                 *base = sign * ((a * ahead + b * back) / whole + off[0] * fade(s) + off[1] * fade(n - s));
             }
         }
