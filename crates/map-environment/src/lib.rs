@@ -95,19 +95,20 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
     fixtures::pits(&site, &Segments::of(frame, &strips), &mut crowd);
     fixtures::streets(&site, &mut crowd);
     forecourt::build(&site, &crowd, &barriers, &mut platforms);
-    let mut props = crowd.all;
-    props.retain(|p| site.owns(p.at));
+    let half = P::splat(site.half);
     let background = land::unmapped(&site);
     let mut layers = vec![(map_core::Material::Paving, strips)];
     layers.extend(site.land.layers);
     notes.retain(|n| n.at.abs().max_element() <= frame.side / 2.);
     let edge = Shape::from(Polygon::rectangle([P::splat(-frame.side / 2. - 60.), P::splat(frame.side / 2. + 60.)]));
     let water = water.into_iter().map(|(s, h)| (s.and(&edge), h)).filter(|w| !w.0.is_empty()).collect();
-    let mut environment = Environment { buildings, props, barriers, platforms, wires: overhead, land: layers, water, notes };
+    let mut environment = Environment { buildings, props: crowd.all, barriers, platforms, wires: overhead, land: layers, water, notes };
     // Aerial colour sees the deck, so guessed paving says nothing about
-    // the ground below it. Use the mapped layers and finished furniture.
+    // the ground below it. Keep nearby props until even the crowns of
+    // trees across the edge have been checked against the piers.
     #[cfg(test)]
     if reach == 0. { piers::build(inputs, roads, ground, &mut environment); }
+    environment.props.retain(|p| p.at.cmpge(-half).all() && p.at.cmplt(half).all());
     environment.land = background.into_iter().chain(environment.land)
         .map(|(m, s)| (m, s.and(&edge))).filter(|l| !l.1.is_empty()).collect();
     environment
@@ -164,11 +165,7 @@ struct Site<'a> {
 }
 
 impl Site<'_> {
-    fn owns(&self, p: P) -> bool {
-        p.cmpge(P::splat(-self.half)).all() && p.cmplt(P::splat(self.half)).all()
-    }
-
-    /// The same with a little beyond, for what decides about its neighbours.
+    /// Keep a little beyond the edge for what decides about its neighbours.
     fn owns_near(&self, p: P) -> bool {
         p.abs().max_element() < self.half + 20.
     }

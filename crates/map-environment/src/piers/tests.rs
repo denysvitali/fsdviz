@@ -189,6 +189,23 @@ fn the_same_pier_mapped_as_a_ring_and_an_area_only_stands_once() {
 }
 
 #[test]
+fn a_crown_across_the_unit_edge_keeps_its_space_but_not_a_second_tree() {
+    let (mut inputs, _, _) = span();
+    let mid = P::Y * (inputs.frame.side / 2. - 14.);
+    inputs.features[0].geometry = line(mid - P::X * 114., mid + P::X * 114.);
+    let (mut roads, ground) = map_roads::build(&inputs);
+    roads.decks[0].heights.fill(420.);
+    let scene = |inputs: &Inputs| crate::build(inputs, &roads, &mut ground.clone());
+    assert!(scene(&inputs).platforms.iter().any(|p| p.polygon.contains(mid)));
+    let tree = mid + P::Y * 14.5;
+    inputs.features.insert(0, feature(9, "natural=tree leaf_type=broadleaved height=28", Geometry::Point(tree)));
+    let env = scene(&inputs);
+    assert!(env.props.iter().all(|p| p.at.distance(tree) > 0.1));
+    assert!(!env.platforms.is_empty());
+    assert!(env.platforms.iter().all(|p| p.polygon.centroid().distance(tree) > 20.));
+}
+
+#[test]
 fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
     let (mut inputs, mut roads, mut ground) = span();
     let mut env = Environment::default();
@@ -230,6 +247,11 @@ fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
     env.props.push(crate::prop(Model::TreeBroadleaf, P::Y * 9., 0., [0., 0.], Evidence::Mapped));
     assert!(!clear(&inputs, &roads, &ground, &env));
     env.props.clear();
+    for model in [Model::TreeBroadleaf, Model::TreeConifer, Model::TreePalm] {
+        env.props.push(crate::prop(model, P::Y * 16.3, 0., [16., 12.], Evidence::Procedural));
+        assert!(!clear(&inputs, &roads, &ground, &env));
+        env.props.clear();
+    }
     let line = vec![p - P::X * 12., p + P::X * 12.];
     env.barriers.push(Barrier { id: Id(3), material: Material::Metal, line: line.clone(), height: 1., thickness: 0.2, tops: vec![] });
     assert!(!clear(&inputs, &roads, &ground, &env));

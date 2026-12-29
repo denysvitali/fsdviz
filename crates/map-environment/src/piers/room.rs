@@ -99,11 +99,12 @@ impl Room {
             for e in w.line.windows(2) { out.edge(e[0], e[1], 0.1, false); }
         }
         for p in &env.props {
+            // Leave room for sprays of leaves that turn towards the eye.
             let width = |usual| if p.width > 0. { p.width } else { usual };
             let half = match p.model {
-                Model::TreeBroadleaf => width(6.5) * 1.1,
-                Model::TreeConifer => width(5.5),
-                Model::TreePalm => width(3.8),
+                Model::TreeBroadleaf => width(6.5) * 1.15,
+                Model::TreeConifer => width(5.5) * 1.15,
+                Model::TreePalm => width(3.8) * 1.15,
                 Model::Shrub => width(1.7) * 1.25,
                 Model::Lamp | Model::LampWall => p.width.max(1.4) + 0.2,
                 Model::BusShelter | Model::Kiosk | Model::CafeSet => p.width.max(4.) * 0.75,
