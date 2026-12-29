@@ -2,7 +2,7 @@
 //! A pair across a median shares a span, with both feet on the outer verges.
 use crate::tags::{hidden, length, one_of, yes};
 use map_core::geom::{self, Rows};
-use map_core::{Environment, Evidence, Feature, Frame, Geometry, Ground, Id, Inputs, Kind, Polygon, Road, Roads, Structure, P};
+use map_core::{Environment, Evidence, Feature, Frame, Geometry, Ground, Id, Inputs, Kind, Material, Model, Polygon, Road, Roads, Shape, Structure, P};
 
 /// In the unit's frame, looking along the direction of the first mapped
 /// approach. Elevations are absolute metres above sea level.
@@ -177,6 +177,10 @@ impl TollGantry {
         [self.left, self.right].map(|p| Zone([p, p], POST + extra))
     }
 
+    fn stands_on(&self, shape: &Shape) -> bool {
+        self.posts(0.).into_iter().any(|z| shape.0.iter().any(|a| z.area(a)))
+    }
+
     fn blocked(&self, f: &Feature) -> bool {
         if f.is("highway", "toll_gantry") { return false; }
         if f.is("barrier", "toll_booth") { return self.beam(20.).hits(f); }
@@ -205,7 +209,19 @@ impl TollGantry {
     /// locate, including shifted walls, inferred rails and planted trees.
     pub fn clear(&self, environment: &Environment) -> bool {
         let beam = self.beam(0.);
-        !environment.props.iter().any(|p| self.beam(p.width / 2.).point(p.at))
+        !environment.props.iter().any(|p| {
+            // Lamps give their reach. Outer sprays extend past a tree's
+            // nominal crown. Width zero uses the model's usual size.
+            let radius = match p.model {
+                Model::Lamp | Model::LampWall => p.width.max(1.4),
+                Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub =>
+                    if p.width > 0. { p.width * 0.75 } else { 5. },
+                _ => p.width / 2.,
+            };
+            self.beam(radius).point(p.at)
+        })
+            && !environment.water.iter().any(|(area, _)| self.stands_on(area))
+            && !environment.land.iter().any(|(material, area)| *material == Material::Asphalt && self.stands_on(area))
             && !environment.buildings.iter().any(|b| beam.area(&b.polygon))
             && !environment.platforms.iter().any(|p| beam.area(&p.polygon))
             && !environment.barriers.iter().any(|b| {
@@ -275,9 +291,7 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         id: a.id, left, right, readers, foot: [left, right].map(|p| ground.floor(p)),
         underside: underside(ground, left, right, along, m)?,
     };
-    for post in span.posts(0.) {
-        if [&roads.asphalt, &roads.sidewalk, &roads.island].iter().any(|shape| shape.0.iter().any(|p| post.area(p))) { return None; }
-    }
+    if [&roads.asphalt, &roads.sidewalk, &roads.island].into_iter().any(|shape| span.stands_on(shape)) { return None; }
     let beam = span.beam(0.);
     if roads.decks.iter().any(|d| d.outline.0.iter().any(|p| beam.area(p)))
         || ground.cuts.iter().any(|c| c.shape.0.iter().any(|p| beam.area(p))) { return None; }
@@ -296,6 +310,7 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
 
 /// Fit free-flow readers only at explicit, attached toll nodes. Keep a
 /// whole span wherever it can cross a unit edge. Tiles clip it afterwards.
+/// Check [`TollGantry::clear`] against the finished environment before drawing.
 pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<TollGantry> {
     let mut approaches: Vec<_> = inputs.features.iter().filter_map(|f| approach(inputs, roads, f)).collect();
     if approaches.is_empty() { return vec![]; }
@@ -487,5 +502,34 @@ mod tests {
             copy.features.push(feature(7, tags, geometry));
             assert!(toll_gantries(&copy, &roads, &ground).is_empty(), "{tags}");
         }
+    }
+
+    #[test]
+    fn check_generated_objects_as_well_as_mapped_ones() {
+        use map_core::{Barrier, Prop};
+        let span = place(&motorway(true)).remove(0);
+        let mut env = Environment::default();
+        let mid = span.left.lerp(span.right, 0.5);
+        let line = |p: P| vec![p - DIR * 4., p + DIR * 4.];
+        env.barriers.push(Barrier { id: span.id, material: Material::Metal, line: line(mid), height: 0.75, thickness: 0.12, tops: vec![] });
+        assert!(span.clear(&env));
+        env.barriers[0].height = 6.;
+        assert!(!span.clear(&env));
+        env.barriers[0].height = 0.75;
+        env.barriers[0].line = line(span.right - DIR.perp() * 0.4);
+        assert!(!span.clear(&env));
+        env.barriers.clear();
+        env.props.push(Prop {
+            model: Model::TreeBroadleaf, at: span.left + DIR * 4.8, yaw: 0., width: 7., height: 11.,
+            evidence: Evidence::Procedural, foot: None, crown: 0.,
+        });
+        assert!(!span.clear(&env));
+        env.props.clear();
+        let patch = Shape::from(Polygon::rectangle([span.left - 0.2, span.left + 0.2]));
+        env.land.push((Material::Asphalt, patch.clone()));
+        assert!(!span.clear(&env));
+        env.land.clear();
+        env.water.push((patch, 450.));
+        assert!(!span.clear(&env));
     }
 }
