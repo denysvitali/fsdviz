@@ -4,6 +4,10 @@ Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a
 
 **[Open it](https://denysvitali.github.io/fsdviz/)**
 
+[![Nine views of the FSDViz map, including the Lido di Lugano, Cassarate marina, Bissone and Zürich’s Jelmoli and Letzigraben](docs/map-preview.jpg)](https://denysvitali.github.io/fsdviz/?explore#46.00394,8.96041,438.2,68,-38)
+
+<sub>Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), swisstopo, Cantone Ticino, GIS-ZH, Kanton Zürich, Federal Statistical Office and Mapterhorn.</sub>
+
 - **[Ride along Riva Vincenzo Vela](https://denysvitali.github.io/fsdviz/?map&street)** — a street-level model of the Lugano waterfront, built from surveys before publishing.
 - **[Explore the 3D map](https://denysvitali.github.io/fsdviz/?explore)** — ride through streets built from open geodata or zoom out for a bird’s-eye view. [How it is made](docs/maps.md).
 - **Private** — recordings and your own car model stay in your browser. Map services see which area a drive covers.
