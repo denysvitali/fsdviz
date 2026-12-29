@@ -30,10 +30,12 @@ mod dem;
 mod library;
 mod osm;
 mod photo;
+mod plazas;
 mod scan;
 mod survey;
 
 pub use library::{fetch, Library};
+pub use plazas::recognize_plazas;
 
 use map_core::Country;
 use map_format::{TileId, UNIT};

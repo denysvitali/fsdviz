@@ -57,6 +57,7 @@ fn spread<T: Sync, R: Send>(threads: usize, items: &[T], work: impl Fn(&T) -> Re
 pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize) -> Result<(Vec<TileEntry>, String)> {
     let mut clock = Instant::now();
     crate::solid::landmarks::Pools::summer(inputs);
+    map_ingest::recognize_plazas(inputs);
     let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed().as_secs_f32();
     let (roads, mut ground) = map_roads::build(inputs);
     let t_roads = lap();
@@ -67,11 +68,13 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     // A barrier node lies in a lane, the cabin beside it. Count the
     // source id just once even though the cabin consists of several solids.
     let mut booths = 0;
+    let mut inferred = 0;
     let mut placed = 0;
     for f in inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")) {
         let map_core::Geometry::Point(p) = f.geometry else { continue };
         if !inputs.frame.fraction(p).iter().all(|v| (0. ..1.).contains(v)) { continue; }
         booths += 1;
+        inferred += usize::from(f.evidence == map_core::Evidence::Inferred);
         if environment.platforms.iter().any(|part| part.id == f.id) {
             placed += 1;
         } else {
@@ -98,7 +101,7 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     (out[0].semantic, out[0].debug) = (Some(store.put(&world.semantic())?), Some(store.put(&world.debug(dataset, &flaws))?));
     let [measured, zebras] = world.zebras();
     let report = format!(
-        "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props, {placed}/{booths} toll nodes with cabins, {} road surface or headroom issues · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
+        "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props, {placed}/{booths} toll nodes with cabins ({inferred} inferred nodes), {} road surface or headroom issues · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
         roads.roads.len(), world.marks(Marking::Lane), world.environment.buildings.len(), world.environment.props.len(), flaws.len(), lap(),
     );
     Ok((out, report))
