@@ -91,13 +91,13 @@ impl Profile {
     /// common node. Walk out along both arms until the pavements part.
     /// Limit the rise between the two profiles before choosing which
     /// roads need their own terrain. Never put a wall down a shared lane.
-    pub(super) fn shared_pavement(&mut self, net: &Network, arms: &[&Arm]) {
+    pub(super) fn shared_pavement(&mut self, net: &Network, arms: &[&Arm], bank: Option<usize>) {
         let highway = |arm: &Arm| matches!(crate::tags::kind(&net.roads[arm.road].class), "motorway" | "trunk");
-        let step = |arm: &Arm, k: usize| {
-            let line = &self.roads[arm.road];
+        let step = |profile: &Self, arm: &Arm, k: usize| {
+            let line = &profile.roads[arm.road];
             let at = |j: usize| line[if arm.start { j } else { line.len() - 1 - j }];
             let i = at(k);
-            (i, (self.samples[i].at - self.samples[at(k - 1)].at).normalize_or_zero())
+            (i, (profile.samples[i].at - profile.samples[at(k - 1)].at).normalize_or_zero())
         };
         for (k, &left) in arms.iter().enumerate() {
             if !highway(left) { continue; }
@@ -106,12 +106,15 @@ impl Profile {
                 let width = (net.roads[left.road].width + net.roads[right.road].width) / 2.;
                 let (mut i, mut j) = (1, 1);
                 while i < self.roads[left.road].len() && j < self.roads[right.road].len() {
-                    let (a, u) = step(left, i);
-                    let (b, v) = step(right, j);
+                    let (a, u) = step(self, left, i);
+                    let (b, v) = step(self, right, j);
                     if a == b || u.dot(v) <= 0. { break; }
                     let along = (u + v).normalize();
                     let delta = self.samples[a].at - self.samples[b].at;
                     if delta.perp_dot(along).abs() > width { break; }
+                    if let Some(i) = bank {
+                        for k in [i, a, b] { self.samples[k].bridge_merge = true; }
+                    }
                     self.spans.push(Run { a, b, limit: CROSSFALL * self.apart(a, b) });
                     // Advance the arm that is behind, or both at a tie.
                     let offset = delta.dot(along);
@@ -306,7 +309,10 @@ impl Profile {
                     if anchor {
                         let i = if t == 0. { a } else { b };
                         let anchor = Constraint::new(ids, triangle.map(|(_, w)| w), levels[i]);
-                        if self.hold_down(i) { mesh.ceilings.push(mesh.anchors.len()); }
+                        // A steep climb on either branch can lift the whole
+                        // shared lane after the profile anchors are released.
+                        // Keep its fitted grade as a ceiling up to the fork.
+                        if self.hold_down(i) || self.samples[i].bridge_merge { mesh.ceilings.push(mesh.anchors.len()); }
                         mesh.anchors.push(anchor);
                     }
                     if covered { continue; }
@@ -583,6 +589,43 @@ mod tests {
         let (sunk, _) = profile.sunk(&levels);
         profile.fit_grades(&mut ground, &levels, &sunk);
         assert!((ground.floor(rim) - 405.).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_climb_after_a_fork_cannot_lift_the_shared_bridge_approach() {
+        for side in [-1., 1.] {
+            let mut inputs = fixture::town();
+            inputs.terrain.heights.fill(400.);
+            let mut bridge = way(1, "motorway", "8", vec![(1, -120. * P::X), (2, P::ZERO)]);
+            bridge.tags.insert("bridge".into(), "yes".into());
+            inputs.features = vec![
+                bridge,
+                way(2, "motorway", "8", vec![(2, P::ZERO), (3, 160. * P::X)]),
+                way(3, "motorway_link", "4", vec![(2, P::ZERO), (4, P::new(160., side * 24.))]),
+            ];
+            let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+            let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &ground);
+            let levels = profile.levels();
+            let (sunk, _) = profile.sunk(&levels);
+            // The profiles agree at the bank. Farther along, the terrain
+            // triangles still carry a hillside above the diverging roads.
+            for i in 0..ground.heights.len() {
+                let p = ground.node(i);
+                ground.heights[i] += 0.5 * (p.x - 40.).clamp(0., 100.);
+            }
+            profile.fit_grades(&mut ground, &levels, &sunk);
+            for line in &profile.roads {
+                for &i in line {
+                    let p = profile.samples[i].at;
+                    if p.x > 24. { continue; }
+                    assert!(ground.floor(p) <= levels[i] + 0.003, "approach lifted at {p}");
+                }
+                for w in line.windows(2) {
+                    let [a, b] = [w[0], w[1]].map(|i| profile.samples[i].at);
+                    assert!((ground.floor(a) - ground.floor(b)).abs() <= 0.091 * a.distance(b));
+                }
+            }
+        }
     }
 
     #[test]

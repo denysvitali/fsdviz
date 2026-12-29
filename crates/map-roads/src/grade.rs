@@ -62,6 +62,8 @@ struct Sample {
     underneath: bool,
     /// This street crosses the roof of a motorway tunnel.
     on_roof: bool,
+    /// Two highway approaches share this pavement at a bridge end.
+    bridge_merge: bool,
     /// Neighbours along the same or the continuing road.
     pair: Option<[(usize, f64); 2]>,
     /// A bridge or tunnel begins at a place, in a direction.
@@ -180,7 +182,11 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { lanes: road.lanes, bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, on_roof: false, pair: None, head: None, portal: false });
+                    it.samples.push(Sample {
+                        lanes: road.lanes, bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half,
+                        weight: 0., priority, highway, mainline, underneath: false, on_roof: false, bridge_merge: false,
+                        pair: None, head: None, portal: false,
+                    });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -212,7 +218,13 @@ impl Profile {
         for (node, arms) in &net.arms {
             let Some(&id) = it.nodes.get(node) else { continue };
             let ground: Vec<_> = arms.iter().filter(|a| net.roads[a.road].structure == Structure::Ground).collect();
-            it.shared_pavement(net, &ground);
+            if ground.len() >= 2 {
+                let bridge = arms.iter().any(|arm| {
+                    let road = &net.roads[arm.road];
+                    road.structure == Structure::Bridge && matches!(tags::kind(&road.class), "motorway" | "trunk")
+                });
+                it.shared_pavement(net, &ground, bridge.then_some(id));
+            }
             let known: Vec<_> = ground.iter().map(|a| (a.away, tags::rank(&net.roads[a.road].class))).collect();
             let next = |k: usize| {
                 let samples = &it.roads[ground[k].road];
