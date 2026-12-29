@@ -6,12 +6,14 @@ use map_format::mesh::Vertex;
 use map_format::proto::{Finish, GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
+mod abutments;
 mod gallery;
 pub mod gantries;
 mod garages;
 pub mod landmarks;
 mod lining;
 mod screens;
+pub use abutments::Abutments;
 pub use gallery::{Gallery, Shelters};
 pub use garages::Landing;
 pub use screens::Barriers;

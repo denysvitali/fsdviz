@@ -69,6 +69,7 @@ pub struct World<'a> {
     hoods: Vec<Shape>,
     galleries: Vec<solid::Gallery>,
     bridge_beds: Vec<solid::BridgeBed>,
+    abutments: solid::Abutments,
     shelters: solid::Shelters,
     gantries: Vec<map_environment::TollGantry>,
     planted: Shape,
@@ -213,6 +214,7 @@ impl<'a> World<'a> {
         let shelters = solid::Shelters::new(sides.shelters(), roads, &inputs.frame, ground);
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
         let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
+        let abutments = solid::Abutments::new(inputs, roads, &surface, environment, &taken);
         let mut galleries: Vec<_> = roads.decks.iter().zip(&mut hoods).map(|(d, hood)| {
             solid::Gallery::new(&sides, d, roads, &surface, hood, &taken, &environment.land)
         }).collect();
@@ -281,7 +283,7 @@ impl<'a> World<'a> {
         solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
         let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
         let landings = solid::Landing::collect(&around, &surface, |b| !landmarks.replaces(b));
-        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, bridge_beds, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, bridge_beds, abutments, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -299,6 +301,7 @@ impl<'a> World<'a> {
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, &self.bridge_beds, &self.landings, |p| if walks.contains(p) { RAISED } else { 0. });
+        self.abutments.draw(&mut meshes, &local, &surface, self.roads);
         let area = local.shape();
         let pavement: Vec<_> = self.roads.decks.iter().zip(&self.hoods).zip(&self.galleries).map(|((deck, open), gallery)| {
             solid::deck(&mut meshes, &local, &surface, deck, (open, gallery), self.roads, (&cover.ground[1].2, &self.barriers.approaches))
@@ -1164,6 +1167,124 @@ mod tests {
         }
         assert!(crosses(Material::Kerb, DVec3::new(-30., 83., 400.08), DVec3::new(-30., 84., 400.08)));
         assert!(crosses(Material::Paving, DVec3::new(-17., 80., 394.), DVec3::new(-17., 80., 394.2)));
+    }
+
+    #[test]
+    fn a_bridge_bears_on_the_high_side_of_the_cut_across_tile_edges() {
+        let (town, roads, ground) = bridge_landing();
+        let mut env = Environment::default();
+        let marks = Markings::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let area = [P::new(-3.3, -5.), P::new(-1., 5.)];
+        let mut edges = vec![];
+        for id in town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area)) {
+            let triangles = faces(&world, id);
+            let concrete = || triangles.iter().filter(|(m, _)| *m == Material::Concrete).map(|t| t.1);
+            let crosses = |a, b| concrete().any(|t| hit(a, b, t));
+            let y = if town.frame.bounds(id)[0].y < 0. { -1.6 } else { 1.5 };
+            for z in [398.6, 399.08] {
+                // Both faces rise from the bank into the 90 cm slab.
+                let along = |x| DVec3::new(x, y, z);
+                assert!(crosses(along(-3.3), along(-2.2)));
+                assert!(crosses(along(-2.2), along(-1.52)));
+            }
+            for x in [-1.1, 0., 3.7] {
+                let p = P::new(x, y);
+                assert!(!crosses(p.extend(394.2), p.extend(399.05)));
+                assert!(crosses(p.extend(399.05), p.extend(399.15)));
+            }
+            assert!(!crosses(DVec3::new(-8., y, 400.08), DVec3::new(8., y, 400.08)));
+            // Matching vertical edges, no extra wall along the seam.
+            let mut edge = std::collections::BTreeSet::new();
+            for t in concrete() {
+                let bearing = |p: &DVec3| (-3.3..-1.52).contains(&p.x) && (p.z - 399.2).abs() < 0.002;
+                if !t.iter().any(bearing) { continue; }
+                assert!(!t.iter().all(|p| p.y.abs() < 0.001));
+                for p in t.iter().filter(|p| p.y.abs() < 0.001) {
+                    edge.insert(((p.x * 1000.).round() as i32, (p.z * 1000.).round() as i32));
+                }
+            }
+            assert_eq!(edge.len(), 4);
+            edges.push(edge);
+        }
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0], edges[1]);
+    }
+
+    fn bridge_landing() -> (Inputs, Roads, Ground) {
+        let town = gallery_town(&[
+            ("", [[-42, 0], [-6, 0]]),
+            ("bridge=yes layer=1", [[-6, 0], [34, 0]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        roads.decks[0].heights.fill(400.);
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 396. + 4. * (-ground.node(i).x / ground.step).clamp(0., 1.);
+        }
+        let strip = |a, b| Polygon::rectangle([P::new(a, -40.), P::new(b, 40.)]);
+        let level = (0..ground.heights.len()).map(|i| (i, 394.)).collect();
+        ground.cuts = vec![map_core::Cut::new(0, strip(-1.5, 5.5).into(), level)];
+        let approach = Polygon::rectangle([P::new(-42., -3.75), P::new(-6., 3.75)]);
+        roads.asphalt = Shape(vec![approach, strip(-0.8, 4.8)]);
+        roads.sidewalk = strip(-1.4, -0.8).into();
+        roads.island = Shape::default();
+        (town, roads, ground)
+    }
+
+    #[test]
+    fn an_abutment_needs_an_unoccupied_bank_and_one_ground_approach() {
+        let (town, mut roads, ground) = bridge_landing();
+        let tile = town.frame.tile;
+        let bounds = town.frame.bounds(tile);
+        let local = Local { tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        let mut env = Environment::default();
+        let bank: Shape = Polygon::rectangle([P::new(-4., -6.), P::new(-1.5, 6.)]).into();
+        let draw = |inputs: &Inputs, roads: &Roads, env: &Environment, ground: &Ground| {
+            let surface = Surface { ground, stride: 1 };
+            let taken = Shape(env.water.iter().flat_map(|w| w.0.0.iter().cloned()).collect());
+            let mut meshes = Meshes::new();
+            solid::Abutments::new(inputs, roads, &surface, env, &taken).draw(&mut meshes, &local, &surface, roads);
+            meshes.into_values().any(|m| !m.finish().indices.is_empty())
+        };
+        let mut deep = ground.clone();
+        for h in deep.cuts[0].heights.values_mut() { *h -= 12.; }
+        assert!(!draw(&town, &roads, &env, &deep));
+        let supports = |town: &Inputs, roads: &Roads, env: &Environment| draw(town, roads, env, &ground);
+        assert!(supports(&town, &roads, &env));
+        env.water.push((bank.clone(), 396.));
+        assert!(!supports(&town, &roads, &env));
+        env.water.clear();
+        for kind in [Material::Rail, Material::Paving, Material::Water] {
+            env.land = vec![(kind, bank.clone())];
+            assert!(!supports(&town, &roads, &env));
+        }
+        env.land.clear();
+        // A dirt path without paving, including where an aerial
+        // shows only the bridge, also has to stay usable.
+        let path = gallery_town(&[
+            ("", [[-42, 0], [-6, 0]]),
+            ("bridge=yes layer=1", [[-6, 0], [34, 0]]),
+            ("highway=footway surface=earth", [[-2, -15], [-2, 15]]),
+        ]);
+        assert!(!supports(&path, &roads, &env));
+        let mut other = roads.decks[0].clone();
+        other.outline = bank;
+        other.line = vec![P::new(-2., -6.), P::new(-2., 6.)];
+        roads.decks.push(other);
+        assert!(!supports(&town, &roads, &env));
+        roads.decks.pop();
+        // The tunnel ends short of the bearing. Keep its entrance clear.
+        let mut tunnel = roads.decks[0].clone();
+        tunnel.structure = Structure::Tunnel;
+        tunnel.line = vec![P::new(-1.2, 0.), P::new(20., 0.)];
+        tunnel.outline = Polygon::rectangle([P::new(-1.2, -5.), P::new(20., 5.)]).into();
+        roads.decks.push(tunnel);
+        assert!(!supports(&town, &roads, &env));
+        roads.decks.pop();
+        let mut fork = roads.roads.iter().find(|r| r.structure == Structure::Ground).unwrap().clone();
+        fork.line[0].y = 20.;
+        roads.roads.push(fork);
+        assert!(!supports(&town, &roads, &env));
     }
 
     #[test]
