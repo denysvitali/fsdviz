@@ -200,13 +200,12 @@ impl TollGantry {
 
     fn blocked(&self, f: &Feature) -> bool {
         if one_of(f, "barrier", &["toll_booth", "border_control"]) { return self.beam(20.).hits(f); }
-        if f.is("highway", "toll_gantry") { return false; }
         if one_of(f, "natural", &["tree", "tree_row"]) || f.is("scan", "yes") {
             return self.beam(length(f, "diameter_crown").unwrap_or(10.) / 2.).hits(f);
         }
         if yes(f, "building") || yes(f, "building:part") || yes(f, "bridge") || yes(f, "tunnel")
             || yes(f, "covered") || yes(f, "power") || crate::is_noise_screen(f)
-            || one_of(f, "man_made", &["bridge", "gantry", "canopy", "tower", "mast"])
+            || one_of(f, "man_made", &["bridge", "canopy", "tower", "mast"])
             || one_of(f, "highway", &["street_lamp", "traffic_signals", "crossing"]) {
             return self.beam(0.5).hits(f);
         }
@@ -272,7 +271,8 @@ fn underside(ground: &Ground, left: P, right: P, along: P, m: f64) -> Option<f64
 /// The structure can be a separate way above the road. Accept exact
 /// membership, or two explicit toll nodes on the same straight beam.
 fn same_gantry(f: &Feature, a: Approach, b: Option<Approach>, m: f64) -> bool {
-    if !f.is("man_made", "gantry") || f.tag("traffic_sign").is_some() { return false; }
+    if f.tag("traffic_sign").is_some() { return false; }
+    if f.id == a.id || b.is_some_and(|r| f.id == r.id) { return true; }
     let Geometry::Line(nodes) = &f.geometry else { return false };
     let attached = |r: Approach| nodes.iter().any(|n| n.0 == r.id.number());
     if attached(a) && b.is_none_or(attached) { return true; }
@@ -337,13 +337,15 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         if road.line.windows(2).any(|w| span.beam(gap).edge(w[0], w[1])) { return None; }
     }
     for f in &inputs.features {
-        if span.blocked(f) && !same_gantry(f, a, b, m) { return None; }
+        // A tag identifying this same gantry excuses only that tag. A
+        // roof or fence on the same way must still block the placement.
+        if span.blocked(f) || f.is("man_made", "gantry") && span.beam(0.5).hits(f) && !same_gantry(f, a, b, m) { return None; }
     }
     Some(span)
 }
 
-/// Fit free-flow readers only at explicit, attached toll nodes. Keep a
-/// whole span wherever it can cross a unit edge. Tiles clip it afterwards.
+/// Fit free-flow readers only at explicit, attached toll nodes. A span
+/// crossing a unit edge is drawn whole by the tile containing its centre.
 /// Check [`TollGantry::clear`] against the finished environment before drawing.
 pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<TollGantry> {
     let mut approaches: Vec<_> = inputs.features.iter().filter_map(|f| approach(inputs, roads, f)).collect();
@@ -452,9 +454,12 @@ mod tests {
 
     #[test]
     fn an_attached_radio_reader_is_distinct_from_booths_fees_and_signs() {
-        assert_eq!(place(&motorway(false))[0].readers.len(), 2);
+        let mut tagged = motorway(false);
+        tagged.features[0].tags.insert("man_made".into(), "gantry".into());
+        assert_eq!(place(&tagged)[0].readers.len(), 2);
         for tags in [
-            "toll=yes", "barrier=toll_booth", "man_made=gantry toll=yes", "highway=toll_gantry barrier=toll_booth",
+            "toll=yes", "barrier=toll_booth", "barrier=toll_gantry", "man_made=gantry toll=yes",
+            "highway=toll_gantry barrier=toll_booth", "highway=toll_gantry natural=tree", "highway=toll_gantry building=roof",
             "highway=toll_gantry tunnel=yes", "highway=toll_gantry covered=yes", "highway=toll_gantry disused=yes",
             "highway=toll_gantry layer=-1", "highway=toll_gantry location=underground", "highway=toll_gantry vehicle=no",
         ] {
@@ -481,8 +486,10 @@ mod tests {
         assert_eq!(toll_gantries(&inputs, &roads, &ground), span);
         inputs.features[4].geometry = way(0.8);
         assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
-        inputs.features[4] = feature(7, "man_made=gantry traffic_sign=variable_message", way(0.));
-        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
+        for tag in ["traffic_sign=variable_message", "building=roof", "barrier=fence"] {
+            inputs.features[4] = feature(7, &format!("man_made=gantry {tag}"), way(0.));
+            assert!(toll_gantries(&inputs, &roads, &ground).is_empty(), "{tag}");
+        }
     }
 
     #[test]
