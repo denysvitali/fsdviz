@@ -217,6 +217,8 @@ pub struct TollFan {
     pub outer_islands: bool,
     /// Full-width pavement before and after the gate.
     pub approach: [f64; 2],
+    /// Transverse bars used to measure the taper and their visible fractions.
+    pub bars: Vec<(Polygon, f64)>,
     pub apron: Polygon,
 }
 

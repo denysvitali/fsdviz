@@ -134,14 +134,15 @@ Use the following sites to check both approaches and the merge.
 | `it-a9-grandate` | 11 lanes opposite two through lanes that fan into nine payment channels |
 | `it-a58-paullo` | Two single-lane links, three and five payment channels, nine islands including one shared in the middle |
 | `at-bosruck` | Five and six lanes between the A9 bridges and tunnel portals |
-| `si-hrusica` | Four through lanes fan into seven channels beside a separate service lane (GURS DOF 2023) |
+| `si-hrusica` | Three broad warning bars, four through lanes widening to seven channels and a separate service lane (GURS DOF 2023) |
 
 The [canopy classifier](../crates/map-ingest/src/plazas.rs) looks for missing
 booth nodes using roof and road geometry. A toll fee alone is insufficient.
 The [paint classifier](../crates/map-core/src/toll_photo.rs) checks lines in
 open aerial imagery. Inferring extra channels requires repeated island
-positions and independent paint evidence. Inferred white guides stop at
-ambiguous forks. Repeated coloured chevrons can also colour the overhead
+positions and independent paint evidence. Three narrowing transverse bars
+can establish the paved width of an approach without adding lanes. Inferred
+white guides stop at ambiguous forks. Repeated coloured chevrons can colour the overhead
 panels. The tiles carry no live lane availability or payment information.
 
 Run the following from the repository root. The first test masks the

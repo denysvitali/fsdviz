@@ -190,22 +190,65 @@ fn missing_width_and_count_need_repeated_islands_and_independent_guides() {
 /// The exit has a short lead-in before traffic splits off. Only the
 /// last ten metres of each painted guide are visible near the roof.
 fn short_plaza(edges: bool, lines: bool, space: f64) -> Inputs {
+    compact_with_bars(edges, lines, space, &[], false)
+}
+
+fn compact_with_bars(edges: bool, lines: bool, space: f64, bars: &[(f64, f64)], cars: bool) -> Inputs {
     let mut inputs = synthetic(false, false);
     let road = &mut inputs.features[1];
     road.tags.insert("lanes".into(), "4".into());
     road.geometry = Geometry::Line(vec![(1, P::new(-space, 0.)), (2, P::ZERO), (3, P::new(space, 0.))]);
-    let pixels: Vec<_> = (0..640 * 500).map(|i| {
-        let x = f64::from(i % 640 - 320) / 10.;
-        let y = f64::from(i / 640 - 250) / 10.;
+    let left = if bars.is_empty() { 320 } else { 900 };
+    let width = left + 320;
+    let pixels: Vec<_> = (0..width * 500).map(|i| {
+        let x = f64::from(i % width - left) / 10.;
+        let y = f64::from(i / width - 250) / 10.;
         if edges && y > 18. { return [92, 131, 77]; }
+        if bars.iter().any(|&(d, w)| y.abs() < w / 2. && if cars {
+            (x + d).abs() < 2.1 && (y - (y / 4.).round() * 4.).abs() < 1.
+        } else {
+            (x + d).abs() < 0.72 && !(2. ..4.).contains(&y)
+        }) {
+            return [220, 216, 210];
+        }
         let entry = (-21. ..-9.).contains(&x);
         let stripe = lines && [-9., -4.5, 4.5, 13.5].iter().any(|d| (y - d).abs() < 0.16);
         let edge = edges && (y + 13.5).abs() < 0.18;
         if entry && (stripe || edge) { [222, 219, 216] } else { [166, 164, 162] }
     }).collect();
     let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
-    inputs.photo = Some(Photo::new(640, &pixels, P::new(320., 250.), matrix, 0.1, 0));
+    inputs.photo = Some(Photo::new(width as usize, &pixels, P::new(f64::from(left), 250.), matrix, 0.1, 0));
     inputs
+}
+
+#[test]
+fn transverse_bars_measure_the_apron_without_changing_the_approach_lanes() {
+    let bars = [(48., 29.), (59., 22.), (72., 16.)];
+    let mut inputs = compact_with_bars(true, true, 86., &bars, false);
+    let (roads, _) = map_roads::build(&inputs);
+    let bank = &roads.toll_fans[0];
+    assert_eq!(bank.bars.len(), 3);
+    assert_eq!((bank.channels, roads.roads[0].lanes), (7, 4));
+    let paint = map_markings::build(&inputs, &roads);
+    for ((bar, fraction), (d, width)) in bank.bars.iter().zip(bars) {
+        assert!((bar.centroid().x + d).abs() < 0.3);
+        assert!((bar.bounds()[1].y - bar.bounds()[0].y - width).abs() < 0.8);
+        assert!((0.7..1.).contains(fraction));
+        assert!(roads.asphalt.contains(bar.bounds()[1]));
+        assert!(paint.paint.iter().any(|p| p.kind == Marking::Hatch && p.evidence == Evidence::Detected
+            && p.polygon.contains(bar.centroid()) && p.polygon.area() >= bar.area() * 0.9));
+    }
+    inputs.features.push(Feature {
+        id: Id::new(Kind::OsmWay, 8), source: 0, evidence: Evidence::Mapped,
+        geometry: Geometry::Line(vec![(21, P::new(-50., 13.)), (22, P::new(-46., 13.))]),
+        tags: [("barrier".into(), "guard_rail".into())].into(),
+    });
+    assert!(map_roads::build(&inputs).0.toll_fans[0].bars.is_empty());
+    for (other, cars) in [(&bars[..2], false), (&[(48., 24.), (59., 24.), (72., 24.)], false), (&bars, true)] {
+        let inputs = compact_with_bars(true, true, 86., other, cars);
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_fans[0].bars.is_empty());
+    }
 }
 
 #[test]
@@ -277,6 +320,11 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
             assert_eq!(fan.channels, 7);
             assert!((4.4..4.7).contains(&fan.pitch));
             assert!(fan.approach.iter().all(|&d| (20. ..36.).contains(&d)));
+            assert_eq!(fan.bars.len(), 3, "missing transverse approach bars");
+            for (bar, _) in &fan.bars {
+                assert!(paint.paint.iter().any(|p| p.kind == Marking::Hatch && p.evidence == Evidence::Detected
+                    && p.polygon.contains(bar.centroid()) && p.polygon.area() > 13.));
+            }
             let islands = env.platforms.iter().filter(|p| p.id == id && p.bottom < ground.floor(p.polygon.centroid())).count();
             assert!(islands >= 6, "missing islands between payment channels");
         }

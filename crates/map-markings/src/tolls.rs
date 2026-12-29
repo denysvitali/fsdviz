@@ -33,10 +33,14 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             };
             let delta = fan.along * REACH;
             if let Some(track) = Track::new(&[fan.centre - delta, fan.centre + delta]) {
+                for (bar, confidence) in &fan.bars {
+                    let ink = Ink { material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: *confidence, deck: None };
+                    canvas.put(ink, bar.clone(), 0.9);
+                }
                 for (sign, reach) in [-1., 1.].into_iter().zip(fan.approach) {
                     // At a nearby fork the straight guides end where
                     // the measured apron narrows back to through lanes.
-                    let far = if reach < map_core::TollFan::REACH { reach } else { 54. };
+                    let far = if reach < map_core::TollFan::REACH || sign < 0. && !fan.bars.is_empty() { reach } else { 54. };
                     guides(scene, canvas, &track, &bank, REACH, sign, [0., far]);
                 }
                 canvas.block(None, fan.apron.clone().into());

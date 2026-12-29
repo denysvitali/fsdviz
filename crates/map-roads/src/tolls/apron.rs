@@ -2,7 +2,7 @@
 //! more physical payment channels alongside. Look for repeated painted
 //! island noses on the open apron, then require independent longitudinal
 //! paint in the aerial image. Keep the through lanes in the road graph.
-use super::{banks::Bank, compact};
+use super::{bands, banks::Bank, compact};
 use crate::graph::Network;
 use map_core::toll_photo::Channels;
 use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
@@ -141,8 +141,9 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
         if !(2. ..=22.).contains(&near) { return None; }
         let (shift, count, pitch) = compact::row(photo, centre - normal * near, normal, reach, road.lanes)?;
         let row = Channels { centre: centre + normal.perp() * shift, along: normal, count, pitch };
-        let fan = spread(inputs, net, parts, id, row, true)?;
+        let mut fan = spread(inputs, net, parts, id, row, true)?;
         let bank = Bank::compact(inputs, net, (i, station, id), &fan)?;
+        bands::extend(inputs, net, road, &mut fan);
         return Some(Measurement::Fan(fan, Some(bank)));
     };
     if !confirmed(photo, centre, normal, grid, road.lanes) { return None; }
@@ -206,5 +207,5 @@ fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: C
             _ => {}
         }
     }
-    Some(TollFan { booth: id, centre: mid, along, channels, pitch, outer_islands, approach, apron })
+    Some(TollFan { booth: id, centre: mid, along, channels, pitch, outer_islands, approach, bars: vec![], apron })
 }

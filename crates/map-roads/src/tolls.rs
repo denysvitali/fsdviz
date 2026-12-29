@@ -2,6 +2,7 @@
 //! carriageway width is known. Require a row of repeated stripes across
 //! the bank. A single line, or a vehicle, is insufficient.
 mod apron;
+mod bands;
 mod banks;
 mod compact;
 mod paving;
