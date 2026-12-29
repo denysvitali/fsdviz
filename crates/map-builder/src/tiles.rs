@@ -69,6 +69,7 @@ pub struct World<'a> {
     hoods: Vec<Shape>,
     galleries: Vec<solid::Gallery>,
     shelters: solid::Shelters,
+    gantries: Vec<map_environment::TollGantry>,
     planted: Shape,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
@@ -258,9 +259,11 @@ impl<'a> World<'a> {
             (t, Cover { ground: layers, cuts })
         }).collect();
         let barriers = solid::Barriers::new(inputs, &environment.barriers, ground, &roads.decks, &hoods);
+        let mut gantries = map_environment::toll_gantries(inputs, roads, ground);
+        gantries.retain(|span| span.clear(environment));
         solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
         let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
-        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -599,6 +602,7 @@ impl<'a> World<'a> {
 
     fn finish<'p>(&self, local: &Local, mut meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface, shrubs: Vec<Copy>) -> RenderTile {
         self.grounds.furnish(&mut meshes, local);
+        solid::gantries::draw(&mut meshes, local, surface, &self.gantries);
         let mut copies: BTreeMap<i32, Vec<Copy>> = BTreeMap::new();
         if !shrubs.is_empty() { copies.insert(Model::Shrub as i32, shrubs); }
         let cover = self.covers.get(&local.tile);

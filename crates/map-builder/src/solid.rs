@@ -7,6 +7,7 @@ use map_format::proto::{Finish, GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
 mod gallery;
+pub mod gantries;
 mod garages;
 pub mod landmarks;
 mod lining;
