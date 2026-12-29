@@ -1426,3 +1426,47 @@ fn two_parallel_carriageways_on_a_bend_keep_their_own_grade() {
         }
     }
 }
+
+#[test]
+fn a_shared_canopy_can_have_more_channels_than_through_lanes() {
+    let mut place = Place::new(flat);
+    for (y, sign, lanes) in [(0., 1., 8), (33., -1., 2)] {
+        let road = format!("highway=motorway oneway=yes maxspeed=50 toll=yes lanes={lanes}");
+        place.way(&road, &[[-160. * sign, y], [-6. * sign, y]])
+            .way(&road, &[[-6. * sign, y], [0., y], [6. * sign, y]])
+            .way(&road, &[[6. * sign, y], [110. * sign, y]])
+            .node("barrier=toll_booth", 0., y);
+    }
+    place.area("building=roof", &[[-6., -25.], [6., -25.], [6., 65.], [-6., 65.]]);
+    place.area("building=industrial", &[[-159., -25.], [-148., -25.], [-148., -18.], [-159., -18.]]);
+    let mut inputs = place.inputs_for(frame());
+    // One face of the roof has an uninterrupted row of tips, with
+    // a reservation between the two directions. Independent stripes
+    // confirm which of the tips enclose payment lanes.
+    let mut pixels = vec![[120, 119, 118]; 1400 * 940];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let x = (i % 1400) as f64 * 0.1 - 70.;
+        let y = 67. - (i / 1400) as f64 * 0.1;
+        let n = (y / 5.5).round();
+        if n == 4. || !(-4. ..=11.).contains(&n) { continue; }
+        let d = (y - n * 5.5).abs();
+        if x < -18. && d < (32. + x) * 0.1 || (35. ..56.).contains(&x.abs()) && d < 0.12 {
+            *pixel = [233, 231, 229];
+        }
+    }
+    inputs.photo = Some(Photo::new(1400, &pixels, P::new(700., 670.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+    let (roads, ground) = map_roads::build(&inputs);
+    check(&roads, &ground);
+    let [fan] = roads.toll_fans.as_slice() else { panic!("missing bank") };
+    assert_eq!(fan.channels, 7);
+    let gate = roads.toll_centres[&fan.booth];
+    let through = roads.roads.iter().find(|r| geom::project(&r.line, gate).1 < 0.1).unwrap();
+    assert_eq!(through.lanes, 2);
+    for y in [-0.5, 0.5] {
+        let lane = gate + fan.along.perp() * (fan.pitch * y);
+        assert!(fan.paths().any(|path| geom::project(&path, lane).1 < 0.05));
+    }
+    assert!(roads.asphalt.contains(P::new(-60., -20.)));
+    assert!(!roads.asphalt.contains(P::new(-152., -20.)));
+    assert_eq!(roads.toll_tapers.values().filter(|t| t.bank.is_some()).count(), 1);
+}

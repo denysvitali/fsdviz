@@ -186,7 +186,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         }
         if name == "it/a9-grandate" && road.lanes == 2 {
             let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing A9 payment channels");
-            assert_eq!(fan.channels, 8);
+            assert_eq!(fan.channels, 9);
             assert!((5.5..6.).contains(&fan.pitch));
         }
         assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");

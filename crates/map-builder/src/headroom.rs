@@ -164,7 +164,13 @@ pub fn check(roads: &Roads, terrain: &map_core::Ground, local: &Local, tile: &Re
             out.push(Note { at: places[(a + b) / 2].0, stage: STAGE, text });
         }
     };
-    for road in roads.roads.iter().filter(|r| r.structure == Structure::Ground) { look(&road.line, &road.heights, road, &|_| road.width, false); }
+    for (i, road) in roads.roads.iter().enumerate().filter(|(_, r)| r.structure == Structure::Ground) {
+        let bank = roads.toll_tapers.get(&i).filter(|t| t.bank.is_some());
+        let width = |p| road.width + bank.map_or(0., |t| {
+            2. * t.extra(geom::project(&road.line, p).0 / geom::length(&road.line).max(0.01))
+        });
+        look(&road.line, &road.heights, road, &width, false);
+    }
     for deck in roads.decks.iter().filter(|d| d.structure == Structure::Tunnel) {
         let parts: Vec<&Road> = deck.roads.iter().map(|&r| &roads.roads[r]).collect();
         let Some(road) = parts.first() else { continue };
@@ -197,13 +203,15 @@ pub fn check(roads: &Roads, terrain: &map_core::Ground, local: &Local, tile: &Re
 pub fn pavement(roads: &Roads, ground: &map_core::Ground, local: &Local, tile: &RenderTile) -> Vec<Note> {
     let mut asphalt = None;
     let mut out = vec![];
-    for road in roads.roads.iter().filter(|r| matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link") && !r.unpaved) {
-        let margin = P::splat(road.width);
+    for (i, road) in roads.roads.iter().enumerate().filter(|(_, r)| matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link") && !r.unpaved) {
+        let bank = roads.toll_tapers.get(&i).filter(|t| t.bank.is_some());
+        let margin = P::splat(road.width + 2. * bank.and_then(|t| t.bank).unwrap_or(0.));
         if !geom::overlaps(geom::bounds(&road.line), [local.bounds[0] - margin, local.bounds[1] + margin]) { continue; }
         let floor = asphalt.get_or_insert_with(|| Lid::new(tile, |m| m == Material::Asphalt));
         let lanes = f64::from(road.lanes);
         for lane in 0..road.lanes {
-            let offset = road.width * (0.5 - (f64::from(lane) + 0.5) / lanes);
+            let side = 0.5 - (f64::from(lane) + 0.5) / lanes;
+            let offset = |fraction| side * (road.width + bank.map_or(0., |t| 2. * t.extra(fraction)));
             let heights = (road.structure != Structure::Ground).then_some(road.heights.as_slice());
             let worst = longest_gap(floor, ground, local, &road.line, heights, offset);
             if worst.0 >= STEP * FEWEST as f64 {
@@ -216,7 +224,7 @@ pub fn pavement(roads: &Roads, ground: &map_core::Ground, local: &Local, tile: &
         if !geom::overlaps(bank.apron.bounds(), local.bounds) { continue; }
         let floor = asphalt.get_or_insert_with(|| Lid::new(tile, |m| m == Material::Asphalt));
         for (i, path) in bank.paths().enumerate() {
-            let (gap, at) = longest_gap(floor, ground, local, &path, None, 0.);
+            let (gap, at) = longest_gap(floor, ground, local, &path, None, |_| 0.);
             if gap >= STEP * FEWEST as f64 {
                 out.push(Note { at, stage: "pavement", text: format!("{} payment channel {}: {gap:.0} m without asphalt", bank.booth.describe(), i + 1) });
             }
@@ -225,17 +233,19 @@ pub fn pavement(roads: &Roads, ground: &map_core::Ground, local: &Local, tile: &
     out
 }
 
-fn longest_gap(floor: &Lid, ground: &map_core::Ground, local: &Local, line: &[P], heights: Option<&[f64]>, offset: f64) -> (f64, P) {
+fn longest_gap(floor: &Lid, ground: &map_core::Ground, local: &Local, line: &[P], heights: Option<&[f64]>, offset: impl Fn(f64) -> f64) -> (f64, P) {
+    let total = geom::length(line).max(0.01);
+    let mut station = 0.;
     let mut gap = 0.;
     let mut worst = (0., P::ZERO);
     for (j, w) in line.windows(2).enumerate() {
         let delta = w[1] - w[0];
         let length = delta.length();
         let n = (length / STEP).ceil().max(1.);
-        let side = delta.normalize_or_zero().perp() * offset;
+        let side = delta.normalize_or_zero().perp();
         for k in 0..n as usize {
             let t = (k as f64 + 0.5) / n;
-            let p = w[0] + delta * t + side;
+            let p = w[0] + delta * t + side * offset((station + length * t) / total);
             if !local.owns(p) { gap = 0.; continue; }
             let height = heights.map_or_else(|| ground.floor(p), |h| h[j] + (h[j + 1] - h[j]) * t);
             if floor.over(local.at(p, height)).any(|up| up.abs() < ABOVE) {
@@ -245,6 +255,7 @@ fn longest_gap(floor: &Lid, ground: &map_core::Ground, local: &Local, line: &[P]
                 if gap > worst.0 { worst = (gap, p); }
             }
         }
+        station += length;
     }
     worst
 }

@@ -147,11 +147,10 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
             let path = sight.map_or(vec![], |s| s.like(&line));
             let left = |s: f64| lines::between(&path, s).unwrap_or_else(|| {
                 let offset = scene.motorway.offset(i, &line, s);
-                if line.kind == Marking::Edge {
-                    if let Some(&[a, b]) = roads.toll_tapers.get(&i) {
-                        let extra = (a + (b - a) * s / track.length()).max(0.);
-                        return offset + line.left.signum() * extra;
-                    }
+                if let Some(taper) = roads.toll_tapers.get(&i) {
+                    let extra = taper.extra(s / track.length());
+                    if line.kind == Marking::Edge { return offset + line.left.signum() * extra; }
+                    if taper.bank.is_some() { return offset * (1. + 2. * extra / road.width); }
                 }
                 offset
             });

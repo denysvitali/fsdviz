@@ -2,7 +2,7 @@
 //! steps. Carry the paved edge across the full length of each reduction,
 //! including short splits that do not themselves change the lane count.
 use crate::{graph::{Arm, Network}, tags};
-use map_core::{geom, Evidence, Geometry, Inputs, Polygon, Road, Roads, Shape, Structure, P};
+use map_core::{geom, Evidence, Geometry, Inputs, Polygon, Road, Roads, Shape, Structure, TollTaper, P};
 
 fn eligible(road: &Road) -> bool {
     matches!(tags::kind(&road.class), "motorway" | "trunk")
@@ -40,8 +40,29 @@ pub(super) fn obstructed(inputs: &Inputs, apron: &Polygon, line: &[P], width: f6
     })
 }
 
+/// On a long unsplit approach keep the full bank width through the
+/// measured paint. Fold back to the original carriageway before the
+/// next junction. The obstruction check and the mesh use the same edge.
+pub(super) fn bank(line: &[P], width: f64, taper: TollTaper) -> Polygon {
+    let length = geom::length(line);
+    let mut at = 0.;
+    let mut left = vec![];
+    let mut right = vec![];
+    for (i, p) in geom::offset(line, 1.).into_iter().enumerate() {
+        if i > 0 { at += line[i].distance(line[i - 1]); }
+        let side = (p - line[i]) * (width / 2. + taper.extra(at / length));
+        left.push(line[i] + side);
+        right.push(line[i] - side);
+    }
+    Polygon::new(vec![left.into_iter().chain(right.into_iter().rev()).collect()])
+}
+
 pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Polygon> {
     let mut aprons = super::paving::forecourts(inputs, net, out);
+    for (&i, &taper) in &out.toll_tapers {
+        let r = &net.roads[i];
+        aprons.push(bank(&r.line, r.width, taper));
+    }
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
@@ -83,16 +104,7 @@ pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Poly
                     if out.toll_tapers.contains_key(&a.road) || delta < 2.5 * m || reach < 20. * m { continue; }
                     let line = geom::slice(&line, 0., reach);
                     if line.windows(2).any(|w| (w[1] - w[0]).normalize_or_zero().dot(a.away) < 0.96) { break; }
-                    let mut at = 0.;
-                    let mut sides = [vec![], vec![]];
-                    for (k, q) in geom::offset(&line, 1.).into_iter().enumerate() {
-                        if k > 0 { at += line[k].distance(line[k - 1]); }
-                        let side = (q - line[k]) * (previous.width / 2. - delta * at / reach);
-                        sides[0].push(line[k] + side);
-                        sides[1].push(line[k] - side);
-                    }
-                    let [l, r] = sides;
-                    let apron = Polygon::new(vec![l.into_iter().chain(r.into_iter().rev()).collect()]);
+                    let apron = bank(&line, narrow.width, TollTaper { offsets: [delta, 0.], bank: None });
                     if obstructed(inputs, &apron, &line, narrow.width) { continue; }
                     let mut travelled = 0.;
                     for j in run {
@@ -100,7 +112,8 @@ pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Poly
                         let a = extra(travelled);
                         travelled += geom::length(&net.roads[j].line);
                         let b = extra(travelled);
-                        out.toll_tapers.insert(j, if forward { [a, b] } else { [b, a] });
+                        let offsets = if forward { [a, b] } else { [b, a] };
+                        out.toll_tapers.insert(j, TollTaper { offsets, bank: None });
                     }
                     aprons.push(apron);
                 }

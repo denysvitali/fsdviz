@@ -372,10 +372,10 @@ fn mainline(site: &Site, i: usize) -> bool {
 /// A plaza taper can continue onto a fast road, then run out long
 /// before the next way split. The widths are linear until they hit zero.
 fn toll_taper(site: &Site, i: usize, p: P) -> bool {
-    let Some(&[a, b]) = site.roads.toll_tapers.get(&i) else { return false };
+    let Some(taper) = site.roads.toll_tapers.get(&i) else { return false };
     let line = &site.roads.roads[i].line;
     let s = map_core::geom::project(line, p).0;
-    a * (map_core::geom::length(line) - s) + b * s > 0.
+    taper.extra(s / map_core::geom::length(line).max(0.01)) > 0.
 }
 
 /// Signed distance left of p where a segment crosses the normal. Count

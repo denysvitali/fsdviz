@@ -4,7 +4,7 @@
 //! and junctions. Without this evidence use the original ways unchanged.
 use super::{apron, pieces, tapers};
 use crate::graph::Network;
-use map_core::{geom, Evidence, Geometry, Id, Inputs, Note, Polygon, Roads, Shape, Structure, P};
+use map_core::{geom, Evidence, Geometry, Id, Inputs, Note, Polygon, Roads, Shape, Structure, TollFan, TollTaper, P};
 
 type Gate = (usize, f64, Id);
 
@@ -20,6 +20,7 @@ struct Part {
     line: Vec<P>,
     stations: Vec<f64>,
     widen: bool,
+    taper: Option<TollTaper>,
 }
 
 /// Fit internal dividers. End islands and the central reservation may
@@ -35,18 +36,14 @@ fn centre(peaks: &[f64], pitch: f64) -> Option<f64> {
     peaks.iter().enumerate().all(|(i, &p)| (p - mid - index(i) * slope).abs() <= pitch * 0.23).then_some(mid)
 }
 
-fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Option<[Bank; 2]> {
+fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Option<([Bank; 2], Option<TollFan>)> {
     let photo = inputs.photo.as_ref()?;
     let [(i, s, _), (j, t, _)] = *gates;
     let (a, b) = (&net.roads[i], &net.roads[j]);
-    if a.lanes.min(b.lanes) < 4 || !a.oneway || !b.oneway || a.layer != b.layer || a.speed.max(b.speed) > 60 { return None; }
+    if !a.oneway || !b.oneway || a.layer != b.layer || a.speed.max(b.speed) > 60 { return None; }
     let (p, dir) = geom::at(&a.line, s)?;
     let (q, other) = geom::at(&b.line, t)?;
-    let lanes = a.lanes + b.lanes;
-    let tagged = [a, b].into_iter().find(|r| r.width_evidence == Evidence::Mapped)?;
-    let pitch = tagged.width / f64::from(tagged.lanes);
-    if !(4. ..=6.).contains(&pitch) || dir.dot(other) > -0.98 || (q - p).dot(dir).abs() > 8.
-        || (q - p).dot(dir.perp()) >= (a.width + b.width) / 2. { return None; }
+    if dir.dot(other) > -0.98 || (q - p).dot(dir).abs() > 8. { return None; }
     let ring = roof.rings.first()?;
     let edge = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| b - a)
         .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?.try_normalize()?;
@@ -59,6 +56,37 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
     let y = (*span.last()? - p).dot(across);
     let (left, right) = (x.max(y), -x.min(y));
     if left.min(right) <= 0. { return None; }
+    if a.lanes >= 6 && (2..=3).contains(&b.lanes)
+        && [a, b].iter().all(|r| r.width_evidence == Evidence::Inferred) {
+        // At a bank tagged with just its through lanes, the centre
+        // reservation may replace two ordinary island tips. Combining the
+        // two sides of the roof can obscure the last channel beside it.
+        let mut rows = [-1., 1.].into_iter().filter_map(|sign| {
+            let peaks = apron::row(photo, p, along, [left, right], &[sign]);
+            split(&peaks, a.lanes, [left, right])
+        });
+        let [wide, fan] = rows.next()?;
+        if rows.any(|r| r[1].lanes != fan.lanes || (r[1].mid - fan.mid).abs() > 1.) { return None; }
+        let first = p + across * wide.mid;
+        let second = q + across * (fan.mid - (q - p).dot(across));
+        if first.distance(p) > wide.pitch || !apron::confirms_lanes(photo, first, along, wide.pitch, wide.lanes)
+            || !apron::confirms_lanes(photo, second, -along, fan.pitch, fan.lanes) { return None; }
+        // Snap the through lanes to the nearest contiguous group of
+        // observed channels. Keep at least one extra lane on each side.
+        let spare = f64::from(fan.lanes - b.lanes) / 2.;
+        let start = (spare + (q - second).dot(across) / fan.pitch).round();
+        if start < 1. || start > 2. * spare - 1. { return None; }
+        let through = second + across * ((start - spare) * fan.pitch);
+        let apron = apron::fan(inputs, net, &pieces(net, j, t), gates[1].2, (second, -along), fan.lanes, fan.pitch)?;
+        let a = Bank::new(inputs, net, gates[0], first, along, wide.pitch * f64::from(wide.lanes))?;
+        let b = Bank::new(inputs, net, gates[1], through, -along, fan.pitch * f64::from(b.lanes))?;
+        return Some(([a, b], Some(apron)));
+    }
+    if a.lanes.min(b.lanes) < 4 || (q - p).dot(dir.perp()) >= (a.width + b.width) / 2. { return None; }
+    let lanes = a.lanes + b.lanes;
+    let tagged = [a, b].into_iter().find(|r| r.width_evidence == Evidence::Mapped)?;
+    let pitch = tagged.width / f64::from(tagged.lanes);
+    if !(4. ..=6.).contains(&pitch) { return None; }
     let width = f64::from(lanes) * pitch;
     if !(0. ..=2.5 * pitch).contains(&(left + right - width)) { return None; }
     let peaks = apron::noses(photo, p, along, [left, right]);
@@ -81,7 +109,43 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
         if centre.distance(at) > 1.6 * pitch || !apron::confirms_lanes(photo, measured, sign * along, pitch, r.lanes) { return None; }
         Bank::new(inputs, net, gate, centre, sign * along, pitch * f64::from(r.lanes))
     };
-    Some([prepare(gates[0], p, first, 1.)?, prepare(gates[1], q, second, -1.)?])
+    Some(([prepare(gates[0], p, first, 1.)?, prepare(gates[1], q, second, -1.)?], None))
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    mid: f64,
+    pitch: f64,
+    lanes: u32,
+}
+
+/// Two uninterrupted rows of regularly spaced tips, with one gap twice
+/// the normal spacing. Require the mapped count on the wider carriageway
+/// and an outer island close to each end of the eave.
+fn split(peaks: &[f64], lanes: u32, [left, right]: [f64; 2]) -> Option<[Row; 2]> {
+    let mut rows = vec![];
+    let mut start = 0;
+    for i in 1..=peaks.len() {
+        if i < peaks.len() && (4. ..=6.5).contains(&(peaks[i] - peaks[i - 1])) { continue; }
+        if i - start >= 3 { rows.push(&peaks[start..i]); }
+        start = i;
+    }
+    let [a, b] = rows.as_slice() else { return None };
+    if a.len() != lanes as usize || !(6..=24).contains(&b.len()) { return None; }
+    let gap = b[0] - a.last()?;
+    let median = b[0] - gap / 2.;
+    // Leave space for the central barrier and its shoulders.
+    let row = |p: &[f64], x: f64, y: f64| {
+        let lanes = p.len() as u32;
+        let pitch = (y - x) / f64::from(lanes);
+        if !(4. ..=6.).contains(&pitch) || p.windows(2).any(|w| (w[1] - w[0] - pitch).abs() > 0.18 * pitch) { return None; }
+        Some(Row { mid: (x + y) / 2., pitch, lanes })
+    };
+    let first = row(a, a[0], median - 0.7)?;
+    let second = row(b, median + 0.7, *b.last()?)?;
+    if (gap - first.pitch - second.pitch).abs() > 1.5
+        || right + a[0] > 1.5 * first.pitch || left - b.last()? > 1.5 * second.pitch { return None; }
+    Some([first, second])
 }
 
 impl Bank {
@@ -109,8 +173,8 @@ impl Bank {
                 indices.push(next.road);
                 d = far(next.road).0;
             }
-            if !(80. ..=160.).contains(&d) { return None; }
-            *end = d;
+            if d < 80. || d > 175. && (main.lanes > 3 || far(i).0 > 175.) { return None; }
+            *end = d.min(if main.lanes > 3 { 160. } else { apron::MERGE });
         }
         let shift = |p: P| {
             let d = station(p);
@@ -127,6 +191,8 @@ impl Bank {
             if f.is("lane_markings", "no") || road.left.sidewalk + road.right.sidewalk + road.left.cycle + road.right.cycle > 0. { return None; }
             let mut line = vec![shift(road.line[0])];
             for w in road.line.windows(2) {
+                let outside = w.iter().all(|&p| station(p) <= -reach[0]) || w.iter().all(|&p| station(p) >= reach[1]);
+                if outside { line.push(w[1]); continue; }
                 let steps = (w[0].distance(w[1]) / 4.).ceil().max(1.) as usize;
                 for j in 1..=steps {
                     let p = w[0].lerp(w[1], j as f64 / steps as f64);
@@ -135,13 +201,27 @@ impl Bank {
                     line.push(q);
                 }
             }
-            let widen = k < n && road.width_evidence == Evidence::Inferred;
-            let pavement = geom::stroke(&line, if widen { width } else { road.width }, geom::Cap::Butt);
+            // The fan already supplies the extra pavement. Only spread
+            // its through lanes at the booth, never down a long approach.
+            let widen = k < n && (main.lanes > 3 || index == i) && road.width_evidence == Evidence::Inferred;
+            let ends = [line[0], *line.last()?].map(|p| station(p).abs());
+            let near = ends[0].min(ends[1]);
+            let far = ends[0].max(ends[1]);
+            let extra = (width - road.width) / 2.;
+            let taper = if widen && index != i && near < 66. && far >= 120. && extra > 0. {
+                let end = (far - 10.).min(66. + (extra * 10.).max(44.));
+                let offsets = ends.map(|d| extra * (end - d) / (end - 66.));
+                Some(TollTaper { offsets, bank: Some(extra) })
+            } else { None };
+            let pavement = match taper {
+                Some(t) => Shape::from(tapers::bank(&line, road.width, t)),
+                None => geom::stroke(&line, if widen { width } else { road.width }, geom::Cap::Butt),
+            };
             if pavement.0.iter().any(|a| tapers::obstructed(inputs, a, &road.line, road.width)) { return None; }
             let stations = net.nodes[index].iter().map(|&(_, s)| {
                 Some(geom::project(&line, shift(geom::at(&road.line, s)?.0)).0)
             }).collect::<Option<_>>()?;
-            parts.push(Part { index, line, stations, widen });
+            parts.push(Part { index, line, stations, widen, taper });
         }
         Some(Self { id, centre, width, parts })
     }
@@ -151,7 +231,9 @@ impl Bank {
             let road = &mut net.roads[part.index];
             for ((_, old), s) in net.nodes[part.index].iter_mut().zip(part.stations) { *old = s; }
             road.line = part.line;
-            if part.widen {
+            if let Some(taper) = part.taper {
+                out.toll_tapers.insert(part.index, taper);
+            } else if part.widen {
                 road.width = self.width;
                 road.width_evidence = Evidence::Detected;
             }
@@ -171,8 +253,9 @@ pub(super) fn align(inputs: &Inputs, net: &mut Network, out: &mut Roads, gates: 
         }).collect();
         let Ok(pair) = <[Gate; 2]>::try_from(under) else { continue };
         if pair.iter().any(|g| out.toll_centres.contains_key(&g.2)) { continue; }
-        if let Some(banks) = fit(inputs, net, &pair, roof) {
+        if let Some((banks, fan)) = fit(inputs, net, &pair, roof) {
             for bank in banks { bank.apply(net, out); }
+            if let Some(fan) = fan { out.toll_fans.push(fan); }
         }
     }
 }

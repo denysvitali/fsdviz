@@ -57,7 +57,9 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let node = if sign > 0. { r.to } else { r.from };
                 let mut next = roads.iter().enumerate().filter(|&(j, o)| j != i && (o.from == node || o.to == node) && o.layer == r.layer);
                 let Some((j, other)) = next.next() else { break };
-                if next.next().is_some() || !approach(other) || other.oneway != r.oneway || other.lanes != r.lanes || (other.width - r.width).abs() > 0.25 { break; }
+                let bank = scene.roads.toll_tapers.get(&j).and_then(|t| t.bank).unwrap_or(0.);
+                if next.next().is_some() || !approach(other) || other.oneway != r.oneway || other.lanes != r.lanes
+                    || (other.width + 2. * bank - road.width).abs() > 0.25 { break; }
                 let Some(t) = &scene.tracks[j] else { break };
                 // A two-way approach can be mapped in the opposite order
                 // after a cut. Keep the traffic split in the same place.
@@ -94,7 +96,7 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         let mut starts: Vec<_> = noses.iter().flatten().map(|n| n.start).collect();
         starts.sort_by(f64::total_cmp);
         let apron = if starts.len() >= 3 { near.max(starts[starts.len() / 2] - 1.) } else { near };
-        let guides = chevrons::paint(photo, canvas, track, road, gate, sign, [apron, far]);
+        let guides = chevrons::paint(photo, canvas, track, road, [gate, sign], [apron, far], &lines);
         for (strokes, guide) in lines.iter_mut().zip(guides) {
             if let Some(g) = guide { measured::overlay(strokes, g); }
         }

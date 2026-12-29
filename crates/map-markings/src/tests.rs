@@ -957,3 +957,33 @@ fn faded_toll_rows_stay_in_their_lanes_across_a_skewed_approach() {
         }
     }
 }
+
+#[test]
+fn faint_blue_toll_arrows_stay_inside_an_offset_divider() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 29), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[148, 148, 139]; 800 * 300];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let d = (700. - (i % 800) as f64) * 0.1;
+        let y = (150. - (i / 800) as f64) * 0.1;
+        if y.abs() < 1.7 && [27., 33., 39., 45.].iter().any(|tip| (d - tip - 1.12 * y.abs()).abs() < 0.34) {
+            *pixel = [146, 150, 144];
+        }
+        if (y - 1.5).abs() < 0.12 && (19. ..54.).contains(&d) { *pixel = [239, 239, 235]; }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 3, forward: 3, speed: 40, width: 15., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    let arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 4);
+    for arrow in arrows {
+        assert_eq!(arrow.rgb, 0x248abc);
+        assert!(arrow.polygon.bounds()[1].y < 1.4);
+        let x = arrow.polygon.centroid().x;
+        assert!(of(&m, Marking::Lane).iter().any(|p| p.evidence == Evidence::Detected && p.polygon.contains(P::new(x, 1.5))));
+    }
+}

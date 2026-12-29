@@ -15,8 +15,8 @@ fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64) -> bool {
     for &i in roads {
         let r = site.road(i);
         let (s, d) = geom::project(&r.line, p);
-        let flare = site.roads.toll_tapers.get(&(i as usize)).map_or(0., |[a, b]| {
-            (a + (b - a) * s / geom::length(&r.line).max(0.01)).max(0.)
+        let flare = site.roads.toll_tapers.get(&(i as usize)).map_or(0., |t| {
+            t.extra(s / geom::length(&r.line).max(0.01))
         });
         if d < r.width / 2. + flare + radius { return false; }
     }

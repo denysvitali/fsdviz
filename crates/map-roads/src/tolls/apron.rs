@@ -5,17 +5,27 @@
 use crate::graph::Network;
 use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
 
+/// By here the extra channels have returned to the mapped through road.
+pub(super) const MERGE: f64 = 90.;
+
 /// A strip wider than a lane line and brighter than the asphalt on
 /// either side. Look both ways since part of a plaza can be in shadow.
 pub(super) fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<f64> {
+    row(photo, centre, along, reach, &[-1., 1.])
+}
+
+pub(super) fn row(photo: &Photo, centre: P, along: P, reach: [f64; 2], sides: &[f64]) -> Vec<f64> {
     let mut peaks = vec![];
     let left = along.perp();
+    // On just one side a short outer tip can fall between samples when
+    // the inferred gate is a metre farther into the canopy.
+    let (per_metre, minimum) = if sides.len() == 1 { (4, 8) } else { (2, 5) };
     for k in -(reach[1] * 5.).floor() as i32..=(reach[0] * 5.).floor() as i32 {
         let y = f64::from(k) * 0.2;
         let mut score = 0;
-        for d in 30..=90 {
-            for sign in [-1., 1.] {
-                let p = centre + left * y + along * (f64::from(d) * 0.5 * sign);
+        for d in 15 * per_metre..=45 * per_metre {
+            for &sign in sides {
+                let p = centre + left * y + along * (f64::from(d) / f64::from(per_metre) * sign);
                 let value = |x| photo.at(p + left * x).map(|[r, g, b]| r.min(g).min(b));
                 let Some(middle) = value(0.) else { continue };
                 if middle < 185. { continue; }
@@ -26,7 +36,7 @@ pub(super) fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<
                 if l.min(r) >= base + 12. { score += 1; }
             }
         }
-        if score >= 5 { peaks.push((score, y)); }
+        if score >= minimum { peaks.push((score, y)); }
     }
     peaks.sort_by_key(|v| std::cmp::Reverse(v.0));
     let mut out = vec![];
@@ -157,10 +167,19 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     // with an unbranched approach on each side. Never spread them across
     // individually mapped gates or an unrelated building.
     let mid = centre + along.perp() * (f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5);
+    fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(Measurement::Fan)
+}
+
+pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, (mid, along): (P, P), channels: u32, pitch: f64) -> Option<TollFan> {
+    let (i, station) = parts[0];
+    let road = &net.roads[i];
+    let (centre, direction) = geom::at(&road.line, station)?;
+    if along.dot(direction) < 0.98 { return None; }
+    let width = pitch * f64::from(channels);
     let endpoint = |sign: f64| {
         let (p, dir, d) = parts.iter().filter_map(|&(j, gate)| {
             let line = &net.roads[j].line;
-            let s = (gate + 90. * sign).clamp(0., geom::length(line));
+            let s = (gate + MERGE * sign).clamp(0., geom::length(line));
             let (p, dir) = geom::at(line, s)?;
             Some((p, dir, (s - gate) * sign))
         }).max_by(|a, b| a.2.total_cmp(&b.2))?;
@@ -184,5 +203,5 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
             _ => {}
         }
     }
-    Some(Measurement::Fan(TollFan { booth: id, centre: mid, along, channels, pitch: grid.pitch, apron }))
+    Some(TollFan { booth: id, centre: mid, along, channels, pitch, apron })
 }

@@ -96,7 +96,7 @@ fn pigment(at: &impl Fn(f64) -> Option<[f32; 3]>) -> Option<Colour> {
     if let Some(c) = colour([r, g, b]) { return Some(c); }
     let candidate = if r > 125. && r - b > 18. && g - b > 10. && r > g {
         Colour::Yellow
-    } else if b > 110. && b > r && g - r > 3. && b + 8. >= g {
+    } else if b > 110. && b + 4. > r && g - r > 2. && b + 8. >= g {
         Colour::Blue
     } else { return None };
     let strength = |[r, g, b]: [f32; 3]| match candidate {
@@ -180,7 +180,7 @@ fn alignment(peaks: &[Chevron], pitch: f64, lanes: u32) -> impl Fn(f64) -> f64 {
     move |d| best.1 + best.2 * (d - 24.)
 }
 
-pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, gate: f64, sign: f64, [near, far]: [f64; 2]) -> Vec<Option<Stroke>> {
+pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [gate, sign]: [f64; 2], [near, far]: [f64; 2], lines: &[Vec<Stroke>]) -> Vec<Option<Stroke>> {
     let pitch = road.width / f64::from(road.lanes);
     if road.lanes < 3 || far - near.max(12.) < 9. || sign > 0. && road.oneway { return vec![]; }
     let half = (pitch * 0.34).min(1.65);
@@ -211,8 +211,21 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, gat
         row.retain(|v| {
             let (material, rgb) = v.colour.pigment();
             let ink = Ink { material, kind: Marking::Arrow, deck: None, evidence: Evidence::Detected, confidence: v.support as f64 / 12. };
-            let span = half.min(pitch * 0.5 - 0.25);
-            let left = centre(k) + (v.left - offset(v.distance) - centre(k)).clamp(-pitch * 0.5 + span + 0.2, pitch * 0.5 - span - 0.2);
+            // A measured divider can sit well inside the nominal lane.
+            // Include every stroke alongside either arm of this V as
+            // well as the inferred lines immediately before and after.
+            let alongside = |s: &&Stroke| s.start <= v.distance + v.rise + 0.5 && s.end >= v.distance - 0.5;
+            let mut hi = centre(k) + pitch / 2.;
+            let mut lo = centre(k) - pitch / 2.;
+            if k > 0 {
+                for stroke in lines[k - 1].iter().filter(alongside) { hi = hi.min(stroke.left); }
+            } else { hi -= 0.22; }
+            if let Some(right) = lines.get(k) {
+                for stroke in right.iter().filter(alongside) { lo = lo.max(stroke.left); }
+            } else { lo += 0.22; }
+            let span = half.min((hi - lo) * 0.5 - 0.25);
+            if span < 0.65 { return false; }
+            let left = (v.left - offset(v.distance)).clamp(lo + span + 0.2, hi - span - 0.2);
             let vertex = |y: f64, by| track.at(gate + sign * (v.distance + v.rise * y.abs() + by), left + span * y);
             let polygon = Polygon::new(vec![vec![
                 vertex(-1., -0.32), vertex(0., -0.32), vertex(1., -0.32),

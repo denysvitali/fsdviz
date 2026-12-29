@@ -230,6 +230,22 @@ impl TollFan {
     }
 }
 
+/// Extra pavement on each side of an approach. A lane reduction widens
+/// just the verge. With the same lanes, all the dividers fan out until
+/// they reach the measured bank width.
+#[derive(Clone, Copy, Debug)]
+pub struct TollTaper {
+    pub offsets: [f64; 2],
+    pub bank: Option<f64>,
+}
+
+impl TollTaper {
+    pub fn extra(&self, fraction: f64) -> f64 {
+        let [a, b] = self.offsets;
+        (a + (b - a) * fraction).clamp(0., self.bank.unwrap_or(f64::INFINITY))
+    }
+}
+
 /// The road stage's result. The surfaces are at ground level, merged over all
 /// roads and disjoint from one another. Decks are extra.
 #[derive(Clone, Debug, Default)]
@@ -239,9 +255,8 @@ pub struct Roads {
     /// Corrected positions of gates attached to offset banks. The original
     /// OSM positions and identifiers remain available on the input features.
     pub toll_centres: std::collections::BTreeMap<Id, P>,
-    /// Additional pavement on each side, by road index. Interpolate
-    /// between the ends, then clamp at zero where the taper runs out.
-    pub toll_tapers: std::collections::BTreeMap<usize, [f64; 2]>,
+    /// By road index.
+    pub toll_tapers: std::collections::BTreeMap<usize, TollTaper>,
     pub sites: Vec<Site>,
     pub decks: Vec<Deck>,
     pub asphalt: Shape,
