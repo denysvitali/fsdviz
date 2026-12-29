@@ -72,9 +72,20 @@ impl Door {
     /// The half-metre setback can expose grass or a drop at the end
     /// of a raised drive. Only the floor may cross this short gap.
     fn apron(&self, [a, b]: [P; 2], home: &Shape, [road, walk]: [&Shape; 2]) -> Shape {
-        let [p, q] = [a, b].map(|v| v - self.into * 1.25);
+        // An oblique mouth can be much further back at one jamb.
+        let [p, q] = [a, b].map(|v| v - self.into * ((v - self.at).dot(self.into) + 0.1).clamp(1.25, 2.5));
         if !road.contains((p + q) / 2.) { return Shape::default(); }
         Shape::from(Polygon::quad([p, q, b, a])).minus(road).minus(walk).minus(home)
+    }
+
+    /// At a drop, rounding the two edges separately can leave a crack
+    /// through to the ground below. Tuck the lip under the raised road.
+    /// On level ground keep the paving above the turf instead.
+    fn join(&self, p: P, ground: &map_core::Ground, [road, walk]: [&Shape; 2]) -> Option<(P, f64)> {
+        let q = p - self.into * 0.015;
+        let z = ground.floor(q);
+        if z <= ground.at(q) + 0.05 || (z - self.floor).abs() > 0.25 { return None; }
+        (road.contains(q) && !walk.contains(q)).then_some((q, z - 0.01))
     }
 }
 
@@ -251,7 +262,10 @@ impl Front<'_> {
             self.out.tinted_fan(true, &corners, at, 0x737577);
             for piece in door.apron([a, b], home, self.streets).0 {
                 let (points, faces) = piece.triangulate();
-                for f in faces { self.out.face(f.map(|i| at(points[i as usize])), 0x737577); }
+                let points: Vec<_> = points.into_iter().map(|p| {
+                    door.join(p, ground, self.streets).map_or_else(|| at(p), |(q, z)| self.local.at(q, z))
+                }).collect();
+                for f in faces { self.out.face(f.map(|i| points[i as usize]), 0x737577); }
             }
             self.ledge(&corners, head, false);
             self.face([d, c], foot, head, SHADOW);
@@ -458,6 +472,29 @@ mod tests {
         assert!((gap.area() - 1.75).abs() < 0.01);
         for other in [&road, &walk, &home] { assert!(gap.and(other).is_empty()); }
         assert!(door.apron(mouth, &home, [&area(18., 0., 22., 7.), &walk]).is_empty());
+    }
+
+    #[test]
+    fn an_angled_apron_tapers_below_the_road_across_its_full_width() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(405.);
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let [a, b] = [P::new(18., 12.2), P::new(22., 10.6)];
+        let home = Shape::from(Polygon::quad([a, b, b + P::Y * 5., a + P::Y * 5.]));
+        let road = Shape::from(Polygon::rectangle([P::new(18., 5.), P::new(22., 10.)]));
+        let streets = [&road, &Shape::default()];
+        let door = Door::fit(&home, P::new(20., 10.), P::Y, 405.);
+        let gap = door.apron([a, b], &home, streets);
+        assert!((gap.area() - 5.6).abs() < 0.01);
+        assert!(door.join(P::new(20., 10.), &ground, streets).is_none());
+        ground.heights.fill(403.);
+        let levels = (0..ground.heights.len()).map(|i| (i, 405. + (ground.node(i).x - 20.) * 0.04)).collect();
+        ground.cuts.push(map_core::Cut::new(0, road.clone(), levels));
+        for x in [18.5, 20., 21.5] {
+            let (q, z) = door.join(P::new(x, 10.), &ground, streets).unwrap();
+            assert!(road.contains(q) && z < ground.floor(q) && ground.floor(q) - z < 0.02);
+        }
+        assert!(door.join(a, &ground, streets).is_none());
     }
 
     #[test]
