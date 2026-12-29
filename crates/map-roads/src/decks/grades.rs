@@ -1,7 +1,7 @@
 //! A ramp may start in the middle of a viaduct and a bridge can end in
 //! another bore. Limit the total grade throughout the connected decks,
 //! including the grade of the underlying reference profile.
-use super::{Chain, Decks, CLEAR, GRADE};
+use super::{interpolate, Chain, Decks, Pass, CLEAR, GRADE, RISE, STEP};
 use crate::{grade::Profile, graph::Network, tags};
 use map_core::{geom, Ground, Structure, MARGIN};
 use std::collections::BTreeMap;
@@ -39,7 +39,10 @@ impl Chain {
 /// A local bridge or underpass can obstruct the motorway it crosses.
 fn affects_highway(decks: &Decks, c: usize) -> bool {
     decks.chains[c].highway(decks.net) || decks.passes[c].iter().any(|pass| {
-        decks.net.roads.get(pass.line).is_some_and(|r| matches!(tags::kind(&r.class), "motorway" | "trunk"))
+        match decks.net.roads.get(pass.line) {
+            Some(road) => matches!(tags::kind(&road.class), "motorway" | "trunk"),
+            None => decks.chains[pass.line - decks.net.roads.len()].highway(decks.net),
+        }
     })
 }
 
@@ -102,35 +105,89 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
     out
 }
 
+/// Most demanding height across the width of a deck crossing, in
+/// signed heights (positive up for bridges, down for tunnels).
+fn stacked(decks: &Decks, levels: &[Vec<f64>], c: usize, pass: &Pass, other: usize) -> f64 {
+    let line = &decks.chains[other];
+    let at = geom::project(&line.line, pass.at).0;
+    let side = pass.under.min(24. * decks.net.frame.metre(pass.at));
+    let surface = [at, at - side, at + side].into_iter().map(|s|
+        decks.sign(c) * interpolate(&line.stations, &levels[other], s)
+    ).fold(f64::NEG_INFINITY, f64::max);
+    // Include the underside of a bridge sitting above a tunnel roof.
+    let room = if decks.sign(c) < 0. && decks.sign(other) > 0. { decks.bores[c].depth() + 0.9 } else { decks.clearance(c) };
+    surface + room
+}
+
 /// An exit can join another deck high above its approach. A rise limited
 /// relative to that initial grade can leave even the middle of the
 /// crossing obstructed. Reserve the absolute clearance before fitting
 /// the connected decks, where the junction itself is free to move.
-pub(super) fn crossings(decks: &Decks, ground: &Ground, common: &mut [Vec<f64>], local: &mut [Vec<f64>]) {
+pub(super) fn crossings(
+    decks: &Decks, ground: &Ground, common: &mut [Vec<f64>], local: &mut [Vec<f64>],
+    ceilings: &mut [Vec<(usize, f64)>], stacks: bool,
+) {
+    let mut wants = vec![];
     for (c, chain) in decks.chains.iter().enumerate() {
         if !affects_highway(decks, c) { continue; }
         let sign = decks.sign(c);
-        let clearance = if sign < 0. { decks.bores[c].depth() } else { CLEAR };
         let last = chain.stations.len() - 1;
         for pass in &decks.passes[c] {
-            let Some(road) = decks.net.roads.get(pass.line) else { continue };
-            let s = geom::project(&road.line, pass.at).0;
-            let length = geom::length(&road.line);
-            let side = pass.under.min(24. * decks.net.frame.metre(pass.at));
-            let surface = [s - side, s + side].into_iter()
-                .filter_map(|x| geom::at(&road.line, x.clamp(0., length)))
-                .map(|(p, _)| sign * ground.floor(p)).fold(sign * ground.floor(pass.at), f64::max);
+            if (pass.line >= decks.net.roads.len()) != stacks { continue; }
+            let target = if let Some(road) = decks.net.roads.get(pass.line) {
+                let s = geom::project(&road.line, pass.at).0;
+                let length = geom::length(&road.line);
+                let side = pass.under.min(24. * decks.net.frame.metre(pass.at));
+                let surface = [s - side, s + side].into_iter()
+                    .filter_map(|x| geom::at(&road.line, x.clamp(0., length)))
+                    .map(|(p, _)| sign * ground.floor(p)).fold(sign * ground.floor(pass.at), f64::max);
+                surface + if sign < 0. { decks.bores[c].depth() } else { CLEAR }
+            } else {
+                stacked(decks, common, c, pass, pass.line - decks.net.roads.len())
+            };
             // Include both stations straddling each kerb. Leave a little
             // room for the crossfall between the sampled positions.
-            let target = surface + clearance + 0.12;
             let start = chain.stations.partition_point(|&x| x < pass.station - pass.half).saturating_sub(1);
             let end = chain.stations.partition_point(|&x| x <= pass.station + pass.half).min(last);
             for k in start..=end {
                 if k == 0 && decks.heads.contains(&chain.from) || k == last && decks.heads.contains(&chain.to) { continue; }
-                for h in [&mut common[c][k], &mut local[c][k]] { *h = sign * target.max(sign * *h); }
+                wants.push((c, k, target + 0.12));
             }
         }
     }
+    // Read every crossing before changing any heights. A ramp can cross
+    // one road on its way up and run beneath another at the same junction.
+    for (c, k, target) in wants {
+        let sign = decks.sign(c);
+        if sign < 0. { ceilings[c].push((k, -target)); }
+        for h in [&mut common[c][k], &mut local[c][k]] { *h = sign * target.max(sign * *h); }
+    }
+}
+
+/// A lower tunnel with a very short run to its mouth may not have the
+/// grade left to pass beneath the crossing. Ease the missing height into
+/// the ground approach. Several overhead decks share a single correction.
+pub(super) fn mouths(decks: &Decks, levels: &[Vec<f64>], profile: &Profile) -> BTreeMap<usize, f64> {
+    let mut cuts = BTreeMap::new();
+    for (c, chain) in decks.chains.iter().enumerate() {
+        if decks.sign(c) > 0. || !affects_highway(decks, c) { continue; }
+        for pass in &decks.passes[c] {
+            let Some(o) = pass.line.checked_sub(decks.net.roads.len()) else { continue };
+            let goal = -stacked(decks, levels, c, pass, o) - 0.12;
+            let grade = if chain.highway(decks.net) { GRADE } else { 0.14 };
+            let m = decks.net.frame.metre(pass.at);
+            for (node, k) in [(chain.from, 0), (chain.to, chain.stations.len() - 1)] {
+                let Some(index) = profile.node(node) else { continue };
+                let free = (((chain.stations[k] - pass.station).abs() - pass.half) / m - STEP).max(0.);
+                let short = levels[c][k] - goal - free * grade;
+                if short <= 0.15 || free >= RISE { continue; }
+                let depth = profile.depth(index) + short.min(8.);
+                let value = cuts.entry(index).or_insert(0f64);
+                *value = value.max(depth);
+            }
+        }
+    }
+    cuts
 }
 
 impl Group<'_> {
@@ -162,7 +219,7 @@ impl Group<'_> {
         }
     }
 
-    pub(super) fn fit(&self, levels: &mut [Vec<f64>], shared: &[Vec<usize>]) {
+    pub(super) fn fit(&self, levels: &mut [Vec<f64>], shared: &[Vec<usize>], ceilings: &[Vec<(usize, f64)>]) {
         let anchors = self.ends.iter().copied().chain(self.lines.iter().enumerate().flat_map(|(c, line)| {
             shared.get(line.index).into_iter().flatten().map(move |&k| (c, k))
         }));
@@ -171,6 +228,11 @@ impl Group<'_> {
         // that rise over the entire run instead of leaving a step.
         let scale = self.rises.iter().map(|&(a, b, rise)| (height(a) - height(b)).abs() / rise).fold(1., f64::max);
         let mut z = self.empty();
+        // A bridge can run straight into a tunnel. Reserve the tunnel
+        // headroom before deciding how high to carry that bridge.
+        for (c, line) in self.lines.iter().enumerate() {
+            for &(k, h) in &ceilings[line.index] { z[c][k] = z[c][k].min(h); }
+        }
         for (c, k) in anchors.clone() { z[c][k] = height((c, k)); }
         self.spread(&mut z, scale);
 

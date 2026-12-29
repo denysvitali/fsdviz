@@ -1692,3 +1692,59 @@ fn a_local_span_across_the_motorway_must_leave_room_for_both_road_surfaces() {
         }
     }
 }
+
+#[test]
+fn a_local_tunnel_clears_the_slab_of_a_stacked_motorway_bridge() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway bridge=yes layer=1", &[[0., -155.], [0., 155.]])
+        .way("highway=tertiary", &[[-142., 0.], [-8., 0.]])
+        .way("highway=tertiary tunnel=yes layer=-1", &[[-8., 0.], [9., 0.]])
+        .way("highway=tertiary", &[[9., 0.], [145., 0.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    let bridge = roads.decks.iter().find(|d| d.structure == Structure::Bridge).unwrap();
+    let bore = roads.decks.iter().find(|d| d.structure == Structure::Tunnel).unwrap();
+    for x in [-3., 0., 3.] {
+        let p = P::new(x, 0.);
+        let gap = bridge.height(p) - bore.height(p);
+        assert!(gap > bore.bore.depth() + 0.8, "insufficient room for the slab at {p}: {gap}");
+    }
+}
+
+#[test]
+fn the_stacked_underpass_can_lower_the_end_of_its_approach_viaduct() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway_link lanes=1 bridge=yes layer=1", &[[-160., 0.], [0., 0.]])
+        .way("highway=motorway_link lanes=1 tunnel=yes layer=-1", &[[0., 0.], [160., 0.]])
+        .way("highway=unclassified", &[[20., -50.], [20., 50.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    check_motorway_grades(&roads);
+    let bore = roads.decks.iter().find(|d| d.structure == Structure::Tunnel).unwrap();
+    for x in [17., 20., 23.] {
+        let p = P::new(x, 0.);
+        let gap = ground.floor(p) - bore.height(p);
+        assert!(gap > bore.bore.depth(), "no room for the bore at {p}: {gap}");
+    }
+}
+
+#[test]
+fn stacked_bridges_must_clear_the_fitted_deck_below_them() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway_link lanes=1 bridge=yes layer=3", &[[-180., 0.], [40., 0.]])
+        .way("highway=motorway_link lanes=1 tunnel=yes layer=-1", &[[40., 0.], [160., 0.]])
+        .way("highway=motorway_link lanes=1 bridge=yes layer=1", &[[0., -120.], [0., 120.]])
+        .way("highway=unclassified", &[[-65., -8.], [65., -8.]])
+        .way("highway=unclassified", &[[-65., 8.], [65., 8.]]);
+    for _ in 0..2 {
+        let (roads, ground) = place.build();
+        check(&roads, &ground);
+        check_motorway_grades(&roads);
+        let at = |layer| roads.decks.iter().find(|d| d.layer == layer).unwrap().height(P::ZERO);
+        let gap = at(3) - at(1);
+        assert!(gap > 4.9, "gap between ramps {gap}");
+        // Reverse the OSM way order, including which ramp is solved first.
+        place.features.reverse();
+        for (i, way) in place.features.iter_mut().enumerate() { way.id = Id::new(Kind::OsmWay, i as u64 + 1); }
+    }
+}

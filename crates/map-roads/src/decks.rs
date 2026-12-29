@@ -86,7 +86,17 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
         }
         ground = profile.shape(bare);
     }
-    let levels = decks.levels(&ground, &groups);
+    let mut levels = decks.levels(&ground, &groups);
+    // At a stack it takes the solved height of the upper deck to know
+    // whether the approaches to the lower tunnel have to descend farther.
+    let mouths = grades::mouths(&decks, &levels, profile);
+    if !mouths.is_empty() {
+        for (index, depth) in mouths {
+            profile.cut(&[(index, 0.)], depth, LANDING);
+        }
+        ground = profile.shape(bare);
+        levels = decks.levels(&ground, &groups);
+    }
     let wants = decks.wants(&ground);
     for want in wants.iter().filter(|w| w.short > 0.5) {
         notes.push(Note { at: want.at, stage: "roads", text: format!("{:.1} m short of clearance at a {}", want.short, want.what) });
@@ -223,20 +233,26 @@ impl<'a> Decks<'a> {
                 let me = &roads[chain.road_at(k)];
                 let deck_width = me.width;
                 for (line, j) in index.segments(geom::bounds(w)) {
-                    let (points, width) = match line.checked_sub(roads.len()) {
-                        None => (&roads[line].line, roads[line].width),
+                    let (points, other) = match line.checked_sub(roads.len()) {
+                        None => (&roads[line].line, &roads[line]),
                         Some(c) => {
                             if c == i { continue; }
                             let other = &roads[self.chains[c].road_at(j)];
                             let above = if me.structure == Structure::Bridge { me.layer > other.layer } else { me.layer < other.layer };
-                            if other.structure != me.structure || !above { continue; }
-                            (&self.chains[c].line, other.width)
+                            // A tunnel can also run under a bridge. Give the
+                            // lower bore sole responsibility for that gap.
+                            if !above || (other.structure != me.structure && me.structure != Structure::Tunnel) { continue; }
+                            (&self.chains[c].line, other)
                         }
                     };
                     let segment = [points[j], points[j + 1]];
                     let Some((s, _)) = cross([w[0], w[1]], segment) else { continue };
                     let at = w[0].lerp(w[1], s);
-                    // Joined there, not crossing.
+                    // A ramp can meet a continuous span at an interior
+                    // way split, including a bridge entering a tunnel.
+                    if [(me.from, me.line[0]), (me.to, me.line[me.line.len() - 1])].iter()
+                        .any(|&(node, p)| (node == other.from || node == other.to) && p.distance(at) < 1.) { continue; }
+                    let width = other.width;
                     let ends = [chain.line[0], chain.line[chain.line.len() - 1]];
                     if ends.iter().any(|e| e.distance(at) < 1. && [points[0], points[points.len() - 1]].iter().any(|p| p.distance(*e) < 1.)) { continue; }
                     let sin = (w[1] - w[0]).normalize_or_zero().perp_dot((segment[1] - segment[0]).normalize_or_zero()).abs().max(0.3);
@@ -264,7 +280,7 @@ impl<'a> Decks<'a> {
             let lower = &self.chains[c];
             for pass in passes {
                 let Some(o) = pass.line.checked_sub(self.net.roads.len()) else { continue };
-                if self.reference(o).is_none() { continue; }
+                if self.sign(o) > 0. || self.reference(o).is_none() { continue; }
                 let upper = &self.chains[o];
                 let station = geom::project(&upper.line, pass.at).0;
                 let gap = self.clearance(c) + interpolate(&lower.stations, &levels[c], pass.station)
@@ -312,10 +328,18 @@ impl<'a> Decks<'a> {
             if ends == [h[0], h[h.len() - 1]] { return h.clone(); }
             self.common(c, ends, ground, Some(&alone), &offsets[c])
         }, ground);
-        grades::crossings(self, ground, &mut common, &mut levels);
+        let mut ceilings = vec![vec![]; common.len()];
+        grades::crossings(self, ground, &mut common, &mut levels, &mut ceilings, false);
+        // A second bridge needs to clear the first one after the first
+        // has been raised over the street. Read the same fitted heights
+        // for all the crossings, regardless of their order in the graph.
+        if self.passes.iter().flatten().any(|p| p.line >= self.net.roads.len()) {
+            for group in groups { group.fit(&mut common, &[], &ceilings); }
+            grades::crossings(self, ground, &mut common, &mut levels, &mut ceilings, true);
+        }
         // Limit the shared profile first so the shared stations themselves
         // form a feasible set of heights on both sides of a tile edge.
-        for group in groups { group.fit(&mut common, &[]); }
+        for group in groups { group.fit(&mut common, &[], &ceilings); }
         let mut shared = vec![vec![]; self.chains.len()];
         for (((chain, levels), common), fixed) in self.chains.iter().zip(&mut levels).zip(common).zip(&mut shared) {
             // Use one blend weight at a fork, even for a narrow exit off a
@@ -341,7 +365,7 @@ impl<'a> Decks<'a> {
                 }
             }
         }
-        for group in groups { group.fit(&mut levels, &shared); }
+        for group in groups { group.fit(&mut levels, &shared, &ceilings); }
         levels
     }
 

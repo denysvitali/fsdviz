@@ -264,6 +264,11 @@ impl Profile {
         pair.into_iter().flatten().map(|&i| (i, self.samples[i].at.distance(p) / self.samples[i].metre)).collect()
     }
 
+    /// Existing cut at a ground connection, before the final deck fit.
+    pub fn depth(&self, index: usize) -> f64 {
+        self.cuts[index]
+    }
+
     pub fn node(&self, node: u64) -> Option<usize> {
         self.nodes.get(&node).copied()
     }
