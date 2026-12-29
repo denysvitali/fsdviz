@@ -203,7 +203,7 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
     let mut gates = vec![];
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
-        if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
+        if !f.toll_stop() { continue; }
         let Some((i, at, _)) = net.roads.iter().enumerate().filter(|(_, r)| valid(r)).filter_map(|(i, r)| {
             let (s, d) = geom::project(&r.line, p);
             (d < 0.6).then_some((i, s, d))

@@ -16,7 +16,7 @@ const ROOF_SPAN: f64 = 180.;
 
 fn booth(roads: &Roads, f: &Feature) -> Option<P> {
     let Geometry::Point(p) = f.geometry else { return None };
-    (f.is("barrier", "toll_booth") && !hidden(f) && !yes(f, "bridge") && !f.is("access", "no")).then(|| roads.toll_point(f.id, p))
+    (f.toll_stop() && !hidden(f) && !yes(f, "bridge")).then(|| roads.toll_point(f.id, p))
 }
 
 fn feature(inputs: &Inputs, id: Id) -> Option<&Feature> {
@@ -263,17 +263,19 @@ impl Island {
         (high - low < 0.55).then_some(Self { axis, width, lengths, outline, bottom: low - 0.1, top: high + 0.17 })
     }
 
-    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64, paved: Option<&Passage>) -> Option<Self> {
+    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64, paved: Option<&Passage>, compact: bool) -> Option<Self> {
         // The kerb may flare on either approach. Stay within arm's reach
         // of the asphalt, even if a survey makes it narrower than the way.
         let edge = half + (3.02 - pitch).max(0.) / 2.;
+        let widths: &[f64] = if compact { &[0.78] } else { &[1.36, 1.08, 0.84] };
         for side in [1., -1.] {
             for gap in [0.04, 0.29, 0.54] {
-                for width in [1.36_f64, 1.08, 0.84] {
+                for &width in widths {
                     let by = edge + (width / 2.).hypot(0.2) + gap;
                     let a = axis.offset(side * by);
                     if paved.is_none() && site.asphalt.nearest(a.centre, (width / 2. + 0.8) * axis.unit.length()).is_none() { continue; }
-                    if let Some(island) = Self::fit(site, a, width, paved) { return Some(island); }
+                    let island = if compact { Self::check(site, a, width, paved, [1.7; 2]) } else { Self::fit(site, a, width, paved) };
+                    if island.is_some() { return island; }
                 }
             }
         }
@@ -323,6 +325,26 @@ impl Island {
             a.point(end - 0.3, side * 0.31 * w), a.point(end, side * 0.12 * w),
         ];
         Polygon::new(vec![edge(-1.).into_iter().chain(edge(1.).into_iter().rev()).collect()])
+    }
+
+    /// A self-service pedestal on a parking aisle. Face the reader
+    /// toward the car whichever side has space for the plinth.
+    fn terminal(self, parts: &mut Parts, lane: P) {
+        let (a, z) = (self.axis, self.top);
+        let face = (lane - a.centre).dot(a.unit.perp()).signum();
+        parts.add(self.outline, self.bottom, z, Material::Concrete, CONCRETE);
+        let mut panel = |x, y, l, w, lo, hi, rgb| {
+            parts.add(a.rect(x, face * y, l, w), z + lo, z + hi, Material::Metal, rgb);
+        };
+        panel(0., 0., 0.4, 0.34, 0., 0.78, STEEL);
+        panel(0., 0.04, 0.54, 0.45, 0.78, 1.36, ALLOY);
+        panel(0., 0.28, 0.42, 0.04, 0.89, 1.29, GRAPHITE);
+        panel(0., 0.31, 0.25, 0.04, 0.95, 1.0, ALLOY);
+        panel(0., 0.08, 0.64, 0.56, 1.36, 1.42, STEEL);
+        for x in [-0.92, 0.92] {
+            panel(x, 0., 0.18, 0.18, 0., 0.61, GRAPHITE);
+            panel(x, 0., 0.18, 0.18, 0.61, 0.72, 0xe5b744);
+        }
     }
 
     fn build(self, parts: &mut Parts, roof: Option<Canopy>) {
@@ -543,8 +565,10 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         let roof = Canopy::at(site, centre);
         let pitch = 2. * half / f64::from(channels);
         let ends = fan.is_some_and(|fan| fan.outer_islands);
+        let compact = roof.is_none() && channels == 1 && road.class == "service"
+            && feature(site.inputs, road.id).is_some_and(|w| w.is("service", "parking_aisle"));
         let mut islands = vec![];
-        if !ends { islands.extend(Island::verge(site, axis, half, pitch, None)); }
+        if !ends { islands.extend(Island::verge(site, axis, half, pitch, None, compact)); }
         let regular = half <= HALF_ROAD && (2.8..=6.01).contains(&pitch) && bank(site.inputs, road);
         let paved = !ends && regular && islands.is_empty() && roof.is_some();
         let path = if regular && channels >= 2 && pitch >= 3.68 || paved { Passage::new(site, i, station, axis, width) } else { None };
@@ -552,7 +576,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             // A shared forecourt has no grass verge between banks. Only
             // place a cabin there under the roof and outside every path.
             if let Some(roof) = roof.filter(|_| paved) {
-                if let Some(island) = Island::verge(site, axis, half, pitch, Some(path)) {
+                if let Some(island) = Island::verge(site, axis, half, pitch, Some(path), false) {
                     if roof.covers(&island.outline) { islands.push(island); }
                 }
             }
@@ -577,7 +601,8 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         for island in islands {
             site.keep.area(&island.outline.rings, u32::MAX - out.len() as u32);
             let support = roof.filter(|r| r.bottom > island.top + 3.);
-            island.build(&mut Parts { out: &mut out, id: f.id }, support);
+            let mut parts = Parts { out: &mut out, id: f.id };
+            if compact { island.terminal(&mut parts, centre); } else { island.build(&mut parts, support); }
         }
         let Some(roof) = roof else { continue };
         if road.oneway && channels >= 3 && path.is_some() { edges.push((roof.index, axis.offset(half), ends)); }

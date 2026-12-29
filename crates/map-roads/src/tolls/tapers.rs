@@ -65,7 +65,7 @@ pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Poly
     }
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
-        if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
+        if !f.toll_stop() { continue; }
         let p = out.toll_point(f.id, p);
         let m = net.frame.metre(p);
         for (i, road) in net.roads.iter().enumerate().filter(|(_, r)| r.lanes >= 6 && r.speed <= 80 && eligible(r)) {

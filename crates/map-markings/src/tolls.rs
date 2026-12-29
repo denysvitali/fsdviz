@@ -19,7 +19,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             && !scene.feature(r.id).is_some_and(|w| w.is("lane_markings", "no")));
     for f in &scene.inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
-        if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
+        if !f.toll_stop() { continue; }
         let p = scene.roads.toll_point(f.id, p);
         let Some((start, at)) = scene.locate(p, 0.6).into_iter().next() else { continue };
         let road = &roads[start];

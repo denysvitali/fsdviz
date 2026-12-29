@@ -51,6 +51,18 @@ impl Feature {
     pub fn is(&self, key: &str, value: &str) -> bool {
         self.tag(key) == Some(value)
     }
+
+    /// An outdoor payment point for motor traffic. A parking entrance
+    /// can deny general access but explicitly admit motor vehicles.
+    pub fn toll_stop(&self) -> bool {
+        if !self.is("barrier", "toll_booth") || self.is("location", "underground") || self.is("indoor", "yes") {
+            return false;
+        }
+        let vehicles = self.tag("motor_vehicle").or_else(|| self.tag("vehicle")).or_else(|| self.tag("access"));
+        vehicles != Some("no") || ["motorcar", "hgv", "bus", "psv"].iter().any(|mode| {
+            matches!(self.tag(mode), Some("yes" | "permissive" | "customers" | "designated" | "destination" | "private"))
+        })
+    }
 }
 
 /// Everything known about one unit and [`MARGIN`](crate::MARGIN) around it.

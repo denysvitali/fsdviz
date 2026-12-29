@@ -870,6 +870,43 @@ fn toll_cabins_face_each_lane_and_leave_the_road_open() {
 }
 
 #[test]
+fn parking_aisles_get_a_compact_reader_only_when_motor_traffic_is_allowed() {
+    let mut inputs = plaza(8.);
+    for f in &mut inputs.features {
+        if f.is("barrier", "toll_booth") {
+            let (general, mode, vehicles) = match f.id.number() {
+                10 => ("no", "motor_vehicle", "yes"),
+                20 => ("yes", "motor_vehicle", "no"),
+                _ => ("no", "motorcar", "customers"),
+            };
+            f.tags.insert("access".into(), general.into());
+            f.tags.insert(mode.into(), vehicles.into());
+        } else {
+            f.tags.insert("highway".into(), "service".into());
+            f.tags.insert("service".into(), "parking_aisle".into());
+        }
+    }
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = build(&inputs, &roads, &mut ground);
+    for id in [10, 20, 30] {
+        let parts: Vec<_> = env.platforms.iter().filter(|b| b.id == Id::new(Kind::OsmNode, id)).collect();
+        if id == 20 {
+            assert!(parts.is_empty());
+            continue;
+        }
+        let island = &parts[0];
+        assert!(island.polygon.area() < 3.);
+        assert!(parts.iter().any(|b| b.top > island.top + 1.3));
+        for b in &parts {
+            let footprint = Shape::from(b.polygon.clone());
+            assert!(b.top > b.bottom && b.top <= island.top + 1.5);
+            assert!(footprint.minus(&Shape::from(island.polygon.clone())).is_empty());
+            assert!(roads.asphalt.and(&footprint).is_empty());
+        }
+    }
+}
+
+#[test]
 fn cramped_toll_lanes_use_only_the_outer_verges() {
     let inputs = plaza(4.5);
     let (roads, mut ground) = map_roads::build(&inputs);
