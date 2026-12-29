@@ -3,7 +3,7 @@ use crate::graph::{opposite, Arm, Network};
 use crate::index::{cross, Index};
 use crate::tags;
 use map_core::geom::{at, offset, stroke, Cap};
-use map_core::{geom, Feature, Frame, Geometry, Inputs, Polygon, Roads, Shape, Site, Structure, P};
+use map_core::{geom, Evidence, Feature, Frame, Geometry, Inputs, Photo, Polygon, Roads, Shape, Site, Structure, P};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -53,7 +53,10 @@ impl Survey {
         });
         // A wide paved apron, or a paved middle, may reach much farther
         // inwards than the usual allowance either side of a centreline.
-        let road = if road.is_empty() { road } else { road.and(&Shape::union(driven.chain(returns).chain(circles.interiors().cloned()))) };
+        let road = if road.is_empty() { road } else {
+            let flares = net.arms.values().filter_map(|arms| Fork::new(net, arms)).flat_map(|fork| fork.surveyed(&road, &walk, &island));
+            road.and(&Shape::union(driven.chain(returns).chain(circles.interiors().cloned()).chain(flares)))
+        };
         Self { road: road.minus(&walk).minus(&island), walk, island }
     }
 }
@@ -129,11 +132,23 @@ struct Corner {
     sidewalk: Vec<Polygon>,
 }
 
-/// One corner of a junction: `a` is the arm clockwise of it, `b` the other.
-/// Lines run away from the node. Widths are half the road's and the sidewalk's.
+/// Where the facing edges of two arms first meet. Both run away from the
+/// node, `a` clockwise of `b`. A further offset by a radius gives the centre
+/// of the circle tangent to both edges.
+fn meet(a: &[P], b: &[P], ha: f64, hb: f64) -> Option<P> {
+    let (u, v) = (offset(a, ha), offset(b, -hb));
+    u.windows(2).find_map(|p| v.windows(2).find_map(|q| cross([p[0], p[1]], [q[0], q[1]]).map(|(s, _)| p[0].lerp(p[1], s))))
+}
+
+/// Fill up to the arc, following each centre line to the point of tangency.
+fn fillet(a: &[P], b: &[P], o: P, r: f64) -> Option<Polygon> {
+    let toward = |p: &P| o + (*p - o).normalize_or_zero() * r;
+    let arc = arc(o, toward(a.last()?), toward(b.last()?));
+    Some(Polygon::new(vec![arc.chain(b.iter().rev().copied()).chain(a.iter().copied()).collect()]))
+}
+
+/// One corner of a junction. Widths are half the road's and the sidewalk's.
 fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64, gap: f64, m: f64) -> Option<Corner> {
-    let short = |line: &[P]| geom::slice(line, 0., 45. * m);
-    let (a, b) = (short(a), short(b));
     // Acute forks between diverging carriageways meet at a narrow splitter nose
     // rather than an 8 m street corner, and their kerbs separate farther out.
     let mut r = if gap < 0.85 {
@@ -143,24 +158,14 @@ fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64,
         radius * m
     };
     while r > 0.6 * m {
-        let (u, v) = (offset(&a, ha + r), offset(&b, -hb - r));
-        let hit = u.windows(2).find_map(|p| v.windows(2).find_map(|q| cross([p[0], p[1]], [q[0], q[1]]).map(|(s, _)| p[0].lerp(p[1], s))));
-        if let Some(o) = hit {
-            let ((sa, _), (sb, _)) = (geom::project(&a, o), geom::project(&b, o));
+        if let Some(o) = meet(a, b, ha + r, hb + r) {
+            let ((sa, _), (sb, _)) = (geom::project(a, o), geom::project(b, o));
             let gore = if gap < 0.85 { ((ha + hb + 2. * r) / gap.sin().max(0.22) + 4. * m).min(36. * m) } else { 0. };
             let reach = |line: &[P], half: f64| (half + RETURN * m).max(gore).min(geom::length(line) * 0.95);
-            if sa < reach(&a, hb) && sb < reach(&b, ha) {
-                let (foot, other) = (at(&a, sa)?.0, at(&b, sb)?.0);
-                let ring = |r: f64| {
-                    let toward = |p: P| o + (p - o).normalize_or_zero() * r;
-                    let mut ring: Vec<P> = arc(o, toward(foot), toward(other)).collect();
-                    ring.push(other);
-                    ring.extend(geom::slice(&b, 0., sb).into_iter().rev());
-                    ring.extend(geom::slice(&a, 0., sa));
-                    Polygon::new(vec![ring])
-                };
-                let walk = if wa > 0. && wb > 0. && gap >= 0.7 { vec![ring((r - wa.min(wb)).max(0.2))] } else { vec![] };
-                return Some(Corner { asphalt: vec![ring(r)], sidewalk: walk });
+            if sa < reach(a, hb) && sb < reach(b, ha) {
+                let (a, b) = (geom::slice(a, 0., sa), geom::slice(b, 0., sb));
+                let walk = if wa > 0. && wb > 0. && gap >= 0.7 { vec![fillet(&a, &b, o, (r - wa.min(wb)).max(0.2))?] } else { vec![] };
+                return Some(Corner { asphalt: vec![fillet(&a, &b, o, r)?], sidewalk: walk });
             }
         }
         r *= 0.75;
@@ -171,7 +176,7 @@ fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64,
 /// Extends an arm past short split nodes along a straight continuation of the
 /// same carriageway, up to `limit` metres, so a kerb return or taper isn't cut
 /// off by a crossing node a few metres from a fork.
-fn outward(net: &Network, arm: Arm, limit: f64, m: f64) -> Vec<P> {
+fn outward(net: &Network, arm: Arm, limit: f64, m: f64, follow: impl Fn(&[Arm], Arm) -> bool) -> Vec<P> {
     let mut line = net.outward(arm);
     let mut cur = arm;
     let mut seen = vec![arm.road];
@@ -184,6 +189,7 @@ fn outward(net: &Network, arm: Arm, limit: f64, m: f64) -> Vec<P> {
             let o = &net.roads[a.road];
             a.road != cur.road && !seen.contains(&a.road) && o.structure == Structure::Ground
                 && o.oneway == r.oneway && (o.width - r.width).abs() < 0.5 * m && end_dir.dot(a.away) > 0.92
+                && follow(arms, **a)
         });
         let (Some(&go), None) = (next.next(), next.next()) else { break };
         seen.push(go.road);
@@ -193,21 +199,42 @@ fn outward(net: &Network, arm: Arm, limit: f64, m: f64) -> Vec<P> {
     geom::slice(&line, 0., limit)
 }
 
+#[derive(Clone, Copy)]
+enum Taper<'a> {
+    Street,
+    Ramp { deck: bool, rails: &'a [[P; 2]] },
+}
+
+/// Even a slight bend can leave a slit across the whole carriageway.
+/// Join the exact butt caps on the outside, including at equal widths.
+fn cap_gap(common: &[P], branch: &[P], reach: f64) -> Option<Polygon> {
+    let ((p, t), (_, u)) = (at(common, 0.)?, at(branch, 0.)?);
+    (t.perp_dot(u) * reach > 0.).then(|| Polygon::new(vec![vec![p, p - t.perp() * reach, p + u.perp() * reach]]))
+}
+
 /// Smooth outer transition from a wider trunk's edge at a multi-arm split or
 /// merge to an outer branch's edge.
-fn split_taper(narrow: &[P], wide: &[P], narrow_sign: f64, narrow_half: f64, wide_half: f64, m: f64) -> Option<Polygon> {
+fn split_taper(narrow: &[P], wide: &[P], narrow_sign: f64, [narrow_half, wide_half]: [f64; 2], kind: Taper, m: f64) -> Option<Polygon> {
     let len = geom::length(narrow);
-    let n = ((wide_half - narrow_half) * 5.).clamp(6. * m, 22. * m).min(len * 0.85);
-    if wide_half - narrow_half < 0.1 || n < 0.5 * m { return None; }
-    let run = geom::slice(narrow, 0., n);
-    let node = run[0];
+    let delta = wide_half - narrow_half;
+    if delta < 0.1 * m { return None; }
+    let (node, start_dir) = at(narrow, 0.)?;
     // Match `Cap::Butt`'s exact end tangent on the wider road so no wedge opens at `node`.
-    let wide_dir = wide.windows(2).find_map(|w| (w[1] - w[0]).try_normalize())?;
+    let (_, wide_dir) = at(wide, 0.)?;
     let p0 = node + wide_dir.perp() * (-narrow_sign * wide_half);
     let t0 = -wide_dir;
-    let (end_pt, end_dir) = at(&run, geom::length(&run))?;
-    let p1 = end_pt + end_dir.perp() * (narrow_sign * narrow_half);
-    let start_dir = (run[1] - run[0]).try_normalize()?;
+    let street = matches!(kind, Taper::Street);
+    let reach = if street { (delta * 5.).clamp(6. * m, 22. * m) } else { (delta * 12.).clamp(12. * m, 30. * m) };
+    let mut n = reach.min(len * 0.85);
+    // End before an exit bends away. A chord to the far side of the
+    // bend cuts across the verge instead of following the ramp.
+    let (p1, end_dir) = loop {
+        if n < 0.5 * m { return None; }
+        let (p, dir) = at(narrow, n)?;
+        let edge = p + dir.perp() * (narrow_sign * narrow_half);
+        if street || n < 4. * m || dir.dot(t0) > 0.7 && t0.perp_dot(edge - p0) * narrow_sign < m { break (edge, dir); }
+        n *= 0.75;
+    };
     if (p0 - node).dot(start_dir.perp() * narrow_sign) < 0.2 * narrow_half || (p1 - p0).dot(t0) < 0.5 * m { return None; }
     let span = p0.distance(p1);
     let h = (span * 0.4).min(n * 0.45);
@@ -216,14 +243,252 @@ fn split_taper(narrow: &[P], wide: &[P], narrow_sign: f64, narrow_half: f64, wid
     let curve = (0..=steps).map(|k| {
         let t = k as f64 / steps as f64;
         let (t2, t3) = (t * t, t * t * t);
-        p0 * (2. * t3 - 3. * t2 + 1.) + m0 * (t3 - 2. * t2 + t) + p1 * (-2. * t3 + 3. * t2) + m1 * (t3 - t2)
+        let p = p0 * (2. * t3 - 3. * t2 + 1.) + m0 * (t3 - 2. * t2 + t) + p1 * (-2. * t3 + 3. * t2) + m1 * (t3 - t2);
+        // Only the extra wedge can be shortened by a barrier. Never cut
+        // a notch into the carriageway if the map puts a rail on top of it.
+        let Taper::Ramp { rails, .. } = kind else { return p };
+        if rails.is_empty() { return p; }
+        let centre = at(narrow, n * t).map_or(node, |v| v.0);
+        let stop = rails.iter().filter_map(|&[a, b]| {
+            // Meet a parallel rail one sample early so a chord between
+            // samples cannot run over its first post.
+            let along = (b - a).normalize_or_zero();
+            let lead = if along.dot(t0).abs() > 0.92 { along * (1.5 * span / steps as f64) } else { P::ZERO };
+            cross([centre, p], [a - lead, b + lead]).map(|v| v.0)
+        }).fold(1., f64::min);
+        centre.lerp(p, stop)
     });
-    let lap = wide_dir * (0.15 * m);
-    let mut ring = vec![node + lap];
-    ring.extend(run);
+    let mut ring = geom::slice(narrow, 0., n);
     ring.extend(curve.rev());
-    ring.push(p0 + lap);
+    if !matches!(kind, Taper::Ramp { deck: true, .. }) {
+        let lap = wide_dir * (0.15 * m);
+        ring.extend([*ring.last()? + lap, node + lap]);
+    }
     Some(Polygon::new(vec![ring]))
+}
+
+/// One incoming and two outgoing carriageways, or the reverse. Right and
+/// left are seen looking away from the common arm, for either flow.
+struct Fork<'a> {
+    net: &'a Network,
+    stem: Arm,
+    right: Arm,
+    left: Arm,
+    node: P,
+    m: f64,
+}
+
+impl<'a> Fork<'a> {
+    fn new(net: &'a Network, arms: &[Arm]) -> Option<Self> {
+        let &[a, b, c] = arms else { return None };
+        let road = |a: Arm| &net.roads[a.road];
+        if !arms.iter().any(|&a| ramp(&road(a).class)) || !arms.iter().all(|&a| ramp_arm(road(a))) { return None; }
+        let (stem, right, left) = if a.start == b.start { (c, a, b) } else if a.start == c.start { (b, c, a) } else { (a, b, c) };
+        let (s, r, l) = (road(stem), road(right), road(left));
+        if stem.start == right.start || r.structure != Structure::Ground || l.structure != Structure::Ground || r.layer != l.layer
+            || s.structure != Structure::Bridge && (s.structure != Structure::Ground || s.layer != r.layer) { return None; }
+        let gap = right.away.angle_to(left.away);
+        if !(1e-4..0.85).contains(&gap.abs()) || stem.away.dot(right.away).max(stem.away.dot(left.away)) > -0.6 { return None; }
+        let (right, left) = if gap < 0. { (left, right) } else { (right, left) };
+        let node = if stem.start { s.line[0] } else { *s.line.last()? };
+        Some(Self { net, stem, right, left, node, m: net.frame.metre(node) })
+    }
+
+    /// Past short changes of tagging, never another fork, a change of level,
+    /// or a change in either paved edge.
+    fn line(&self, arm: Arm, edges: Option<&[[f64; 2]]>) -> Vec<P> {
+        let net = self.net;
+        let r = &net.roads[arm.road];
+        outward(net, arm, 90. * self.m, self.m, |arms, a| {
+            let o = &net.roads[a.road];
+            arms.len() == 2 && a.start == arm.start && o.class == r.class && o.layer == r.layer && ramp_arm(o)
+                && edges.is_none_or(|e| (0..2).all(|k| (e[a.road][k] - e[arm.road][k]).abs() < 0.1 * self.m))
+        })
+    }
+
+    /// A merging lane and its shoulder can be on the same side of both
+    /// axes. Allow one more lane in the survey window, only on the piece
+    /// connected to the junction. A separate path stays out.
+    fn surveyed(&self, road: &Shape, walk: &Shape, island: &Shape) -> Vec<Polygon> {
+        if !road.contains(self.node) { return vec![]; }
+        let arms = [self.stem, self.right, self.left];
+        let strips = arms.into_iter().filter(|a| self.net.roads[a.road].structure == Structure::Ground).flat_map(|a| {
+            let line = self.line(a, None);
+            stroke(&line, self.net.roads[a.road].width + 14. * self.m, Cap::Butt).0
+        });
+        road.and(&Shape::union(strips)).minus(walk).minus(island).0.into_iter().filter(|p| p.contains(self.node)).collect()
+    }
+
+    fn pave(&self, edges: &[[f64; 2]], kerbs: &Kerbs<'_>, index: &Index, mapped: &Separators, out: &mut Vec<Polygon>) -> Vec<Polygon> {
+        let net = self.net;
+        let line = |a| {
+            let path = self.line(a, Some(edges));
+            if kerbs.rings.is_empty() { return path; }
+            kerbs.split(index, &path).into_iter().next().filter(|(inside, part)| {
+                !inside && part.first().is_some_and(|p| p.distance(self.node) < 0.01 * self.m)
+            })
+                .map(|(_, part)| part).unwrap_or_default()
+        };
+        let (a, b) = (line(self.right), line(self.left));
+        let half = |arm: Arm, left: bool| edges[arm.road][usize::from(arm.start != left)];
+        let inner = [half(self.right, true), half(self.left, false)];
+        let layer = net.roads[self.right.road].layer;
+        let islands = mapped.between(layer, &a, &b);
+        let reach = 100. * self.m;
+        let rails: Vec<_> = mapped.rails.iter().filter_map(|&(l, w)| {
+            (l == layer && geom::overlaps([self.node - reach, self.node + reach], geom::bounds(&w))).then_some(w)
+        }).collect();
+        let photo = mapped.photo.as_ref().filter(|_| islands.is_empty());
+        if let Some(nose) = gore(&a, &b, inner, self.m, photo, &rails) {
+            out.extend(nose.minus(&islands).0);
+        }
+
+        // Retain the cap of a bridge as a target. Dropping it would treat
+        // the ground arms as a hairpin and pave a semicircle under the deck.
+        let deck = net.roads[self.stem.road].structure == Structure::Bridge;
+        let common = if deck { net.outward(self.stem) } else { line(self.stem) };
+        let kind = Taper::Ramp { deck, rails: &rails };
+        for (arm, branch, sign) in [(self.right, &a, -1.), (self.left, &b, 1.)] {
+            let (outer, from) = (half(arm, sign > 0.), half(self.stem, sign < 0.));
+            let taper = if from > outer {
+                split_taper(branch, &common, sign, [outer, from], kind, self.m)
+            } else if !deck {
+                split_taper(&common, branch, -sign, [from, outer], kind, self.m)
+            } else { None };
+            if let Some(p) = taper { out.push(p); }
+            out.extend(cap_gap(&common, branch, sign * outer.min(from)));
+        }
+        islands.0
+    }
+}
+
+fn ramp(class: &str) -> bool {
+    matches!(class, "motorway_link" | "trunk_link")
+}
+
+fn ramp_arm(r: &map_core::Road) -> bool {
+    matches!(tags::kind(&r.class), "motorway" | "trunk") && r.oneway && !r.unpaved && !r.roundabout
+        && r.left.sidewalk == 0. && r.right.sidewalk == 0. && r.lanes <= 5
+}
+
+#[derive(Default)]
+struct Separators<'a> {
+    islands: Vec<(i32, &'a Polygon)>,
+    rails: Vec<(i32, [P; 2])>,
+    photo: Option<GroundPhoto<'a>>,
+}
+
+/// Aerial paint on a crossing deck can't confirm a ground surface.
+struct GroundPhoto<'a> {
+    image: &'a Photo,
+    bridges: Vec<([P; 2], &'a Polygon)>,
+}
+
+impl<'a> Separators<'a> {
+    fn new(inputs: &'a Inputs, roads: &'a Roads) -> Self {
+        let photo = inputs.photo.as_ref().map(|image| {
+            let bridges = roads.decks.iter().filter(|d| d.structure == Structure::Bridge)
+                .flat_map(|d| &d.outline.0).map(|p| (p.bounds(), p)).collect();
+            GroundPhoto { image, bridges }
+        });
+        let mut out = Self { photo, ..Self::default() };
+        for f in &inputs.features {
+            let island = f.is("area:highway", "traffic_island") && !f.is("traffic_island", "painted") && !matches!(f.tag("kerb"), Some("no" | "flush"));
+            let rail = matches!(f.tag("barrier"), Some("guard_rail" | "jersey_barrier" | "retaining_wall"));
+            if !(island || rail) || f.evidence != Evidence::Mapped || f.tag("survey:surface").is_some() || tags::structure(&f.tags) != Structure::Ground { continue; }
+            let Ok(layer) = f.tag("layer").unwrap_or("0").parse() else { continue };
+            match &f.geometry {
+                Geometry::Area(p) if island => out.islands.push((layer, p)),
+                Geometry::Line(l) if rail => out.rails.extend(l.windows(2).map(|w| (layer, [w[0].1, w[1].1]))),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Accept whole mapped splitters between these arms. Trim only the
+    /// inferred fillet. The lanes and any surveyed kerbs still win.
+    fn between(&self, layer: i32, a: &[P], b: &[P]) -> Shape {
+        if self.islands.is_empty() || a.len() < 2 || b.len() < 2 { return Shape::default(); }
+        let sector = Shape::from(Polygon::new(vec![a.iter().chain(b.iter().rev()).copied().collect()]));
+        let bounds = sector.bounds();
+        Shape(self.islands.iter().filter(|&&(l, p)| {
+            l == layer && geom::overlaps(bounds, p.bounds()) && Shape::from(p.clone()).minus(&sector).is_empty()
+        }).map(|&(_, p)| p.clone()).collect())
+    }
+}
+
+/// The paved tip can extend under several more bars of hatching. Sample at
+/// quarter, half and three-quarter width between the two kerbs. Require a
+/// regular run of bright bars on asphalt, confirmed on another track.
+fn hatching(photo: &GroundPhoto<'_>, a: &[P], b: &[P], [ha, hb]: [f64; 2], [sa, sb]: [f64; 2], m: f64) -> Option<(f64, f64)> {
+    let step = 0.25 * m;
+    let reach = (geom::length(a) - sa).min(geom::length(b) - sb).min(26. * m);
+    let edges = |s: f64| {
+        let ((p, t), (q, u)) = (at(a, sa + s)?, at(b, sb + s)?);
+        Some((p + t.perp() * ha, q - u.perp() * hb))
+    };
+    let mut rows = vec![];
+    'along: for i in 0..=(reach / step) as usize {
+        let (p, q) = edges(i as f64 * step)?;
+        if p.distance(q) > 5. * m { break; }
+        let mut row = [0.; 3];
+        for (v, f) in row.iter_mut().zip([0.25, 0.5, 0.75]) {
+            let at = p.lerp(q, f);
+            if photo.bridges.iter().any(|(bounds, deck)| geom::overlaps(*bounds, [at, at]) && deck.contains(at)) { return None; }
+            let [r, g, b] = photo.image.at(at)?;
+            *v = r.min(g).min(b);
+            // Stop at a verge even if a fence beyond it catches the sun.
+            if *v < r.max(g).max(b) * 0.7 { break 'along; }
+        }
+        rows.push(row);
+    }
+    let peaks = [0, 1, 2].map(|k| rows.windows(9).enumerate().filter_map(|(i, w)| {
+        let low = |r: &[[f32; 3]]| r.iter().map(|p| p[k]).fold(f32::INFINITY, f32::min);
+        let (l, r, v) = (low(&w[..3]), low(&w[6..]), w[4][k]);
+        (v >= w[3][k] && v > w[5][k] && l.min(r) > 65. && v > 150_f32.max(l.max(r) * 1.14 + 10.)).then_some(i + 4)
+    }).collect::<Vec<_>>());
+    let mut end = 0;
+    for (k, track) in peaks.iter().enumerate() {
+        for w in track.windows(3) {
+            // Pitch 1.25–5 m in quarter-metre samples. A diagonal bar
+            // reaches the neighbouring track up to 1.5 m further along.
+            let (p, q) = (w[1] - w[0], w[2] - w[1]);
+            if !(5..=20).contains(&p) || !(5..=20).contains(&q) || p.abs_diff(q) > 3 { continue; }
+            if peaks.iter().enumerate().any(|(i, other)| i.abs_diff(k) == 1 && other.windows(2).any(|t| {
+                t[0].abs_diff(w[1]) <= 6 && t[1].abs_diff(w[2]) <= 6 && (t[1] - t[0]).abs_diff(q) <= 3
+            })) { end = end.max(w[2]); }
+        }
+    }
+    if end == 0 { return None; }
+    let run = end as f64 * step;
+    let (p, q) = edges((run + 1.5 * m).min(reach))?;
+    let radius = (p.distance(q) / 2.).min(2.25 * m);
+    (radius > 0.85 * m).then_some((radius, run + 3. * m))
+}
+
+/// A link can run beside the main lanes for many metres after its first
+/// turn. Round only the tip where the paved edges actually part. A long,
+/// narrow gap that opens out again farther on stays open.
+fn gore(a: &[P], b: &[P], [ha, hb]: [f64; 2], m: f64, photo: Option<&GroundPhoto<'_>>, rails: &[[P; 2]]) -> Option<Shape> {
+    let tip = meet(a, b, ha, hb)?;
+    let (start, other) = (geom::project(a, tip).0, geom::project(b, tip).0);
+    let marked = photo.and_then(|p| hatching(p, a, b, [ha, hb], [start, other], m));
+    let plain = [0.85, 0.6, 0.4].map(|r| (r * m, RETURN * m));
+    marked.into_iter().chain(plain).find_map(|(r, reach)| {
+        let o = meet(a, b, ha + r, hb + r)?;
+        let side = |line: &[P], from, half: f64| {
+            let (s, d) = geom::project(line, o);
+            if s < from || s - from > reach || s > geom::length(line) - m || (d - half - r).abs() > 0.15 * m { return None; }
+            Some((geom::slice(line, (from - m).max(0.), s), at(line, s)?.1))
+        };
+        let ((a, ta), (b, tb)) = (side(a, start, ha)?, side(b, other, hb)?);
+        if ta.perp_dot(tb) <= 0. || ta.dot(tb) < 0.5 { return None; }
+        let nose = Shape::from(fillet(&a, &b, o, r)?);
+        let bounds = nose.bounds();
+        if rails.iter().any(|w| geom::overlaps(bounds, geom::bounds(w)) && !nose.clip(w, true).is_empty()) { return None; }
+        Some(nose)
+    })
 }
 
 fn radius(class: &str) -> f64 {
@@ -243,12 +508,14 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], circles: &Circuits,
     let structure = |a: &Arm| net.roads[a.road].structure;
     let abutment = arms.len() == 2 && arms.iter().any(|a| structure(a) == Structure::Bridge)
         && arms.iter().any(|a| structure(a) == Structure::Ground);
+    let auxiliary = arms.len() == 2 && arms[0].start != arms[1].start && arms.iter().all(|a| ramp_arm(&net.roads[a.road]))
+        && (abutment || net.roads[arms[0].road].layer == net.roads[arms[1].road].layer);
     let mut arms: Vec<(f64, Arm, Vec<P>)> = arms.iter().filter(|a| abutment || structure(a) == Structure::Ground)
         .map(|&a| {
             let r = &net.roads[a.road];
             let node = if a.start { r.line[0] } else { r.line[r.line.len() - 1] };
             let m = net.frame.metre(node);
-            (a.away.to_angle(), a, outward(net, a, 45. * m, m))
+            (a.away.to_angle(), a, outward(net, a, 45. * m, m, |_, _| true))
         }).collect();
     if arms.len() < 2 { return; }
     arms.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.road.cmp(&b.1.road)));
@@ -298,12 +565,13 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], circles: &Circuits,
         if arms.len() == 2 && straight {
             let taper = |from: f64, to: f64, list: &mut Vec<Polygon>| {
                 // Along the narrower road, on its side of the corner.
-                let (arm, sign) = if from < to { (a, 1.) } else { (b, -1.) };
+                let (arm, other, sign) = if from < to { (a, b, 1.) } else { (b, a, -1.) };
                 if structure(&arm.1) != Structure::Ground { return; }
                 let line = &arm.2;
                 let (narrow, wide) = (from.min(to), from.max(to));
                 let n = ((wide - narrow) * 12.).min(24. * m).min(geom::length(line) * 0.8);
                 if wide - narrow < 0.1 || n < 0.5 { return; }
+                if auxiliary { list.extend(cap_gap(&other.2, line, sign * wide)); }
                 let run = geom::slice(line, 0., n);
                 let mut along = 0.;
                 let mut outer = vec![];
@@ -322,10 +590,10 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], circles: &Circuits,
             } else {
                 (&b.2, &a.2, -1., half[1], half[0])
             };
-            if let Some(p) = split_taper(narrow, wide, sign, nh, wh, m) { out.asphalt.push(p); }
+            if let Some(p) = split_taper(narrow, wide, sign, [nh, wh], Taper::Street, m) { out.asphalt.push(p); }
             if both {
                 let (nw, ww) = if half[0] < half[1] { (nh + walks[0], wh + walks[1]) } else { (nh + walks[1], wh + walks[0]) };
-                if let Some(p) = split_taper(narrow, wide, sign, nw, ww, m) { out.sidewalk.push(p); }
+                if let Some(p) = split_taper(narrow, wide, sign, [nw, ww], Taper::Street, m) { out.sidewalk.push(p); }
             }
         }
     }
@@ -355,11 +623,14 @@ fn between(net: &Network) -> Between {
             let here = Some((p, along)).and_then(|(p, along)| {
                 let m = net.frame.metre(p);
                 let twin = opposite(net, &index, i, p, along, 12.).map(|(_, q, gap)| (p, q, gap));
-                // Parallel lanes split off for buses or a turn.
+                // Parallel lanes split off for buses or a turn. A ramp can
+                // share the mainline's ref on the far side of a separator.
+                if ramp(&road.class) { return twin; }
                 twin.or_else(|| index.near(p, road.width / 2. + 12. * m).into_iter().find_map(|n| {
                     let other = &net.roads[n.line];
                     let gap = (n.distance - (road.width + other.width) / 2.) / m;
-                    let same = n.line != i && other.oneway && other.structure == Structure::Ground && !road.name.is_empty() && other.name == road.name;
+                    let same = n.line != i && other.oneway && other.structure == Structure::Ground && other.layer == road.layer
+                        && !ramp(&other.class) && !road.name.is_empty() && other.name == road.name;
                     (same && gap < 0.8 && n.along.dot(along) > 0.95 && along.dot(n.at - p).abs() < 0.2).then_some((p, n.at, 0.))
                 }))
             });
@@ -603,11 +874,16 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
             if road.right.sidewalk > 0. { paved.sidewalk.extend(band(&line, 0., right_h + road.right.sidewalk).0); }
         }
     }
+    let separators = Separators::new(inputs, out);
+    let mut splitters = vec![];
     for arms in net.arms.values() {
         let road = &net.roads[arms[0].road];
         let node = if arms[0].start { road.line[0] } else { road.line[road.line.len() - 1] };
-        if !survey.road.contains(node) {
-            circulating.extend(circles.join(arms, &edges, node));
+        if survey.road.contains(node) { continue; }
+        circulating.extend(circles.join(arms, &edges, node));
+        if let Some(fork) = Fork::new(net, arms) {
+            splitters.extend(fork.pave(&edges, &kerbs, &kerbs_index, &separators, &mut paved.asphalt));
+        } else {
             junction(net, &edges, arms, &circles, &mut paved);
         }
     }
@@ -644,6 +920,9 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
         })
     }).collect());
 
+    // A mapped splitter can be smaller than the holes we clean up.
+    let splitters = Shape(splitters).minus(&survey.walk);
+    let protected = |p| survey.island.contains(p) || survey.walk.contains(p) || splitters.contains(p);
     // Holes: the middle of a roundabout is an island, crumbs are road.
     let mut islands = survey.island.0.clone();
     islands.extend(mapped.0.iter().cloned());
@@ -653,7 +932,7 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
             let solid = Polygon::new(vec![hole.clone()]);
             let m = net.frame.metre(hole[0]);
             let area = solid.area() / (m * m);
-            if survey.island.contains(solid.centroid()) || survey.walk.contains(solid.centroid()) { return true; }
+            if protected(solid.centroid()) { return true; }
             if !whole(&solid, &net.frame) { return true; }
             let middle = area < 3000. && circles.encloses(hole);
             if middle {
@@ -672,6 +951,7 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     }
     let medians = tidy(Shape::union(between.island).minus(&asphalt), 0.3, &net.frame);
     islands.extend(medians.0);
+    islands.extend(splitters.0);
     let mut refuges = vec![];
     for site in sites.iter().filter(|s| s.island) {
         let road = &net.roads[site.road];
