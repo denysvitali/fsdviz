@@ -438,6 +438,25 @@ pub fn bank_limit(deck: &Deck, p: P) -> f64 {
     deck.height(p) - map_core::RAISED - 0.03
 }
 
+/// Where a bank or the coping on its edge could break through the deck.
+#[derive(Default)]
+pub struct BridgeBed {
+    coping: Shape,
+    pub bank: Shape,
+}
+
+impl BridgeBed {
+    pub fn new(deck: &Deck, surface: &Surface) -> Self {
+        if deck.structure != Structure::Bridge { return Self::default(); }
+        // A bank vertex outside the deck is not height limited. Split the
+        // terrain where a triangle could reach over the edge, just inside
+        // the outline so both halves use the same limited edge heights.
+        let high = rim(deck).any(|([a, b], _)| stations(surface, a, b).into_iter().any(|p| surface.at(p) > bank_limit(deck, p)));
+        let bank = if high { deck.outline.buffer(-0.01) } else { Shape::default() };
+        Self { coping: deck.outline.buffer(THICK + 0.01), bank }
+    }
+}
+
 fn split(cuts: &mut Vec<P>, start: P, p: P) {
     if cuts.iter().any(|q| q.distance(p) < 0.001) { return; }
     let i = cuts.partition_point(|q| q.distance_squared(start) < p.distance_squared(start));
@@ -446,7 +465,7 @@ fn split(cuts: &mut Vec<P>, start: P, p: P) {
 
 /// What a wall keeps back: beyond it, the ground or another cut. `raised` says
 /// how high the paving at a place is above either.
-pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads, galleries: &[Gallery], landings: &[Landing], raised: impl Fn(P) -> f64) {
+pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads, beds: &[BridgeBed], landings: &[Landing], raised: impl Fn(P) -> f64) {
     let ground = surface.ground;
     let area = [local.rim[0] - 1., local.rim[1] + 1.];
     let decks: Vec<&Deck> = roads.decks.iter().filter(|d| geom::overlaps(d.outline.bounds(), area)).collect();
@@ -454,8 +473,8 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     let tunnels: Vec<(&Deck, Vec<[P; 2]>)> = decks.iter().filter(|d| d.structure == Structure::Tunnel).map(|d| (*d, ends_of(d).collect())).collect();
     let bridges: Vec<_> = decks.iter().filter(|d| d.structure == Structure::Bridge)
         .flat_map(|d| ends_of(d).map(move |end| (*d, end))).collect();
-    let covered: Vec<_> = roads.decks.iter().zip(galleries).filter(|(_, g)| !g.covered.is_empty())
-        .map(|(d, g)| (d, &g.covered, g.covered.bounds())).filter(|(_, _, b)| geom::overlaps(*b, area)).collect();
+    let covered: Vec<_> = roads.decks.iter().zip(beds).filter(|(_, bed)| !bed.coping.is_empty())
+        .map(|(d, bed)| (d, &bed.coping, bed.coping.bounds())).filter(|(_, _, b)| geom::overlaps(*b, area)).collect();
     for cut in &cuts {
         let landings: Vec<_> = landings.iter().filter(|l| l.cut == cut.id).collect();
         for ring in cut.shape.and(&local.shape()).0.iter().flat_map(|p| &p.rings) {
@@ -511,19 +530,17 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     // It rises with the drop.
                     // The approach can itself be a raised cut. Keep its
                     // abutment, but leave the way onto the bridge open.
-                    // Under a roofed bridge the parapet of a lower street
-                    // cut would rise through the lanes. Keep its wall.
                     let level = |d: &Deck| (cut.at(ground, middle).max(bank(middle)) - d.height(middle)).abs() < 1.;
-                    let shelter = covered.iter().find(|(d, part, _)| {
-                        if !part.contains(middle) { return false; }
-                        // A steep bank can stand well above the deck at
-                        // one end, while the cut runs entirely below.
-                        level(d) || other.is_none() && (0..2).any(|k| {
+                    // At a bridge the cut can be either the lower street
+                    // or the approach itself, with a bank higher still.
+                    // Keep the retaining face, but no coping in the slab.
+                    let overhead = covered.iter().filter(|(d, part, bounds)| {
+                        geom::overlaps(*bounds, [middle; 2]) && part.contains(middle) && (0..2).any(|k| {
                             let road = d.height(w[k]);
-                            floor[k] < road - SLAB && high[k] > road - 1.
+                            floor[k] < road + 1. && floor[k].max(high[k]) + PARAPET > road - SLAB
                         })
-                    });
-                    let landing = shelter.is_some() || bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d))
+                    }).map(|c| c.0).min_by(|a, b| a.height(middle).total_cmp(&b.height(middle)));
+                    let landing = overhead.is_some() || bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d))
                         || step < 0. && other.is_none() && landings.iter().any(|l| l.joins(middle, out, cut.at(ground, middle)));
                     let lip = if landing { [0.; 2] } else {
                         [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET)
@@ -532,7 +549,7 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     let concrete = mesh(meshes, Material::Concrete);
                     if step > 0. {
                         let high = [0, 1].map(|k| {
-                            let h = shelter.map_or(high[k], |(d, _, _)| high[k].min(bank_limit(d, w[k])));
+                            let h = overhead.map_or(high[k], |d| high[k].min(bank_limit(d, w[k])));
                             h + theirs
                         });
                         wall(concrete, local, [w[1], w[0]], [low[1], low[0]], [high[1].max(low[1]) + lip[1], high[0].max(low[0]) + lip[0]], 0);

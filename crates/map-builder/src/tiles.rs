@@ -68,6 +68,7 @@ pub struct World<'a> {
     covers: BTreeMap<TileId, Cover>,
     hoods: Vec<Shape>,
     galleries: Vec<solid::Gallery>,
+    bridge_beds: Vec<solid::BridgeBed>,
     shelters: solid::Shelters,
     gantries: Vec<map_environment::TollGantry>,
     planted: Shape,
@@ -205,6 +206,7 @@ impl<'a> World<'a> {
         let surface = Surface { ground, stride: 1 };
         landmarks.plant(&surface, environment);
         let mut hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
+        let bridge_beds = roads.decks.iter().map(|d| solid::BridgeBed::new(d, &surface)).collect();
         let sides = Galleries::new(inputs, roads, ground);
         let shelters = solid::Shelters::new(sides.shelters(), roads, &inputs.frame, ground);
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
@@ -269,7 +271,7 @@ impl<'a> World<'a> {
         let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
         let around = solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]);
         let landings = solid::Landing::collect(&around, &surface, |b| !landmarks.replaces(b));
-        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, bridge_beds, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -286,7 +288,7 @@ impl<'a> World<'a> {
         self.cover(&mut meshes, &local, &surface, &self.covers[&tile], true);
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
-        solid::retain(&mut meshes, &local, &surface, self.roads, &self.galleries, &self.landings, |p| if walks.contains(p) { RAISED } else { 0. });
+        solid::retain(&mut meshes, &local, &surface, self.roads, &self.bridge_beds, &self.landings, |p| if walks.contains(p) { RAISED } else { 0. });
         let area = local.shape();
         let pavement: Vec<_> = self.roads.decks.iter().zip(&self.hoods).zip(&self.galleries).map(|((deck, open), gallery)| {
             solid::deck(&mut meshes, &local, &surface, deck, (open, gallery), self.roads, (&cover.ground[1].2, &self.barriers.approaches))
@@ -520,8 +522,11 @@ impl<'a> World<'a> {
         self.pitches.draw(meshes, local, surface, &mut rest);
         // Only natural ground remains. Leave water, cuts and paving alone.
         if close {
-            for (deck, gallery) in self.roads.decks.iter().zip(&self.galleries) {
+            for ((deck, gallery), bridge) in self.roads.decks.iter().zip(&self.galleries).zip(&self.bridge_beds) {
                 let mut bed = portal_bed(deck, self.roads, self.ground, local.rim);
+                if !bridge.bank.is_empty() && map_core::geom::overlaps(bridge.bank.bounds(), local.rim) {
+                    bed = bed.or(&bridge.bank);
+                }
                 if !gallery.covered.is_empty() && map_core::geom::overlaps(gallery.covered.bounds(), local.rim) {
                     bed = bed.or(&gallery.covered.buffer(0.1).and(&deck.outline.buffer(-0.01)));
                 }
@@ -1111,6 +1116,48 @@ mod tests {
                 assert!(over(405.95, 417.).is_empty(), "above the roof at {p}");
             }
         }
+    }
+
+    #[test]
+    fn a_bridge_keeps_both_the_approach_and_the_lower_cut_open() {
+        let town = gallery_town(&[
+            ("", [[-70, 80], [-20, 80]]),
+            ("bridge=yes layer=1", [[-20, 80], [20, 80]]),
+            ("highway=tertiary", [[0, 20], [0, 140]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        roads.decks[0].heights.fill(400.);
+        // One bank reaches above the deck, the other only with its
+        // parapet. The upper street approaches through a cut of its own.
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = if (-14. ..=0.).contains(&ground.node(i).x) { 399.6 } else { 402.5 };
+        }
+        let cut = |id, bounds, h| map_core::Cut::new(id, Polygon::rectangle(bounds).into(), (0..ground.heights.len()).map(|i| (i, h)).collect());
+        ground.cuts = vec![
+            cut(0, [P::new(-5.5, 20.), P::new(5.5, 140.)], 394.),
+            cut(1, [P::new(-70., 74.), P::new(-20., 86.)], 400.),
+        ];
+        let mut env = Environment::default();
+        let marks = Markings::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let area = [P::new(-30., 67.), P::new(19., 94.)];
+        let tiles = town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area));
+        let triangles: Faces = tiles.flat_map(|id| faces(&world, id)).collect();
+        let crosses = |a, b| triangles.iter().any(|(m, t)| matches!(m, Material::Land | Material::Concrete) && hit(a, b, *t));
+        for y in [76.9, 79.8, 82.9] {
+            let along = |z| crosses(DVec3::new(-28., y, z), DVec3::new(17., y, z));
+            assert!(!along(400.15) && !along(401.6), "obstruction on the bridge at {y}");
+            for x in [-9., 9.] {
+                assert!(crosses(DVec3::new(0., y, 395.6), DVec3::new(x, y, 395.6)), "no retaining face at {y}");
+            }
+            for x in [-2.1, 0.9, 2.8] {
+                let p = P::new(x, y);
+                assert!(!crosses(p.extend(394.2), p.extend(399.05)));
+                assert!(crosses(p.extend(399.05), p.extend(399.15)));
+            }
+        }
+        // Outside the bridge the parapet still guards the drop.
+        assert!(crosses(DVec3::new(-2., 91., 400.2), DVec3::new(-8., 91., 400.2)));
     }
 
     #[test]
