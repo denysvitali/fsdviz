@@ -157,17 +157,22 @@ struct Openings {
 }
 
 impl Openings {
-    fn new(site: &Site, piers: &[(Platform, Shape)]) -> Self {
+    fn new(site: &Site, piers: &[(Platform, Shape)], barriers: &[Barrier]) -> Self {
         let new = || Segments::new(&site.inputs.frame);
         let mut out = Self { piers: new(), ways: new(), fences: new(), lamps: Points::default() };
         for (_, shape) in piers { out.piers.area(shape.0.iter().flat_map(|p| &p.rings), 0); }
+        // A mapped screen can have moved out to clear the motorway shoulder.
+        let mut screens = std::collections::BTreeSet::new();
         for f in &site.inputs.features {
             if let (true, Geometry::Point(p)) = (f.is("highway", "street_lamp"), &f.geometry) { out.lamps.push(*p, 0); }
             let line = line_of(f).or_else(|| match &f.geometry { Geometry::Area(a) => Some(a.rings[0].clone()), _ => None });
             let Some(line) = line.filter(|_| !hidden(f)) else { continue };
             if f.is("highway", "steps") || f.is("leisure", "slipway") || f.tags.contains_key("highway") && yes(f, "bridge") { out.ways.line(&line, 0); }
-            if one_of(f, "barrier", &["wall", "hedge", "retaining_wall", "guard_rail"]) || is_railing(f) || f.is("barrier", "fence") { out.fences.line(&line, 0); }
+            let screen = crate::street::is_noise_screen(f);
+            if screen { screens.insert(f.id); }
+            if screen || one_of(f, "barrier", &["wall", "hedge", "retaining_wall", "guard_rail"]) || is_railing(f) || f.is("barrier", "fence") { out.fences.line(&line, 0); }
         }
+        for b in barriers.iter().filter(|b| screens.contains(&b.id)) { out.fences.line(&b.line, 0); }
         out
     }
 
@@ -190,7 +195,7 @@ enum Rail {
 /// Also the paving nobody mapped between a promenade and its edge.
 pub fn build(site: &Site, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>) -> (Vec<Platform>, Shape) {
     let piers = piers(site);
-    let openings = Openings::new(site, &piers);
+    let openings = Openings::new(site, &piers, barriers);
     let mut strips = vec![];
     for f in &site.inputs.features {
         let Geometry::Area(area) = &f.geometry else { continue };
@@ -266,12 +271,12 @@ fn shore(site: &Site, f: &Feature, ring: &[P], openings: &Openings, props: &mut 
 }
 
 /// Railings that someone mapped, panel by panel.
-pub fn mapped(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
+pub fn mapped(site: &Site, f: &Feature, screens: Option<&Segments>, out: &mut Vec<Prop>) {
     let Some(line) = line_of(f) else { return };
     let height = length(f, "height").unwrap_or(1.05).clamp(0.6, 2.);
     for [a, b] in panels(&site.inputs.frame, &line, false, PANEL) {
         let m = (a + b) / 2.;
-        if !site.free(m, CLEAR.min(0.25), 0.05, height) { continue; }
+        if !site.free(m, CLEAR.min(0.25), 0.05, height) || crate::street::coincides(screens, m, (b - a).normalize_or_zero()) { continue; }
         out.push(prop(Model::Railing, m, yaw((b - a).perp()), [height, a.distance(b)], f.evidence));
     }
 }
@@ -287,11 +292,12 @@ fn runs(yes: &[bool]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
 
 /// A wall that holds up the ground on one side: as high as the terrain has
 /// it, with a railing where people walk above. False if there is no such drop.
-pub fn retaining(site: &Site, f: &Feature, line: &[P], thickness: f64, props: &mut Vec<Prop>, out: &mut Vec<Barrier>) -> bool {
+pub fn retaining(site: &Site, f: &Feature, line: &[P], thickness: f64, screens: Option<&Segments>, props: &mut Vec<Prop>, out: &mut Vec<Barrier>) -> bool {
     let panels = panels(&site.inputs.frame, line, false, PANEL);
     // Up the slope, and how high it is on both sides.
     let sides: Vec<Option<(P, f64, f64)>> = panels.iter().map(|&[a, b]| {
         let (m, n) = ((a + b) / 2., (b - a).try_normalize()?.perp());
+        if crate::street::coincides(screens, m, n.perp()) { return None; }
         if m.abs().max_element() > site.half + 20. || site.keep.within(m, 0.1) || site.asphalt.within(m, 0.3) || site.wet.contains(m) || site.built(m, 0., 1.5) { return None; }
         let [l, r] = [n, -n].map(|n| site.inputs.terrain.at(m + n * 1.7));
         let (l, r) = (l?, r?);
@@ -360,6 +366,14 @@ fn slopes(site: &Site, openings: &Openings, props: &mut Vec<Prop>, barriers: &mu
 fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>) {
     let mainline = |r: &map_core::Road| r.class == "motorway" && r.oneway && r.lanes >= 2
         && !r.unpaved && (r.speed == 0 || r.speed >= 80) && r.structure == map_core::Structure::Ground;
+    if !site.roads.roads.iter().any(mainline) { return; }
+    // A gate can be mapped at the inside of the shoulder even where
+    // the screen now stands outside. Don't run a rail through the gap.
+    let mut gates = Segments::new(&site.inputs.frame);
+    for f in site.inputs.features.iter().filter(|f| crate::street::is_gate(f)) {
+        if let Geometry::Point(p) = f.geometry { gates.push(p, p, 0); }
+        if let Some(line) = line_of(f) { gates.line(&line, 0); }
+    }
     for road in site.roads.roads.iter().filter(|r| mainline(r)) {
         let m = site.inputs.frame.metre(road.line[0]);
         for (side, by) in [(1., 1.), (-1., 3.2)] {
@@ -367,7 +381,7 @@ fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>)
             let parts = panels(&site.inputs.frame, &edge, false, PANEL);
             let clear = |p: P| !site.asphalt.within(p, 0.28) && !site.walks.contains(p)
                 && !site.keep.within(p, 0.4) && !site.wet.contains(p) && !site.built(p, 0.25, 1.)
-                && openings.fences.nearest(p, 1.7).is_none() && !openings.at(p);
+                && openings.fences.nearest(p, 1.7).is_none() && !openings.at(p) && gates.nearest(p, 3.5 * m).is_none();
             let free: Vec<_> = parts.iter().map(|&[a, b]| {
                 let p = (a + b) / 2.;
                 if p.abs().max_element() > site.half + 15. { return false; }
