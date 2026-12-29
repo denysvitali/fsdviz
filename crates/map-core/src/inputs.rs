@@ -2,7 +2,7 @@
 use crate::frame::{Frame, P};
 use crate::geom::Polygon;
 use crate::world::Id;
-use map_format::proto::Evidence;
+use map_format::proto::{Evidence, Structure};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -65,9 +65,9 @@ pub struct Inputs {
     /// Sorted by id, each id once.
     pub features: Vec<Feature>,
     pub terrain: Terrain,
-    /// Estimated road height at OSM nodes along long motorway tunnels.
-    /// A unit can be kilometres from the nearest portal.
-    pub bore_heights: BTreeMap<u64, f64>,
+    /// Road elevations along long motorway bridges and tunnels. The
+    /// nearest portal or abutment may be kilometres outside this unit.
+    pub deck_heights: BTreeMap<(Structure, u64), f64>,
     pub photo: Option<Photo>,
     /// Ids of the snapshot's sources, in the order features refer to them.
     pub sources: Vec<String>,

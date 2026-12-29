@@ -143,22 +143,22 @@ fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
         if code == 0 {
             let tags = tags(way.tags());
             if !tags.is_empty() { out.kept.push(((way.id(), tags), way.refs().collect())); }
-        } else if crate::bores::mainline(way.tags()) {
+        } else if crate::spans::mainline(way.tags()).is_some() {
             out.outside.push(((way.id(), tags(way.tags())), way.refs().collect()));
         }
     }
     out
 }
 
-/// Keep the rest of any motorway bore in the box, even when neither
-/// portal lies in it. The point pass below then reads just those nodes.
-fn complete_bores(kept: &mut Vec<Way>, outside: Vec<Way>) {
+/// Keep the rest of any motorway bore or viaduct, even when neither
+/// end lies in it. The point pass below then reads just those nodes.
+fn complete_spans(kept: &mut Vec<Way>, outside: Vec<Way>) {
     let ends = |w: &Way| w.1.first().copied().into_iter().chain(w.1.last().copied());
     let mut by_node = HashMap::<i64, Vec<usize>>::new();
     for (i, way) in outside.iter().enumerate() {
         for node in ends(way) { by_node.entry(node).or_default().push(i); }
     }
-    let mut todo: Vec<_> = kept.iter().filter(|((_, tags), _)| crate::bores::mainline(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))))
+    let mut todo: Vec<_> = kept.iter().filter(|((_, tags), _)| crate::spans::mainline(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))).is_some())
         .flat_map(ends).collect();
     let mut seen = vec![false; outside.len()];
     while let Some(n) = todo.pop() {
@@ -232,7 +232,7 @@ pub fn extract(pbf: &Path, bounds: Bounds) -> Result<Extract, Error> {
             }
             multipolygons.par_extend(batch.par_iter().flat_map_iter(|(_, block)| relations(block, &way_codes)));
         }
-        complete_bores(&mut kept, outside);
+        complete_spans(&mut kept, outside);
         let mut reader = BlobReader::seekable_from_path(pbf).map_err(failed)?;
         let mut again = |offsets: Vec<ByteOffset>, f: &mut dyn FnMut(&PrimitiveBlock)| -> Result<(), Error> {
             for batch in batches(offsets.into_iter().map(|o| reader.blob_from_offset(o))) {
@@ -348,7 +348,7 @@ pub mod tests {
     fn a_tunnel_extract_follows_only_its_connected_pieces() {
         let bore = |id, a, b| ((id, tags([("highway", "motorway"), ("tunnel", "yes")].into_iter())), vec![a, b]);
         let mut kept = vec![bore(1, 10, 20), ((2, tags([("highway", "motorway")].into_iter())), vec![1, 2])];
-        complete_bores(&mut kept, vec![bore(3, 5, 10), bore(4, 30, 20), bore(5, 40, 30), bore(6, 2, 3)]);
+        complete_spans(&mut kept, vec![bore(3, 5, 10), bore(4, 30, 20), bore(5, 40, 30), bore(6, 2, 3)]);
         assert_eq!(kept.iter().map(|((id, _), _)| *id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 

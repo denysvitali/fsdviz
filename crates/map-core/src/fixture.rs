@@ -97,7 +97,7 @@ pub fn town() -> Inputs {
     let heights = (0..columns * columns).map(|i| height(origin + P::new((i % columns) as f64, (i / columns) as f64) * step) as f32).collect();
     Inputs {
         frame, country: Country::CH, borders: vec![], features: t.features,
-        terrain: Terrain { origin, step, columns, heights }, bore_heights: Default::default(), photo: None, sources: vec!["synthetic".into()],
+        terrain: Terrain { origin, step, columns, heights }, deck_heights: Default::default(), photo: None, sources: vec!["synthetic".into()],
     }
 }
 

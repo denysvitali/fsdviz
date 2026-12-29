@@ -24,7 +24,7 @@
 //! degrees with a `surface`) can also be local files.
 mod areas;
 mod border;
-mod bores;
+mod spans;
 mod cache;
 mod crs;
 mod dem;

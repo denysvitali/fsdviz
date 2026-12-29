@@ -295,7 +295,7 @@ impl<'a> Decks<'a> {
             let mut ends = [end(chain.from, chain.line[0]), end(chain.to, chain.line[chain.line.len() - 1])];
             if let Some(reference) = self.reference(c) {
                 // An end of the local chain can be an ordinary way split
-                // under the mountain. Only an actual mouth meets the ground.
+                // on the deck. Only a portal or abutment meets the ground.
                 for (i, node) in [chain.from, chain.to].into_iter().enumerate() {
                     if !self.heads.contains(&node) && !on.contains_key(&node) { ends[i] = reference[i]; }
                 }
@@ -322,9 +322,10 @@ impl<'a> Decks<'a> {
 
     fn reference(&self, c: usize) -> Option<[f64; 2]> {
         let chain = &self.chains[c];
-        let h = &self.inputs.bore_heights;
-        if h.is_empty() || self.sign(c) > 0. { return None; }
-        let ends = [*h.get(&chain.from)?, *h.get(&chain.to)?];
+        let h = &self.inputs.deck_heights;
+        if h.is_empty() { return None; }
+        let kind = self.net.roads[chain.roads[0].0].structure;
+        let ends = [*h.get(&(kind, chain.from))?, *h.get(&(kind, chain.to))?];
         chain.roads.iter().all(|&(i, _)| matches!(self.net.roads[i].class.as_str(), "motorway" | "trunk")).then_some(ends)
     }
 
@@ -470,8 +471,8 @@ impl<'a> Decks<'a> {
         let reference = self.reference(c);
         let at = reference.unwrap_or_else(|| [terrain(chain.line[0]), terrain(chain.line[chain.line.len() - 1])]);
         let off = [ends[0] - at[0], ends[1] - at[1]];
-        // Blend local cuts into the grade between portals. On a long
-        // tunnel a terrain sample 420 m ahead can be on the mountainside.
+        // Blend local cuts into the grade between actual ends. At
+        // mid-span the terrain may be far above or below the road.
         let blend = if reference.is_some() { 2. * RISE } else { RISE };
         let fade = |d: f64| { let t = (d / blend.min(n)).min(1.); 1. - t * t * (3. - 2. * t) };
         let mut base = vec![0.; chain.line.len()];

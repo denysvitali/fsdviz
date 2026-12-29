@@ -393,13 +393,36 @@ fn motorway_bores_follow_the_portals_through_a_mountain_and_across_units() {
         let mut inputs = place.inputs_for(unit);
         // Neither unit sees the whole bore. The portal grade is one percent.
         assert_eq!(inputs.features.len(), 2);
-        inputs.bore_heights = stations.map(|x| (id(edge + x, 0.), 425. + 0.01 * x)).into();
+        inputs.deck_heights = stations.map(|x| ((Structure::Tunnel, id(edge + x, 0.)), 425. + 0.01 * x)).into();
         let (roads, _) = map_roads::build(&inputs);
         let [deck] = roads.decks.as_slice() else { panic!("expected one bore") };
         for x in [-300., -60., 0., 60., 300.] {
             let (lat, lon) = west.unproject(P::new(edge + x, 0.));
             let z = deck.height(unit.project(lat, lon));
             assert!((z - (425. + 0.01 * x)).abs() < 0.01, "{x} has height {z}");
+        }
+    }
+}
+
+#[test]
+fn a_motorway_viaduct_crosses_a_deep_valley_without_following_it() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let edge = west.side / 2.;
+    let mut place = Place::new(|p| 290. + 20. * (p.x / 70.).cos());
+    let stations = [-1350., -475., 625., 1480.];
+    for pair in stations.windows(2) {
+        place.way("highway=motorway bridge=yes lanes=2 layer=1", &[[edge + pair[0], 0.], [edge + pair[1], 0.]]);
+    }
+    for unit in [west, east] {
+        let mut inputs = place.inputs_for(unit);
+        inputs.deck_heights = stations.map(|x| ((Structure::Bridge, id(edge + x, 0.)), 540. - 0.02 * x)).into();
+        let (roads, _) = map_roads::build(&inputs);
+        let [deck] = roads.decks.as_slice() else { panic!("expected one span") };
+        for x in [-300., -60., 0., 60., 300.] {
+            let (lat, lon) = west.unproject(P::new(edge + x, 0.));
+            let z = deck.height(unit.project(lat, lon));
+            assert!((z - (540. - 0.02 * x)).abs() < 0.01, "{x} has height {z}");
         }
     }
 }
