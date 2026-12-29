@@ -5,6 +5,7 @@
 //! around a place has. On the edge itself the second one counts.
 mod bores;
 mod grades;
+mod joints;
 mod terrain;
 use crate::grade::{Profile, EDGE};
 use crate::graph::{through, Arm, Network};
@@ -1178,6 +1179,13 @@ impl<'a> Decks<'a> {
                 all[1].extend(band(line, asphalt[0], asphalt[1]).0);
             };
             for (line, outer, asphalt) in &runs { add(line, *outer, *asphalt); }
+            if self.net.roads[chain.roads[0].0].structure == Structure::Bridge {
+                for node in [chain.from, chain.to] {
+                    if let Some((bend, half)) = self.portal_corner(node) {
+                        add(&bend, [half + EDGE; 2], [half; 2]);
+                    }
+                }
+            }
             // Two that meet in a bend leave a gap outside of it.
             for w in runs.windows(2) {
                 let [(a, wide, first), (b, other, second)] = w else { continue };
