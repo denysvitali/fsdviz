@@ -898,6 +898,12 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     if matches!(name, "it/a1-milano-sud" | "it/a58-paullo" | "it/a1-napoli-nord") {
         assert_eq!(medians, 2, "missing median between the measured banks");
     }
+    if matches!(name, "it/a21-cremona" | "it/a21-manerbio") {
+        let islands = env.platforms.iter().filter(|p| gates.iter().any(|&(id, _)| id == p.id)
+            && p.bottom < ground.floor(p.polygon.centroid())).count();
+        assert_eq!(islands, if name == "it/a21-cremona" { 7 } else { 5 }, "{name} needs one island at every internal boundary");
+        assert_eq!(roads.toll_fans.len(), 2);
+    }
     if name == "it/a58-paullo" {
         let islands = env.platforms.iter().filter(|p| gates.iter().any(|&(id, _)| id == p.id)
             && p.bottom < ground.floor(p.polygon.centroid())).count();
@@ -1009,6 +1015,18 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                 assert_eq!(mixed.iter().map(|p| p.1).collect::<Vec<_>>(), [0, 0x248abc, 0, 0x248abc]);
             }
             counts.push(fan.channels);
+        } else if matches!(name, "it/a21-cremona" | "it/a21-manerbio") {
+            let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing divided bank");
+            assert_eq!(road.lanes, 1);
+            assert_eq!(fan.edges, map_core::TollEdges::Median);
+            let (expected, pitch) = if name == "it/a21-cremona" {
+                (if fan.along.x < 0. { 5 } else { 3 }, 5.42)
+            } else {
+                (if fan.along.y > 0. { 2 } else { 4 }, 5.76)
+            };
+            assert_eq!(fan.channels, expected, "{name} wrong side of median");
+            assert!((fan.pitch - pitch).abs() < 0.15);
+            counts.push(fan.channels);
         } else if name == "it/a1-napoli-nord" {
             if let Some(fan) = roads.toll_fans.iter().find(|bank| bank.booth == id) {
                 assert!(matches!((road.lanes, fan.channels), (1, 2 | 3) | (3, 11) | (4, 4)));
@@ -1114,7 +1132,8 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
 fn check_plazas() {
     let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE");
     for (name, expected) in [
-        ("it/a58-paullo", &[3, 5][..]), ("it/a1-milano-sud", &[9, 22]), ("it/a9-grandate", &[2, 11]),
+        ("it/a21-cremona", &[3, 5][..]), ("it/a21-manerbio", &[2, 4]),
+        ("it/a58-paullo", &[3, 5]), ("it/a1-milano-sud", &[9, 22]), ("it/a9-grandate", &[2, 11]),
         ("at/bosruck", &[5, 6]), ("si/hrusica", &[1, 4]),
         ("it/a22-brennero", &[1, 1, 1, 5, 6, 13]), ("it/a1-roma-sud", &[7, 15]),
         ("it/a1-napoli-nord", &[1, 1, 1, 1, 2, 3, 4, 11]),

@@ -1,0 +1,11 @@
+id = "it-a21-manerbio"
+name = "A21 · Manerbio"
+country = "IT"
+start = [45.3634532, 10.1652465, 214.0]
+bbox = [10.161, 45.360, 10.168, 45.366]
+photo = ["lombardy"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"

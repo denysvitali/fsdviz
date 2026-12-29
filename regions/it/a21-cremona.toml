@@ -1,0 +1,11 @@
+id = "it-a21-cremona"
+name = "A21 · Cremona"
+country = "IT"
+start = [45.1426192, 10.0694194, 280.0]
+bbox = [10.066, 45.140, 10.073, 45.145]
+photo = ["lombardy"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"
