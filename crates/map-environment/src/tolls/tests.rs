@@ -281,3 +281,29 @@ fn an_eave_return_can_pass_between_the_corners_of_a_housing() {
     }
     assert!(mounted);
 }
+
+#[test]
+fn only_the_approach_with_repeated_chevrons_gets_a_coloured_frame() {
+    let mut inputs = plaza();
+    roof(&mut inputs, &[], 12.);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let mut paint = vec![];
+    for (y, reverse) in [(5.625, false), (1.875, true), (-1.875, false), (-5.625, false)] {
+        for mut x in [-20., -26., -32.] {
+            if reverse { x = -x; }
+            if y < -4. { x = -26.; }
+            let rgb = if y == -1.875 && x == -26. { 0 } else { 0x248abc };
+            paint.push(map_core::Paint {
+                polygon: Polygon::quad([at(x - 1., y - 1.), at(x + 1., y - 1.), at(x + 1., y + 1.), at(x - 1., y + 1.)]),
+                kind: map_core::Marking::Arrow, rgb, deck: None, confidence: 0.9, evidence: Evidence::Detected,
+                material: if rgb == 0 { Material::PaintYellow } else { Material::PaintWhite },
+            });
+        }
+    }
+    let env = crate::build_with_paint(&inputs, &roads, &mut ground, &paint);
+    let frames = env.platforms.iter().filter(|p| p.material == Material::Metal && matches!(p.rgb, 0x248abc | 0xffc127)).collect::<Vec<_>>();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].rgb, 0x248abc);
+    assert!(frames[0].polygon.centroid().distance(at(-8., 5.625)) < 0.4);
+    clear_lanes(&env, 4, 15.);
+}

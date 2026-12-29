@@ -3,7 +3,7 @@
 use crate::tags::{colour, hidden, length, metres, yes};
 use crate::{index::Points, street::is_street, Site};
 use map_core::geom::{self, at, project};
-use map_core::{Building, Evidence, Feature, Geometry, Id, Inputs, Material, Platform, Polygon, Road, Roads, Roof, Shape, P};
+use map_core::{Building, Evidence, Feature, Geometry, Id, Inputs, Marking, Material, Paint, Platform, Polygon, Road, Roads, Roof, Shape, P};
 use std::collections::BTreeSet;
 
 // Even a 110 m carriageway or a roof over opposing banks can cross a
@@ -90,6 +90,22 @@ impl Axis {
 
     fn offset(self, by: f64) -> Self {
         Self { centre: self.point(0., by), ..self }
+    }
+
+    /// Infer only the casing colour. The geometry says nothing about
+    /// payment options or which gates are open. A row must be on this
+    /// approach and no other colour may compete for the same channel.
+    fn trim(self, arrows: &[(P, u32)]) -> u32 {
+        let mut seen: Vec<f64> = vec![];
+        let mut trim = None;
+        for &(at, rgb) in arrows {
+            let v = (self.centre - at) / self.unit.length_squared();
+            let distance = v.dot(self.unit);
+            if !(12. ..=66.).contains(&distance) || v.perp_dot(self.unit).abs() > 1.5 { continue; }
+            if trim.replace(rgb).is_some_and(|c| c != rgb) { return GRAPHITE; }
+            if seen.iter().all(|d| (d - distance).abs() >= 3.) { seen.push(distance); }
+        }
+        trim.filter(|_| seen.len() >= 3).unwrap_or(GRAPHITE)
     }
 
     fn rect(self, x: f64, y: f64, length: f64, width: f64) -> Polygon {
@@ -418,7 +434,7 @@ impl<'a> Canopy<'a> {
     /// The first eave a driver reaches. Bolt a hooded, unlit housing
     /// directly to its face, entirely above the clear height. Neither a
     /// payment method nor a gate state can be read from the lane count.
-    fn housing(self, site: &Site, lane: Axis, parts: &mut Parts, seen: &mut Points) {
+    fn housing(self, site: &Site, lane: Axis, parts: &mut Parts, seen: &mut Points, arrows: &[(P, u32)]) {
         if self.depth < 0.55 || !self.building.polygon.contains(lane.centre) { return; }
         let ring = &self.building.polygon.rings[0];
         let metre = lane.unit.length();
@@ -446,13 +462,16 @@ impl<'a> Canopy<'a> {
         seen.push(a.centre, 0);
         let z = self.bottom + self.depth / 2.;
         let h = (self.depth * 0.35).min(0.76);
-        parts.add(case.remove(0), z - h, z + h, Material::Metal, GRAPHITE);
-        parts.add(a.rect(-0.3, 0., 0.08, 1.34), z - h + 0.09, z + h - 0.09, Material::Wall, 0x17242a);
+        let trim = lane.trim(arrows);
+        let inset = if trim == GRAPHITE { 0.09 } else { 0.2_f64.min(h * 0.55) };
+        parts.add(case.remove(0), z - h, z + h, Material::Metal, trim);
+        parts.add(a.rect(-0.3, 0., 0.08, 1.54 - 2. * inset), z - h + inset, z + h - inset, Material::Wall, 0x17242a);
         parts.add(a.rect(-0.37, 0., 0.22, 1.54), z + h - 0.06, z + h, Material::Metal, STEEL);
     }
 }
 
-pub fn build(site: &mut Site) -> Vec<Platform> {
+pub fn build(site: &mut Site, paint: &[Paint]) -> Vec<Platform> {
+    let arrows = std::cell::OnceCell::new();
     let mut out = vec![];
     let mut seen = Points::default();
     let mut housings = Points::default();
@@ -505,10 +524,19 @@ pub fn build(site: &mut Site) -> Vec<Platform> {
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }
         if regular && (channels == 1 || path.is_some()) {
             let Some(back) = backward(site.inputs, road) else { continue };
+            let arrows = arrows.get_or_init(|| paint.iter().filter_map(|p| {
+                if p.deck.is_some() || p.kind != Marking::Arrow || p.evidence != Evidence::Detected || p.confidence < 0.75 { return None; }
+                let rgb = match p.material {
+                    Material::PaintYellow => 0xffc127,
+                    Material::PaintWhite if p.rgb != 0 => p.rgb,
+                    _ => return None,
+                };
+                Some((p.polygon.centroid(), rgb))
+            }).collect::<Vec<_>>());
             for lane in 0..channels {
                 let mut approach = axis.offset(half - (f64::from(lane) + 0.5) * pitch);
                 if lane < back { approach.unit = -approach.unit; }
-                roof.housing(site, approach, &mut parts, &mut housings);
+                roof.housing(site, approach, &mut parts, &mut housings, arrows);
             }
         }
     }

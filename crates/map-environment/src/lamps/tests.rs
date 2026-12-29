@@ -17,7 +17,7 @@ fn bore(inputs: &mut Inputs, class: &str, a: P, b: P, lit: Option<&str>) {
 
 fn lamps(inputs: &Inputs, reach: f64) -> Vec<Prop> {
     let (roads, mut ground) = map_roads::build(inputs);
-    let env = crate::compile(inputs, &roads, &mut ground, reach);
+    let env = crate::compile(inputs, &roads, &mut ground, reach, &[]);
     let mut lights: Vec<_> = env.props.into_iter().filter(|p| p.model == Model::LampSuspended).collect();
     for p in &lights {
         let deck = roads.decks.iter().find(|d| d.outline.contains(p.at)).unwrap();

@@ -89,7 +89,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let mut counts = vec![];
     let (roads, mut ground) = map_roads::build(inputs);
     let paint = map_markings::build(inputs, &roads);
-    let env = map_environment::build(inputs, &roads, &mut ground);
+    let env = map_environment::build_with_paint(inputs, &roads, &mut ground, &paint.paint);
     if name.starts_with("it/") {
         let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite
             && m.evidence == Evidence::Detected && m.polygon.rings[0].len() == 3 && m.polygon.area() >= 2.
@@ -100,6 +100,9 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
         assert!(arrows().filter(|p| p.rgb != 0).count() >= 3, "missing blue chevrons");
         assert!(arrows().filter(|p| p.material == Material::PaintYellow).count() >= 3, "missing yellow chevrons");
+        for rgb in [0x248abc, 0xffc127] {
+            assert!(env.platforms.iter().any(|p| p.material == Material::Metal && p.rgb == rgb), "missing trim {rgb:x}");
+        }
     }
     for &(id, p) in gates {
         let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();

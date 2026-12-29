@@ -24,7 +24,7 @@ pub use street::is_noise_screen;
 
 use crowd::Crowd;
 use index::{Blocks, Segments};
-use map_core::{Environment, Frame, Ground, Inputs, Polygon, Prop, Road, Roads, Shape, Structure, P};
+use map_core::{Environment, Frame, Ground, Inputs, Paint, Polygon, Prop, Road, Roads, Shape, Structure, P};
 
 /// Between anything upright and the asphalt.
 const CLEAR: f64 = 0.62;
@@ -33,10 +33,16 @@ const CLEAR: f64 = 0.62;
 /// are whole or cut a little beyond its edge.
 /// Shapes the ground at the water's edge.
 pub fn build(inputs: &Inputs, roads: &Roads, ground: &mut Ground) -> Environment {
-    compile(inputs, roads, ground, 0.)
+    compile(inputs, roads, ground, 0., &[])
 }
 
-fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> Environment {
+/// As [`build`], with lane paint available to match the trim of toll
+/// canopies to repeated colour markings on the approach.
+pub fn build_with_paint(inputs: &Inputs, roads: &Roads, ground: &mut Ground, paint: &[Paint]) -> Environment {
+    compile(inputs, roads, ground, 0., paint)
+}
+
+fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, paint: &[Paint]) -> Environment {
     let frame = &inputs.frame;
     let asphalt = Segments::of(frame, &roads.asphalt);
     let (buildings, mut notes) = buildings::build(inputs, roads, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
@@ -56,7 +62,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
         roofs: buildings.iter().map(|b| if b.min_height > 0. { b.min_height } else { 0. }).collect(),
         half: frame.side / 2. + reach,
     };
-    let booths = tolls::build(&mut site);
+    let booths = tolls::build(&mut site, paint);
     let mut props = street::props(&site);
     let mut overhead = lamps::build(&site, &mut props);
     let mut barriers = street::barriers(&site, &mut props);

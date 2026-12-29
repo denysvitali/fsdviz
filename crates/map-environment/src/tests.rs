@@ -39,7 +39,7 @@ fn roads(inputs: &Inputs) -> Roads {
 fn build_town(inputs: &Inputs, reach: f64) -> (Roads, Environment) {
     let roads = roads(inputs);
     let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
-    let env = compile(inputs, &roads, &mut ground, reach);
+    let env = compile(inputs, &roads, &mut ground, reach, &[]);
     (roads, env)
 }
 
