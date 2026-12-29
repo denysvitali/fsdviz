@@ -378,7 +378,12 @@ pub fn hood(deck: &Deck, surface: &Surface) -> Shape {
     let sides = (reach / ASIDE).ceil() as i32;
     let rows: Vec<Vec<(P, bool)>> = (0..=steps).filter_map(|i| {
         let (p, along) = geom::at(&deck.line, total * i as f64 / steps as f64)?;
-        Some((-sides..=sides).map(|k| { let q = p + along.perp() * (f64::from(k) * ASIDE); (q, !deck.buried(q, surface.at(q))) }).collect())
+        // A road on its own graded sheet can cover a tunnel even where
+        // the terrain underneath sits below the roof.
+        Some((-sides..=sides).map(|k| {
+            let q = p + along.perp() * (f64::from(k) * ASIDE);
+            (q, !deck.buried(q, surface.ground.floor(q)))
+        }).collect())
     }).collect();
     let mut open = vec![];
     for w in rows.windows(2) {
@@ -877,6 +882,23 @@ mod tests {
         let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         for x in [0, 65536] {
             assert!(concrete.vertices.iter().any(|v| (v.at[0] - x).abs() < 40 && (v.at[1] - 32768).abs() < 6000 && v.at[2] == 4300), "no face at {x}");
+        }
+    }
+
+    #[test]
+    fn a_tunnel_roof_does_not_cut_through_the_raised_carriageway_above() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        let mut ground = Ground::new(&frame, &Terrain::default());
+        ground.heights.fill(2.);
+        let upper = Polygon::rectangle([P::new(-7., -20.), P::new(7., 20.)]);
+        let heights = (0..ground.heights.len()).filter(|&i| ground.node(i).x.abs() < 20.).map(|i| (i, 8.)).collect();
+        ground.cuts.push(Cut::new(0, upper.into(), heights));
+        let line = vec![P::new(-20., 0.), P::new(20., 0.)];
+        let outline = geom::stroke(&line, 6., geom::Cap::Butt);
+        let tunnel = Deck { structure: Structure::Tunnel, layer: -1, heights: vec![0.; 2], asphalt: outline.clone(), outline, line, roads: vec![0], bore: Bore::STREET };
+        let open = hood(&tunnel, &Surface { ground: &ground, stride: 1 });
+        for x in [-15., -4., 0., 4., 15.] {
+            assert_eq!(open.contains(P::new(x, 0.)), x.abs() > 7.);
         }
     }
 

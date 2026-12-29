@@ -531,6 +531,58 @@ fn bus_approaches(net: &mut Network, kerbs: &[([P; 2], &Polygon)]) {
     }
 }
 
+/// A highway way can follow the divider of the through lanes even where
+/// an extra lane has opened on one side. Keep the outer driving lanes
+/// inside the surveyed carriageway without paving over the median.
+fn align_highways(net: &mut Network, kerbs: &[([P; 2], &Polygon)]) {
+    for i in 0..net.roads.len() {
+        let road = &net.roads[i];
+        if road.structure != Structure::Ground || road.lanes < 2 || road.roundabout
+            || !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
+        let line = &road.line;
+        let m = net.frame.metre(line[0]);
+        let outer = road.width / m * (0.5 - 0.5 / f64::from(road.lanes));
+        let mut stations = vec![0.];
+        for w in line.windows(2) { stations.push(stations.last().unwrap() + w[0].distance(w[1])); }
+        let length = *stations.last().unwrap();
+        if length < 18. * m { continue; }
+        let normal = |j: usize| (line[(j + 1).min(line.len() - 1)] - line[j.saturating_sub(1)]).normalize_or_zero().perp();
+        let shifts: Vec<_> = line.iter().enumerate().map(|(j, &p)| {
+            let [right, left] = clearance(kerbs, p, -normal(j).perp(), m)?;
+            if right + left < 2. * outer + 1. || right.min(left) < 0.2 { return None; }
+            // Leave the axis alone where both outer lanes already fit.
+            let room = (outer + 1.).min((left + right) * 0.5);
+            let d = (room - right).max(0.) - (room - left).max(0.);
+            Some(d.clamp(-2., 2.))
+        }).collect();
+        if !shifts.iter().flatten().any(|d| d.abs() > 0.) { continue; }
+        let adjusted: Vec<_> = line.iter().enumerate().map(|(j, &p)| {
+            // Require corroboration beyond a single narrow point. Ease back
+            // to the shared node at each end to keep adjoining ways joined.
+            let s = stations[j];
+            let a = stations.partition_point(|&t| t < s - 12. * m);
+            let b = stations.partition_point(|&t| t <= s + 12. * m);
+            let mut offsets: Vec<_> = shifts[a..b].iter().flatten().copied().collect();
+            if offsets.len() < 2 { return p; }
+            offsets.sort_by(f64::total_cmp);
+            let d = (offsets[(offsets.len() - 1) / 2] + offsets[offsets.len() / 2]) / 2.;
+            p + normal(j) * d * m * (s.min(length - s) / (8. * m)).min(1.)
+        }).collect();
+        // Nodes in the smoothed line stay at the same vertex indices.
+        let mut distance = 0.;
+        let mut j = 0;
+        for (_, s) in &mut net.nodes[i] {
+            while j + 1 < stations.len() && stations[j] + 1e-6 < *s {
+                distance += adjusted[j].distance(adjusted[j + 1]);
+                j += 1;
+            }
+            *s = distance;
+        }
+        net.roads[i].line = adjusted;
+        net.refresh_arms(i);
+    }
+}
+
 /// Untagged widths from surveyed kerbs. Only for roads that
 /// are known [`WHOLE`] in every unit.
 fn survey(inputs: &Inputs, net: &mut Network) {
@@ -566,6 +618,7 @@ fn survey(inputs: &Inputs, net: &mut Network) {
             road.width_evidence = Evidence::Surveyed;
         }
     }
+    align_highways(net, &kerbs);
     // Compare only to pre-existing three-lane roads, never propagate a guess.
     let corrections: Vec<_> = wide.into_iter().filter_map(|(i, width, m)| {
         let r = &net.roads[i];

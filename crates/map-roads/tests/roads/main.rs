@@ -858,6 +858,25 @@ fn steep_ground_is_the_same_north_and_south_of_an_edge() {
 }
 
 #[test]
+fn a_displaced_motorway_axis_fits_the_survey_without_moving_junctions() {
+    for left in [3.4, 6.] {
+        let mut place = Place::new(flat);
+        place.way("highway=motorway lanes=3 oneway=yes placement=right_of:1", &[[-60., 0.], [0., 0.], [60., 0.]])
+            .area("survey:surface=road", &[[-70., -8.5], [70., -8.5], [70., left], [-70., left]]);
+        let (roads, _) = place.build();
+        let road = &roads.roads[0];
+        assert!(road.line[0].distance(P::new(-60., 0.)) < 1e-6);
+        assert!(road.line.last().unwrap().distance(P::new(60., 0.)) < 1e-6);
+        let middle = road.line.iter().find(|p| p.x.abs() < 0.01).unwrap();
+        if left > 5. { assert!(middle.y.abs() < 1e-6); } else { assert!(middle.y < -1.); }
+        for lane in [-1., 0., 1.] {
+            assert!(roads.asphalt.contains(*middle + P::new(0., lane * road.width / 3.)));
+        }
+        assert!(!roads.asphalt.contains(P::new(0., left + 0.5)));
+    }
+}
+
+#[test]
 fn a_crossing_confirms_the_extra_lane_on_a_short_bridge() {
     let mut place = Place::new(flat);
     place.way("highway=secondary lanes=2 bridge=yes", &[[-16., 0.], [-0.6, 0.], [0., 0.]])

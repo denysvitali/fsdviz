@@ -613,7 +613,10 @@ mod motorway_rails {
     }
 
     fn inferred(inputs: &Inputs) -> Vec<Barrier> {
-        let (roads, mut ground) = map_roads::build(inputs);
+        with_decks(inputs, map_roads::build(inputs))
+    }
+
+    fn with_decks(inputs: &Inputs, (roads, mut ground): (Roads, Ground)) -> Vec<Barrier> {
         let env = build(inputs, &roads, &mut ground);
         let rails: Vec<_> = env.barriers.into_iter().filter(|b| roads.roads.iter().any(|r| r.id == b.id)).collect();
         for b in &rails {
@@ -806,7 +809,12 @@ mod motorway_rails {
             add(&mut inputs, id, &[("highway", "secondary"), (structure, "yes")],
                 Geometry::Line(vec![(id * 10, P::new(x, -60.)), (id * 10 + 1, P::new(x, 0.))]));
         }
-        let rails = inferred(&inputs);
+        // Exercise an exposed roof explicitly. Automatic grading can bury
+        // this tunnel, in which case the rail should continue over it.
+        let (mut roads, ground) = map_roads::build(&inputs);
+        let tunnel = roads.decks.iter_mut().find(|d| d.structure == map_core::Structure::Tunnel).unwrap();
+        tunnel.heights = tunnel.line.iter().map(|&p| ground.at(p) - 3.).collect();
+        let rails = with_decks(&inputs, (roads, ground));
         for x in [-130., -90., -50., -15., 25., 60., 100.] {
             assert!(section(&rails, x).iter().all(|&y| y > 0.), "at {x}");
         }
