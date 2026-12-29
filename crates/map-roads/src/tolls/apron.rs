@@ -14,38 +14,7 @@ pub(super) fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<
     row(photo, centre, along, reach, &[-1., 1.])
 }
 
-pub(super) fn row(photo: &Photo, centre: P, along: P, reach: [f64; 2], sides: &[f64]) -> Vec<f64> {
-    let mut peaks = vec![];
-    let left = along.perp();
-    // On just one side a short outer tip can fall between samples when
-    // the inferred gate is a metre farther into the canopy.
-    let (per_metre, minimum) = if sides.len() == 1 { (4, 8) } else { (2, 5) };
-    for k in -(reach[1] * 5.).floor() as i32..=(reach[0] * 5.).floor() as i32 {
-        let y = f64::from(k) * 0.2;
-        let mut score = 0;
-        for d in 15 * per_metre..=45 * per_metre {
-            for &sign in sides {
-                let p = centre + left * y + along * (f64::from(d) / f64::from(per_metre) * sign);
-                let value = |x| photo.at(p + left * x).map(|[r, g, b]| r.min(g).min(b));
-                let Some(middle) = value(0.) else { continue };
-                if middle < 185. { continue; }
-                let (Some(a), Some(b)) = (value(1.6), value(-1.6)) else { continue };
-                let base = a.max(b);
-                if middle < base + 20. { continue; }
-                let (Some(l), Some(r)) = (value(-0.4), value(0.4)) else { continue };
-                if l.min(r) >= base + 12. { score += 1; }
-            }
-        }
-        if score >= minimum { peaks.push((score, y)); }
-    }
-    peaks.sort_by_key(|v| std::cmp::Reverse(v.0));
-    let mut out = vec![];
-    for (_, y) in peaks {
-        if out.iter().all(|&x: &f64| (x - y).abs() > 2.8) { out.push(y); }
-    }
-    out.sort_by(f64::total_cmp);
-    out
-}
+pub(super) use map_core::toll_photo::islands as row;
 
 #[derive(Debug, Clone, Copy)]
 struct Grid {

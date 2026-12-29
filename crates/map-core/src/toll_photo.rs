@@ -3,6 +3,9 @@
 //! classify its cross sections together. Never complete a set of lanes or
 //! extrapolate through a gap, a vehicle or a canopy.
 
+mod rows;
+pub use rows::{islands, paired, Channels};
+
 use crate::{Photo, P};
 use glam::DVec3;
 

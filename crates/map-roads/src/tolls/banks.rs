@@ -36,7 +36,7 @@ fn centre(peaks: &[f64], pitch: f64) -> Option<f64> {
     peaks.iter().enumerate().all(|(i, &p)| (p - mid - index(i) * slope).abs() <= pitch * 0.23).then_some(mid)
 }
 
-fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Option<([Bank; 2], Option<TollFan>)> {
+fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Option<([Bank; 2], Vec<TollFan>)> {
     let photo = inputs.photo.as_ref()?;
     let [(i, s, _), (j, t, _)] = *gates;
     let (a, b) = (&net.roads[i], &net.roads[j]);
@@ -44,6 +44,31 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
     let (p, dir) = geom::at(&a.line, s)?;
     let (q, other) = geom::at(&b.line, t)?;
     if dir.dot(other) > -0.98 || (q - p).dot(dir).abs() > 8. { return None; }
+    if [a, b].iter().all(|r| r.lanes == 1 && r.width_evidence == Evidence::Inferred && r.speed <= 50) {
+        for r in [a, b] {
+            let f = inputs.features.iter().find(|f| f.id == r.id)?;
+            if f.tags.keys().any(|k| k.split(':').any(|s| s == "lanes")) || f.tag("est_width").is_some()
+                || f.is("toll", "no") || matches!(f.tag("access"), Some("private" | "no")) { return None; }
+        }
+        let rows = map_core::toll_photo::paired(photo, roof, [(p, dir), (q, other)])?;
+        // Keep each through lane on an actual channel while the extra
+        // pavement converges back to the original road at either end.
+        let prepare = |k: usize, at: P| {
+            let gate = gates[k];
+            let road = &net.roads[gate.0];
+            let row = rows[k];
+            let fan = apron::fan(inputs, net, &pieces(net, gate.0, gate.1), gate.2,
+                (row.centre, row.along), row.count, row.pitch)?;
+            if tapers::obstructed(inputs, &fan.apron, &road.line, road.width) { return None; }
+            let centre = fan.paths().map(|[a, b]| (a + b) / 2.)
+                .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))?;
+            if centre.distance(at) > row.pitch * 0.55 { return None; }
+            Some((Bank::new(inputs, net, gate, centre, row.along, road.width)?, fan))
+        };
+        let (a, first) = prepare(0, p)?;
+        let (b, second) = prepare(1, q)?;
+        return Some(([a, b], vec![first, second]));
+    }
     let ring = roof.rings.first()?;
     let edge = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| b - a)
         .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))?.try_normalize()?;
@@ -80,7 +105,7 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
         let apron = apron::fan(inputs, net, &pieces(net, j, t), gates[1].2, (second, -along), fan.lanes, fan.pitch)?;
         let a = Bank::new(inputs, net, gates[0], first, along, wide.pitch * f64::from(wide.lanes))?;
         let b = Bank::new(inputs, net, gates[1], through, -along, fan.pitch * f64::from(b.lanes))?;
-        return Some(([a, b], Some(apron)));
+        return Some(([a, b], vec![apron]));
     }
     if a.lanes.min(b.lanes) < 4 || (q - p).dot(dir.perp()) >= (a.width + b.width) / 2. { return None; }
     let lanes = a.lanes + b.lanes;
@@ -109,7 +134,7 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
         if centre.distance(at) > 1.6 * pitch || !apron::confirms_lanes(photo, measured, sign * along, pitch, r.lanes) { return None; }
         Bank::new(inputs, net, gate, centre, sign * along, pitch * f64::from(r.lanes))
     };
-    Some(([prepare(gates[0], p, first, 1.)?, prepare(gates[1], q, second, -1.)?], None))
+    Some(([prepare(gates[0], p, first, 1.)?, prepare(gates[1], q, second, -1.)?], vec![]))
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +180,7 @@ impl Bank {
         let mut indices: Vec<_> = pieces(net, i, at).into_iter().map(|(j, _)| j).collect();
         let n = indices.len();
         let station = |p: P| (p - centre).dot(along);
+        let minimum = if main.lanes == 1 { 60. } else { 80. };
         // Carry the transition through one adjacent lane reduction if
         // necessary. Stop before a fork or a different traffic direction.
         let mut reach = [0_f64; 2];
@@ -164,7 +190,7 @@ impl Bank {
                 if sign < 0. { (-station(r.line[0]), r.from) } else { (station(*r.line.last().unwrap()), r.to) }
             };
             let (mut d, node) = indices[..n].iter().map(|&j| far(j)).max_by(|a, b| a.0.total_cmp(&b.0))?;
-            if d < 80. {
+            if d < minimum {
                 let arms = net.arms.get(&node)?;
                 if arms.len() != 2 { return None; }
                 let next = arms.iter().find(|a| !indices.contains(&a.road) && a.start == (sign > 0.))?;
@@ -173,14 +199,16 @@ impl Bank {
                 indices.push(next.road);
                 d = far(next.road).0;
             }
-            if d < 80. || d > 175. && (main.lanes > 3 || far(i).0 > 175.) { return None; }
+            if d < minimum || d > 175. && (main.lanes > 3 || far(i).0 > 175.) { return None; }
             *end = d.min(if main.lanes > 3 { 160. } else { apron::MERGE });
         }
         let shift = |p: P| {
             let d = station(p);
             let limit = reach[usize::from(d > 0.)];
             if d.abs() >= limit { return p; }
-            let straight = (limit - 52.).min(52.);
+            // A compact bank can be only 60 m from the split. Keep the
+            // through road straight past the islands and leave room to turn.
+            let straight = if main.lanes == 1 { 28. } else { (limit - 52.).min(52.) };
             let t = ((d.abs() - straight) / (limit - straight)).max(0.);
             (centre + along * d).lerp(p, t * t * (3. - 2. * t))
         };
@@ -253,9 +281,9 @@ pub(super) fn align(inputs: &Inputs, net: &mut Network, out: &mut Roads, gates: 
         }).collect();
         let Ok(pair) = <[Gate; 2]>::try_from(under) else { continue };
         if pair.iter().any(|g| out.toll_centres.contains_key(&g.2)) { continue; }
-        if let Some((banks, fan)) = fit(inputs, net, &pair, roof) {
+        if let Some((banks, fans)) = fit(inputs, net, &pair, roof) {
             for bank in banks { bank.apply(net, out); }
-            if let Some(fan) = fan { out.toll_fans.push(fan); }
+            out.toll_fans.extend(fans);
         }
     }
 }

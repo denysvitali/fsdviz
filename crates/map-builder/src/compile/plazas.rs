@@ -106,6 +106,61 @@ fn neither_a_row_of_vehicles_nor_thin_white_lines_are_islands() {
     }
 }
 
+fn compact(noses: bool, stripes: bool) -> Inputs {
+    let mut inputs = synthetic(noses, stripes);
+    let mut first = inputs.features.remove(0);
+    let mut road = inputs.features.remove(0);
+    road.tags.remove("lanes");
+    road.tags.insert("highway".into(), "motorway_link".into());
+    for (k, y, dir) in [(0, -12.5, 1.), (1, 7.5, -1.)] {
+        let centre = P::Y * y;
+        let delta = P::X * dir * 71.;
+        first.id = Id::new(Kind::OsmNode, 10 + k);
+        first.geometry = Geometry::Point(centre);
+        road.id = Id::new(Kind::OsmWay, 20 + k);
+        road.geometry = Geometry::Line(vec![(30 + k, centre - delta), (10 + k, centre), (40 + k, centre + delta)]);
+        inputs.features.extend([first.clone(), road.clone()]);
+    }
+    inputs.features.sort_by_key(|f| f.id);
+    inputs
+}
+
+#[test]
+fn two_unmarked_links_share_a_measured_row_of_eight_payment_channels() {
+    let inputs = compact(true, true);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert_eq!(roads.roads.len(), 2);
+    assert!(roads.roads.iter().all(|r| r.lanes == 1 && r.width < 4.1));
+    assert_eq!(roads.toll_fans.iter().map(|f| f.channels).collect::<Vec<_>>(), [3, 5]);
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    for bank in &roads.toll_fans {
+        assert!((bank.pitch - 5.).abs() < 0.08);
+        assert!(env.platforms.iter().filter(|p| p.id == bank.booth && p.bottom < 410.).count() >= bank.channels as usize - 1);
+        clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
+        for path in bank.paths() {
+            assert!(roads.asphalt.contains(path[0]) && roads.asphalt.contains(path[1]));
+            clear_islands(&env, bank.booth, &path);
+        }
+    }
+}
+
+#[test]
+fn missing_width_and_count_need_repeated_islands_and_independent_guides() {
+    for (noses, stripes, tag) in [(false, true, None), (true, false, None),
+        (true, true, Some(("lanes", "1"))), (true, true, Some(("lane_markings", "no"))),
+        (true, true, Some(("toll", "no")))] {
+        let mut inputs = compact(noses, stripes);
+        if let Some((k, v)) = tag {
+            let link = inputs.features.iter_mut().find(|f| f.is("highway", "motorway_link")).unwrap();
+            link.tags.insert(k.into(), v.into());
+        }
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_fans.is_empty(), "{tag:?}");
+        assert!(roads.toll_centres.is_empty());
+    }
+}
+
 fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let mut counts = vec![];
     let (roads, mut ground) = map_roads::build(inputs);

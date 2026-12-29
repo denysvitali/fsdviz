@@ -156,7 +156,7 @@ struct Passage {
 }
 
 impl Passage {
-    fn new(site: &Site, i: u32, station: f64, axis: Axis, channels: u32, width: f64) -> Option<Self> {
+    fn new(site: &Site, i: u32, station: f64, axis: Axis, width: f64) -> Option<Self> {
         let metre = axis.unit.length();
         let road = site.road(i);
         let known = |i| feature(site.inputs, site.road(i).id).is_some_and(|w| w.is("covered", "yes"));
@@ -209,12 +209,12 @@ impl Passage {
                 }
             }
         }
-        // Extra payment channels must be clear in addition to the
-        // through lanes, even when their centre lines differ.
-        if channels > road.lanes {
-            for k in 0..channels {
-                let y = width / metre * (0.5 - (f64::from(k) + 0.5) / f64::from(channels));
-                paths.push(axis.rect(0., y, 2. * tips::LIMIT, 3.02));
+        // A verge island can sit in a channel of the opposing bank.
+        // Reserve all nearby payment paths as well as the through lanes.
+        for fan in &site.roads.toll_fans {
+            if !geom::overlaps(bounds, fan.apron.bounds()) { continue; }
+            for line in fan.paths() {
+                paths.extend(geom::stroke(&line, 3.02 * metre, geom::Cap::Butt).0);
             }
         }
         Some(Self { covered, lengths, traffic: Shape::union(paths) })
@@ -545,7 +545,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         let mut islands: Vec<_> = Island::verge(site, axis, half, pitch, None).into_iter().collect();
         let regular = half <= HALF_ROAD && (2.8..=6.01).contains(&pitch) && bank(site.inputs, road);
         let paved = regular && islands.is_empty() && roof.is_some();
-        let path = if regular && channels >= 2 && pitch >= 3.68 || paved { Passage::new(site, i, station, axis, channels, width) } else { None };
+        let path = if regular && channels >= 2 && pitch >= 3.68 || paved { Passage::new(site, i, station, axis, width) } else { None };
         if let Some(path) = &path {
             // A shared forecourt has no grass verge between banks. Only
             // place a cabin there under the roof and outside every path.
