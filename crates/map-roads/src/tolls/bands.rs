@@ -97,6 +97,42 @@ fn taper(strips: &[Row], width: f64, near: f64) -> Option<&[Row]> {
     matches.next().is_none().then_some(strip)
 }
 
+/// Continue the two sides of the apron into the road beyond the last
+/// bar. Round an inward kink only, keeping the paint inside the bend.
+fn shoulder(edge: &[P], end: P, sign: f64) -> Vec<P> {
+    let mut out = edge.to_vec();
+    let [.., a, b, c] = edge else { return out };
+    let chord = end - *a;
+    let inward = |p: P| sign * chord.normalize_or_zero().perp_dot(p - *a);
+    if inward(*b).min(inward(*c)) > 0.7 {
+        let control = (*b + *c) / 2.;
+        out.truncate(edge.len() - 2);
+        for i in 1..8 {
+            let t = f64::from(i) / 8.;
+            out.push(a.lerp(control, t).lerp(control.lerp(end, t), t));
+        }
+    }
+    out.push(end);
+    out
+}
+
+fn join_approach(r: &Road, s: f64, along: P, low: &[P], high: &[P]) -> Option<Polygon> {
+    // Stay on the same way and short of the nearest junction.
+    let reach = (s - 2.).min(16.);
+    if reach < 6. { return None; }
+    let (p, dir) = geom::at(&r.line, s - reach)?;
+    if dir.dot(along) < 0.92 { return None; }
+    let point = |edge: &[P], sign: f64| {
+        let end = p + dir.perp() * (sign * 0.5 * r.width);
+        let delta = end - *edge.last()?;
+        (delta.dot(along) < -4. && delta.perp_dot(along).abs() < reach * 0.66)
+            .then(|| shoulder(edge, end, sign))
+    };
+    let mut ring = point(low, -1.)?;
+    ring.extend(point(high, 1.)?.into_iter().rev());
+    Some(Polygon::new(vec![ring]))
+}
+
 pub(super) fn extend(inputs: &Inputs, net: &Network, road: &Road, fan: &mut TollFan) {
     let Some(photo) = &inputs.photo else { return };
     let (centre, along) = (fan.centre, fan.along);
@@ -108,13 +144,15 @@ pub(super) fn extend(inputs: &Inputs, net: &Network, road: &Road, fan: &mut Toll
     // Follow the main approach even if a service slip branches off at
     // the shoulder. Keep the through lane count and merge unchanged.
     let at = |d: f64, y: f64| centre - along * d + along.perp() * y;
+    let mut approach = None;
     for row in taper {
         let p = at(row.d, row.middle());
-        if !net.roads.iter().any(|r| {
-            if !r.oneway || !super::valid(r) || road.class != r.class || road.layer != r.layer { return false; }
+        let Some(hit) = net.roads.iter().filter_map(|r| {
+            if !r.oneway || !super::valid(r) || road.class != r.class || road.layer != r.layer { return None; }
             let (s, distance) = geom::project(&r.line, p);
-            distance < r.width / 2. && geom::at(&r.line, s).is_some_and(|(_, h)| h.dot(along) > 0.92)
-        }) { return; }
+            (distance < r.width / 2. && geom::at(&r.line, s)?.1.dot(along) > 0.92).then_some((r, s, distance))
+        }).min_by(|a, b| a.2.total_cmp(&b.2)) else { return };
+        approach = Some(hit);
     }
 
     // Join the measured ends of the bars to the near apron. Where a
@@ -127,12 +165,18 @@ pub(super) fn extend(inputs: &Inputs, net: &Network, road: &Road, fan: &mut Toll
             high.push(at(d, row.high + 0.3));
         }
     }
+    let Some((r, s, _)) = approach else { return };
+    let bend = join_approach(r, s, along, &low, &high);
     low.extend(high.into_iter().rev());
-    let extra = Polygon::new(vec![low]);
-    if tapers::obstructed(inputs, &extra, &road.line, road.width)
-        || inputs.features.iter().any(|f| matches!(f.geometry, Geometry::Point(p) if f.toll_stop() && extra.contains(p))) { return; }
+    let bars = taper.iter().map(|row| (row.polygon(centre, along), row.support)).collect::<Vec<_>>();
+    let clear = |extra: &Polygon| {
+        !tapers::obstructed(inputs, extra, &road.line, road.width)
+            && !inputs.features.iter().any(|f| matches!(f.geometry, Geometry::Point(p) if f.toll_stop() && extra.contains(p)))
+    };
+    let bend = bend.filter(|area| bars.iter().all(|(bar, _)| bar.rings[0].iter().all(|&p| area.contains(p))));
+    let Some(extra) = bend.into_iter().chain([Polygon::new(vec![low])]).find(clear) else { return };
     let combined = Shape::union([fan.apron.clone(), extra]);
     let [area] = combined.0.as_slice() else { return };
     fan.apron = area.clone();
-    fan.bars = taper.iter().map(|row| (row.polygon(centre, along), row.support)).collect();
+    fan.bars = bars;
 }

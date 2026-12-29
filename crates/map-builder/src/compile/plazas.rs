@@ -252,6 +252,34 @@ fn transverse_bars_measure_the_apron_without_changing_the_approach_lanes() {
 }
 
 #[test]
+fn blend_the_outer_warning_bar_into_a_bend_without_crossing_a_barrier() {
+    let mut inputs = compact_with_bars(true, true, 94., &[(48., 29.), (59., 22.), (72., 14.)], false);
+    inputs.features[1].geometry = Geometry::Line(vec![
+        (1, P::new(-94., 4.)), (4, P::new(-56., 0.)), (2, P::ZERO), (3, P::new(94., 0.)),
+    ]);
+    inputs.features.push(Feature {
+        id: Id::new(Kind::OsmWay, 8), source: 0, evidence: Evidence::Mapped,
+        geometry: Geometry::Line(vec![(21, P::new(-92., -25.)), (4, P::new(-56., 0.))]),
+        tags: [("highway".into(), "service".into()), ("oneway".into(), "yes".into())].into(),
+    });
+    let bend = P::new(-68., 9.);
+    let (roads, _) = map_roads::build(&inputs);
+    assert!(roads.asphalt.contains(bend));
+    assert!(!roads.asphalt.contains(bend + P::Y));
+    assert_eq!(roads.toll_fans[0].bars.len(), 3);
+
+    // If only the smoothed corner is obstructed, keep all three bars.
+    inputs.features.push(Feature {
+        id: Id::new(Kind::OsmWay, 9), source: 0, evidence: Evidence::Mapped,
+        geometry: Geometry::Line(vec![(22, bend), (23, bend + P::X)]),
+        tags: [("barrier".into(), "guard_rail".into())].into(),
+    });
+    let (roads, _) = map_roads::build(&inputs);
+    assert!(!roads.asphalt.contains(bend));
+    assert_eq!(roads.toll_fans[0].bars.len(), 3);
+}
+
+#[test]
 fn short_guides_and_both_verges_are_needed_before_a_nearby_split() {
     let inputs = short_plaza(true, true, 53.);
     let (roads, mut ground) = map_roads::build(&inputs);
