@@ -1349,3 +1349,33 @@ fn an_exit_at_a_tile_edge_starts_at_the_bore_height_below_the_hillside() {
         }
     }
 }
+
+#[test]
+fn a_split_bridge_inside_the_margin_uses_both_banks_over_the_valley() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let edge = west.side / 2.;
+    let mut place = Place::new(|p| {
+        let x = p.x - frame().side / 2.;
+        410. + 0.045 * x - (0.22 * (x + 70.).min(156. - x)).clamp(0., 18.)
+    });
+    for (a, b, kind) in [(-230., -80., ""), (-80., 110., "bridge=yes layer=1"),
+        (110., 164., "bridge=yes layer=1"), (164., 290., "")] {
+        place.way(&format!("highway=motorway lanes=3 {kind}"), &[[edge + a, 0.], [edge + b, 0.]]);
+    }
+    let mut joint = None::<f64>;
+    for unit in [west, east] {
+        let (roads, _) = map_roads::build(&place.inputs_for(unit));
+        let [deck] = roads.decks.as_slice() else { panic!("expected a single span") };
+        let (lat, lon) = west.unproject(P::new(edge, 0.));
+        let z = deck.height(unit.project(lat, lon));
+        assert!((z - 410.).abs() < 1., "bridge height {z}");
+        assert!((z - *joint.get_or_insert(z)).abs() < 0.01);
+        for road in roads.roads.iter().filter(|r| r.structure == Structure::Bridge) {
+            for (w, h) in road.line.windows(2).zip(road.heights.windows(2)) {
+                let grade = (h[1] - h[0]).abs() / w[0].distance(w[1]);
+                assert!(grade < 0.10, "slope {grade} near {:?}", w[0]);
+            }
+        }
+    }
+}

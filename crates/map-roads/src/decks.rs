@@ -557,10 +557,11 @@ impl<'a> Decks<'a> {
         let sign = self.sign(c);
         let n = chain.stations[chain.stations.len() - 1];
         let terrain = |p: P| self.inputs.terrain.at(p).unwrap_or(0.);
-        // At a short underground exit the terrain at the fork can be
-        // tens of metres above the road. Both ends are within the common
-        // search radius, so interpolate the actual junction heights.
-        let reference = if n <= FOLLOW && [chain.from, chain.to].iter().any(|node| !self.heads.contains(node))
+        // Every unit touching a short span sees both ends, even if the
+        // local search would stop at an intermediate way split. Use the
+        // actual junction levels. The terrain at that split can be the
+        // bottom of a valley or the hillside above an underground exit.
+        let reference = if n <= map_core::MARGIN
             && chain.roads.iter().all(|&(i, _)| matches!(tags::kind(&self.net.roads[i].class), "motorway" | "trunk")) {
             Some(ends)
         } else { self.reference(c) };
