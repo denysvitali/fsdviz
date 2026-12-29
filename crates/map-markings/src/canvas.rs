@@ -134,6 +134,19 @@ impl Canvas {
         self.tinted(ink, polygon, least, 0)
     }
 
+    /// The partition between flush tunnel decks can cut a stripe in
+    /// two. Transfer only the portion missing from this deck. Occupied
+    /// paint on either surface still takes precedence.
+    pub fn across_decks(&mut self, ink: Ink, polygon: Polygon, other: usize) {
+        let [a, b] = polygon.bounds();
+        let mut extra = Shape::from(polygon.clone());
+        if let Some(surface) = self.surface(ink.deck, (a + b) * 0.5) {
+            extra = extra.minus(surface);
+        }
+        self.put(ink, polygon, 0.);
+        for p in extra.0 { self.put(Ink { deck: Some(other), ..ink }, p, 0.); }
+    }
+
     pub fn tinted(&mut self, ink: Ink, polygon: Polygon, least: f64, rgb: u32) -> bool {
         let shape = self.free(ink.deck, &polygon);
         if shape.is_empty() || shape.area() < least * polygon.area() { return false; }

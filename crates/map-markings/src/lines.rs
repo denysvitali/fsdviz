@@ -395,10 +395,12 @@ pub fn paint(canvas: &mut Canvas, scene: &Scene, road: usize, track: &Track, lin
     let mut runs: Vec<&Run> = runs.iter().collect();
     runs.sort_by_key(|r| r.dash.is_some());
     let motorway = scene.motorway.origin(road).filter(|_| matches!(line.kind, Marking::Edge | Marking::Lane));
+    let shared = crate::bores::inner(line) && scene.roads.shared_bores.iter().any(|pair| pair.contains(&road));
     let minimum = if motorway.is_some() { 0.05 } else { 0.3 };
     for run in runs {
         let ink = Ink { material: line.material, kind: line.kind, evidence: line.evidence, confidence: 0., deck: scene.decks[road] };
-        let (piece, pitch) = run.dash.map_or((PIECE, PIECE), |[on, off]| (on, on + off));
+        let span = if shared { 4. } else { PIECE };
+        let (piece, pitch) = run.dash.map_or((span, span), |[on, off]| (on, on + off));
         let phase = if run.dash.is_some() { motorway.unwrap_or_default().rem_euclid(pitch) } else { 0. };
         for k in ((run.from + phase) / pitch).floor() as i64..=((run.to + phase) / pitch).ceil() as i64 {
             let start = k as f64 * pitch - phase;
@@ -419,7 +421,12 @@ pub fn paint(canvas: &mut Canvas, scene: &Scene, road: usize, track: &Track, lin
                 if [0.2, 0.5, 0.8].iter().all(|t| canvas.paved(ink.deck, outside(from + t * (to - from)))) { continue; }
             }
             let least = if run.dash.is_some() { 0.35 } else { 0. };
-            canvas.put(ink, track.ribbon(from, to, line.width, left), least);
+            let polygon = track.ribbon(from, to, line.width, left);
+            if let Some((other, _)) = shared.then(|| crate::bores::opposite(scene, road, (from + to) * 0.5)).flatten() {
+                canvas.across_decks(ink, polygon, other);
+            } else {
+                canvas.put(ink, polygon, least);
+            }
         }
     }
 }

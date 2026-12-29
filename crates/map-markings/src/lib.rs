@@ -3,6 +3,7 @@
 //! Paint is laid in order of importance and never overlaps: a zebra's bars,
 //! their background, measured islands and give-way teeth, stop lines, arrows,
 //! then measured lines and finally inferred lines outside junctions.
+mod bores;
 mod canvas;
 mod crossings;
 mod curves;
@@ -163,6 +164,9 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
             let path = sight.map_or(vec![], |s| s.like(&line));
             let left = |s: f64| lines::between(&path, s).unwrap_or_else(|| {
                 let offset = scene.motorway.offset(i, &line, s);
+                if road.structure == Structure::Tunnel && !roads.shared_bores.is_empty() {
+                    return bores::offset(&scene, i, s, &line, offset);
+                }
                 if let Some(taper) = roads.toll_tapers.get(&i) {
                     let extra = taper.extra(s / track.length());
                     if line.kind == Marking::Edge { return offset + line.left.signum() * extra; }
