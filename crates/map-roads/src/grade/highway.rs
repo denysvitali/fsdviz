@@ -85,12 +85,41 @@ impl Profile {
         }
     }
 
+    /// When a motorway forks at a tunnel mouth there is no single
+    /// approach for Profile::head to follow. Carry the same terrain
+    /// bound back along each arm so the roof cannot lift the fork.
+    fn split_portals(&self, heights: &mut [f64]) {
+        for (i, s) in self.samples.iter().enumerate() {
+            if !s.portal || !s.highway || s.head.is_some() || self.links[i].len() < 2 { continue; }
+            for &first in &self.links[i] {
+                let (mut a, mut edge, mut distance) = (i, first, 0.);
+                let mut arm = vec![];
+                loop {
+                    let (b, d) = edge;
+                    if !self.samples[b].highway || self.samples[b].portal { break; }
+                    arm.push((a, b, d));
+                    distance += d;
+                    if distance >= super::START { break; }
+                    let [left, right] = self.links[b][..] else { break };
+                    edge = if left.0 == a { right } else { left };
+                    a = b;
+                }
+                let mut level = f64::INFINITY;
+                for (a, b, d) in arm.into_iter().rev() {
+                    level = level.min(self.samples[b].terrain) + 0.075 * d;
+                    heights[a] = heights[a].min(level - self.cuts[a]);
+                }
+            }
+        }
+    }
+
     /// Project onto a maximum slope along each piece. A junction is a
     /// shared sample, so the limit continues across changes of lane count,
     /// ramp splits and OSM way boundaries. Don't fill a clearance cut or
     /// pull a tunnel entrance up. Prefer retaining the high abutment where
     /// possible, leaving a little freedom on short bridge-to-tunnel links.
     pub(super) fn limit_grades(&self, heights: &mut [f64]) {
+        self.split_portals(heights);
         // Sharing the correction between neighbours can leave a long
         // climb too steep even after many passes. Finish by propagating
         // the reachable height from the low end. Each pass then carries
@@ -461,6 +490,32 @@ mod tests {
             assert!(ground.floor(P::new(x, 3.3)) > 399.);
             assert!(ground.floor(P::new(x, 6.6)) < 395.);
         }
+    }
+
+    #[test]
+    fn a_fork_at_a_tunnel_mouth_uses_the_exposed_approaches() {
+        let mut inputs = fixture::town();
+        let mut bore = way(1, "motorway", "7", vec![(1, P::new(-100., 0.)), (2, P::ZERO)]);
+        bore.tags.insert("tunnel".into(), "yes".into());
+        inputs.features = vec![
+            bore,
+            way(2, "motorway", "7", vec![(2, P::ZERO), (3, P::new(6., 0.))]),
+            way(3, "motorway", "7", vec![(3, P::new(6., 0.)), (4, P::new(120., 0.))]),
+            way(4, "motorway_link", "4", vec![(2, P::ZERO), (5, P::new(110., 35.))]),
+        ];
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+        // The measured roof extends past a change of way on the main road.
+        for s in &mut profile.samples {
+            s.terrain = if s.at.x < 12. { 406. } else { 400. };
+        }
+        let mouth = profile.node(2).unwrap();
+        let reachable = 400. + 0.075 * (12. + super::super::STEP);
+        assert!(profile.levels()[mouth] <= reachable);
+        profile.cut(&[(mouth, 0.)], 2., 20.);
+        let levels = profile.levels();
+        assert!(levels[mouth] <= reachable - 2.);
+        assert!((levels[profile.node(4).unwrap()] - 400.).abs() < 0.01);
     }
 
     #[test]
