@@ -170,13 +170,33 @@ pub(super) fn crossings(
     }
 }
 
-/// A lower tunnel with a very short run to its mouth may not have the
-/// grade left to pass beneath the crossing. Ease the missing height into
-/// the ground approach. Several overhead decks share a single correction.
-pub(super) fn mouths(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], profile: &Profile) -> BTreeMap<usize, f64> {
+/// A short reach to a portal can put the grade limit in conflict
+/// with the clearance constraint. Use the solved heights to lower the
+/// surface road below a bridge or the approach to a lower tunnel.
+pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], profile: &Profile) -> BTreeMap<usize, f64> {
     let mut cuts = BTreeMap::new();
     for (c, chain) in decks.chains.iter().enumerate() {
-        if decks.sign(c) > 0. || !affects_highway(decks, c) { continue; }
+        if !affects_highway(decks, c) { continue; }
+        if decks.sign(c) > 0. {
+            // A ramp out of a tunnel can already be climbing at the
+            // limit. Lower the road underneath when the solved exit
+            // still leaves too little headroom for its lanes.
+            for pass in &decks.passes[c] {
+                let Some(road) = decks.net.roads.get(pass.line) else { continue };
+                if !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
+                let top = interpolate(&chain.stations, &levels[c], pass.station);
+                let height = top - street(decks, ground, pass, 1.);
+                if height >= CLEAR - 0.2 { continue; }
+                let rise = (GRADE * pass.half / decks.net.frame.metre(pass.at)).min(1.2);
+                let short = (CLEAR + rise - height).min(6.);
+                for (index, _) in profile.around(pass.line, pass.at) {
+                    let depth = profile.depth(index) + short;
+                    let value = cuts.entry(index).or_insert(0f64);
+                    *value = value.max(depth);
+                }
+            }
+            continue;
+        }
         for pass in &decks.passes[c] {
             let goal = if let Some(o) = pass.line.checked_sub(decks.net.roads.len()) {
                 -stacked(decks, levels, c, pass, o) - 0.12

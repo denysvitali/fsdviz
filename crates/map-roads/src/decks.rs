@@ -87,11 +87,9 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
         ground = profile.shape(bare);
     }
     let mut levels = decks.levels(&ground, &groups);
-    // Only after the upper deck and street cuts have settled can we tell
-    // if a lower tunnel needs a deeper approach to clear them.
-    let mouths = grades::mouths(&decks, &ground, &levels, profile);
-    if !mouths.is_empty() {
-        for (index, depth) in mouths {
+    let cuts = grades::corrections(&decks, &ground, &levels, profile);
+    if !cuts.is_empty() {
+        for (index, depth) in cuts {
             profile.cut(&[(index, 0.)], depth, LANDING);
         }
         ground = profile.shape(bare);

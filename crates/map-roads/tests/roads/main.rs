@@ -1859,3 +1859,47 @@ fn a_street_cut_beneath_a_bridge_still_has_room_for_the_motorway_tunnel_below() 
         assert!(gap > 4.6, "bridge at {q}: {gap}");
     }
 }
+
+#[test]
+fn a_small_roundabout_on_the_edge_of_a_motorway_cut_is_supported_by_the_bridge() {
+    for (y, expected) in [(-5., 2), (-15., 0)] {
+        let mut place = Place::new(|p| 400. - 5.8 * (1. - (p.y.abs() - 3.) / 3.).clamp(0., 1.));
+        let ring = (0..=16).map(|i| {
+            let angle = f64::from(i) / 16. * TAU;
+            [-6. * angle.sin(), y - 6. + 6. * angle.cos()]
+        }).collect::<Vec<_>>();
+        place.way("highway=motorway lanes=2 cutting=yes", &[[-180., 0.], [180., 0.]])
+            .way("highway=tertiary", &[[0., 160.], [0., 75.]])
+            .way("highway=tertiary bridge=yes layer=1", &[[0., 75.], [0., y + 1.]])
+            .way("highway=tertiary", &[[0., y + 1.], [0., y]])
+            .way("highway=tertiary width=5.5 junction=roundabout", &ring)
+            .way("highway=tertiary", &[ring[4], [-75., y - 6.]])
+            .way("highway=tertiary", &[ring[12], [75., y - 6.]]);
+        let (roads, ground) = place.build();
+        check(&roads, &ground);
+        let raised = roads.roads.iter().filter(|r| r.roundabout && r.structure == Structure::Bridge).count();
+        assert_eq!(raised, expected);
+        let bridge = roads.decks.iter().find(|d| d.asphalt.contains(P::ZERO)).unwrap();
+        assert!(bridge.height(P::ZERO) - ground.floor(P::ZERO) > 4.7);
+    }
+}
+
+#[test]
+fn a_skew_ramp_climbing_from_a_tunnel_clears_the_link_beneath_it() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway_link lanes=1", &[[-150., 0.], [-60., 0.]])
+        .way("highway=motorway_link lanes=1 tunnel=yes layer=-1", &[[-60., 0.], [0., 0.]])
+        .way("highway=motorway_link lanes=1 bridge=yes layer=1", &[[0., 0.], [140., 0.]])
+        .way("highway=motorway_link lanes=1", &[[140., 0.], [260., 0.]])
+        .way("highway=tertiary", &[[-25., -90.], [-25., 90.]])
+        .way("highway=motorway_link lanes=1", &[[-10., -52.], [18., -5.], [178., 31.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    check_motorway_grades(&roads);
+    let bridge = roads.decks.iter().find(|d| d.structure == Structure::Bridge).unwrap();
+    for x in [34., 40., 46.] {
+        let p = P::new(x, -5. + (x - 18.) * 0.225);
+        let gap = bridge.height(p) - ground.floor(p);
+        assert!(gap > 4.7, "ramp at {p}: {gap}");
+    }
+}

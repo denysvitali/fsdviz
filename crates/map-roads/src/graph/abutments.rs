@@ -41,6 +41,7 @@ fn approach(net: &Network, arms: &[Arm]) -> Option<(Arm, Arm, Option<Arm>)> {
 }
 
 pub(super) fn fit(net: &mut Network) {
+    circles(net);
     let mut moves = vec![];
     let mut ground = None;
     for arms in net.arms.values() {
@@ -184,4 +185,49 @@ fn update(net: &mut Network, arm: Arm, mut line: Vec<P>, change: f64) {
     }
     net.roads[arm.road].line = line;
     net.refresh_arms(arm.road);
+}
+
+/// A bridge can finish on the lip of a small roundabout, with too little
+/// ground between the mapped end and the ring for the approach to touch
+/// down. Carry the two adjoining arcs on the slab if they overlap the cut.
+fn circles(net: &mut Network) {
+    let mut raised = vec![];
+    let mut ground = None;
+    for arms in net.arms.values() {
+        let Some((deck, bank, None)) = approach(net, arms) else { continue };
+        let bridge = &net.roads[deck.road];
+        let stub = &net.roads[bank.road];
+        let m = net.frame.metre(stub.line[0]);
+        if bridge.structure != Structure::Bridge || geom::length(&stub.line) > 6. * m || stub.roundabout { continue; }
+        let node = if bank.start { stub.to } else { stub.from };
+        let ring = &net.arms[&node];
+        if ring.len() != 3 { continue; }
+        let mut arcs = ring.iter().filter(|a| a.road != bank.road).map(|a| a.road);
+        let (Some(a), Some(b)) = (arcs.next(), arcs.next()) else { continue };
+        if a == b || ![a, b].iter().all(|&i| {
+            let r = &net.roads[i];
+            r.structure == Structure::Ground && r.roundabout && geom::length(&r.line) < 24. * m
+        }) { continue; }
+        let index = ground.get_or_insert_with(|| Index::roads(&net.roads));
+        let line = net.outward(deck);
+        let overlap = geom::slice(&line, 0., 12. * m).windows(2).any(|w| {
+            index.segments(geom::bounds(w)).into_iter().any(|(i, j)| {
+                let r = &net.roads[i];
+                if !highway(r) || r.structure != Structure::Ground || cross([w[0], w[1]], [r.line[j], r.line[j + 1]]).is_none() { return false; }
+                [a, b].iter().all(|&k| {
+                    let arc = &net.roads[k];
+                    let (near, far) = if arc.from == node { (arc.line[0], *arc.line.last().unwrap()) } else { (*arc.line.last().unwrap(), arc.line[0]) };
+                    let reach = (arc.width + r.width) / 2. + EDGE * m;
+                    geom::project(&r.line, near).1 < reach && geom::project(&r.line, far).1 > reach
+                })
+            })
+        });
+        if overlap { raised.push(([bank.road, a, b], bridge.layer)); }
+    }
+    for (group, layer) in raised {
+        for i in group {
+            net.roads[i].structure = Structure::Bridge;
+            net.roads[i].layer = layer;
+        }
+    }
 }
