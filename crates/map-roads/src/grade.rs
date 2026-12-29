@@ -50,6 +50,7 @@ struct Sample {
     weight: f64,
     /// Who keeps its level where the grid can't do justice to two roads.
     priority: f64,
+    mainline: bool,
     /// Neighbours along the same or the continuing road.
     pair: Option<[(usize, f64); 2]>,
     /// A bridge or tunnel begins at a place, in a direction.
@@ -110,7 +111,7 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, pair: None, head: None, portal: false });
+                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, mainline: false, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -118,6 +119,7 @@ impl Profile {
                 it.samples[id].half = it.samples[id].half.max(half);
                 it.samples[id].reach = it.samples[id].reach.max(reach);
                 it.samples[id].priority = it.samples[id].priority.max(priority);
+                it.samples[id].mainline |= matches!(road.class.as_str(), "motorway" | "trunk");
                 if let Some(&before) = it.roads[i].last() {
                     let d = it.apart(before, id);
                     it.links[before].push((id, d));
@@ -164,24 +166,27 @@ impl Profile {
         self.samples[id].pair = None;
         self.samples[id].portal = net.roads[structure.road].structure == Structure::Tunnel;
         if let [arm] = ground {
+            let mainline = self.samples[id].mainline && matches!(net.roads[structure.road].class.as_str(), "motorway" | "trunk");
+            let reach = if mainline { 60. } else { 20. };
             // A change of way (often just a lane count) needn't end the
             // approach. Follow the ground samples up to the first junction.
             let mut approach = vec![(id, 0.)];
             let mut current = **arm;
             let mut distance = 0.;
-            while distance < 20. {
+            while distance < reach {
                 let samples = &self.roads[current.road];
                 for i in 1..samples.len() {
                     let k = samples[if current.start { i } else { samples.len() - 1 - i }];
                     distance += self.apart(approach.last().unwrap().0, k);
                     approach.push((k, distance));
-                    if distance >= 20. { break; }
+                    if distance >= reach { break; }
                 }
                 let road = &net.roads[current.road];
                 let node = if current.start { road.to } else { road.from };
                 let [a, b] = net.arms[&node][..] else { break };
                 current = if a.road == current.road { b } else { a };
                 if net.roads[current.road].structure != Structure::Ground { break; }
+                if mainline && !matches!(net.roads[current.road].class.as_str(), "motorway" | "trunk") { break; }
             }
             let line: Vec<_> = approach.iter().map(|&(k, _)| self.samples[k].at).collect();
             if geom::length(&line) > 16. * m {
@@ -193,6 +198,19 @@ impl Profile {
                     for &(k, d) in &approach {
                         if d < 8. { self.samples[k].terrain = level + (a - level) * d / 8.; }
                     }
+                }
+            }
+            // A hillside can reach well beyond the portal in a coarse
+            // terrain grid. Continue a plausible approach from farther
+            // back, lowering only towards a tunnel and raising only
+            // towards a bridge. Clearance cuts still apply afterwards.
+            if mainline {
+                for pair in approach.windows(2).rev() {
+                    let [(a, da), (b, db)] = [pair[0], pair[1]];
+                    let z = self.samples[b].terrain;
+                    let rise = 0.075 * (db - da);
+                    let old = self.samples[a].terrain;
+                    self.samples[a].terrain = if self.samples[id].portal { old.min(z + rise) } else { old.max(z - rise) };
                 }
             }
             // Ground beyond the end isn't the road's.
@@ -511,7 +529,12 @@ impl Profile {
             });
         };
         for (id, s) in self.samples.iter().enumerate().filter(|s| mine(s.0)) {
-            visit(s.at, s.half, s.reach, s.weight * s.priority, s.head, levels[id]);
+            // The triangle carrying a deck end may have its far corner a
+            // full cell beyond that end. Keep its weight up until then.
+            let head = s.head.map(|(p, out)| {
+                if s.mainline && s.at == p { (p + out * ground.step, out) } else { (p, out) }
+            });
+            visit(s.at, s.half, s.reach, s.weight * s.priority, head, levels[id]);
             // Halfway to the next, so that the sum hardly depends on where
             // the samples are.
             for &(next, d) in &self.links[id] {
@@ -526,6 +549,17 @@ impl Profile {
     /// the top of its walls.
     fn settle(&self, ground: &mut Ground, sheet: &Sheet, levels: &[f64], mine: impl Fn(usize) -> bool, banks: &[Bank], holes: &[bool]) {
         let mut points: Vec<(P, f64, f64)> = banks.iter().map(|b| (b.at, b.level, 0.4)).collect();
+        // The last few metres can cross a triangle untouched by the last
+        // midpoint. Constrain the shared edge all the way across the deck.
+        for &i in self.nodes.values() {
+            let s = &self.samples[i];
+            let Some((end, out)) = s.head else { continue };
+            if s.mainline && end == s.at && mine(i) {
+                for off in [-0.9, -0.45, 0., 0.45, 0.9] {
+                    points.push((end + out.perp() * s.half * off, levels[i], s.priority));
+                }
+            }
+        }
         for road in &self.roads {
             for w in road.windows(2).filter(|w| mine(w[0]) && mine(w[1])) {
                 let (a, b) = (&self.samples[w[0]], &self.samples[w[1]]);

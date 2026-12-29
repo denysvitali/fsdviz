@@ -1125,3 +1125,41 @@ fn a_skew_motorway_bridge_clears_the_cut_at_both_outer_corners() {
         assert!(roads.decks[0].height(P::ZERO) - ground.floor(P::ZERO) >= 4.7);
     }
 }
+
+#[test]
+fn the_bore_does_not_pull_a_motorway_up_to_the_hillside_at_its_mouth() {
+    // The portal crosses triangles with a vertex above the entrance.
+    for offset in [0., 2., 4., 6.] {
+        let mut place = Place::new(|p| 400. + ((p.x - 0.64 * p.y - 3.) * 3.).clamp(0., 20.));
+        let at = |x: f64| [x + offset, -0.64 * x];
+        place.way("highway=motorway lanes=2", &[at(-112.), at(0.)])
+            .way("highway=motorway lanes=2 tunnel=yes layer=-1", &[at(0.), at(320.)]);
+        let (_, ground) = place.build();
+        let dir = P::new(1., -0.64).normalize();
+        for side in [-1.875, 0., 1.875] {
+            let end = P::new(offset, 0.) + dir.perp() * side;
+            for d in 0..=10 {
+                let p = end - dir * (d as f64);
+                let z = ground.floor(p);
+                assert!((z - 400.).abs() < 0.35, "{offset} {side} {d}: {z:.3} m");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wide_terrain_transition_does_not_grade_the_approach_like_the_hill() {
+    // The DEM already rises 30 m before the tunnel. The approach is
+    // divided by a lane change and the crest extends into the bore.
+    let mut place = Place::new(|p| 400. + ((p.x + 30.) * 0.4).clamp(0., 10.) + p.x.clamp(0., 9.));
+    place.way("highway=motorway lanes=3", &[[-144., 0.], [-12., 0.]])
+        .way("highway=motorway lanes=2", &[[-12., 0.], [0., 0.]])
+        .way("highway=motorway lanes=2 tunnel=yes layer=-1", &[[0., 0.], [280., 0.]]);
+    let (_, ground) = place.build();
+    for i in -60..=0 {
+        let p = P::new(f64::from(i), 0.);
+        let slope = (ground.floor(p) - ground.floor(p - P::X)).abs();
+        assert!(slope < 0.12, "{i} m before portal: {slope:.3}");
+    }
+    assert!(ground.floor(P::ZERO) < 404.);
+}
