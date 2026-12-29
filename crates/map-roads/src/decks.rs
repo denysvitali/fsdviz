@@ -350,17 +350,33 @@ impl<'a> Decks<'a> {
                 if n < 2. * RISE * m { room = room.max(a + (b - a) * pass.station / n); }
                 let road = &self.net.roads[pass.line];
                 let under = pass.under.min(24. * m);
-                // A sloping road reaches the edge of a wide, skew bridge
-                // well before the centreline crossing. Clear both edges.
+                // A sloping road reaches the edge of a wide, skew crossing
+                // well before the centreline. Clear both edges.
+                let reach = road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + EDGE;
+                let separate = ends.iter().all(|e| geom::project(&road.line, e.1).1 > reach);
+                let underpass = tunnel && separate && matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link");
                 let mut below = ground.floor(pass.at);
-                if !tunnel {
+                if !tunnel || underpass {
                     let s = geom::project(&road.line, pass.at).0;
                     let last = geom::length(&road.line);
                     for x in [s - under, s + under] {
                         if let Some((p, _)) = geom::at(&road.line, x.clamp(0., last)) {
-                            below = below.max(ground.floor(p));
+                            below = if tunnel { below.min(ground.floor(p)) } else { below.max(ground.floor(p)) };
                         }
                     }
+                }
+                if underpass {
+                    // Each ramp has its own cut beyond the carriageway. A
+                    // low mouth mustn't leave the high one poking through
+                    // the outside lane, even on a very short tunnel.
+                    for i in 0..2 {
+                        if !near[i] { continue; }
+                        let slope = GRADE * (away[i] - pass.half / m).max(0.);
+                        let short = cover - below - [a, b][i] - slope;
+                        if short < 0.3 { continue; }
+                        portals[i] = (portals[i].0.max(short.min(cover)), portals[i].1.max(short));
+                    }
+                    continue;
                 }
                 let short = below * sign + if tunnel { cover } else { CLEAR } - room;
                 if short < 0.3 { continue; }
@@ -374,8 +390,6 @@ impl<'a> Decks<'a> {
                     // A cut with its own walls and floor can go all the way
                     // down, even a metre from the abutment. Keep the gentler
                     // slope where either end would sit inside that cut.
-                    let reach = road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + EDGE;
-                    let separate = ends.iter().all(|e| geom::project(&road.line, e.1).1 > reach);
                     let depth = if separate { short } else { depth };
                     let flat = ROUND + under / m;
                     wants.push(Want { at: pass.at, depth: depth.min(CLEAR), short, flat, what: "bridge", road: Some(pass.line), node: 0 });

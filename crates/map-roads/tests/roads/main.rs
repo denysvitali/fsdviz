@@ -1049,3 +1049,28 @@ fn a_toll_approach_spreads_across_split_ways_and_stops_at_a_guardrail() {
     let (ordinary, _) = place.build();
     assert!(!ordinary.asphalt.contains(P::new(-60., 22.)));
 }
+
+#[test]
+fn the_rising_side_of_a_short_underpass_leaves_every_motorway_lane_covered() {
+    // The underpass comes up at a junction just beyond the outside lane.
+    // A profile starting at the centre crossing would cut into its asphalt.
+    let mut place = Place::new(flat);
+    place.way("highway=unclassified", &[[-110., 0.], [-15., 0.]])
+        .way("highway=unclassified width=5.6 tunnel=yes layer=-1", &[[-15., 0.], [12., 0.]])
+        .way("highway=unclassified", &[[12., 0.], [18., 0.]])
+        .way("highway=unclassified", &[[18., 68.], [18., 0.], [18., -68.]]);
+    for x in [-5.5, 5.5] {
+        place.way("highway=motorway lanes=2 width=7.5", &[[x - 25., -100.], [x + 25., 100.]]);
+    }
+    let (roads, ground) = place.build();
+    let tunnel = &roads.decks[0];
+    for x in [-5.5, 5.5] {
+        for offset in [-3.75, -1.875, 0., 1.875, 3.75] {
+            for y in [-3., 0., 3.] {
+                let p = P::new(x + offset + y * 0.25, y);
+                let depth = ground.floor(p) - tunnel.height(p);
+                assert!(depth >= tunnel.bore.low + Bore::COVER, "at {p:?} only {depth:.2} m");
+            }
+        }
+    }
+}
