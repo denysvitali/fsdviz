@@ -55,6 +55,43 @@ fn clear_lanes(env: &Environment, lanes: u32, width: f64) {
 }
 
 #[test]
+fn measured_island_ends_respect_side_roads_and_need_a_row_of_triangles() {
+    let mut inputs = plaza();
+    roof(&mut inputs, &[], 12.);
+    let mut paint = vec![];
+    for (x, sign) in [(-22., -1.), (18., 1.)] {
+        for y in [-5., 0., 5.] {
+            paint.push(map_core::Paint {
+                // Ring winding and the first corner are immaterial.
+                polygon: Polygon::new(vec![vec![at(x + 8. * sign, y), at(x, y + 0.8), at(x, y - 0.8)]]),
+                kind: map_core::Marking::Hatch, rgb: 0, deck: None, confidence: 0.95,
+                evidence: Evidence::Detected, material: Material::PaintWhite,
+            });
+        }
+    }
+    for w in &mut inputs.features[1..=2] { w.tags.insert("width".into(), "20".into()); }
+    let render = |inputs: &Inputs, n| {
+        let (roads, mut ground) = map_roads::build(inputs);
+        crate::build_with_paint(inputs, &roads, &mut ground, &paint[..n])
+    };
+    let ends = |env: &Environment, x| islands(env).iter().filter(|p| [-5., 0., 5.].iter().any(|&y| p.polygon.contains(at(x, y)))).count();
+    let env = render(&inputs, 6);
+    assert_eq!(ends(&env, -21.), 3);
+    assert_eq!(ends(&env, 17.), 3);
+    assert_eq!(ends(&env, 19.), 0);
+    assert_eq!(ends(&render(&inputs, 5), 12.), 0);
+    for y in [-7.5, -2.5, 2.5, 7.5] {
+        let path = stroke(&[at(-25., y), at(25., y)], 3., Cap::Butt);
+        for p in islands(&env) { assert!(path.and(&Shape::from(p.polygon.clone())).is_empty()); }
+    }
+    inputs.features.push(feature(Id::new(Kind::OsmWay, 8), &[("highway", "service")],
+        Geometry::Line(vec![(15, at(-15., -25.)), (16, at(-15., 25.))])));
+    let env = render(&inputs, 6);
+    assert_eq!(ends(&env, -15.), 0);
+    assert_eq!(ends(&env, 17.), 3);
+}
+
+#[test]
 fn one_mapped_roof_spans_the_split_link_and_all_four_lanes_stay_clear() {
     let mut inputs = plaza();
     roof(&mut inputs, &[], 12.);

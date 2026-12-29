@@ -51,6 +51,16 @@ fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes:
     }
 }
 
+/// Trace the bent approaches as well as the short straight stretch under
+/// the roof. Each channel needs space all the way past the island ends.
+fn clear_islands(env: &Environment, id: Id, line: &[P]) {
+    let path = geom::stroke(line, 2.96, geom::Cap::Butt);
+    for p in env.platforms.iter().filter(|p| p.id == id && p.material == Material::Concrete) {
+        if !geom::overlaps(path.bounds(), p.polygon.bounds()) { continue; }
+        assert!(path.and(&Shape::from(p.polygon.clone())).is_empty(), "obstructed approach at {id:?}");
+    }
+}
+
 #[test]
 fn measured_channels_share_the_apron_with_two_through_lanes() {
     let inputs = synthetic(true, true);
@@ -105,6 +115,14 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
             && m.evidence == Evidence::Detected && m.polygon.rings[0].len() == 3 && m.polygon.area() >= 2.
             && gates.iter().any(|&(_, p)| p.distance(m.polygon.centroid()) < 65.)).count();
         assert!(triangles >= 3, "{name} missing payment island markings");
+        let extended = env.platforms.iter().filter(|p| p.material == Material::Concrete
+            && gates.iter().any(|&(id, _)| p.id == id)
+            && p.polygon.rings[0].len() > 4 && {
+                let [a, b] = p.polygon.bounds();
+                a.distance(b) > 15.
+            }).count();
+        println!("{name} {extended} extended islands");
+        assert!(extended >= 3, "{name} missing island extensions");
     }
     if name == "it/a1-milano-sud" {
         let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
@@ -126,6 +144,13 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         }
         assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");
         clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes));
+        for r in roads.roads.iter().filter(|r| r.structure == road.structure && r.lanes == road.lanes
+            && (r.width - road.width).abs() < 0.15 && geom::project(&r.line, q).1 < 28.) {
+            for lane in 0..r.lanes {
+                let offset = (0.5 - (f64::from(lane) + 0.5) / f64::from(r.lanes)) * r.width;
+                clear_islands(&env, id, &geom::offset(&r.line, offset));
+            }
+        }
         let nearby = paint.paint.iter().filter(|m| matches!(m.kind, Marking::Edge | Marking::Lane)
             && m.polygon.centroid().distance(q) < 60.).count();
         assert!(nearby >= road.lanes as usize, "{name} missing toll paint");
@@ -133,6 +158,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     }
     for fan in &roads.toll_fans {
         clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch);
+        for line in fan.paths() { clear_islands(&env, fan.booth, &line); }
         println!("{name} {} payment channels at {:.2} m", fan.channels, fan.pitch);
     }
     counts

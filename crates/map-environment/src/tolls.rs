@@ -7,6 +7,7 @@ use map_core::{Barrier, Building, Evidence, Feature, Geometry, Id, Inputs, Marki
 use std::collections::BTreeSet;
 
 mod median;
+mod tips;
 
 // Even a 110 m carriageway or a roof over opposing banks can cross a
 // unit edge. Keep the whole structure within the 250 m input margin.
@@ -150,7 +151,7 @@ fn backward(inputs: &Inputs, road: &Road) -> Option<u32> {
 /// under the eaves. Follow at most one matching way on either end.
 struct Passage {
     covered: bool,
-    half: f64,
+    lengths: [f64; 2],
     traffic: Shape,
 }
 
@@ -161,12 +162,12 @@ impl Passage {
         let known = |i| feature(site.inputs, site.road(i).id).is_some_and(|w| w.is("covered", "yes"));
         let mut covered = known(i);
         let mut ways = vec![i];
-        let mut half = 6. * metre;
+        let mut lengths = [tips::LIMIT; 2];
         for (start, node, point, dist) in [
             (true, road.from, *road.line.first()?, station),
             (false, road.to, *road.line.last()?, geom::length(&road.line) - station),
         ] {
-            if dist >= 8. * metre { continue; }
+            if dist >= (tips::LIMIT + 2.) * metre { continue; }
             let mut adjacent = site.lines.around([point, point]).into_iter().filter(|&j| {
                 let r = site.road(j);
                 i != j && (r.from == node || r.to == node)
@@ -182,20 +183,21 @@ impl Passage {
                 covered |= dist < 0.6 * metre && known(j);
                 ways.push(j);
             }
-            half = half.min(dist + next.map_or(0., |j| geom::length(&site.road(j).line)));
+            let end = dist + next.map_or(0., |j| geom::length(&site.road(j).line));
+            lengths[usize::from(!start)] = (end / metre).min(tips::LIMIT);
         }
-        if half < 3.2 * metre { return None; }
+        if lengths.iter().any(|&d| d < 3.2) { return None; }
 
         // Keep a full three metres clear along each actual offset path,
         // including the mitres at bends. Reserve other ways at full width,
         // even when the centre of the opposing bank is many lanes away.
-        let reach = width / 2. + (HALF_ROAD + 6.) * metre;
+        let reach = width / 2. + (HALF_ROAD + tips::LIMIT) * metre;
         let bounds = [axis.centre - reach, axis.centre + reach];
         let window = Shape::from(Polygon::rectangle(bounds));
         let mut paths = vec![];
         for j in site.lines.around(bounds) {
             let r = site.road(j);
-            if project(&r.line, axis.centre).1 > (width + r.width) / 2. + 6. * metre { continue; }
+            if project(&r.line, axis.centre).1 > (width + r.width) / 2. + tips::LIMIT * metre { continue; }
             for line in window.clip(&r.line, true) {
                 if ways.contains(&j) {
                     for k in 0..r.lanes {
@@ -212,17 +214,17 @@ impl Passage {
         if channels > road.lanes {
             for k in 0..channels {
                 let y = width / metre * (0.5 - (f64::from(k) + 0.5) / f64::from(channels));
-                paths.push(axis.rect(0., y, 12., 3.02));
+                paths.push(axis.rect(0., y, 2. * tips::LIMIT, 3.02));
             }
         }
-        Some(Self { covered, half: half / metre, traffic: Shape::union(paths) })
+        Some(Self { covered, lengths, traffic: Shape::union(paths) })
     }
 }
 
 struct Island {
     axis: Axis,
     width: f64,
-    half: f64,
+    lengths: [f64; 2],
     outline: Polygon,
     bottom: f64,
     top: f64,
@@ -232,29 +234,33 @@ impl Island {
     /// Check the actual tapers against the lane paths. On the verge
     /// overlapping discs keep even the corners off the asphalt.
     fn fit(site: &Site, axis: Axis, width: f64, passage: Option<&Passage>) -> Option<Self> {
+        [5.2, 3.2].into_iter().find_map(|n| Self::check(site, axis, width, passage, [n; 2]))
+    }
+
+    fn check(site: &Site, axis: Axis, width: f64, passage: Option<&Passage>, lengths: [f64; 2]) -> Option<Self> {
         let radius = (width / 2.).hypot(0.2) * axis.unit.length();
-        [13, 8].into_iter().find_map(|n| {
-            let half = f64::from(n) * 0.4;
-            let outline = Self::outline(axis, half, width);
-            if let Some(path) = passage {
-                if half > path.half || !path.traffic.and(&Shape::from(outline.clone())).is_empty() { return None; }
+        let outline = Self::outline(axis, lengths, width);
+        if let Some(path) = passage {
+            if lengths.iter().zip(path.lengths).any(|(&n, max)| n > max)
+                || !path.traffic.and(&Shape::from(outline.clone())).is_empty() { return None; }
+        }
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        let length = lengths[0] + lengths[1];
+        let steps = (length / 0.4).ceil() as u32;
+        for j in 0..=steps {
+            let x = length * f64::from(j) / f64::from(steps) - lengths[0];
+            let p = axis.point(x, 0.);
+            // A seam can open between two butt ends at a slight bend.
+            let fits = if passage.is_some() { site.asphalt.within(p, 0.02 * axis.unit.length()) } else { !site.asphalt.within(p, radius) };
+            if !fits || site.keep.within(p, radius) || site.built(p, radius, 3.)
+                || site.wet.within(p, radius) || site.walks.within(p, radius) { return None; }
+            for y in [-width / 2., 0., width / 2.] {
+                let h = site.ground.floor(axis.point(x, y));
+                low = low.min(h);
+                high = high.max(h);
             }
-            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-            for j in -n..=n {
-                let x = f64::from(j) * 0.4;
-                let p = axis.point(x, 0.);
-                // A seam can open between two butt ends at a slight bend.
-                let fits = if passage.is_some() { site.asphalt.within(p, 0.02 * axis.unit.length()) } else { !site.asphalt.within(p, radius) };
-                if !fits || site.keep.within(p, radius) || site.built(p, radius, 3.)
-                    || site.wet.within(p, radius) || site.walks.within(p, radius) { return None; }
-                for y in [-width / 2., 0., width / 2.] {
-                    let h = site.ground.floor(axis.point(x, y));
-                    low = low.min(h);
-                    high = high.max(h);
-                }
-            }
-            (high - low < 0.55).then_some(Self { axis, width, half, outline, bottom: low - 0.1, top: high + 0.17 })
-        })
+        }
+        (high - low < 0.55).then_some(Self { axis, width, lengths, outline, bottom: low - 0.1, top: high + 0.17 })
     }
 
     fn verge(site: &Site, axis: Axis, half: f64, pitch: f64, paved: Option<&Passage>) -> Option<Self> {
@@ -310,10 +316,10 @@ const GRAPHITE: u32 = 0x303c45;
 const CONCRETE: u32 = 0xbab8ae;
 
 impl Island {
-    fn outline(a: Axis, end: f64, w: f64) -> Polygon {
+    fn outline(a: Axis, [back, end]: [f64; 2], w: f64) -> Polygon {
         let edge = |side: f64| [
-            a.point(-end, side * 0.12 * w), a.point(-end + 0.3, side * 0.31 * w),
-            a.point(1.25 - end, side * w / 2.), a.point(end - 1.25, side * w / 2.),
+            a.point(-back, side * 0.12 * w), a.point(-back + 0.3, side * 0.31 * w),
+            a.point(1.25 - back, side * w / 2.), a.point(end - 1.25, side * w / 2.),
             a.point(end - 0.3, side * 0.31 * w), a.point(end, side * 0.12 * w),
         ];
         Polygon::new(vec![edge(-1.).into_iter().chain(edge(1.).into_iter().rev()).collect()])
@@ -339,7 +345,7 @@ impl Island {
         }
         // A skewed eave can leave only one of the posts under the roof.
         let girder = roof.and_then(|r| {
-            let beam = [2. * self.half - 1.2, 4.6].map(|l| a.rect(0., 0., l, 0.42)).into_iter().find(|beam| r.covers(beam))?;
+            let beam = [2. * self.lengths[0].min(self.lengths[1]) - 1.2, 4.6].map(|l| a.rect(0., 0., l, 0.42)).into_iter().find(|beam| r.covers(beam))?;
             parts.add(beam, r.bottom - 0.4, r.bottom - 0.08, Material::Metal, STEEL);
             for sign in [-1., 1.] {
                 parts.add(a.rect(sign * 1.86, 0., 0.64, 0.4), r.bottom - 0.08, r.bottom, Material::Metal, GRAPHITE);
@@ -350,7 +356,7 @@ impl Island {
         for sign in [-1., 1.] {
             // Tapered concrete crash cushion, twin rub rails and end cap.
             let nose = |x, y| a.point(sign * x, y * w);
-            let tip = self.half - 0.24;
+            let tip = self.lengths[usize::from(sign > 0.)] - 0.24;
             let shield = Polygon::quad([nose(2.26, -0.34), nose(tip, -0.18), nose(tip, 0.18), nose(2.26, 0.34)]);
             let rail = Polygon::quad([nose(2.26, -0.39), nose(tip, -0.22), nose(tip, 0.22), nose(2.26, 0.39)]);
             parts.add(shield.clone(), z, z + 0.36, Material::Concrete, CONCRETE);
@@ -525,11 +531,15 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
                 }
             }
             let covered = f.is("covered", "yes") || path.covered;
+            let tips = tips::measure(axis, pitch, channels, paint);
             for lane in 1..channels {
                 let fraction = 0.5 - f64::from(lane) / f64::from(channels);
                 let divider = axis.offset(2. * half * fraction);
                 if !covered && !roof.is_some_and(|r| r.building.polygon.contains(divider.centre)) { continue; }
-                if let Some(island) = Island::between(site, divider, path, pitch) { islands.push(island); }
+                if let Some(mut island) = Island::between(site, divider, path, pitch) {
+                    island.extend(site, path, roof, tips[lane as usize - 1]);
+                    islands.push(island);
+                }
             }
         }
         islands.retain(|island| island.clear(site, roof));
