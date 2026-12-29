@@ -893,8 +893,10 @@ impl<'a> Decks<'a> {
                     for near in [0.2, 0.4, 0.6, 0.8, 1., 1.2] { mine = mine.or(&level.and(&a.buffer(near)).minus(&b.buffer(near))); }
                 }
                 // A hair left at an edge would be a wall in a tunnel.
-                let clean = |s: Shape| if bores { s.buffer(0.02) } else { s };
-                let theirs = clean(level.minus(&mine)).minus(&mine);
+                // Confine that extra clearance to the verge. Cutting into
+                // retained asphalt leaves a second wall inside the lane.
+                let clean = |s: Shape, pavement: &Shape| if bores { s.buffer(0.02).minus(pavement) } else { s };
+                let theirs = clean(level.minus(&mine), &kept).minus(&mine);
                 // Only drop a deck's own asphalt where the other deck's asphalt
                 // is actually flush with it; a vertically offset deck cannot
                 // serve as this lane's floor.
@@ -903,7 +905,7 @@ impl<'a> Decks<'a> {
                     (height(c, p) - height(o, p)).abs() < 0.45
                 }).cloned().collect());
                 shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&flush)];
-                shapes[o][0] = shapes[o][0].minus(&clean(mine));
+                shapes[o][0] = shapes[o][0].minus(&clean(mine, &shapes[o][1]));
             }
         }
     }
@@ -1137,6 +1139,21 @@ mod tests {
     }
 
     const BRIDGE: &str = "highway=motorway lanes=3 bridge=yes layer=1";
+
+    #[test]
+    fn trimming_two_bores_never_slices_the_retained_pavement() {
+        let tunnel = "highway=motorway lanes=2 width=7.5 oneway=yes tunnel=yes layer=-1";
+        let a = (tunnel, &[[-50, 0], [50, 0]][..]);
+        let b = (tunnel, &[[50, 7], [-50, 7]][..]);
+        for ways in [[a, b], [b, a]] {
+            let (network, _) = crate::build(&roads(&ways));
+            assert_eq!(network.decks.len(), 2);
+            for deck in &network.decks {
+                let missing = deck.asphalt.minus(&deck.outline).area();
+                assert!(missing < 0.01, "wall cuts across {missing:.2} m² of asphalt");
+            }
+        }
+    }
 
     #[test]
     fn a_service_arm_at_the_portal_does_not_remove_the_viaduct_profile() {

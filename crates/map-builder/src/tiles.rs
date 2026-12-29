@@ -223,7 +223,10 @@ impl<'a> World<'a> {
                 let part = cut.shape.and(&area);
                 if part.is_empty() { continue; }
                 rest = rest.minus(&part);
-                cuts.push((i, [within(&part), vec![(Material::Paving, 0., part.minus(open))]].concat()));
+                // The first layer reserves an exposed tunnel for its deck.
+                // Subtract the entire cut from the original terrain or the
+                // strip under that roof reappears as land inside the bore.
+                cuts.push((i, [within(&part), vec![(Material::Paving, 0., part)]].concat()));
             }
             let mut layers = within(&rest);
             layers.extend(environment.land.iter().rev().zip(land).map(|(l, s)| {
@@ -881,6 +884,27 @@ mod tests {
             geometry: Geometry::Line(line.map(|[x, y]| (((x + 500) * 1000 + y + 500) as u64, P::new(f64::from(x), f64::from(y)))).into()),
         }).collect();
         town
+    }
+
+    #[test]
+    fn an_exposed_roof_in_a_cut_keeps_the_original_ground_out_of_the_bore() {
+        let town = gallery_town(&[("tunnel=yes layer=-1", [[-32, 2], [32, 2]])]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        roads.decks[0].heights.fill(400.);
+        ground.heights.fill(403.);
+        let ramp = Polygon::rectangle([P::new(-21., 0.), P::new(9., 12.)]);
+        let floor = (0..ground.heights.len()).map(|i| (i, 400.)).collect();
+        ground.cuts = vec![map_core::Cut::new(0, ramp.into(), floor)];
+        let marks = Markings::default();
+        let mut env = Environment::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let point = P::new(-7.5, 3.);
+        let tile = town.frame.tile.descendants(16).find(|&id| map_core::geom::overlaps(town.frame.bounds(id), [point, point])).unwrap();
+        let triangles = faces(&world, tile);
+        let crosses = |kind, low, high| triangles.iter().any(|(m, t)| *m == kind && hit(point.extend(low), point.extend(high), *t));
+        assert!(crosses(Material::Asphalt, 399.8, 400.2));
+        assert!(crosses(Material::TunnelLining, 404., 406.));
+        assert!(!crosses(Material::Land, 400.2, 404.));
     }
 
     #[test]
