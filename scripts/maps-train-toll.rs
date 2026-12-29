@@ -259,7 +259,10 @@ fn fit() {
     let mut rng = Random(725);
     let mut data = vec![];
     for &scene in SCENES {
-        for _ in 0..600 {
+        // Painted concrete and the dark edge of a shadow are easily
+        // mistaken for stripes. Include more of those hard negatives.
+        let count = if matches!(scene, Scene::Median | Scene::Shadow) { 1000 } else { 600 };
+        for _ in 0..count {
             let resolution = rng.draw(0.1, 0.31);
             let Example { line, yellow, candidates } = example(&mut rng, scene, resolution);
             for c in candidates {
@@ -312,12 +315,12 @@ impl Metrics {
 #[test]
 #[ignore = "score the checked-in model on synthetic strips"]
 fn held_out() {
-    let mut rng = Random(40791);
+    let mut rng = Random(987_061);
     let mut total = Metrics::default();
     let mut by_res = [Metrics::default(); 3];
     for &scene in SCENES {
         let mut counts = Metrics::default();
-        for _ in 0..100 {
+        for _ in 0..250 {
             for (i, res) in [0.1, 0.2, 0.3].into_iter().enumerate() {
                 let e = example(&mut rng, scene, res);
                 let found = classify(&e.candidates, &MODEL);
@@ -334,8 +337,8 @@ fn held_out() {
     total.report("All");
     // Precision takes priority. Deliberately faint and obscured marks count
     // against recall even if the source raster preserves no paint.
-    assert!(total.hits >= 32 * total.false_positives, "{total:?}");
-    assert!(2 * total.hits >= 3 * total.misses, "{total:?}");
-    assert!(total.offset_error < 0.05 * f64::from(total.hits), "{total:?}");
-    assert!(total.hits >= 30 * total.colour_errors, "{total:?}");
+    assert!(total.hits >= 50 * total.false_positives, "{total:?}");
+    assert!(3 * total.hits >= 7 * total.misses, "{total:?}");
+    assert!(total.offset_error < 0.035 * f64::from(total.hits), "{total:?}");
+    assert!(total.hits >= 100 * total.colour_errors, "{total:?}");
 }

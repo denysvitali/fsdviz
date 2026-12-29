@@ -48,6 +48,11 @@ struct Peak {
     width: f64,
     dip: f64,
     bias: f64,
+    shadow: f64,
+    margin: f64,
+    red_blue: f64,
+    pigment: f64,
+    far_bias: f64,
     texture: f64,
     light: f64,
     colour: f64,
@@ -104,10 +109,10 @@ fn peaks(photo: &Photo, centre: P, left: P, half: f64) -> Row {
         // Blue paint can take as much out of red as it adds to green.
         // Only switch channels for a local increase in blue chroma.
         let delta = p - base;
-        let blue = p.z > p.x + 6. && delta.z > light(delta) + 5.;
+        let blue = p.z > p.x + 4. && delta.z > light(delta) + 3.5;
         let value = |c: DVec3| if blue { c.z } else { light(c) };
         let (a, v, b) = (value(a), value(p), value(b));
-        if v < a || v <= b || v - value(l).max(value(r)) < 5. { continue; }
+        if v < a || v <= b || v - value(l).max(value(r)) < 2.5 || v - value(base) < 4. { continue; }
         let [Some(u), Some(w)] = [row[i - FLANK], row[i + FLANK]] else { continue };
         let mut area = 0.;
         let mut dip = 0_f64;
@@ -126,6 +131,17 @@ fn peaks(photo: &Photo, centre: P, left: P, half: f64) -> Row {
             width: area * STEP / contrast,
             dip,
             bias: value(l) - value(r),
+            // A narrow shadow beside a kerb or median gives a
+            // different profile to a light stripe on flat asphalt.
+            margin: (1..FLANK).map(|k| {
+                let a = value(u) - value(row[i - k].unwrap_or(u));
+                let b = value(w) - value(row[i + k].unwrap_or(w));
+                a.max(b)
+            }).fold(0., f64::max),
+            red_blue: delta.x - delta.z,
+            shadow: (value(u) - value(l)).max(value(w) - value(r)),
+            pigment: delta.max_element() - delta.min_element(),
+            far_bias: value(u) - value(w),
             texture: ((value(u) - value(l)).abs() + (value(w) - value(r)).abs()) * 0.5,
             light: light(base),
             colour: base.max_element() - base.min_element(),
@@ -147,25 +163,31 @@ fn nearest(row: &[Peak], at: f64) -> Option<&Peak> {
 struct Candidate {
     left: f64,
     paint: [f64; INPUTS],
-    yellow: [f64; 3],
+    yellow: [f64; 5],
 }
 
 fn candidate(rows: &[Row], seed: &Peak, resolution: f64) -> Option<Candidate> {
-    let trace = |slope: f64| rows.iter().enumerate().filter_map(move |(i, row)| {
+    let trace = |origin: f64, slope: f64| rows.iter().enumerate().filter_map(move |(i, row)| {
         let s = station(i);
-        let prediction = seed.left + s * slope;
+        let prediction = origin + s * slope;
         let p = nearest(&row.peaks, prediction)?;
         let weight = (1. - ((p.left - prediction) / ALIGN).powi(2)) * p.contrast.min(25.);
         Some((s, p, weight))
     });
     // Vote for a slope, then refine both slope and intercept by weighted
     // least squares. Cap each row's contribution so a glint cannot win
-    // alone. At 5 m adjacent slope trials are 20 cm apart.
-    let slope = (-5..=5).map(|i| {
-        let m = f64::from(i) * 0.04;
-        (m, trace(m).map(|t| t.2).sum::<f64>())
+    // alone. At 5 m adjacent slope trials are 10 cm apart.
+    let slope = (-10..=10).map(|i| {
+        let m = f64::from(i) * 0.02;
+        (m, trace(seed.left, m).map(|t| t.2).sum::<f64>())
     }).max_by(|a, b| a.1.total_cmp(&b.1))?.0;
-    let hits: Vec<_> = trace(slope).collect();
+    // A blurred stripe can put the centre peak on the wrong pixel.
+    // Re-centre the search on the first pass before the final fit.
+    let (sum, weight) = trace(seed.left, slope).fold((0., 0.), |(sum, n), (s, p, w)| {
+        (sum + (p.left - s * slope) * w, n + w)
+    });
+    if weight <= 0. { return None; }
+    let hits: Vec<_> = trace(sum / weight, slope).collect();
     if hits.len() < 8 { return None; }
     let (mut n, mut x, mut y, mut xx, mut xy) = (0., 0., 0., 0., 0.);
     for &(s, p, w) in &hits {
@@ -182,9 +204,10 @@ fn candidate(rows: &[Row], seed: &Peak, resolution: f64) -> Option<Candidate> {
     let mean = |f: fn(&Peak) -> f64| hits.iter().map(|t| f(t.1)).sum::<f64>() / hits.len() as f64;
     let contrast = mean(|p| p.contrast);
     // A glint in the gap between two dashes can vote for the same line.
-    // Require a continuous 1.25 m of visible paint through this station.
+    // Require six strong samples through this station, allowing at most
+    // one missing row of paint over the 1.5 m run.
     if !hits.windows(6).any(|h| h[0].0 <= 0. && h[5].0 >= 0.
-        && h[5].0 - h[0].0 <= 5. * ROW
+        && h[5].0 - h[0].0 <= 6. * ROW
         && h.iter().all(|t| t.1.contrast >= 0.2 * contrast))
     {
         return None;
@@ -204,6 +227,7 @@ fn candidate(rows: &[Row], seed: &Peak, resolution: f64) -> Option<Candidate> {
         broad = broad.max(row.broad(at).unwrap_or(0.));
     }
     let [a, b] = neighbours.map(|v| v / rows.len() as f64);
+    let stdev = (hits.iter().map(|t| (t.1.contrast - contrast).powi(2)).sum::<f64>() / count).sqrt();
     Some(Candidate {
         left,
         paint: [
@@ -223,8 +247,23 @@ fn candidate(rows: &[Row], seed: &Peak, resolution: f64) -> Option<Candidate> {
             // Image scale and two saturation features for weak ridges.
             resolution / 0.2,
             (contrast * width / 6.4).min(1.), ((light + contrast) / 160.).min(1.),
+            // Across the row of peaks, test consistency of contrast,
+            // shadows, pigment and the change from inner to outer flanks.
+            stdev / (contrast + 5.),
+            mean(|p| p.shadow) / 15.,
+            mean(|p| p.margin) / 15.,
+            mean(|p| p.red_blue).abs() / 20.,
+            mean(|p| p.red_blue) / (contrast + 5.),
+            mean(|p| p.far_bias).abs() / 15.,
+            (mean(|p| p.pigment) / 15.).min(3.),
+            mean(|p| (p.bias - p.far_bias).abs()) / 15.,
         ],
-        yellow: [1., mean(|p| p.warm) / 30., mean(|p| p.tint) / 30.],
+        // Contrast ratios keep faded yellow distinct from a warm cast
+        // on the whole road in the aerial mosaic.
+        yellow: [
+            1., mean(|p| p.warm) / 30., mean(|p| p.tint) / 30.,
+            mean(|p| p.red_blue) / (contrast + 5.), mean(|p| p.tint) / (contrast + 5.),
+        ],
     })
 }
 
@@ -245,7 +284,7 @@ fn candidates(photo: &Photo, centre: P, along: P, half: f64) -> Vec<Candidate> {
     }).collect()
 }
 
-const INPUTS: usize = 22;
+const INPUTS: usize = 30;
 const HIDDEN: usize = 8;
 const ACCEPT: f64 = 0.95;
 
@@ -253,7 +292,7 @@ const ACCEPT: f64 = 0.95;
 struct Model {
     units: [[f64; INPUTS]; HIDDEN],
     paint: [f64; HIDDEN + 1],
-    yellow: [f64; 3],
+    yellow: [f64; 5],
 }
 
 // Eight tanh units feed a logistic paint classifier. A separate logistic
@@ -261,17 +300,17 @@ struct Model {
 // bias of 1. Refit with scripts/maps-train-toll.rs on these same features.
 const MODEL: Model = Model {
     units: [
-        [1.09858, 0.90558, -1.34637, 0.0368, -1.62778, -0.09251, 1.15904, 2.18787, 1.11631, 0.26513, 0.57051, 1.54129, 0.1196, -0.54342, 1.37182, -0.20496, 1.22866, 0.35582, 0.04788, -1.13372, -0.385, -0.59252],
-        [-1.39438, -0.29767, -0.94189, 0.7442, -2.29337, 0.0267, -0.88983, 0.71742, 0.26923, -0.09707, -0.09173, 1.98599, 0.54301, 0.33619, -0.95898, -1.54808, -0.28616, -0.45648, 2.82466, -0.16659, 0.30593, 0.4956],
-        [0.07352, -0.18579, -0.47861, 0.70477, 1.46288, 0.24436, 0.46919, 0.72587, 0.96382, 0.19854, 0.82949, 2.40001, -0.55337, 0.04876, -5.28484, 0.07838, 0.9541, 0.08431, -0.0793, -0.1048, -0.43522, -0.91855],
-        [-0.6964, -0.0093, 0.67759, -0.71282, 0.60719, -0.74368, -1.09134, 0.35535, -1.79741, 1.93116, 0.743, 1.00675, 2.0218, 0.13513, -2.42317, 0.05163, 5.10931, -0.09673, 0.14422, 0.08281, -0.07591, -0.43809],
-        [1.47005, -0.63719, -0.20491, -0.12902, -0.95507, 0.32151, 1.86731, -0.46477, -2.88482, -1.10953, -2.92368, -3.07316, -0.35193, -0.62639, 0.21887, -0.50359, 2.22837, -0.16253, -0.0753, -1.03803, 1.84979, 0.66385],
-        [-0.46449, 1.76717, 1.95629, -0.3833, -1.61159, -0.11686, 0.07958, -0.07306, 1.84837, -0.23913, 0.50862, 0.07856, -2.41611, -0.37077, -2.31612, -0.32339, -3.32646, 0.16139, 0.0935, 0.18025, 1.19922, 0.72492],
-        [1.01804, 0.00332, 1.03768, -1.45628, -0.42058, -0.85848, 0.69152, 0.05734, -0.34921, -0.29446, -1.00029, -0.3482, -0.99903, -1.30288, 1.21326, 0.78349, 3.00196, 0.64406, 2.32645, 0.231, -0.81204, -0.47516],
-        [0.24799, -1.25073, 0.05927, -0.29378, -0.80716, 1.20757, 0.34184, -1.50038, -1.1613, -0.02195, -1.01253, 0.09622, -1.59138, -0.42685, -0.33857, -0.40947, -0.357, 0.52201, -2.64819, -0.06124, 2.48368, 0.94538],
+        [1.70056, 0.74513, 1.04685, -0.75746, 1.949, 1.69928, -0.34077, -1.19761, 0.35635, 0.02162, -0.92217, 0.11555, -0.45557, -0.16547, 1.63304, -1.35073, -0.61198, 0.19164, 0.89574, -0.15627, 0.50398, -0.87681, 0.35832, 0.05806, -0.56247, -1.88111, -4.16427, 0.21841, -1.36572, 0.59717],
+        [-0.40132, 0.39782, -0.17858, -1.03603, 0.71735, 0.06303, 0.59636, -0.48308, -0.85017, -1.40275, -1.7961, -0.95886, -0.94869, 1.09447, -0.86377, 1.22429, 0.13813, -0.77693, -0.65479, -0.07723, -0.46177, -0.63238, -0.45073, 0.17757, 0.11486, 0.15041, 0.74156, 0.67242, 0.43, 0.84128],
+        [0.5961, 0.69076, 1.07184, 0.27867, 1.64043, -0.30983, 0.14296, -0.24894, 0.60948, 1.17637, 0.61166, -0.09654, 0.01648, 0.24627, -0.71701, 2.58769, -3.84024, 0.17256, 0.44586, -0.01903, -1.12066, -1.74121, -4.22876, -1.53237, 1.30173, -1.09528, -0.42159, 0.0096, 0.33018, 0.54278],
+        [-0.1626, -0.10222, -0.57326, -0.49469, 1.72162, -1.12108, -0.55105, -0.74463, -1.84107, -1.60159, -1.15053, 0.25205, 1.05617, -0.88335, -0.56768, -1.25135, -0.25966, 0.08624, -0.46238, 0.71362, -0.38687, 0.68774, -2.30489, 1.10347, 0.56591, 0.01433, -3.02956, 0.16431, 0.82964, 0.20858],
+        [-1.02642, 0.11443, -0.32756, -0.84124, -0.55983, 0.40386, 0.16106, -1.20062, 0.24787, -0.00811, -0.06153, 1.29745, -0.09675, 0.45676, -1.24027, 0.56505, 2.4616, 0.20531, 0.01666, 0.34166, 2.17957, 0.80742, 1.09228, 0.4976, -1.55158, 0.4999, -4.62787, 0.94975, -3.66554, 0.03568],
+        [-0.43187, 0.83158, 1.6202, 0.44062, -1.17274, 0.77205, 0.30661, 0.00107, 2.56867, -0.1114, 0.40544, 0.56374, -2.07094, -0.2633, -3.5786, 0.56344, -3.68303, 0.01535, -0.44426, -0.07584, 1.78247, 0.27139, -2.669, 0.44126, -0.24472, -0.13524, 0.74006, 0.00117, -0.06883, -0.08548],
+        [1.20958, 0.9811, 1.21055, -0.27734, 0.41071, -0.16878, 0.64307, 0.01268, 0.56657, 1.16823, -0.9493, -0.16669, -0.71517, -0.30954, 1.18382, 1.36402, -1.06404, -0.07964, 0.86885, -0.84607, -0.47695, 0.85014, -2.19738, -1.09996, -2.53482, -0.10927, -0.76407, -1.48867, -0.11591, 0.28523],
+        [1.06344, -0.11793, -0.03878, -0.29606, -0.4818, -0.23268, 1.12583, 1.09758, 0.72579, 1.13545, 0.42386, 1.27186, -0.85215, 0.0071, -5.49853, -0.70829, 1.17821, 0.09278, -0.28893, -0.09292, -0.71472, -1.22496, -0.89702, -1.37132, 1.42805, -0.12969, 0.16876, -0.33956, 0.35487, -0.05346],
     ],
-    paint: [-0.84619, -4.22364, 4.67184, -4.0808, 4.35409, 4.5807, 5.92548, -2.62349, 3.82679],
-    yellow: [-4.71369, 3.78421, 16.86781],
+    paint: [-0.30514, -4.33566, 1.87088, -4.60948, 2.79892, 4.43695, 6.78895, 3.86868, -3.0692],
+    yellow: [-5.42053, 2.71687, 5.17521, 8.96481, 7.7859],
 };
 
 fn dot<const N: usize>(x: &[f64; N], w: &[f64; N]) -> f64 {
@@ -361,6 +400,27 @@ mod tests {
                 for (offset, yellow) in [(-6., false), (-1.95, true), (2.22, false), (6., false)] {
                     assert!(ds.iter().any(|d| (d.left - sign * offset).abs() < 0.15
                         && d.yellow == yellow && (ACCEPT..=1.).contains(&d.confidence)), "{res} {ds:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn faded_yellow_and_white_share_the_same_pavement() {
+        let along = P::from_angle(0.61);
+        for res in [0.1, 0.2, 0.3] {
+            let photo = raster(res, along, |s, l| {
+                let x = l - s * 0.1;
+                if (x + 2.4).abs() < 0.12 { [175, 166, 159] }
+                else if (x - 2.4).abs() < 0.12 { [172, 169, 168] }
+                else { [155, 152, 151] }
+            });
+            for sign in [-1., 1.] {
+                let ds = dividers(&photo, CENTRE, along * sign, 8.);
+                assert_eq!(ds.len(), 2, "{res} {ds:?}");
+                for d in ds {
+                    assert!((d.left.abs() - 2.4).abs() < 0.10, "{d:?}");
+                    assert_eq!(d.yellow, d.left * sign < 0., "{res} {d:?}");
                 }
             }
         }

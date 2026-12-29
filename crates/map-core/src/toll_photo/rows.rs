@@ -92,19 +92,25 @@ pub fn paired(photo: &Photo, roof: &Polygon, ways: [(P, P); 2]) -> Option<[Chann
     let n = split + second.n;
     let width = first.pitch * n as f64;
     let middle = first.mid + first.pitch * second.n as f64 / 2.;
-    let mut counts = vec![0; n - 1];
+    // A tapered white island can itself look like paint at its tip.
+    // Require support over four metres on a single approach, so two
+    // short tips on opposite sides cannot confirm one another.
+    let mut supported = vec![false; n - 1];
     for sign in [-1., 1.] {
+        let mut starts = vec![None; n - 1];
         for d in (29..=45).step_by(2) {
             let at = origin + left * middle + along * (sign * f64::from(d));
             let lines = dividers(photo, at, along, width);
-            for (i, count) in counts.iter_mut().enumerate() {
+            for (i, start) in starts.iter_mut().enumerate() {
                 let y = (i + 1) as f64 * first.pitch - width / 2.;
-                if lines.iter().any(|l| (l.left - y).abs() < 0.95) { *count += 1; }
+                if lines.iter().any(|l| (l.left - y).abs() < 0.95) {
+                    supported[i] |= d - *start.get_or_insert(d) >= 4;
+                }
             }
         }
     }
-    let hits = |seen: &[usize]| seen.iter().filter(|&&c| c >= 2).count();
-    let (u, v) = (hits(&counts[..split - 1]), hits(&counts[split..]));
+    let hits = |seen: &[bool]| seen.iter().filter(|&&s| s).count();
+    let (u, v) = (hits(&supported[..split - 1]), hits(&supported[split..]));
     (u > 0 && v > 0 && u + v >= 3.max(n / 3)).then_some(banks)
 }
 
