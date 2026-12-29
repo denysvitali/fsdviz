@@ -878,6 +878,7 @@ impl Nearby {
 pub fn cycle_paths(inputs: &Inputs, asphalt: &Shape, ground: &mut Ground) {
     if ground.cuts.is_empty() { return; }
     let mut joins = BTreeMap::new();
+    let mut seams = BTreeMap::new();
     let pavement = geom::Rows::new(asphalt);
     for f in &inputs.features {
         if !f.is("highway", "cycleway") || tags::structure(&f.tags) != Structure::Ground { continue; }
@@ -896,6 +897,8 @@ pub fn cycle_paths(inputs: &Inputs, asphalt: &Shape, ground: &mut Ground) {
                         if geom::project(&[a, b], p).1 > reach || !pavement.contains(p + across) || !pavement.contains(p - across) { continue; }
                         let corners = ground.corners(p);
                         if corners.iter().any(|&(k, _)| cut.heights.get(&k).is_some_and(|h| (h - ground.heights[k]).abs() > DROP)) { continue; }
+                        let seam = seams.entry(corners.map(|(k, _)| k)).or_insert(Some((cut, edge, p, across)));
+                        if seam.is_some_and(|(c, e, _, _)| c.id != cut.id || e != edge) { *seam = None; }
                         for (k, _) in corners {
                             if let Some(&h) = cut.heights.get(&k) {
                                 // A node shared with two different levels must stay independent.
@@ -905,6 +908,35 @@ pub fn cycle_paths(inputs: &Inputs, asphalt: &Shape, ground: &mut Ground) {
                     }
                 }
             }
+        }
+    }
+    // A bend or two adjoining triangles can require the whole planes
+    // to agree. At an isolated straight seam only the edge has to meet.
+    // Copying all three heights can tip a motorway sharing a far corner.
+    let mut uses = BTreeMap::<_, usize>::new();
+    for k in seams.keys().flatten() { *uses.entry(*k).or_default() += 1; }
+    for (keys, seam) in seams {
+        let Some((cut, _, p, across)) = seam else { continue };
+        if keys.iter().any(|k| uses[k] != 1) { continue; }
+        let [Some(x), Some(y), Some(z)] = keys.map(|k| joins.get(&k).copied().flatten()) else { continue };
+        let target = [x, y, z];
+        let old = keys.map(|k| ground.heights[k]);
+        // Find the actual change of floor, including the cut's rim.
+        let mut bank = if cut.contains(p + across) { p - across } else { p + across };
+        if cut.contains(bank) { continue; }
+        let mut rim = p;
+        while rim.distance(bank) > 0.0001 {
+            let mid = (rim + bank) / 2.;
+            if cut.contains(mid) { rim = mid; } else { bank = mid; }
+        }
+        if ground.corners(bank).map(|(i, _)| i) != keys { continue; }
+        // Planes agreeing on a line differ by a multiple of signed
+        // distance from it. Choose the multiple nearest the old bank.
+        let d = keys.map(|k| (ground.node(k) - rim).dot(across));
+        let tilt = (0..3).map(|i| d[i] * (old[i] - target[i])).sum::<f64>() / d.iter().map(|v| v * v).sum::<f64>();
+        let fit: [_; 3] = std::array::from_fn(|i| target[i] + tilt * d[i]);
+        if (0..3).all(|i| (fit[i] - old[i]).abs() <= (target[i] - old[i]).abs() && (fit[i] - target[i]).abs() <= DROP) {
+            for (k, h) in keys.into_iter().zip(fit) { joins.insert(k, Some(h)); }
         }
     }
     for (k, h) in joins {
@@ -971,4 +1003,30 @@ fn a_paved_cycle_path_joins_a_shallow_bank_but_not_a_real_drop() {
         let difference = ground.at(p) - ground.cuts[0].at(&ground, p);
         assert!((difference - if joined { 0. } else { step }).abs() < 0.001);
     }
+}
+
+#[test]
+fn a_short_cycle_path_seam_leaves_the_next_lane_level() {
+    use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind, Polygon};
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(405.);
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let step = ground.step;
+    let p = P::splat(step / 3.);
+    inputs.features = vec![Feature {
+        id: Id::new(Kind::OsmWay, 1), source: 0, evidence: Evidence::Mapped,
+        tags: [("highway".into(), "cycleway".into())].into(),
+        geometry: Geometry::Line(vec![(1, p - P::X * step), (2, p + P::X * step)]),
+    }];
+    // A climbing path leaves a cut through the middle of one triangle.
+    // The corner east of the path also supports the next road.
+    let bank = Polygon::rectangle([P::splat(-step), P::new(p.x, step)]);
+    let heights = ground.corners(p).map(|(i, _)| (i, 405.1 + 0.15 * (ground.node(i).x - p.x)));
+    ground.cuts.push(Cut::new(0, bank.into(), heights.into()));
+    let asphalt = Polygon::rectangle([p - 1., p + 1.]);
+    cycle_paths(&inputs, &asphalt.into(), &mut ground);
+    let path = |x| ground.floor(p + P::X * x);
+    assert!((path(0.04) - path(0.06)).abs() < 0.005);
+    let lane = |y| ground.floor(P::new(0.9, y) * step);
+    assert!((lane(0.75) - lane(0.25)).abs() < 0.075 * step / 2.);
 }
