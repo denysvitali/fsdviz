@@ -2137,3 +2137,46 @@ fn staggered_motorway_abutments_keep_their_approaches_at_road_level() {
         assert!((h - 400.).abs() < 0.25, "approach at {p} has height {h}");
     }
 }
+
+#[test]
+fn a_four_lane_deck_keeps_the_mapped_axis_in_lane_two_through_an_exit() {
+    let mut place = Place::new(flat);
+    for (sign, y) in [(1., -6.35), (-1., 6.35)] {
+        place.way("highway=motorway lanes=3 placement=middle_of:2", &[[-90. * sign, y], [-13. * sign, y]])
+            .way("highway=motorway_link lanes=1 placement=transition", &[[-42. * sign, y * 3.], [-13. * sign, y]])
+            .way("highway=motorway lanes=4 placement=middle_of:2 bridge=yes layer=1", &[[-13. * sign, y], [13. * sign, y]])
+            .way("highway=motorway lanes=4 placement=middle_of:2", &[[13. * sign, y], [90. * sign, y]]);
+    }
+    let (roads, _) = place.build();
+    let bridges: Vec<_> = roads.roads.iter().filter(|r| r.structure == Structure::Bridge).collect();
+    assert_eq!(bridges.len(), 2);
+    for road in &bridges {
+        let side = road.line[0].y.signum();
+        let axis = 6.35 + road.width / 8.;
+        assert_eq!(road.lanes, 4);
+        assert!((road.width - 15.).abs() < 0.01);
+        assert!(road.line.iter().all(|p| (p.y * side - axis).abs() < 0.05));
+        let entry: Vec<_> = roads.roads.iter().filter(|r| r.to == road.from).collect();
+        assert_eq!(entry.len(), 2);
+        assert!(entry.iter().all(|r| r.line.last().unwrap().distance(road.line[0]) < 1e-6));
+        assert!(roads.roads.iter().any(|r| r.from == road.to && r.line[0].distance(*road.line.last().unwrap()) < 1e-6));
+    }
+    assert!((bridges[0].line[0].y - bridges[1].line[0].y).abs() > 15.);
+}
+
+#[test]
+fn motorway_divider_placement_follows_the_mapped_direction() {
+    for (tag, shift) in [
+        ("right_of:1", -1.875), ("left_of:2", -1.875), ("right_of:2", 1.875),
+        ("middle_of:2", 0.), ("middle_of:4", 0.), ("right_of:0", 0.), ("transition", 0.),
+    ] {
+        for dir in ["yes", "-1"] {
+            let mut place = Place::new(flat);
+            place.way(&format!("highway=motorway lanes=3 oneway={dir} placement={tag}"), &[[-75., 0.], [0., 0.], [75., 0.]]);
+            let (roads, _) = place.build();
+            let r = &roads.roads[0];
+            let p = r.line.iter().find(|p| p.x.abs() < 0.01).unwrap();
+            assert!((p.y - shift).abs() < 0.01, "{dir} {tag}: {p}");
+        }
+    }
+}

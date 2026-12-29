@@ -1,6 +1,7 @@
 //! Ways cut into roads between shared nodes, with bends as they are driven.
 mod abutments;
 mod garages;
+mod placement;
 use crate::index::Index;
 use crate::tags;
 use map_core::{geom, Country, Evidence, Frame, Geometry, Inputs, Polygon, Road, Structure, P};
@@ -40,6 +41,22 @@ impl Network {
             let (end, inner) = if start { (0., n.min(reach)) } else { (n, (n - reach).max(0.)) };
             if let (Some(a), Some(b)) = (geom::at(&road.line, end), geom::at(&road.line, inner)) { arm.away = (b.0 - a.0).normalize_or_zero(); }
         }
+    }
+
+    /// Move a road laterally without adding or removing vertices.
+    fn realign(&mut self, i: usize, stations: &[f64], adjusted: Vec<P>) {
+        // Nodes in the smoothed line stay at the same vertex indices.
+        let mut distance = 0.;
+        let mut j = 0;
+        for (_, s) in &mut self.nodes[i] {
+            while j + 1 < stations.len() && stations[j] + 1e-6 < *s {
+                distance += adjusted[j].distance(adjusted[j + 1]);
+                j += 1;
+            }
+            *s = distance;
+        }
+        self.roads[i].line = adjusted;
+        self.refresh_arms(i);
     }
 
     /// A road's line seen from an arm's node.
@@ -165,6 +182,7 @@ pub fn build(inputs: &Inputs) -> Network {
         net.refresh_arms(net.roads.len() - 1);
         assumed.push(!cut.walks_known);
     }
+    placement::apply(inputs, &mut net);
     crate::galleries::bridges(inputs, &mut net.roads);
     crossovers(inputs, &mut net);
     recesses(inputs, &mut net);
@@ -664,18 +682,7 @@ fn align_highways(net: &mut Network, kerbs: &[([P; 2], &Polygon)]) {
             let d = (offsets[(offsets.len() - 1) / 2] + offsets[offsets.len() / 2]) / 2.;
             p + normal(j) * d * m * (s.min(length - s) / (8. * m)).min(1.)
         }).collect();
-        // Nodes in the smoothed line stay at the same vertex indices.
-        let mut distance = 0.;
-        let mut j = 0;
-        for (_, s) in &mut net.nodes[i] {
-            while j + 1 < stations.len() && stations[j] + 1e-6 < *s {
-                distance += adjusted[j].distance(adjusted[j + 1]);
-                j += 1;
-            }
-            *s = distance;
-        }
-        net.roads[i].line = adjusted;
-        net.refresh_arms(i);
+        net.realign(i, &stations, adjusted);
     }
 }
 
