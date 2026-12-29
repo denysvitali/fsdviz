@@ -2008,3 +2008,44 @@ fn a_street_beneath_two_parallel_motorway_decks_needs_clearance_too() {
         }
     }
 }
+
+#[test]
+fn keep_the_lower_service_road_level_at_a_motorway_abutment() {
+    let mut place = Place::new(|p| if p.x > 13. || p.x < -80. { 407. } else { 400. });
+    place.way("highway=motorway lanes=3", &[[-180., 0.], [-90., 0.]])
+        .way("highway=motorway bridge=yes lanes=3", &[[-90., 0.], [7.5, 0.]])
+        .way("highway=motorway lanes=3", &[[7.5, 0.], [180., 0.]])
+        .way("highway=service width=4", &[[0., -130.], [0., 130.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    for y in -6..=6 {
+        for x in [-1.5, 0., 1.5] {
+            let p = P::new(x, f64::from(y));
+            let h = ground.floor(p);
+            assert!((h - 400.).abs() < 0.45, "street at {p} has height {h}");
+            assert!(roads.decks[0].height(p) - h > 5.);
+        }
+    }
+}
+
+#[test]
+fn ease_the_short_street_between_two_underpasses() {
+    let mut place = Place::new(|p| if p.x < -24. || p.x > 34. { 401. } else if p.x > 2. { 407. } else { 410. });
+    let street = "highway=unclassified width=5.6 sidewalk=no";
+    let bore = "highway=unclassified tunnel=yes layer=-1 width=5.6 sidewalk=no";
+    place.way(street, &[[-140., 0.], [-30., 0.]])
+        .way(bore, &[[-30., 0.], [-3., 0.]])
+        .way(street, &[[-3., 0.], [0., 0.]])
+        .way(street, &[[0., 0.], [3., 0.]])
+        .way(bore, &[[3., 0.], [36., 0.]])
+        .way(street, &[[36., 0.], [140., 0.]])
+        .way("highway=motorway lanes=2", &[[-14., -180.], [-14., 180.]])
+        .way("highway=motorway lanes=2", &[[13., 180.], [13., -180.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    for x in -6..6 {
+        let p = P::new(f64::from(x) * 0.5, 0.);
+        let grade = (ground.floor(p) - ground.floor(p + P::X * 0.5)).abs() * 2.;
+        assert!(grade < 0.16, "slope {grade} at {p}");
+    }
+}

@@ -79,7 +79,8 @@ impl Profile {
                     // The second and third corners are a grid step from
                     // the first along x and y, both positive or both
                     // negative. Only the absolute rise matters here.
-                    for (axis, slope) in [(along, 0.09), (along.perp(), 0.075)] {
+                    let grade = if start.highway || end.highway { 0.09 } else { 0.15 };
+                    for (axis, slope) in [(along, grade), (along.perp(), 0.075)] {
                         let rise = slope * ground.step / start.metre;
                         mesh.slopes.push(Constraint::new(ids, [-axis.x - axis.y, axis.x, axis.y], rise));
                     }

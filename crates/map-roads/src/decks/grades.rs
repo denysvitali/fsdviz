@@ -119,6 +119,14 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
                 }
             }
             let bridge = net.roads[c.roads[0].0].structure == Structure::Bridge;
+            if bridge && c.highway(net) {
+                for pass in &decks.passes[index] {
+                    let Some(road) = net.roads.get(pass.line) else { continue };
+                    if !matches!(tags::kind(&road.class), "motorway" | "trunk") {
+                        profile.underneath(pass.line, pass.at, pass.under);
+                    }
+                }
+            }
             let grade = if c.highway(net) { GRADE } else { 0.14 };
             lines.push(Line { index, at: &c.stations, grade: grade / net.frame.metre(c.line[0]), bridge });
         }

@@ -55,6 +55,8 @@ struct Sample {
     priority: f64,
     highway: bool,
     mainline: bool,
+    /// This street passes underneath a motorway bridge.
+    underneath: bool,
     /// Neighbours along the same or the continuing road.
     pair: Option<[(usize, f64); 2]>,
     /// A bridge or tunnel begins at a place, in a direction.
@@ -119,7 +121,7 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, pair: None, head: None, portal: false });
+                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -167,6 +169,16 @@ impl Profile {
         it
     }
 
+    /// Even a service road may need its own terrain triangles beneath
+    /// a high abutment. Include enough approach to recognise a sustained
+    /// step, without giving the whole street motorway priority.
+    pub fn underneath(&mut self, road: usize, at: P, half: f64) {
+        let reach = (half / self.frame.metre(at)).min(24.) + 10.;
+        for i in self.spread(&self.around(road, at), reach).into_keys() {
+            self.samples[i].underneath = true;
+        }
+    }
+
     /// True metres from one sample to another.
     fn apart(&self, a: usize, b: usize) -> f64 {
         (self.samples[a].at.distance(self.samples[b].at) / self.samples[a.min(b)].metre).max(0.01)
@@ -204,6 +216,16 @@ impl Profile {
                 current = if a.road == current.road { b } else { a };
                 if net.roads[current.road].structure != Structure::Ground { break; }
                 if mainline && !matches!(net.roads[current.road].class.as_str(), "motorway" | "trunk") { break; }
+            }
+            // The strip between two consecutive underpasses is both
+            // approaches. Limit it once, even when split into several ways.
+            if !self.samples[id].highway && self.samples[id].portal && distance < reach
+                && net.roads[current.road].structure == Structure::Tunnel
+                && id < approach.last().unwrap().0 {
+                for pair in approach.windows(2) {
+                    let [(a, da), (b, db)] = [pair[0], pair[1]];
+                    self.runs.push(Run { a, b, limit: 0.14 * (db - da) });
+                }
             }
             let line: Vec<_> = approach.iter().map(|&(k, _)| self.samples[k].at).collect();
             if geom::length(&line) > 16. * m {
@@ -323,7 +345,7 @@ impl Profile {
         // Keep the lower cut open even when the DEM misses the wall.
         let higher = |i: usize| {
             let a = &self.samples[i];
-            a.priority >= 1. && index.within(a.at, 30. * a.metre).any(|j| {
+            (a.priority >= 1. || a.underneath) && index.within(a.at, 30. * a.metre).any(|j| {
                 let b = &self.samples[j];
                 let rise = levels[j] - levels[i];
                 if b.priority < 1. || !(a.highway || b.highway) || rise <= DROP { return false; }
