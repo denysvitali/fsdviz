@@ -88,8 +88,20 @@ pub fn build(inputs: &Inputs) -> Network {
     for way in ways {
         let last = way.nodes.len() - 1;
         let mut from = 0;
+        // A fourth lane may enter before the bores have moved apart.
+        // Keep width estimates local even on long, unbroken tunnel ways.
+        // Use the original nodes so nearby junctions outside the margin
+        // cannot shift these boundaries from one unit to the next.
+        let wide = wide_bore(&way.road);
+        let mut length = 0.;
         for i in 1..=last {
-            if i < last && usage[&way.nodes[i].0] < 2 { continue; }
+            let split = if wide && i < last {
+                let p = way.nodes[i].1;
+                length += p.distance(way.nodes[i - 1].1);
+                length + p.distance(way.nodes[i + 1].1) > WHOLE * inputs.frame.metre(p)
+            } else { false };
+            if split { length = 0.; }
+            if i < last && usage[&way.nodes[i].0] < 2 && !split { continue; }
             let run = &way.nodes[from..=i];
             from = i;
             // Two distinct ends, also for a loop.
@@ -369,19 +381,25 @@ fn bores(net: &mut Network, known: &[bool]) {
     for (i, road) in found { net.roads[i] = road; }
 }
 
+fn main_bore(r: &Road) -> bool {
+    r.structure == Structure::Tunnel && r.oneway && matches!(r.class.as_str(), "motorway" | "trunk")
+}
+
+fn wide_bore(r: &Road) -> bool {
+    main_bore(r) && r.lanes >= 4 && r.width_evidence == Evidence::Inferred
+}
+
 /// Short stretches widen at tunnel exits. The normal lane width can
 /// extend the fourth lane into traffic going the other way. Reserve a
 /// strip of lining along a sustained overlap, keeping measured widths.
 fn narrow_bores(net: &mut Network) {
-    let main = |r: &Road| r.structure == Structure::Tunnel && r.oneway && matches!(r.class.as_str(), "motorway" | "trunk");
     // Only use a complete section and neighbours visible to either unit.
-    let inferred = |r: &Road| r.lanes >= 4 && r.width_evidence == Evidence::Inferred
-        && geom::length(&r.line) < WHOLE * net.frame.metre(r.line[0]);
-    if !net.roads.iter().any(|r| main(r) && inferred(r)) { return; }
-    let others = Index::new(net.roads.iter().map(|r| if main(r) { r.line.as_slice() } else { &[] }));
+    let inferred = |r: &Road| wide_bore(r) && geom::length(&r.line) <= WHOLE * net.frame.metre(r.line[0]);
+    if !net.roads.iter().any(inferred) { return; }
+    let others = Index::new(net.roads.iter().map(|r| if main_bore(r) { r.line.as_slice() } else { &[] }));
     let mut widths = vec![];
     for (i, r) in net.roads.iter().enumerate() {
-        if !main(r) || !inferred(r) { continue; }
+        if !inferred(r) { continue; }
         let m = net.frame.metre(r.line[0]);
         let mut width = r.width;
         let mut run = [r.width; 3];

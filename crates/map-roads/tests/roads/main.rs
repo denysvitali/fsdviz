@@ -2049,3 +2049,26 @@ fn ease_the_short_street_between_two_underpasses() {
         assert!(grade < 0.16, "slope {grade} at {p}");
     }
 }
+
+#[test]
+fn a_long_four_lane_bore_fits_the_narrow_end_on_both_sides_of_a_unit_edge() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let x = west.side / 2.;
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=4 tunnel=yes", &[[x - 70., 0.], [x + 64., 0.], [x + 170., 0.]])
+        .way("highway=motorway lanes=3 tunnel=yes", &[
+            [x + 170., 20.], [x + 60., 18.], [x + 10., 13.], [x - 70., 13.],
+        ]);
+    let mut previous = None::<f64>;
+    for unit in [west, east] {
+        let (roads, ground) = map_roads::build(&place.inputs_for(unit));
+        check(&roads, &ground);
+        let widths: Vec<_> = roads.roads.iter().filter(|r| r.lanes == 4).map(|r| r.width).collect();
+        assert_eq!(widths.len(), 2);
+        assert!((12.5..13.5).contains(&widths[0]), "{widths:?}");
+        assert!((widths[1] - 15.).abs() < 0.02, "{widths:?}");
+        if let Some(other) = previous { assert!((widths[0] - other).abs() < 0.001); }
+        previous = Some(widths[0]);
+    }
+}
