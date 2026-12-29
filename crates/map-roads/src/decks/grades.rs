@@ -393,19 +393,27 @@ fn limiting_height(chain: &Chain, levels: &[f64], pass: &Pass, sign: f64) -> f64
 /// A short reach to a portal can put the grade limit in conflict
 /// with the clearance constraint. Use the solved heights to lower the
 /// surface road below a bridge or the approach to a lower tunnel.
-pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], profile: &Profile) -> BTreeMap<usize, f64> {
+pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], profile: &Profile, below: bool) -> BTreeMap<usize, f64> {
     let mut cuts = BTreeMap::new();
     for (c, chain) in decks.chains.iter().enumerate() {
         if !affects_highway(decks, c) { continue; }
         let highway = chain.highway(decks.net);
         let sign = decks.sign(c);
+        if below && sign > 0. { continue; }
         for pass in &decks.passes[c] {
             let goal = if let Some(o) = pass.line.checked_sub(decks.net.roads.len()) {
                 if sign > 0. { continue; }
-                -stacked(decks, levels, c, pass, o) - 0.12
+                let target = stacked(decks, levels, c, pass, o);
+                if below && limiting_height(chain, &levels[c], pass, sign) >= target { continue; }
+                -target - 0.12
             } else {
                 let road = &decks.net.roads[pass.line];
                 if !highway && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
+                // Revisit only a crossing with an independent upper
+                // surface. Digging a shared sheet again would pull the
+                // upper road down along with the portal.
+                if below && !ground.cuts.iter().any(|cut| cut.contains(pass.at)
+                    && !cut.contains(chain.line[0]) && !cut.contains(chain.line[chain.line.len() - 1])) { continue; }
                 let surface = street(decks, ground, pass, sign);
                 let gap = limiting_height(chain, &levels[c], pass, sign) - surface;
                 if sign > 0. {

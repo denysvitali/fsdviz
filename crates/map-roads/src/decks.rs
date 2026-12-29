@@ -138,8 +138,11 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
     }
     let (mut shapes, joins) = decks.shapes();
     let mut levels = decks.levels(&ground, &groups, &joins);
-    let cuts = grades::corrections(&decks, &ground, &levels, profile);
-    if !cuts.is_empty() {
+    // Fitting a cut or the approaches of a bridge can lower the road
+    // over a tunnel. Settle those lower approaches against the new roof.
+    for below in [false, true] {
+        let cuts = grades::corrections(&decks, &ground, &levels, profile, below);
+        if cuts.is_empty() { break; }
         for (index, depth) in cuts {
             profile.cut(&[(index, 0.)], depth, LANDING);
         }
@@ -724,7 +727,8 @@ impl<'a> Decks<'a> {
                 let reach = road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + EDGE;
                 let separate = ends.iter().all(|e| geom::project(&road.line, e.1).1 > reach);
                 let underpass = tunnel && separate && matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link");
-                let mut below = ground.floor(pass.at);
+                let surface = ground.floor(pass.at);
+                let mut below = surface;
                 if !tunnel || underpass {
                     let s = geom::project(&road.line, pass.at).0;
                     let last = geom::length(&road.line);
@@ -735,15 +739,16 @@ impl<'a> Decks<'a> {
                     }
                 }
                 if underpass {
-                    // Each ramp has its own cut beyond the carriageway. A
-                    // low mouth mustn't leave the high one poking through
-                    // the outside lane, even on a very short tunnel.
+                    // A motorway in a cut can already be well below the
+                    // hillside. Allow the descent to its floor as well as
+                    // the thickness of the bore, separately at each mouth.
+                    let cutting = (ground.at(pass.at) - surface).max(0.);
                     for i in 0..2 {
                         if !near[i] { continue; }
                         let slope = GRADE * (away[i] - pass.half / m).max(0.);
                         let short = cover - below - [a, b][i] - slope;
                         if short < 0.3 { continue; }
-                        portals[i] = (portals[i].0.max(short.min(cover)), portals[i].1.max(short));
+                        portals[i] = (portals[i].0.max(short.min(cutting + cover)), portals[i].1.max(short));
                     }
                     continue;
                 }
@@ -1383,6 +1388,63 @@ mod tests {
         for x in [-1.5, 0., 1.5] {
             let p = P::new(x, 0.);
             assert!(ground.floor(p) - deck.height(p) >= deck.bore.low + Bore::COVER, "exposed roof at {p}");
+        }
+    }
+
+    #[test]
+    fn a_service_tunnel_clears_the_floor_of_a_motorway_cut() {
+        let inputs = roads(&[
+            ("highway=motorway lanes=2", &[[-220, 0], [220, 0]]),
+            ("highway=service", &[[0, -160], [0, -12]]),
+            ("highway=service tunnel=yes layer=-1", &[[0, -12], [0, 12]]),
+            ("highway=service", &[[0, 12], [0, 160]]),
+        ]);
+        let mut net = crate::graph::build(&inputs);
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&net, &inputs, &bare);
+        let motorway = net.roads.iter().position(|r| r.class == "motorway").unwrap();
+        // The motorway is already in a cutting before the street is fitted.
+        profile.cut(&profile.around(motorway, P::ZERO), 14., LANDING);
+        let (decks, ground) = build(&inputs, &mut net, &mut profile, &bare, &[], &mut vec![]);
+        let tunnel = &decks[0];
+        assert!(ground.floor(P::ZERO) < 390.);
+        for x in [-1.8, 0., 1.8] {
+            for y in [-3.6, 0., 3.6] {
+                let p = P::new(x, y);
+                let gap = ground.floor(p) - tunnel.height(p);
+                assert!(gap >= tunnel.bore.low + Bore::COVER, "gap {gap} at {p}");
+            }
+        }
+        for k in [0, tunnel.line.len() - 1] {
+            assert!((tunnel.heights[k] - ground.floor(tunnel.line[k])).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_short_street_between_bores_clears_the_viaduct_slab() {
+        let street = "highway=unclassified";
+        let tunnel = "highway=unclassified tunnel=yes layer=-1";
+        let inputs = roads(&[
+            ("highway=trunk lanes=2", &[[-200, 0], [-120, 0]]),
+            ("highway=trunk lanes=2 bridge=yes layer=1", &[[-120, 0], [120, 0]]),
+            ("highway=trunk lanes=2", &[[120, 0], [200, 0]]),
+            (street, &[[0, -150], [0, -18]]),
+            (tunnel, &[[0, -18], [0, 6]]),
+            (street, &[[0, 6], [0, 16]]),
+            (tunnel, &[[0, 16], [0, 38]]),
+            (street, &[[0, 38], [0, 150]]),
+        ]);
+        let (network, ground) = crate::build(&inputs);
+        let top = network.decks.iter().find(|d| d.structure == Structure::Bridge).unwrap();
+        let lower = network.decks.iter().find(|d| d.structure == Structure::Tunnel && d.asphalt.contains(P::ZERO)).unwrap();
+        for y in [-3., 0., 3.] {
+            let p = P::new(0., y);
+            assert!(top.height(p) - lower.height(p) >= lower.bore.low + Bore::COVER + 0.9);
+        }
+        for y in [6., 16.] {
+            let p = P::new(0., y);
+            let bore = network.decks.iter().find(|d| d.line.contains(&p)).unwrap();
+            assert!((bore.height(p) - ground.floor(p)).abs() < 1e-6);
         }
     }
 
