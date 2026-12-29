@@ -5,7 +5,7 @@ use crate::dem::{self, Layer};
 use crate::osm::{self, Extract};
 use crate::photo::{self, Provider};
 use crate::scan;
-use crate::{Error, Region, Relief, SourceInfo};
+use crate::{Error, PhotoSource, Region, Relief, SourceInfo, SurveySource};
 use map_core::{Evidence, Feature, Frame, Geometry, Inputs, Structure, MARGIN, P};
 use map_format::{geo, TileId, UNIT};
 use md5::Md5;
@@ -26,7 +26,26 @@ const CONNECTIONS: usize = 6;
 /// Of all that decides which files a region needs.
 fn config(region: &Region) -> String {
     let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan, neighbour, part, corridor: _ } = region;
+    // A local file is locked under its name. The path from the process
+    // to the checkout can differ between fetch and the offline build.
+    let mut photo = photo.clone();
+    let mut survey = survey.clone();
+    for source in &mut photo {
+        if let PhotoSource::File(f) = source { f.path = f.cached("photo").into(); }
+    }
+    for source in &mut survey {
+        if let SurveySource::File(f) = source { f.path = f.cached("survey").into(); }
+    }
     hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?} {neighbour:?} {part:?}")))
+}
+
+/// Restoring the cached copy alone would ignore edits to a local survey.
+/// Only fetch needs the originals. Build can use the locked files offline.
+fn originals_match(region: &Region, lock: &Lock) -> bool {
+    let matches = |f: &crate::LocalFile, folder| lock.files.get(&f.cached(folder))
+        .is_some_and(|entry| hash::<Sha256>(&f.path).is_ok_and(|h| h.0 == entry.sha256));
+    region.photo.iter().all(|s| match s { PhotoSource::File(f) => matches(f, "photo"), _ => true })
+        && region.survey.iter().all(|s| match s { SurveySource::File(f) => matches(f, "survey"), _ => true })
 }
 
 /// Downloads what is missing and locks it. Repeating it verifies the files.
@@ -40,7 +59,7 @@ pub fn fetch(region: &Region, cache: &Path) -> Result<Vec<SourceInfo>, Error> {
     pool.install(|| {
         let path = Lock::path(cache, &region.id);
         if let Some(lock) = Lock::read(&path).ok().filter(|l| l.config == config(region) && l.missing.is_empty()) {
-            if restore(&lock, cache)? { return Ok(lock.sources); }
+            if originals_match(region, &lock) && restore(&lock, cache)? { return Ok(lock.sources); }
         }
         let lock = resolve(region, cache)?;
         lock.write(&path)?;
@@ -466,6 +485,26 @@ mod tests {
         let sources = vec![SourceInfo { id: "osm".into(), version: String::new(), credit: String::new(), license: String::new(), url: String::new() }];
         Lock { config: config(&region), sources, files: store.files(), missing: vec![] }.write(&Lock::path(&temp.0, "town")).unwrap();
         region
+    }
+
+    #[test]
+    fn local_locks_follow_file_content_across_checkouts() {
+        let temp = Temp::new("local-lock");
+        let mut region = stage(&temp);
+        let file = crate::LocalFile { path: temp.0.join("first/site.geojson"), credit: "Town".into(), license: "Open".into() };
+        write(&file.path, b"{}").unwrap();
+        region.survey.push(SurveySource::File(file.clone()));
+        let store = Store::new(&temp.0);
+        photo::adopt(&store, &file, "survey").unwrap();
+        let lock = Lock { config: config(&region), files: store.files(), ..Default::default() };
+        assert!(originals_match(&region, &lock));
+        let second = temp.0.join("other/site.geojson");
+        write(&second, b"{}").unwrap();
+        region.survey[0] = SurveySource::File(crate::LocalFile { path: second.clone(), ..file });
+        assert_eq!(lock.config, config(&region));
+        assert!(originals_match(&region, &lock));
+        write(&second, b"[]").unwrap();
+        assert!(!originals_match(&region, &lock));
     }
 
     #[test]
