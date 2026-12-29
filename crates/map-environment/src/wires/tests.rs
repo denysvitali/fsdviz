@@ -1,0 +1,155 @@
+use super::*;
+use map_core::{fixture, geom, Cut, Id, Inputs, Kind, Polygon};
+
+fn crossing() -> (Inputs, Roads, Ground) {
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(400.);
+    let way = |id: u64, tags: &str, end: P| Feature {
+        id: Id::new(Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped,
+        tags: tags.split_whitespace().filter_map(|s| s.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect(),
+        geometry: Geometry::Line(vec![(2 * id, -end), (2 * id + 1, end)]),
+    };
+    inputs.features = vec![
+        way(1, "highway=motorway bridge=yes layer=1 lanes=2", P::Y * 90.),
+        way(2, "railway=rail electrified=contact_line", P::X * 160.),
+    ];
+    let (roads, ground) = map_roads::build(&inputs);
+    assert_eq!(roads.decks.len(), 1);
+    (inputs, roads, ground)
+}
+
+fn strip(left: f64, right: f64) -> Shape {
+    Polygon::rectangle([P::new(left, -80.), P::new(right, 80.)]).into()
+}
+
+fn lines(roads: &Roads, ground: &Ground) -> Vec<Wire> {
+    let mut out = vec![];
+    Crossings::new(roads, ground).conductors(WireBase::Ground, pieces(&[-P::X * 160., P::X * 160.]), true, &mut out);
+    out
+}
+
+/// The mesh interpolates the two altitudes, not the two offsets.
+fn clear(roads: &Roads, ground: &Ground, wires: &[Wire]) {
+    for w in wires {
+        assert_eq!(w.line.len(), w.heights.len());
+        assert!(w.line.len() >= 2);
+        for (pair, h) in w.line.windows(2).zip(w.heights.windows(2)) {
+            let n = (pair[0].distance(pair[1]) / 0.1).ceil() as usize;
+            assert!(n > 0);
+            let [a, b] = [0, 1].map(|i| ground.floor(pair[i]) + h[i]);
+            for j in 0..=n {
+                let t = j as f64 / n as f64;
+                let p = pair[0].lerp(pair[1], t);
+                let z = a + (b - a) * t;
+                for d in &roads.decks {
+                    assert!(!d.outline.contains(p) || z < d.height(p) - SLAB - 0.1, "{:?} at {p} ({z})", w.kind);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn both_approaches_fit_the_lower_of_overlapping_slabs_above_a_cut() {
+    let (_, mut roads, mut ground) = crossing();
+    let bed = (0..ground.heights.len()).filter(|&i| ground.node(i).y.abs() < 12.).map(|i| (i, 400.)).collect();
+    ground.heights.fill(406.);
+    ground.cuts.push(Cut::new(0, strip(-200., 200.), bed));
+    roads.decks[0].heights.fill(407.3);
+    roads.decks[0].outline = strip(-18., 6.);
+    let mut lower = roads.decks[0].clone();
+    lower.heights.fill(406.25);
+    lower.outline = strip(-4., 15.);
+    roads.decks.push(lower);
+    let wires = lines(&roads, &ground);
+    clear(&roads, &ground, &wires);
+    let contacts: Vec<_> = wires.iter().filter(|w| w.kind == WireKind::Contact).collect();
+    assert_eq!(contacts.len(), 1);
+    let w = contacts[0];
+    assert!((geom::length(&w.line) - 320.).abs() < 0.001);
+    assert!((geom::value(&w.line, &w.heights, P::ZERO) - 5.15).abs() < 0.01);
+    assert!(w.heights.iter().all(|&h| (LOW..=CONTACT).contains(&h)));
+    for (p, h) in w.line.windows(2).zip(w.heights.windows(2)) {
+        assert!((h[1] - h[0]).abs() <= 0.036 * p[0].distance(p[1]) + 1e-6);
+    }
+    let carriers: Vec<_> = wires.iter().filter(|w| w.kind == WireKind::Cable).collect();
+    assert_eq!(carriers.len(), 2);
+    assert!(carriers.iter().all(|c| c.heights.contains(&CARRIER) && project(&c.line, P::ZERO).1 > 3.));
+    roads.decks.reverse();
+    assert_eq!(lines(&roads, &ground), wires);
+}
+
+#[test]
+fn an_infeasible_corner_between_samples_cuts_only_the_crossing_and_no_median_stub_survives() {
+    let (_, mut roads, ground) = crossing();
+    roads.decks[0].heights.fill(404.8);
+    roads.decks[0].outline = strip(2.3, 3.1);
+    let mut other = roads.decks[0].clone();
+    other.outline = strip(6., 9.);
+    roads.decks.push(other);
+    let wires = lines(&roads, &ground);
+    clear(&roads, &ground, &wires);
+    for kind in [WireKind::Contact, WireKind::Cable] {
+        let lengths: Vec<_> = wires.iter().filter(|w| w.kind == kind).map(|w| geom::length(&w.line)).collect();
+        assert_eq!(lengths.len(), 2);
+        assert!((lengths.iter().sum::<f64>() - 312.6).abs() < 0.01);
+    }
+}
+
+#[test]
+fn the_wire_reaches_under_the_shoulder_without_following_a_false_terrain_step() {
+    let (_, mut roads, mut ground) = crossing();
+    for i in 0..ground.heights.len() {
+        if ground.node(i).x > 1. { ground.heights[i] += 6.; }
+    }
+    roads.decks[0].heights.fill(406.9);
+    roads.decks[0].outline = strip(-7., 18.);
+    let wires = lines(&roads, &ground);
+    clear(&roads, &ground, &wires);
+    let contact = wires.iter().find(|w| w.kind == WireKind::Contact).unwrap();
+    assert!(contact.line.last().unwrap().x >= 0.);
+    for (p, h) in contact.line.windows(2).zip(contact.heights.windows(2)) {
+        let [a, b] = [0, 1].map(|i| ground.floor(p[i]) + h[i]);
+        assert!((a - b).abs() < 0.04 * p[0].distance(p[1]) + 1e-6);
+    }
+}
+
+#[test]
+fn high_bridges_tunnels_and_the_wires_own_deck_leave_valid_spans_alone() {
+    let (_, mut roads, ground) = crossing();
+    let line = pieces(&[-P::X * 160., P::X * 160.]);
+    roads.decks[0].heights.fill(415.);
+    let high = lines(&roads, &ground);
+    assert_eq!(high.len(), 2);
+    assert!(high.iter().all(|w| w.line == line));
+    let mut out = vec![];
+    Crossings::new(&roads, &ground).conductors(WireBase::Road(0), line.clone(), false, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].line, line);
+    assert_eq!(out[0].heights, vec![CONTACT; line.len()]);
+    roads.decks[0].heights.fill(400.1);
+    roads.decks[0].outline = strip(-2., 18.);
+    let lane = pieces(&[-P::X * 160., -P::X * 1.2]);
+    Crossings::new(&roads, &ground).conductors(WireBase::Ground, lane.clone(), false, &mut out);
+    assert_eq!(out[1].line, lane);
+    roads.decks[0].structure = Structure::Tunnel;
+    roads.decks[0].heights.fill(395.);
+    assert_eq!(lines(&roads, &ground), high);
+}
+
+#[test]
+fn a_clear_mast_foot_is_not_enough_when_the_arm_hits_a_corner() {
+    let (inputs, mut roads, mut ground) = crossing();
+    roads.decks[0].heights.fill(406.8);
+    let before = crate::build(&inputs, &roads, &mut ground.clone());
+    let foot = before.wires.iter().find(|w| w.kind == WireKind::Arm && w.line[0].x.abs() < 100.).unwrap().line[0];
+    let y = foot.y.signum();
+    roads.decks[0].outline = Polygon::rectangle([
+        P::new(foot.x - 2., 1.3 * y - 0.3), P::new(foot.x + 2., 1.3 * y + 0.3),
+    ]).into();
+    let after = crate::build(&inputs, &roads, &mut ground);
+    let masts: Vec<_> = after.props.iter().filter(|p| p.model == Model::Mast).collect();
+    assert!(!masts.is_empty() && masts.iter().all(|p| p.at.distance(foot) > 0.5));
+    assert_eq!(after.wires.iter().filter(|w| w.kind == WireKind::Arm).count(), 2 * masts.len());
+    clear(&roads, &ground, &after.wires);
+}

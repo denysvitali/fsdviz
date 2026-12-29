@@ -1,20 +1,246 @@
 //! Overhead lines along streets and railways, and the wires that carry lamps.
 use crate::crowd::Crowd;
-use crate::index::{yaw, Lattice, Segments};
+use crate::index::{yaw, Lattice, Points, Segments};
 use crate::street::right;
 use crate::tags::{hidden, one_of, yes};
 use crate::{prop, Site, CLEAR};
-use map_core::geom::{at, offset, project, simplify};
-use map_core::{Evidence, Feature, Geometry, Material, Model, Platform, Structure, Wire, WireBase, WireKind, P};
+use map_core::geom::{at, bounds, offset, overlaps, project, simplify};
+use map_core::{Deck, Evidence, Feature, Geometry, Ground, Material, Model, Platform, Roads, Shape, Structure, Wire, WireBase, WireKind, P};
+use std::cell::OnceCell;
 mod poles;
+#[cfg(test)]
+mod tests;
 
 /// Above the rails, or the road.
 const CONTACT: f64 = 5.5;
+const CARRIER: f64 = 6.85;
 const MAST: f64 = 8.;
 /// Of a mast from the middle of a track, at least.
 const TRACK: f64 = 1.9;
 /// Cells along a unit's edge that hold one support at most, about 27 m each.
 const CELLS: i64 = 64;
+
+/// The builder puts the underside this far below the running surface.
+const SLAB: f64 = 0.9;
+/// Allow for the wire itself and interpolation between vertices of the slab.
+const GAP: f64 = 0.2;
+/// Don't infer a low contact line through a train when the mapped rail
+/// bed rises into the bridge. Keep the approaches on both sides.
+const LOW: f64 = 4.6;
+/// Include the outside shoulder, a mast foot and the tips of metal arms.
+const EDGE: f64 = 0.35;
+
+struct Bridge<'a> {
+    deck: &'a Deck,
+    bounds: [P; 2],
+    shadow: OnceCell<Shape>,
+}
+
+impl Bridge<'_> {
+    fn shadow(&self) -> &Shape {
+        self.shadow.get_or_init(|| self.deck.outline.buffer(EDGE))
+    }
+}
+
+/// One vertex of a pair of conductors. Where the carrier comes down to
+/// the contact wire they share a single line.
+#[derive(Clone, Copy)]
+struct Knot {
+    p: P,
+    heights: [f64; 2],
+    /// The rail bed or road, where a slab is overhead.
+    level: Option<f64>,
+    /// No room for the segment to the next point.
+    stop: bool,
+}
+
+impl Knot {
+    fn new(p: P) -> Self {
+        Self { p, heights: [CONTACT, CARRIER], level: None, stop: false }
+    }
+
+    fn limit(&mut self, level: f64, room: f64) {
+        self.level = Some(level);
+        self.heights = self.heights.map(|h| h.min(room));
+    }
+
+    /// Taper the reduction above the track in both directions. The upper
+    /// cable can change height faster than the wire a pantograph follows.
+    fn approach(&mut self, from: Self) {
+        let d = self.p.distance(from.p);
+        // Under the span, smooth in absolute altitude. Otherwise a rise
+        // of the terrain into the shoulder would pull the wire up too.
+        let drop = from.level.zip(self.level).map_or(0., |(a, b)| a - b);
+        for (i, rate) in [0.035, 0.075].into_iter().enumerate() {
+            self.heights[i] = self.heights[i].min((from.heights[i] + drop + d * rate).max(LOW));
+        }
+    }
+}
+
+struct Crossings<'a> {
+    ground: &'a Ground,
+    decks: &'a [Deck],
+    bridges: Vec<Bridge<'a>>,
+    /// The arms on either approach have to reach the new wire heights.
+    fitted: Vec<[Knot; 2]>,
+    middles: Points,
+}
+
+impl<'a> Crossings<'a> {
+    fn new(roads: &'a Roads, ground: &'a Ground) -> Self {
+        let bridges = roads.decks.iter().filter(|d| d.structure == Structure::Bridge && d.roads.iter().any(|&i| {
+            matches!(roads.roads[i].class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
+        })).map(|deck| {
+            let [lo, hi] = deck.outline.bounds();
+            Bridge { deck, bounds: [lo - EDGE, hi + EDGE], shadow: OnceCell::new() }
+        }).collect();
+        Self { ground, decks: &roads.decks, bridges, fitted: vec![], middles: Points::default() }
+    }
+
+    /// A pole outside the deck can still reach through it, particularly
+    /// the second of a pair on a skew crossing.
+    fn clear(&self, arm: [P; 2]) -> bool {
+        self.bridges.iter().all(|b| !overlaps(b.bounds, bounds(&arm)) || b.shadow().clip(&arm, true).is_empty())
+    }
+
+    fn heights(&self, at: P) -> Option<[f64; 2]> {
+        // Only changed segments, at most 20 m long. Allow the 4 cm by
+        // which the simplified contact line can miss the mapped axis.
+        if self.fitted.is_empty() { return Some([CONTACT, CARRIER]); }
+        for (_, i) in self.middles.within(at, 10.1) {
+            let [a, b] = self.fitted[i as usize];
+            let (s, d) = project(&[a.p, b.p], at);
+            if d > 0.06 { continue; }
+            if a.stop { return None; }
+            let t = s / a.p.distance(b.p);
+            let h = self.ground.floor(a.p) * (1. - t) + self.ground.floor(b.p) * t - self.ground.floor(at);
+            return Some([0, 1].map(|i| h + a.heights[i] + (b.heights[i] - a.heights[i]) * t));
+        }
+        Some([CONTACT, CARRIER])
+    }
+
+    /// Clip each straight piece to the actual outlines. A short corner of
+    /// a deck can miss both endpoints and the middle of a 20 m wire.
+    fn profile(&self, base: WireBase, line: &[P], railway: bool) -> Option<Vec<Knot>> {
+        if self.bridges.is_empty() { return None; }
+        let area = bounds(line);
+        let near: Vec<_> = self.bridges.iter().filter(|b| overlaps(area, b.bounds)).collect();
+        if near.is_empty() { return None; }
+        let floor = |p| match base {
+            WireBase::Ground => self.ground.floor(p),
+            WireBase::Road(i) => self.decks[i].height(p),
+            WireBase::Span(top) => top,
+        };
+        let nominal = if railway { CARRIER } else { CONTACT };
+        let mut path = vec![Knot::new(line[0])];
+        let mut changed = false;
+        for edge in line.windows(2) {
+            let (a, b) = (edge[0], edge[1]);
+            let length = a.distance(b);
+            if length < 1e-6 { continue; }
+            let dir = (b - a) / length;
+            let mut spans = vec![];
+            for bridge in near.iter().filter(|b| overlaps(b.bounds, bounds(edge))) {
+                for part in bridge.shadow().clip(edge, true) {
+                    // The overlay grid can move an endpoint a fraction
+                    // of a millimetre. Avoid tiny duplicate pieces.
+                    let s = |p: P| {
+                        let t = (p - a).dot(dir);
+                        if t < 0.001 { 0. } else if t > length - 0.001 { length } else { t }
+                    };
+                    let (x, y) = (s(part[0]), s(part[part.len() - 1]));
+                    let (l, r) = (x.min(y), x.max(y));
+                    // The kerb lane's offset wire can reach onto a
+                    // neighbouring deck where the street joins it.
+                    if !railway && (a == line[0] && l == 0. || b == line[line.len() - 1] && r == length)
+                        && [l, (l + r) / 2., r].map(|s| a + dir * s).iter().all(|&p| (bridge.deck.height(p) - floor(p)).abs() < 0.5) {
+                        continue;
+                    }
+                    if r > l { spans.push((l, r, bridge.deck)); }
+                }
+            }
+            if spans.is_empty() {
+                path.push(Knot::new(b));
+                continue;
+            }
+            // Partition at every entry and exit before asking which deck
+            // is lowest. A joined median need not be at the same level on
+            // both carriageways.
+            let mut cuts = vec![0., length];
+            for &(l, r, _) in &spans {
+                let n = (r - l).ceil().max(1.);
+                cuts.extend((0..=n as u32).map(|k| l + (r - l) * f64::from(k) / n));
+            }
+            cuts.sort_unstable_by(f64::total_cmp);
+            cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-5);
+            let (start, end) = (floor(a), floor(b));
+            for s in cuts.windows(2) {
+                let mid = (s[0] + s[1]) / 2.;
+                let mut next = Knot::new(if s[1] == length { b } else { a + dir * s[1] });
+                let prev = path.last_mut().unwrap();
+                for &(_, _, deck) in spans.iter().filter(|&&(l, r, _)| l <= mid && mid <= r) {
+                    let room = |t: f64| {
+                        let p = a + dir * t;
+                        let level = floor(p);
+                        let h = deck.height(p);
+                        // An elevated tram or rail line can be carried by
+                        // this very span, or pass over a lower road.
+                        if base != WireBase::Ground && h <= level + 1. { return (level, f64::INFINITY, false); }
+                        let grid: f64 = self.ground.corners(p).iter().map(|&(i, w)| deck.height(self.ground.node(i)) * w).sum();
+                        let ceiling = h.min(grid) - SLAB - GAP;
+                        // The builder interpolates absolute wire heights,
+                        // even when the ground dips between two nodes.
+                        let chord = start + (end - start) * t / length;
+                        (level, ceiling - level, ceiling < chord + nominal)
+                    };
+                    let [(lo, left, hit_l), (hi, right, hit_r)] = [s[0], s[1]].map(room);
+                    changed |= hit_l || hit_r || left.min(right) < LOW;
+                    if left.min(right) < LOW { prev.stop = true; }
+                    else {
+                        prev.limit(lo, left);
+                        next.limit(hi, right);
+                    }
+                }
+                path.push(next);
+            }
+        }
+        changed.then_some(path)
+    }
+
+    fn conductors(&mut self, base: WireBase, line: Vec<P>, railway: bool, out: &mut Vec<Wire>) {
+        let mut wire = |kind, line, heights| out.push(Wire { kind, line, heights, base, evidence: Evidence::Inferred });
+        let Some(mut path) = self.profile(base, &line, railway) else {
+            if railway { wire(WireKind::Cable, line.clone(), vec![CARRIER; line.len()]); }
+            let heights = vec![CONTACT; line.len()];
+            wire(WireKind::Contact, line, heights);
+            return;
+        };
+        for part in path.chunk_by_mut(|a, _| !a.stop) {
+            let n = part.len();
+            if n < 2 { continue; }
+            // Don't leave an isolated stub above a narrow median.
+            if part[0].p != line[0] && part[n - 1].stop && part.windows(2).map(|w| w[0].p.distance(w[1].p)).sum::<f64>() < 12. {
+                for k in part { k.stop = true; }
+                continue;
+            }
+            for i in 1..n { part[i].approach(part[i - 1]); }
+            for i in (1..n).rev() { part[i - 1].approach(part[i]); }
+            if railway {
+                let single = |k: &Knot| k.heights[1] <= k.heights[0];
+                for top in part.chunk_by(|a, b| !single(a) || !single(b)).filter(|t| t.len() >= 2) {
+                    wire(WireKind::Cable, top.iter().map(|k| k.p).collect(), top.iter().map(|k| k.heights[1]).collect());
+                }
+            }
+            wire(WireKind::Contact, part.iter().map(|k| k.p).collect(), part.iter().map(|k| k.heights[0]).collect());
+        }
+        if base == WireBase::Ground {
+            for w in path.windows(2).filter(|w| w[0].stop || w.iter().any(|k| k.heights != [CONTACT, CARRIER])) {
+                self.middles.push(w[0].p.midpoint(w[1].p), self.fitted.len() as u32);
+                self.fitted.push([w[0], w[1]]);
+            }
+        }
+    }
+}
 
 /// The nearest wall from `p` along `d`, and how high up a wire can end there.
 pub fn wall(site: &Site, p: P, d: P, reach: f64) -> Option<(P, f64)> {
@@ -90,6 +316,7 @@ pub fn build(site: &Site, crowd: &mut Crowd, platforms: &[Platform]) -> Vec<Wire
 // Separate the two networks. A tram crossing a station must not carry the
 // railway's contact wires, nor hang them from the nearest house.
 fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Feature, Run)], railway: bool, out: &mut Vec<Wire>) {
+    let mut crossings = Crossings::new(site.roads, site.ground);
     let (mut axes, mut contacts) = (Segments::new(&site.inputs.frame), Segments::new(&site.inputs.frame));
     for (i, (f, run)) in runs.iter().enumerate() {
         let bridge = f.tag("bridge").is_some_and(|b| b != "no");
@@ -113,10 +340,7 @@ fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Fea
             for part in points.windows(2).collect::<Vec<_>>().chunk_by(|a, b| [a, b].iter().all(|w| !site.built((w[0] + w[1]) / 2., 0., CONTACT))) {
                 if site.built((part[0][0] + part[0][1]) / 2., 0., CONTACT) { continue; }
                 let line: Vec<P> = part[0][..1].iter().copied().chain(part.iter().map(|w| w[1])).collect();
-                if railway {
-                    out.push(Wire { heights: vec![CARRIER; line.len()], line: line.clone(), kind: WireKind::Cable, evidence: Evidence::Inferred, base });
-                }
-                out.push(Wire { heights: vec![CONTACT; line.len()], line, kind: WireKind::Contact, evidence: Evidence::Inferred, base });
+                crossings.conductors(base, line, railway, out);
             }
         }
     }
@@ -134,36 +358,34 @@ fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Fea
             .any(|(a, b)| rank(a, b) < rank(x, y) && candidate(a, b).is_some_and(|c| c.0.distance(q) < lattice.step() * 0.52));
         if close || site.keep.within(q, 0.5) { continue; }
         let Some((_, along)) = at(&runs[i as usize].1.axis, project(&runs[i as usize].1.axis, q).0) else { continue };
-        if railway { cantilever(site, &axes, crowd, q, along, out); }
-        else { support(site, &axes, &contacts, crowd, q, along, out); }
+        if railway { cantilever(site, &axes, &crossings, crowd, q, along, out); }
+        else { support(site, (&axes, &contacts), &crossings, crowd, q, along, out); }
     }
 }
 
-/// Measured upwards from the rail bed, in metres.
-const CARRIER: f64 = 6.85;
-
 /// A braced arm over one track. On a pair the poles go on the two
 /// outsides, never between trains. Only plant them on solid ground.
-fn cantilever(site: &Site, axes: &Segments, crowd: &mut Crowd, q: P, along: P, out: &mut Vec<Wire>) {
+fn cantilever(site: &Site, axes: &Segments, crossings: &Crossings, crowd: &mut Crowd, q: P, along: P, out: &mut Vec<Wire>) {
     let side = along.perp();
     let other = [side, -side].into_iter().find_map(|d| axes.nearest(q + d * 4.4, 1.25).map(|(p, _, _)| (p, d)));
     let mut stand = |at: P, d: P| {
         let level = site.ground.floor(at);
+        let Some([contact, carrier]) = crossings.heights(at) else { return false };
         let Some(p) = (10..=17).map(|i| at + d * (f64::from(i) * 0.25)).find(|&p| {
             axes.nearest(p, 2.45).is_none() && site.free(p, CLEAR, 0.3, MAST) && crowd.room(p, 0.35)
                 && !matches!(site.land.at(p), Some(Material::Rail | Material::Ballast))
                 && (site.ground.floor(p) - level).abs() < 1.5
         }) else { return false };
-        if site.built(at.lerp(p, 0.5), 0.1, MAST) { return false; }
+        if site.built(at.lerp(p, 0.5), 0.1, MAST) || !crossings.clear([p, at - d * 0.35]) { return false; }
         let base = site.ground.floor(p);
         crowd.add(prop(Model::Mast, p, yaw(-d), [MAST + level - base, 0.32], Evidence::Procedural));
         let mut arm = |kind, a, ha, b, hb| out.push(Wire {
             kind, line: vec![a, b], heights: vec![level + ha - site.ground.floor(a), level + hb - site.ground.floor(b)],
             evidence: Evidence::Procedural, base: WireBase::Ground,
         });
-        arm(WireKind::Arm, p, CARRIER + 0.08, at - d * 0.35, CARRIER + 0.08);
-        arm(WireKind::Arm, p, CONTACT - 0.15, at + d * 0.6, CARRIER + 0.08);
-        arm(WireKind::Cable, at + d * 0.04, CARRIER + 0.08, at, CONTACT);
+        arm(WireKind::Arm, p, carrier + 0.08, at - d * 0.35, carrier + 0.08);
+        arm(WireKind::Arm, p, contact - 0.15, at + d * 0.6, carrier + 0.08);
+        arm(WireKind::Cable, at + d * 0.04, carrier + 0.08, at, contact);
         true
     };
     if let Some((p, d)) = other {
@@ -176,7 +398,7 @@ fn cantilever(site: &Site, axes: &Segments, crowd: &mut Crowd, q: P, along: P, o
 
 /// A wire across the street that holds the contact wires, between walls or
 /// masts, or an arm from the only mast there is room for.
-fn support(site: &Site, axes: &Segments, contacts: &Segments, crowd: &mut Crowd, q: P, along: P, out: &mut Vec<Wire>) {
+fn support(site: &Site, (axes, contacts): (&Segments, &Segments), crossings: &Crossings, crowd: &mut Crowd, q: P, along: P, out: &mut Vec<Wire>) {
     let ends = [right(along), -right(along)].map(|d| {
         if let Some((p, h)) = wall(site, q, d, 14.).filter(|w| w.1 > 6.3) { return Some((p, h.min(MAST), false)); }
         mast(site, axes, crowd, q, d).map(|p| (p, MAST - 0.4, true))
@@ -186,15 +408,13 @@ fn support(site: &Site, axes: &Segments, contacts: &Segments, crowd: &mut Crowd,
     let Some(first) = first else { return };
     // A wall on one side alone has nothing to pull against.
     if second.is_none() && !first.2 { return; }
-    for e in [Some(first), second].into_iter().flatten().filter(|e| e.2) {
-        crowd.add(prop(Model::Mast, e.0, yaw((q - e.0).normalize_or(P::Y)), [MAST, 0.28], Evidence::Procedural));
-    }
     let last = second.map_or_else(|| {
         // As far as the last wire above this side.
         let d = (q - first.0).normalize_or_zero();
         let beyond = (0..16).map(|i| q + d * (f64::from(i) * 0.25)).filter(|&p| contacts.nearest(p, 0.2).is_some()).next_back().unwrap_or(q);
         (beyond + d * 0.3, CONTACT + 0.25, false)
     }, |e| e);
+    if !crossings.clear([first.0, last.0]) { return; }
     let length = first.0.distance(last.0);
     let mut points: Vec<(P, f64)> = vec![(first.0, first.1)];
     let mut held = f64::NEG_INFINITY;
@@ -202,11 +422,15 @@ fn support(site: &Site, axes: &Segments, contacts: &Segments, crowd: &mut Crowd,
         let s = f64::from(i) * 0.25;
         let Some((p, _, d)) = contacts.nearest(first.0.lerp(last.0, s / length), 0.3) else { continue };
         if d < 0.3 && s - held > 1. {
-            points.push((first.0.lerp(last.0, first.0.distance(p) / length), CONTACT + 0.12));
+            let Some([contact, _]) = crossings.heights(p) else { return };
+            points.push((first.0.lerp(last.0, first.0.distance(p) / length), contact + 0.12));
             held = s;
         }
     }
     points.push((last.0, last.1));
+    for e in [Some(first), second].into_iter().flatten().filter(|e| e.2) {
+        crowd.add(prop(Model::Mast, e.0, yaw((q - e.0).normalize_or(P::Y)), [MAST, 0.28], Evidence::Procedural));
+    }
     let (line, heights) = points.into_iter().unzip();
     out.push(Wire { line, heights, kind: WireKind::Cable, evidence: Evidence::Procedural, base: WireBase::Ground });
 }
