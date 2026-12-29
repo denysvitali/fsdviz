@@ -455,8 +455,13 @@ mod tests {
         // A façade colour override must keep the shop on the front wall,
         // with all the wall vertices in the run describing the building.
         let bounds = [P::ZERO, P::splat(40.)];
-        let local = Local { tile: town.frame.tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
-        let ground = map_core::Ground::new(&town.frame, &map_core::Terrain::default());
+        let local = Local { tile: town.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        // Street at 403–404 m, lowest corner at the back at 400 m.
+        let mut ground = map_core::Ground::new(&town.frame, &map_core::Terrain::default());
+        for i in 0..ground.heights.len() {
+            let p = ground.node(i);
+            ground.heights[i] = 400. + 0.3 * (20. - p.y) + 0.05 * (p.x - 10.);
+        }
         let surface = Surface { ground: &ground, stride: 1 };
         let mut meshes = Meshes::new();
         crate::solid::building(&mut meshes, &local, &surface, &around, &buildings[0], 0);
@@ -467,6 +472,13 @@ mod tests {
         assert_eq!(run.ground(), map_format::proto::GroundFloor::Shop);
         assert_eq!(run.walls, [1, 0, 0, 0]);
         assert_eq!(run.vertices, 16);
+        // Both walls still span the same heights, but only the shop
+        // measures the windows from the uphill pavement.
+        let wall = |i: usize| (facade.vertices[i].at[2], facade.vertices[i].uv[1]);
+        assert_eq!(wall(0), (-300, -330));
+        assert_eq!(wall(2), (12000, 900));
+        assert_eq!(wall(8), (-300, -30));
+        assert_eq!(wall(10), (12000, 1200));
     }
 
     #[test]

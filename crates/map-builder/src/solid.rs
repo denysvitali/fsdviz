@@ -240,11 +240,26 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
                 }
             }
             at.sort_by(f64::total_cmp);
-            if facade { walls.wall(around.wall(b, a, c, eaves - foot)); } else { walls.edge(); }
+            let mut base = foot;
+            if facade {
+                let bits = around.wall(b, a, c, eaves - foot);
+                walls.wall(bits);
+                if bits & 1 != 0 {
+                    // On a hill the lowest corner can be a storey below the
+                    // street. Keep the sill level and meet the low end of
+                    // this shop. Only move its windows, never the shell.
+                    let street = surface.at(a).min(surface.at(a.midpoint(c))).min(surface.at(c));
+                    // Leave a storey under the eaves. The packed façade UV
+                    // can reach ten metres below the sill.
+                    base = street.min(eaves - 3.1).min(floor + 10.).max(foot);
+                }
+            } else {
+                walls.edge();
+            }
             for w in at.windows(2) {
                 let corner = |t: f64, height: f64| Vertex {
                     at: local.at(a.lerp(c, t), height),
-                    uv: [along + n * t, height - foot].map(|v| (v * 100. / grain).round() as i32 * grain as i32),
+                    uv: [along + n * t, height - base].map(|v| (v * 100. / grain).round() as i32 * grain as i32),
                 };
                 let (p, q) = (a.lerp(c, w[0]), a.lerp(c, w[1]));
                 let quad = [corner(w[0], floor), corner(w[1], floor), corner(w[1], top(q)), corner(w[0], top(p))];
