@@ -26,7 +26,7 @@ fn candidate(f: &Feature) -> bool {
         && matches!(f.tag("bridge"), None | Some("yes" | "no"))
         && !["name", "ref", "junction", "cutting", "covered", "location"].iter().any(|k| tags::set(&f.tags, k))
         && !["access", "vehicle", "motor_vehicle", "motorcar"].iter().any(|k| matches!(f.tag(k), Some("yes" | "designated" | "permissive")))
-        && !f.is("indoor", "no")
+        && !f.is("indoor", "no") && !(f.is("bridge", "yes") && f.is("tunnel", "yes"))
 }
 
 /// A one-way ramp winds around the void at a stair or lift core. The way
@@ -55,6 +55,66 @@ fn at_door(outside: &[Vec<P>], end: P, metre: f64) -> bool {
         && gap.iter().any(|p| p.distance(end) < 0.001 * metre))
 }
 
+/// All the witnesses for a connection must come from the same footprint.
+/// Match after collecting the ways so their source order is immaterial.
+#[derive(Default)]
+struct Floors {
+    aisles: HashSet<u64>,
+    bends: HashMap<u64, Id>,
+    returns: Vec<(Id, [u64; 2])>,
+}
+
+impl Floors {
+    fn connect(self, indoor: &mut HashSet<Id>) {
+        // A lower tunnel turning back to a mapped floor can be joined
+        // directly, or by an elevated return hugging the same outer wall.
+        // Keep the exit to the street, even when it carries that level too.
+        for n in &self.aisles {
+            if let Some(id) = self.bends.get(n) { indoor.insert(*id); }
+        }
+        for (id, [a, b]) in self.returns {
+            for (start, end) in [(a, b), (b, a)] {
+                if !self.aisles.contains(&start) { continue; }
+                if let Some(bend) = self.bends.get(&end) {
+                    indoor.extend([*bend, id]);
+                } else if self.aisles.contains(&end) {
+                    indoor.insert(id);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Ramps {
+    spirals: HashSet<u64>,
+    branches: HashSet<u64>,
+    bores: Vec<(Id, u64, bool)>,
+    spans: Vec<(Id, [u64; 2])>,
+    joints: Vec<(Id, [u64; 2])>,
+}
+
+impl Ramps {
+    fn connect(self, indoor: &mut HashSet<Id>) {
+        // A bore attaches directly to a spiral. A low parking aisle
+        // may also descend from the middle of an upper loop to a door.
+        for (id, inner, low) in self.bores {
+            if self.spirals.contains(&inner) || low && self.branches.contains(&inner) { indoor.insert(id); }
+        }
+        // An access bridge can reach a spiral too. Require both ends
+        // on internal ramps, directly or across a low connecting joint.
+        let mut ends = HashMap::new();
+        for (id, [a, b]) in self.spans {
+            if self.spirals.contains(&a) && self.spirals.contains(&b) { indoor.insert(id); }
+            if self.spirals.contains(&a) { ends.insert(b, id); }
+            if self.spirals.contains(&b) { ends.insert(a, id); }
+        }
+        for (id, [a, b]) in self.joints {
+            if let (Some(&left), Some(&right)) = (ends.get(&a), ends.get(&b)) { indoor.extend([left, id, right]); }
+        }
+    }
+}
+
 pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
     let mut indoor = HashSet::new();
     let garages: Vec<_> = inputs.features.iter().filter_map(garage).collect();
@@ -71,13 +131,8 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
     for garage in garages {
         let bounds = garage.bounds();
         let footprint = Shape::from(garage.clone());
-        let mut floors = HashSet::new();
-        let mut ramps = HashSet::new();
-        let mut branches = HashSet::new();
-        let mut bends = HashMap::new();
-        let mut returns = vec![];
-        let mut stubs = vec![];
-        let mut joints = vec![];
+        let mut floors = Floors::default();
+        let mut ramps = Ramps::default();
         for &(f, nodes) in &services {
             let first = nodes[0];
             let last = nodes[nodes.len() - 1];
@@ -98,7 +153,7 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
             let bridge = f.is("bridge", "yes");
             if full && !bridge && !tunnel {
                 if deck {
-                    floors.extend(pair);
+                    floors.aisles.extend(pair);
                     indoor.insert(f.id);
                     continue;
                 }
@@ -106,10 +161,14 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
                 // for a parking aisle making nearly a full turn inside.
                 let raised = aisle && f.tag("layer").and_then(|l| l.parse::<i32>().ok()).is_some_and(|l| l > 0)
                     && turn(&line) > 1.5 * PI;
-                if raised || spiral(garage, &line, m) {
+                if raised {
+                    ramps.branches.extend(middle.iter().map(|n| n.0));
                     indoor.insert(f.id);
-                    ramps.extend(pair);
-                    if raised { branches.extend(middle.iter().map(|n| n.0)); }
+                    continue;
+                }
+                if spiral(garage, &line, m) {
+                    ramps.spirals.extend(pair);
+                    indoor.insert(f.id);
                     continue;
                 }
             }
@@ -117,55 +176,36 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
             if !one_way || middle.iter().any(|n| usage[&n.0] != 1) { continue; }
             let length = geom::length(&line) / m;
             let low = f.tag("maxheight").and_then(|h| tags::metres(h, 1.5, 2.6)).is_some();
-            if length <= 30. && (bridge || tunnel) {
-                for (inner, door) in [(first, last), (last, first)] {
-                    if usage[&inner.0] != 2 { continue; }
-                    if full || tunnel && length > 1.5 && at_door(&outside, door.1, m) {
-                        stubs.push((f.id, inner.0, door.0, full && aisle && tunnel && low));
+            if tunnel {
+                if length <= 30. {
+                    for (inner, door) in [(first, last), (last, first)] {
+                        if usage[&inner.0] != 2 { continue; }
+                        if full || length > 1.5 && usage[&door.0] >= 2 && at_door(&outside, door.1, m) {
+                            ramps.bores.push((f.id, inner.0, full && aisle && low));
+                        }
                     }
                 }
-            } else if full && length <= 30. && low {
-                joints.push((f.id, pair));
-            } else if length <= super::WHOLE / 2. {
                 // Check at most two such lengths, within the input margin.
-                if full && aisle && tunnel && turn(&line) > PI {
-                    for n in pair { if usage[&n] == 2 { bends.insert(n, f.id); } }
-                } else if deck && !bridge && !tunnel && pair.iter().all(|n| usage[n] == 2)
-                    && garage.rings[0].contains(&first.1) && garage.rings[0].contains(&last.1)
-                    && footprint.clip(&line, true).is_empty() && footprint.buffer(6. * m).clip(&line, false).is_empty() {
-                    returns.push((f.id, pair));
+                if full && aisle && length <= super::WHOLE / 2. && turn(&line) > PI {
+                    for n in pair { if usage[&n] == 2 { floors.bends.insert(n, f.id); } }
                 }
+                continue;
             }
-        }
-        // A bore or bridge attaches directly to a spiral. A low parking
-        // aisle may also descend from an upper loop to a door.
-        let mut ends = HashSet::new();
-        for (id, inner, door, low) in stubs {
-            if ramps.contains(&inner) || low && branches.contains(&inner) {
-                indoor.insert(id);
-                ends.insert(door);
-            }
-        }
-        for (id, pair) in joints {
-            if pair.iter().all(|n| usage[n] == 2 && ends.contains(n)) { indoor.insert(id); }
-        }
-        // A lower tunnel turning back to a mapped floor can be joined
-        // directly, or by an elevated return hugging the same outer wall.
-        // Keep the exit to the street, even when it carries that level too.
-        for n in &floors {
-            if let Some(id) = bends.get(n) { indoor.insert(*id); }
-        }
-        for (id, [a, b]) in returns {
-            for (start, end) in [(a, b), (b, a)] {
-                if !floors.contains(&start) { continue; }
-                if let Some(bend) = bends.get(&end) {
-                    indoor.insert(*bend);
-                    indoor.insert(id);
-                } else if floors.contains(&end) {
-                    indoor.insert(id);
+            if pair.iter().any(|n| usage[n] != 2) { continue; }
+            if full && length <= 30. {
+                if bridge {
+                    ramps.spans.push((f.id, pair));
+                } else if low {
+                    ramps.joints.push((f.id, pair));
                 }
+            } else if deck && !bridge && length <= super::WHOLE / 2.
+                && garage.rings[0].contains(&first.1) && garage.rings[0].contains(&last.1)
+                && footprint.clip(&line, true).is_empty() && footprint.buffer(6. * m).clip(&line, false).is_empty() {
+                floors.returns.push((f.id, pair));
             }
         }
+        floors.connect(&mut indoor);
+        ramps.connect(&mut indoor);
     }
     indoor
 }
@@ -250,9 +290,27 @@ mod tests {
         let net = graph::build(&inputs);
         assert_eq!(net.roads.iter().map(|r| r.id).collect::<Vec<_>>(), [gate, approach, under]);
 
+        inputs.features.reverse();
+        assert_eq!(indoor(&inputs), HashSet::from([bore, up, span, joint, next, down]));
         // The short bore alone is not evidence, even in a garage.
         inputs.features.retain(|f| f.id != up);
-        assert!(!indoor(&inputs).contains(&bore));
+        assert_eq!(indoor(&inputs), HashSet::from([down]));
+    }
+
+    #[test]
+    fn keep_an_access_bridge_and_a_curved_underpass_to_the_door() {
+        let mut inputs = tower();
+        let ramp = way(&mut inputs, SERVICE, &[[-8., 0.], [0., 8.], [8., 0.], [0., -8.]]);
+        let access = way(&mut inputs, "highway=service oneway=yes bridge=yes layer=1", &[[0., -8.], [0., -30.]]);
+        way(&mut inputs, "highway=motorway_link oneway=yes", &[[0., -30.], [0., -60.]]);
+        let under = way(&mut inputs, "highway=service service=parking_aisle oneway=yes tunnel=yes access=private",
+            &[[-30., -12.], [18., -12.], [18., 15.], [-15., 15.], [-30., 8.]]);
+        // Around the courtyard, too far from its core to be a spiral.
+        way(&mut inputs, SERVICE, &[[-18., 0.], [0., -20.], [20., 0.], [0., 20.]]);
+        assert_eq!(indoor(&inputs), HashSet::from([ramp]));
+        let net = graph::build(&inputs);
+        assert!(net.roads.iter().any(|r| r.id == access && r.structure == Structure::Bridge));
+        assert!(net.roads.iter().any(|r| r.id == under && r.structure == Structure::Tunnel));
     }
 
     #[test]
