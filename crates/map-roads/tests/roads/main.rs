@@ -1962,3 +1962,49 @@ fn parallel_tunnel_linings_must_stay_apart_even_with_different_floor_heights() {
         for y in [-3.7, 3.7] { assert!(d.asphalt.contains(P::new(0., p.y + y))); }
     }
 }
+
+#[test]
+fn keep_the_upper_street_over_a_tunnel_mouth_split_by_an_immediate_exit() {
+    // The upper way has its own junction on the roof. The crossing
+    // and the part passing the mouth belong to different pieces.
+    let mut place = Place::new(|p| if p.y < 12. || p.x > -3. { 406. } else { 400. });
+    place.way("highway=motorway lanes=3 tunnel=yes layer=-1", &[[30., -80.], [6., -22.], [3., -15.], [0., -8.], [-3., -1.]])
+        .way("highway=motorway lanes=3", &[[-3., -1.], [-4.2, 2.3]])
+        .way("highway=motorway lanes=2", &[[-4.2, 2.3], [-12., 19.], [-55., 110.]])
+        .way("highway=motorway_link lanes=2", &[[-4.2, 2.3], [-9., 24.], [-14., 110.]])
+        .way("highway=primary lanes=1 oneway=yes sidewalk=no", &[[10., -100.], [2.2, -9.], [0.8, 9.], [-1., 88.]])
+        .way("highway=secondary", &[[2.2, -9.], [70., -9.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    for k in -12..=24 {
+        let y = f64::from(k) / 4.;
+        for x in [-1.25, 0., 1.25] {
+            let p = P::new(1.5 + x - y * 1.4 / 18., y);
+            assert!(ground.floor(p) > 404., "upper lane falls to {} at {p}", ground.floor(p));
+        }
+    }
+    let fork = P::new(-4.2, 2.3);
+    assert!(ground.floor(fork) < 401.5, "lower ramp stays in its cut");
+}
+
+#[test]
+fn a_street_beneath_two_parallel_motorway_decks_needs_clearance_too() {
+    let mut place = Place::new(flat);
+    for side in [-1., 1.] {
+        let p = |x: f64| [x * side, side * 5.5];
+        place.way("highway=motorway lanes=2", &[p(-180.), p(-100.)])
+            .way("highway=motorway lanes=2 bridge=yes", &[p(-100.), p(100.)])
+            .way("highway=motorway lanes=2", &[p(100.), p(180.)]);
+    }
+    place.way("highway=secondary_link oneway=yes lanes=1 sidewalk=no", &[[-125., 0.], [125., 0.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    assert_eq!(roads.decks.len(), 2);
+    for deck in &roads.decks {
+        for x in [-30., 0., 30.] {
+            let p = P::new(x, 0.);
+            let gap = deck.height(p) - ground.floor(p);
+            assert!(gap >= 4.9, "gap {gap:.2} at {p}");
+        }
+    }
+}

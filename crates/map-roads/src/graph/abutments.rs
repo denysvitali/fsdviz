@@ -90,21 +90,37 @@ fn highway(road: &Road) -> bool {
 }
 
 /// An uncovered approach cuts a trench across everything at ground level.
-/// Only move a portal when the bore actually crosses a highway near that end.
+/// Only move a portal next to a crossing near that end of the bore.
 /// At a shallow angle even the footpath can reach into the upper lanes long
 /// after the lower centreline is clear. Trace the whole mouth along the bend.
 fn portal(net: &Network, ground: &Index, bore: Arm, bank: Arm) -> Option<f64> {
     let line = net.outward(bore);
     let m = net.frame.metre(line[0]);
+    let span = &net.roads[bore.road];
     let mut above = vec![];
     for w in geom::slice(&line, 0., 30. * m).windows(2) {
         for (i, j) in ground.segments(geom::bounds(w)) {
             let r = &net.roads[i];
-            if i != bank.road && highway(r) && r.layer >= net.roads[bore.road].layer && !above.contains(&i)
+            let major = highway(r) || highway(span) && matches!(crate::tags::kind(&r.class), "primary" | "secondary");
+            if i != bank.road && major && r.layer >= span.layer && !above.contains(&i)
                 && cross([w[0], w[1]], [r.line[j], r.line[j + 1]]).is_some() { above.push(i); }
         }
     }
     if above.is_empty() { return None; }
+    // The upper road can be split at a junction on the roof. Include
+    // the next piece of the same street when measuring the far edge.
+    let crossings = above.len();
+    for k in 0..crossings {
+        let road = &net.roads[above[k]];
+        for node in [road.from, road.to] {
+            for arm in &net.arms[&node] {
+                let next = &net.roads[arm.road];
+                if next.id == road.id && next.structure == Structure::Ground && !above.contains(&arm.road) {
+                    above.push(arm.road);
+                }
+            }
+        }
+    }
     let line = net.outward(bank);
     let approach = &net.roads[bank.road];
     let half = approach.width.max(net.roads[bore.road].width) / 2. + approach.left.sidewalk.max(approach.right.sidewalk) + EDGE;
@@ -119,8 +135,22 @@ fn portal(net: &Network, ground: &Index, bore: Arm, bank: Arm) -> Option<f64> {
             })
         })
     };
-    let extra = (0..=48).map(|k| f64::from(k) * 0.5 * m).find(clear)?;
-    (extra > 0. && geom::length(&line) > extra + 5. * m).then_some(extra)
+    if let Some(extra) = (0..=48).map(|k| f64::from(k) * 0.5 * m).find(clear) {
+        if extra == 0. { return None; }
+        if geom::length(&line) > extra + 5. * m { return Some(extra); }
+    }
+    // A few metres of common pavement can remain under the upper
+    // street until the fork. Leave the fork and both branches in place
+    // and continue the roof to the junction.
+    let n = geom::length(&line);
+    let fork = if bank.start { approach.to } else { approach.from };
+    let arms = &net.arms[&fork];
+    (highway(span) && span.oneway && approach.oneway && n <= 12. * m && arms.len() == 3
+        && arms.iter().all(|a| {
+            let road = &net.roads[a.road];
+            road.structure == Structure::Ground && road.oneway && highway(road)
+                && (a.road == bank.road || a.start == bank.start)
+        })).then_some(n)
 }
 
 /// Move only the shared end of two ways. Keep the original path and the
@@ -128,6 +158,13 @@ fn portal(net: &Network, ground: &Index, bore: Arm, bank: Arm) -> Option<f64> {
 fn extend(net: &mut Network, deck: Arm, bank: Arm, extra: f64) {
     let road = net.outward(bank);
     let len = geom::length(&road);
+    // Preserve a completely covered piece and its source nodes rather
+    // than collapsing them into the end of the longer bore.
+    if net.roads[deck.road].structure == Structure::Tunnel && extra == len {
+        net.roads[bank.road].structure = Structure::Tunnel;
+        net.roads[bank.road].layer = net.roads[deck.road].layer;
+        return;
+    }
     let nearest = available(net, bank);
     // A wide street skew to a motorway can need most of its short
     // approach. Keep at least a metre before the next mapped node.

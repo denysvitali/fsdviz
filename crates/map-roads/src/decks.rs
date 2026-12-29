@@ -262,6 +262,7 @@ impl<'a> Decks<'a> {
             let mut out = vec![];
             for (k, w) in chain.line.windows(2).enumerate() {
                 let me = &roads[chain.road_at(k)];
+                self.between_decks(&index, i, k, &mut out);
                 let deck_width = me.width;
                 for (line, j) in index.segments(geom::bounds(w)) {
                     let (points, other) = match line.checked_sub(roads.len()) {
@@ -292,6 +293,46 @@ impl<'a> Decks<'a> {
             }
             out
         }).collect()
+    }
+
+    /// A street can run in the slot between the two decks of a viaduct.
+    /// The kerb or slab can then be directly above a lane even though
+    /// the centrelines never intersect. Look for a deck on each side
+    /// before treating a parallel street as a lower level.
+    fn between_decks(&self, index: &Index, c: usize, k: usize, out: &mut Vec<Pass>) {
+        let roads = &self.net.roads;
+        let chain = &self.chains[c];
+        let deck = &roads[chain.road_at(k)];
+        if deck.structure != Structure::Bridge || !deck.oneway || !matches!(tags::kind(&deck.class), "motorway" | "trunk") { return; }
+        let (a, b) = (chain.line[k], chain.line[k + 1]);
+        let at = (a + b) / 2.;
+        let m = self.net.frame.metre(at);
+        let station = (chain.stations[k] + chain.stations[k + 1]) / 2.;
+        if station.min(chain.stations[chain.stations.len() - 1] - station) < 8. * m { return; }
+        let dir = (b - a).normalize_or_zero();
+        for hit in index.near(at, deck.width / 2. + 8. * m) {
+            let Some(lower) = roads.get(hit.line) else { continue };
+            if deck.layer <= lower.layer || tags::rank(&lower.class) > tags::rank("tertiary_link")
+                || dir.dot(hit.along).abs() < 0.94 || (hit.at - at).dot(hit.along).abs() > m
+                || hit.distance > deck.width / 2. + EDGE * m + lower.width * 0.4
+                || [deck.from, deck.to].iter().any(|&n| n == lower.from || n == lower.to) { continue; }
+            // A second elevated carriageway on the far side distinguishes
+            // the overlap from approach roads that simply merge.
+            let other_side = index.near(hit.at, lower.width / 2. + 12. * m).iter().any(|o| {
+                let Some(j) = o.line.checked_sub(roads.len()) else { return false };
+                if j == c || o.along.dot(dir).abs() < 0.9 || (hit.at - at).dot(o.at - hit.at) <= 0. { return false; }
+                let other = &self.chains[j];
+                let s = geom::project(&other.line, o.at).0;
+                let q = other.stations.partition_point(|&x| x < s).saturating_sub(1).min(other.line.len() - 2);
+                let r = &roads[other.road_at(q)];
+                r.structure == Structure::Bridge && r.layer > lower.layer && r.oneway
+                    && matches!(tags::kind(&r.class), "motorway" | "trunk")
+                    && o.distance <= (r.width + lower.width) / 2. + 1.5 * m
+            });
+            if other_side {
+                out.push(Pass { station, half: STEP * m, under: STEP * m, line: hit.line, at: hit.at });
+            }
+        }
     }
 
     /// A stacked tunnel needs its full lining and some room for the
