@@ -219,7 +219,24 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
         let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
         assert_eq!(road.structure, map_core::Structure::Ground);
-        counts.push(road.lanes);
+        if name == "it/a58-paullo" {
+            assert_eq!(road.lanes, 1, "preserve the single through road on either side");
+            let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing Paullo payment channels");
+            assert!((5. ..5.5).contains(&fan.pitch));
+            if fan.channels == 5 {
+                let mut mixed: Vec<_> = paint.paint.iter().filter_map(|m| {
+                    let pos = m.polygon.centroid() - fan.centre;
+                    let ahead = pos.dot(fan.along);
+                    (m.kind == Marking::Arrow && m.evidence == Evidence::Detected && (-55. ..-30.).contains(&ahead)
+                        && (pos.dot(fan.along.perp()) - fan.pitch).abs() < 1.5).then_some((-ahead, m.rgb))
+                }).collect();
+                mixed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                assert_eq!(mixed.iter().map(|p| p.1).collect::<Vec<_>>(), [0, 0x248abc, 0, 0x248abc]);
+            }
+            counts.push(fan.channels);
+        } else {
+            counts.push(road.lanes);
+        }
         if name == "it/a1-milano-sud" {
             assert!((road.width - f64::from(road.lanes) * 5.).abs() < 0.1);
             let approach = || paint.paint.iter().filter(|p| {
@@ -301,11 +318,11 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
 }
 
 #[test]
-#[ignore = "requires the four fetched toll regions in FSDVIZ_MAP_CACHE"]
+#[ignore = "requires the five fetched toll regions in FSDVIZ_MAP_CACHE"]
 fn check_plazas() {
     let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE");
     for (name, expected) in [
-        ("it/a1-milano-sud", [9, 22]), ("it/a9-grandate", [2, 11]),
+        ("it/a58-paullo", [3, 5]), ("it/a1-milano-sud", [9, 22]), ("it/a9-grandate", [2, 11]),
         ("at/bosruck", [5, 6]), ("si/hrusica", [1, 4]),
     ] {
         let region = Region::read(&Path::new("../../regions").join(format!("{name}.toml"))).unwrap();

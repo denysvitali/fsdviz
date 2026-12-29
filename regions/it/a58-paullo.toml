@@ -1,0 +1,12 @@
+id = "it-a58-paullo"
+name = "A58 · Paullo"
+country = "IT"
+# No lane counts at either stop. Both approaches need aerial coverage.
+start = [45.42652, 9.42355, 8.0]
+bbox = [9.421, 45.424, 9.425, 45.4285]
+photo = ["lombardy"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"
