@@ -537,6 +537,16 @@ impl<'a> Decks<'a> {
         if self.passes.iter().flatten().any(|p| p.line >= self.net.roads.len()) {
             for group in groups { group.fit(&mut common, &[], &ceilings); }
             grades::crossings(self, ground, &mut common, &mut levels, &mut ceilings, true);
+            // Spread the final width and crossfall allowance over the
+            // approaches of a local overpass, keeping every required height.
+            for (c, heights) in levels.iter_mut().enumerate() {
+                if self.sign(c) < 0. || self.reference(c).is_some() { continue; }
+                if !self.passes[c].iter().any(|p| p.line.checked_sub(self.net.roads.len())
+                    .is_some_and(|o| self.chains[o].highway(self.net))) { continue; }
+                let stations = &self.chains[c].stations;
+                let (at, z) = taut(stations.iter().copied().zip(heights.iter().copied()));
+                for (&s, h) in stations.iter().zip(heights) { *h = h.max(interpolate(&at, &z, s)); }
+            }
         }
         // A street may cross only the ramp axis under a shared deck.
         // Spread its clearance to the mainline before pinning the ramp
@@ -953,7 +963,15 @@ impl<'a> Decks<'a> {
                     // under another bridge. Don't inherit it by way order.
                     let stack = !tunnel && (chain.highway(self.net) || line.highway(self.net));
                     let heights = if stack || levels[o].is_empty() { &common[o] } else { &levels[o] };
-                    interpolate(&line.stations, heights, geom::project(&line.line, pass.at).0)
+                    let z = interpolate(&line.stations, heights, geom::project(&line.line, pass.at).0);
+                    // A climbing bridge can already clear the crossing.
+                    // Extending the same height a rounding radius before
+                    // it would force a hump on the approach.
+                    if !tunnel && line.highway(self.net) {
+                        let straight = |s: f64| a + (b - a) * (s / n).clamp(0., 1.);
+                        if straight(pass.station - pass.half).min(straight(pass.station + pass.half)) >= z + CLEAR { continue; }
+                    }
+                    z
                 }
             };
             let height = other * sign + if tunnel && pass.line < self.net.roads.len() { self.bores[c].depth() } else { self.clearance(c) };
@@ -961,17 +979,7 @@ impl<'a> Decks<'a> {
         }
         // The string pulled tight over all of it, its kinks rounded.
         points.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
-        let mut hull: Vec<(f64, f64)> = vec![];
-        for p in points {
-            while hull.len() > 1 {
-                let (u, v) = (hull[hull.len() - 2], hull[hull.len() - 1]);
-                if (v.0 - u.0) * (p.1 - u.1) - (v.1 - u.1) * (p.0 - u.0) < 0. { break; }
-                hull.pop();
-            }
-            if hull.last().is_some_and(|q| q.0 == p.0) { hull.pop(); }
-            hull.push(p);
-        }
-        let (at, height): (Vec<f64>, Vec<f64>) = hull.into_iter().unzip();
+        let (at, height) = taut(points);
         rounded(&chain.stations, &at, &height).map(|h| sign * h).collect()
     }
 
@@ -1278,6 +1286,21 @@ impl Chain {
         for w in line.windows(2) { stations.push(stations[stations.len() - 1] + w[0].distance(w[1])); }
         Self { from: end(&roads[0], false), to: end(&roads[roads.len() - 1], true), roads, line, stations, marks }
     }
+}
+
+/// The upper hull of points ordered by station.
+fn taut(points: impl IntoIterator<Item = (f64, f64)>) -> (Vec<f64>, Vec<f64>) {
+    let mut hull: Vec<(f64, f64)> = vec![];
+    for p in points {
+        while hull.len() > 1 {
+            let (u, v) = (hull[hull.len() - 2], hull[hull.len() - 1]);
+            if (v.0 - u.0) * (p.1 - u.1) - (v.1 - u.1) * (p.0 - u.0) < 0. { break; }
+            hull.pop();
+        }
+        if hull.last().is_some_and(|q| q.0 == p.0) { hull.pop(); }
+        hull.push(p);
+    }
+    hull.into_iter().unzip()
 }
 
 /// A profile with its kinks rounded, at each of `stations`. Ends stay.

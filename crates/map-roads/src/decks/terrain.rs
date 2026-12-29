@@ -195,3 +195,36 @@ fn a_viaduct_holds_its_grade_between_nearby_ridges() {
         assert!((h[1] - h[0]).abs() < 0.08 * w[0].distance(w[1]));
     }
 }
+
+#[test]
+fn the_climb_over_a_viaduct_starts_at_the_bank() {
+    use super::{tests::{roads, terrain}, CLEAR};
+    use map_core::{Geometry, Structure};
+
+    for dir in [-1, 1] {
+        let mut inputs = roads(&[
+            ("highway=motorway bridge=yes layer=1 lanes=2 width=10", &[[0, -700], [0, 700]]),
+            ("highway=residential bridge=yes layer=2", &[[-48 * dir, 0], [48 * dir, 0]]),
+        ]);
+        let Geometry::Line(nodes) = &inputs.features[0].geometry else { unreachable!() };
+        for &(node, _) in nodes { inputs.deck_heights.insert((Structure::Bridge, node), 400.); }
+        // The straight 8% climb clears the viaduct. The extra allowance
+        // for crossfall needs a small lift at the first station beside it.
+        let slope = |x: f64| 400. + CLEAR + 0.55 + 0.08 * x;
+        terrain(&mut inputs, |x| slope(x) - (40. - x.abs()).clamp(0., 10.));
+        let (network, _) = crate::build(&inputs);
+        let deck = |class| network.decks.iter().find(|d| network.roads[d.roads[0]].class == class).unwrap();
+        let (above, below) = (deck("residential"), deck("motorway"));
+        for x in [-48., 48.] {
+            assert!((above.height(P::new(x, 0.)) - slope(x)).abs() < 0.001);
+        }
+        for x in [-5., 0., 5.] {
+            let p = P::new(x, 0.);
+            assert!(above.height(p) - below.height(p) >= CLEAR);
+        }
+        for (w, h) in above.line.windows(2).zip(above.heights.windows(2)) {
+            let grade = (h[1] - h[0]) / (w[1].x - w[0].x);
+            assert!((0.07..0.09).contains(&grade), "grade {grade} at {w:?}");
+        }
+    }
+}
