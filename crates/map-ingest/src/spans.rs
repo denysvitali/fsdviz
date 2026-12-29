@@ -11,14 +11,22 @@ use std::path::Path;
 
 pub fn highway<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Structure> {
     let (mut road, mut tunnel, mut bridge) = (false, false, false);
+    let (mut gallery, mut covered, mut below, mut underground) = (false, false, false, false);
     for tag in tags {
         match tag {
             ("highway", "motorway" | "trunk" | "motorway_link" | "trunk_link") => road = true,
             ("tunnel", "yes" | "true" | "1") => tunnel = true,
+            ("tunnel", "avalanche_protector") => gallery = true,
+            ("covered", "yes") => covered = true,
+            ("layer", value) => below = value.parse::<i32>().is_ok_and(|n| n < 0),
+            ("location", "underground") => underground = true,
             ("bridge", value) if !matches!(value, "no" | "false" | "0") => bridge = true,
             _ => {}
         }
     }
+    // An avalanche gallery can be on the surface. Follow only the
+    // ones the road compiler actually gives a separate tunnel deck.
+    tunnel |= gallery && (underground || covered && below);
     match (road, tunnel, bridge) {
         (true, true, false) => Some(Structure::Tunnel),
         (true, false, true) => Some(Structure::Bridge),
@@ -254,6 +262,23 @@ mod tests {
             (id, [lat, lon])
         });
         Item::way(from * 100 + to, [("tunnel".into(), "yes".into()), ("highway".into(), class.into())].into(), nodes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn a_buried_gallery_shares_the_bore_profile_across_ways() {
+        let mut gallery = way(2, 5, "motorway");
+        gallery.tags.insert("tunnel".into(), "avalanche_protector".into());
+        gallery.tags.insert("covered".into(), "yes".into());
+        let bore = way(1, 2, "motorway");
+        assert!(runs(&[bore.clone(), gallery.clone()]).is_empty());
+        gallery.tags.insert("layer".into(), "-1".into());
+        let spans = runs(&[bore, gallery]);
+        let [run] = spans.as_slice() else { panic!("expected both parts of one tunnel") };
+        assert_eq!(run.kind, Structure::Tunnel);
+        assert_eq!(run.stations.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 2, 5]);
+        let mut heights = BTreeMap::new();
+        run.heights(&[400., 408., 410., 415., 416., 423., 426., 430.], &mut heights);
+        assert!((heights[&(Structure::Tunnel, 2)] - 404.).abs() < 0.001);
     }
 
     #[test]
