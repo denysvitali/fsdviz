@@ -25,6 +25,8 @@ Run `mise exec -- pnpm run check:private` on sources. It skips ignored files. Ex
 
 ## Setup and checks
 
+Always run tests in CI, not locally. Check the GitHub Actions results after pushing.
+
 - On a fresh checkout run `mise install` and `mise exec -- pnpm install --frozen-lockfile --ignore-scripts`.
 - From the repo root run `mise exec -- pnpm run wasm` before `mise exec -- pnpm run dev`. Rebuild wasm after Rust changes.
 - `(cd viewer && mise exec -- cargo test --locked --features native)`, plus native and wasm Clippy checks (including `capture`) in [site.yml](.github/workflows/site.yml).

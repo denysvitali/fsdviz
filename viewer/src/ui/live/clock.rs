@@ -149,7 +149,7 @@ impl Clock {
         // fast and slow frames can look sustainable while missing 50 Hz.
         let cost = self.spent(start, draw_ms);
         if measure {
-            self.budget.observe(cost);
+            self.budget.observe_paced(cost, self.deadline - start);
         }
     }
 
@@ -197,21 +197,35 @@ mod tests {
     }
 
     #[test]
-    fn recurring_overruns_count_the_time_reserved_for_qtcar() {
-        let mut c = Clock::new(Quality::Full);
-        // 19.4 ms of drawing on average appears to clear 50 Hz. Every
-        // other draw must yield another 5.45 ms, leaving only 45 Hz.
-        let mut done = 0_f64;
-        for i in 0..8 {
-            let start = done.max(c.deadline);
-            c.receive(start / 1000., start);
-            assert!(c.tick(start).is_some());
-            let draw = if i % 2 == 0 { 17. } else { 21.8 };
-            c.native_draw((740, 1100), start, draw, true);
-            done = start + draw;
+    fn recurring_overruns_count_both_display_slots_and_the_yield_to_qtcar() {
+        // 17 and 21.8 ms average 19.4 ms, but yielding after the
+        // second draw leaves only 45 Hz. Even counting that yield,
+        // 8 and 25.6 ms appear to fit (8 + 32 ms). Waiting for the
+        // next display slot makes it 16.7 + 32 ms, or just 41 Hz.
+        for pair in [[17., 21.8], [8., 25.6]] {
+            let mut c = Clock::new(Quality::Full);
+            let mut done = 0_f64;
+            for i in 0..8 {
+                let start = done.max(c.deadline);
+                c.receive(start / 1000., start);
+                assert!(c.tick(start).is_some());
+                let draw = pair[i % 2];
+                c.native_draw((740, 1100), start, draw, true);
+                done = start + draw;
+            }
+            assert_eq!(c.budget.detail().lighting, LiveLighting::Compact);
+            assert_eq!(c.budget.detail().scale, 1.);
+
+            // A full window of genuinely cheap draws still buys back
+            // the sun pass even though the display paces them at 60 Hz.
+            for _ in 0..24 {
+                let start = c.deadline;
+                c.receive(start / 1000., start);
+                assert!(c.tick(start).is_some());
+                c.native_draw((740, 1100), start, 8., true);
+            }
+            assert_eq!(c.budget.detail().lighting, LiveLighting::Full);
         }
-        assert_eq!(c.budget.detail().lighting, LiveLighting::Compact);
-        assert_eq!(c.budget.detail().scale, 1.);
     }
 
     #[test]

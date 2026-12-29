@@ -178,6 +178,7 @@ pub struct LiveBudget {
     settled: Option<Settled>,
     samples: usize,
     draws: [f64; 24],
+    waits: [f64; 24],
     healthy: u32,
     quick: u32,
     // The last window of a replay missed the target.
@@ -247,6 +248,7 @@ impl LiveBudget {
             settled: None,
             samples: 0,
             draws: [0.; 24],
+            waits: [0.; 24],
             healthy: 0,
             quick: 0,
             missed: false,
@@ -290,12 +292,17 @@ impl LiveBudget {
     }
 
     pub fn observe(&mut self, ms: f64) {
+        self.observe_paced(ms, 0.);
+    }
+
+    pub(crate) fn observe_paced(&mut self, ms: f64, slot_ms: f64) {
         if !ms.is_finite() || ms <= 0. {
             return;
         }
         // A severely overloaded renderer can spend more than half a
         // second on every frame. Never discard its only measurements.
         self.draws[self.samples] = ms.min(500.);
+        self.waits[self.samples] = (slot_ms - ms).max(0.);
         self.samples += 1;
         // Probing a higher setting shouldn't cost a whole second of
         // smooth motion. At 60 Hz we can spend up to 167 ms extra per
@@ -318,7 +325,20 @@ impl LiveBudget {
         // Ignore a single shader compile, history swap or scheduling hitch.
         let cost = |draws: &[f64]| {
             let worst = draws.iter().copied().fold(0., f64::max);
-            (draws.iter().sum::<f64>() - worst) / (draws.len() - 1) as f64
+            let count = (draws.len() - 1) as f64;
+            let mean = (draws.iter().sum::<f64>() - worst) / count;
+            // Fast draws cannot repay a missed slot. Count idle time
+            // when checking throughput, but keep the measured headroom
+            // for upgrades. A draw over budget has no idle time, so
+            // dropping the worst draw also drops its entire interval.
+            if worst > Self::FRAME_MS {
+                let wait = self.waits[self.samples - draws.len()..self.samples].iter().sum::<f64>();
+                let paced = mean + wait / count;
+                if paced > Self::MAX_DRAW_MS {
+                    return paced;
+                }
+            }
+            mean
         };
         // Two 25 ms frames and a third over budget already put the
         // first second behind pace. A trial has its own delay limit.

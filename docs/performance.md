@@ -47,6 +47,7 @@ python3 scripts/benchmark-native.py --width 480 --height 720 --start 30 /tmp/dri
 
 - Use `--night` for night lighting and `--binary PATH` to compare builds. Supply at least 20 seconds of continuous observations after the starting offset. The launcher streams the file through stdin.
 - After four seconds of warm-up the viewer measures 15 seconds of playback, including decode, pacing and a final GPU drain. Divide `frames` by `seconds` for mean FPS. Check `slowest` (fewest frames in a rolling second) and `p95_ms` against the live clock's 60 Hz target.
+- Native quality decisions count the wait for the next display slot and the yield to QtCar after slow draws. Fast draws still show how much detail can return.
 - Compare `smallest`, `native` (frames at window resolution) and `full` (those with full lighting) to spot adaptive quality changes. Check `adapter` and `software` before comparing machines. Xvfb with llvmpipe measures software rendering.
 
 ## Measure browser frames
