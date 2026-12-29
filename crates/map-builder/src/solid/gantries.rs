@@ -83,6 +83,51 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn a_lamp_in_the_next_tile_excludes_the_whole_portal() {
+        use crate::tiles::World;
+        use map_core::{Environment, Evidence, Feature, Geometry, Kind, Markings, Model, Prop};
+
+        let mut town = fixture::town();
+        let p = P::new(60., 0.5);
+        town.features = vec![
+            Feature {
+                id: Id::new(Kind::OsmNode, 2), source: 0, evidence: Evidence::Mapped, geometry: Geometry::Point(p),
+                tags: [("highway".into(), "toll_gantry".into())].into(),
+            },
+            Feature {
+                id: Id::new(Kind::OsmWay, 4), source: 0, evidence: Evidence::Mapped,
+                geometry: Geometry::Line(vec![(1, p - P::X * 120.), (2, p), (3, p + P::X * 120.)]),
+                tags: [("highway", "motorway"), ("lanes", "2"), ("oneway", "yes")].map(|(k, v)| (k.into(), v.into())).into(),
+            },
+        ];
+        let (roads, ground) = map_roads::build(&town);
+        let spans = map_environment::toll_gantries(&town, &roads, &ground);
+        let [span] = spans.as_slice() else { panic!("expected one span") };
+        // The shoulder can put the beam centre in a different tile from
+        // the mapped point. Put a lamp at the post outside the owner's tile.
+        let centre = (span.left + span.right) / 2.;
+        let other = if centre.y < 0. { span.left } else { span.right };
+        let marks = Markings::default();
+        let rendered = |env: &mut Environment| {
+            let world = World::new(&town, &roads, &ground, &marks, env);
+            let [owner, neighbour] = [centre, other].map(|q| {
+                town.frame.tile.descendants(16).find(|&id| world.frame_of(id).owns(q)).unwrap()
+            });
+            assert_ne!(owner, neighbour);
+            [world.detail(owner), world.detail(neighbour), world.overview()].map(|tile| tile.meshes.iter().any(|m| {
+                m.kind() == Material::Metal && m.decode().unwrap().runs.iter().any(|r| r.rgb == GLASS)
+            }))
+        };
+        let mut env = Environment::default();
+        assert_eq!(rendered(&mut env), [true, false, true]);
+        env.props.push(Prop {
+            at: other, model: Model::Lamp, evidence: Evidence::Inferred, height: 9.,
+            width: 0.3, yaw: 0., foot: None, crown: 0.,
+        });
+        assert_eq!(rendered(&mut env), [false; 3]);
+    }
+
+    #[test]
     fn a_shared_span_at_four_tile_corners_stays_whole_and_clear() {
         let town = fixture::town();
         let frame = town.frame;
@@ -131,7 +176,11 @@ mod tests {
             let faces = || t.indices.chunks_exact(3).map(|f| [f[0], f[1], f[2]].map(|i| t.vertices[i as usize].at));
             for &reader in &span.readers {
                 let p = local.at(reader, local.base);
-                let bottom = faces().filter_map(|face| rise(face, p)).fold(f64::INFINITY, f64::min);
+                // Only count faces visible from below. Tile y points south.
+                let bottom = faces().filter(|face| {
+                    let [a, b, c] = face.map(|[x, y, _]| P::new(x.into(), y.into()));
+                    (b - a).perp_dot(c - a) > 0.
+                }).filter_map(|face| rise(face, p)).fold(f64::INFINITY, f64::min);
                 assert!((local.base + bottom - span.underside).abs() < 0.001);
             }
             // Every edge has a mate in the opposite winding, including
