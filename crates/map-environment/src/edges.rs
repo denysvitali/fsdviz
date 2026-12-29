@@ -359,13 +359,23 @@ fn slopes(site: &Site, openings: &Openings, props: &mut Vec<Prop>, barriers: &mu
     }
 }
 
-/// Only the open mainline. Toll tapers can continue well past the change
-/// in speed or lane count. Paying for a road alone says nothing about it.
+/// Passages through buildings and covered galleries can be ground roads.
 fn mainline(site: &Site, i: usize) -> bool {
     let r = &site.roads.roads[i];
+    let features = &site.inputs.features;
+    let covered = |k: usize| yes(&features[k], "covered") || yes(&features[k], "tunnel");
     r.class == "motorway" && r.oneway && (2..=5).contains(&r.lanes) && !r.roundabout && !r.unpaved
         && (r.speed == 0 || r.speed >= 80) && r.structure == map_core::Structure::Ground
-        && !site.roads.toll_tapers.contains_key(&i)
+        && !features.binary_search_by_key(&r.id, |f| f.id).is_ok_and(covered)
+}
+
+/// A plaza taper can continue onto a fast road, then run out long
+/// before the next way split. The widths are linear until they hit zero.
+fn toll_taper(site: &Site, i: usize, p: P) -> bool {
+    let Some(&[a, b]) = site.roads.toll_tapers.get(&i) else { return false };
+    let line = &site.roads.roads[i].line;
+    let s = map_core::geom::project(line, p).0;
+    a * (map_core::geom::length(line) - s) + b * s > 0.
 }
 
 /// Signed distance left of p where a segment crosses the normal. Count
@@ -377,9 +387,9 @@ fn across(p: P, along: P, a: P, b: P) -> Option<f64> {
 
 /// The two rail offsets, positive outwards on each side. Look across
 /// the road, not for the nearest way: it is often our own continuation.
-fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, i: usize, p: P, along: P) -> [Option<f64>; 2] {
+fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, eligible: &[usize], i: usize, p: P, along: P) -> [Option<f64>; 2] {
     let empty = [None; 2];
-    if p.abs().max_element() > site.half + 45. { return empty; }
+    if p.abs().max_element() > site.half + 45. || toll_taper(site, i, p) { return empty; }
     let road = &site.roads.roads[i];
     let m = site.inputs.frame.metre(p);
     // Two butt caps can round to adjacent overlay cells. Read just
@@ -398,11 +408,13 @@ fn rail_offsets(site: &Site, pavement: &map_core::geom::Rows, i: usize, p: P, al
     let mut outside = f64::INFINITY;
     for j in site.lines.around(bounds) {
         let other = site.road(j);
-        if j as usize == i || other.layer != road.layer { continue; }
+        let j = j as usize;
+        if j == i || other.layer != road.layer { continue; }
         for w in other.line.windows(2) {
             let Some(d) = across(p, along, w[0], w[1]) else { continue };
             let dir = (w[1] - w[0]).normalize_or_zero();
-            if d > 0. && d <= 30. * m && dir.dot(along) < -0.95 && mainline(site, j as usize) {
+            if d > 0. && d <= 30. * m && dir.dot(along) < -0.95
+                && eligible.binary_search(&j).is_ok() && !toll_taper(site, j, p + left * d) {
                 separation = separation.min(d);
             } else if d.abs() > 0.01 * m || other.class.ends_with("_link") {
                 // No following the outside of a slip road, nor jumping
@@ -496,12 +508,10 @@ impl RailGaps {
 
 /// Join simple continuations for a common tangent, flare and minimum
 /// run length. Keep each road index for attribution when cutting the rail.
-fn carriageways(site: &Site) -> Vec<Vec<usize>> {
+fn carriageways(site: &Site, eligible: &[usize]) -> Vec<Vec<usize>> {
     let roads = &site.roads.roads;
-    let eligible: Vec<_> = (0..roads.len()).filter(|&i| mainline(site, i)).collect();
-    if eligible.len() < 2 { return vec![]; }
     let mut ends = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for &i in &eligible {
+    for &i in eligible {
         for node in [roads[i].from, roads[i].to] { ends.entry(node).or_default().push(i); }
     }
     let next = |i: usize, forward: bool| {
@@ -514,7 +524,7 @@ fn carriageways(site: &Site) -> Vec<Vec<usize>> {
     };
     let mut chains = vec![];
     let mut seen = vec![false; roads.len()];
-    for &start in eligible.iter().filter(|&&i| next(i, false).is_none()).chain(&eligible) {
+    for &start in eligible.iter().filter(|&&i| next(i, false).is_none()).chain(eligible) {
         if seen[start] { continue; }
         let mut chain = vec![];
         let mut current = Some(start);
@@ -558,7 +568,9 @@ impl RailStation {
 
 fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>) {
     let roads = &site.roads.roads;
-    let chains = carriageways(site);
+    let eligible: Vec<_> = (0..roads.len()).filter(|&i| mainline(site, i)).collect();
+    if eligible.len() < 2 { return; }
+    let chains = carriageways(site, &eligible);
     if chains.len() < 2 { return; }
     let pavement = map_core::geom::Rows::new(&site.roads.asphalt);
     let mut gaps = RailGaps::new(site, barriers);
@@ -575,7 +587,7 @@ fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>)
                 (b - a).normalize_or_zero()
             });
             let along = (u + v).normalize_or_zero();
-            RailStation { at: p, left: along.perp(), offsets: rail_offsets(site, &pavement, i, p, along) }
+            RailStation { at: p, left: along.perp(), offsets: rail_offsets(site, &pavement, &eligible, i, p, along) }
         }).collect();
         RailStation::ease(stations.iter_mut());
         RailStation::ease(stations.iter_mut().rev());

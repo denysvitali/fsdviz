@@ -727,7 +727,10 @@ mod motorway_rails {
 
     #[test]
     fn only_opposing_mainlines_on_the_same_level_form_a_pair() {
-        for tag in [("oneway", "-1"), ("layer", "1"), ("highway", "motorway_link"), ("maxspeed", "50"), ("bridge", "yes"), ("tunnel", "yes")] {
+        for tag in [
+            ("oneway", "-1"), ("layer", "1"), ("highway", "motorway_link"), ("maxspeed", "50"),
+            ("bridge", "yes"), ("tunnel", "yes"), ("tunnel", "building_passage"), ("covered", "yes"),
+        ] {
             let mut inputs = divided(12.);
             for f in inputs.features.iter_mut().filter(|f| matches!(f.id.number(), 2 | 4)) {
                 f.tags.insert(tag.0.into(), tag.1.into());
@@ -745,6 +748,23 @@ mod motorway_rails {
         let rails = inferred(&inputs);
         assert!(rails.iter().all(|b| geom::project(&b.line, P::ZERO).1 > 66.));
         assert_eq!(section(&rails, 150.).len(), 4);
+    }
+
+    #[test]
+    fn rails_resume_beyond_a_toll_taper_partway_along_one_way() {
+        let mut inputs = fixture::town();
+        inputs.features.clear();
+        let line = |points: &[(u64, f64, f64)]| Geometry::Line(points.iter().map(|&(id, x, y)| (id, P::new(x, y))).collect());
+        let through = [("highway", "motorway"), ("lanes", "2")];
+        add(&mut inputs, 1, &[("highway", "motorway"), ("lanes", "6"), ("maxspeed", "50")],
+            line(&[(10, -80., 0.), (11, 0., 0.), (12, 70., 0.)]));
+        add(&mut inputs, 2, &through, line(&[(12, 70., 0.), (13, 550., 0.)]));
+        add(&mut inputs, 3, &through, line(&[(14, 550., 22.), (15, -80., 22.)]));
+        add(&mut inputs, 11, &[("barrier", "toll_booth")], Geometry::Point(P::ZERO));
+        let rails = inferred(&inputs);
+        // The bank ends at 70 m and its pavement tapers for another 75 m.
+        for x in [50., 120., 140.] { assert!(section(&rails, x).is_empty(), "at {x}"); }
+        for x in [160., 400.] { assert_eq!(section(&rails, x).len(), 4, "at {x}"); }
     }
 
     #[test]
