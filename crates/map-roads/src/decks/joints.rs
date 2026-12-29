@@ -20,6 +20,42 @@ impl Decks<'_> {
 }
 
 #[test]
+fn rounding_the_shared_edge_cannot_release_a_ramp() {
+    use super::tests::roads;
+    use map_core::{Ground, Polygon, Shape};
+
+    for start in [true, false] {
+        let mut link = [[0, 0], [40, 0]];
+        if !start { link.reverse(); }
+        let inputs = roads(&[
+            ("highway=motorway bridge=yes lanes=3 width=12", &[[0, -80], [0, 0], [0, 80]]),
+            ("highway=motorway_link bridge=yes lanes=1", &link),
+            ("highway=motorway_link lanes=1", &[[40, 0], [100, 0]]),
+        ]);
+        let net = crate::graph::build(&inputs);
+        let decks = Decks::new(&net, &inputs);
+        let [main, ramp] = &decks.chains[..] else { panic!("expected two decks") };
+        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let fit = |edge, width| {
+            let overlap = Shape::from(Polygon::rectangle([P::new(edge, -2.), P::new(width, 2.)]));
+            let joins = [vec![], vec![(start, 0, overlap)]];
+            let mut levels = [vec![402.; main.line.len()], ramp.line.iter().map(|p| 402. - p.x / 20.).collect()];
+            let pinned = decks.flush_all(&joins, &ground, &mut levels);
+            (pinned[1].len(), levels[1].clone())
+        };
+        // The same square end rounded either way by a fraction of an overlay cell.
+        let shared = fit(-0.0001, 6.);
+        assert_eq!(shared, fit(0.0001, 6.));
+        assert!(shared.0 >= 2);
+        let last = ramp.line.len() - 1;
+        assert_eq!(shared.1[if start { 1 } else { last - 1 }], 402.);
+        assert_eq!(shared.1[if start { last } else { 0 }], 400.);
+        // Touching at the node alone doesn't give the ramp a shared grade.
+        assert_eq!(fit(-0.0001, 0.5).0, 0);
+    }
+}
+
+#[test]
 fn a_bridge_paves_both_sides_of_the_bend_at_a_square_portal() {
     use super::tests::roads;
     use map_core::P;

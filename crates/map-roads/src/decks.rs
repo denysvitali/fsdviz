@@ -615,7 +615,11 @@ impl<'a> Decks<'a> {
                 // still has to meet the ground at its own abutment.
                 let far = if start { chain.to } else { chain.from };
                 let limit = len - usize::from(self.heads.contains(&far));
-                let mut count = 0;
+                // The two chains share this node by construction. It lies
+                // on the cut edge, where polygon rounding can put it on
+                // opposite sides in neighbouring units. Require the next
+                // station to be inside before pinning any of the ramp.
+                let mut count = 1;
                 while count < limit {
                     let k = if start { count } else { len - 1 - count };
                     if near.contains(chain.line[k]) { count += 1; } else { break; }
