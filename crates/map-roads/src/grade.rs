@@ -627,17 +627,22 @@ impl Profile {
             ground.cuts.push(cut);
         }
         ground.cuts.retain(|c| !c.shape.is_empty());
-        self.fit_grades(&mut ground, &levels);
+        self.fit_grades(&mut ground, &levels, &sunk);
         ground
     }
 
     /// Surveyed asphalt can be wider than its road. A cut takes in what
     /// belongs to it, up to other roads.
     pub fn widen(&self, ground: &mut Ground, asphalt: &Shape) {
+        if ground.cuts.is_empty() { return; }
         let (sunk, _) = self.sunk(&self.levels());
+        // A highway can leave its own cut through the side. Moving
+        // that boundary across the pavement after fitting the grades
+        // would put a wall back in the lane.
+        let lanes = self.strips(|i| self.samples[i].highway, |s| s.half);
         for k in 0..ground.cuts.len() {
             let id = ground.cuts[k].id;
-            let beside = self.bands(|i| sunk.cut[i] == Some(id), BESIDE).and(asphalt).minus(&ground.cuts[k].shape);
+            let beside = self.bands(|i| sunk.cut[i] == Some(id), BESIDE).and(asphalt).minus(&ground.cuts[k].shape).minus(&lanes);
             // Piece by piece: only few other roads are near each.
             let more = beside.0.into_iter().filter(|p| p.area() > 0.05 * self.frame.metre(p.rings[0][0]).powi(2)).flat_map(|piece| {
                 let [lo, hi] = piece.bounds();

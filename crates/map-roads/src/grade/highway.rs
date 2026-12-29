@@ -1,15 +1,38 @@
 //! A terrain sample can be the top of a retaining wall or the ground over
 //! a portal. Keep short ridges out of both the profile and its terrain mesh.
-use super::Profile;
+use super::{Profile, Sunk};
 use crate::graph::{Arm, Network};
-use map_core::{Ground, P};
+use map_core::{geom, Cut, Ground, Shape, P};
+use std::collections::BTreeSet;
 
 /// Maximum rise across a carriageway per metre.
 const CROSSFALL: f64 = 0.075;
+/// Outside lane to check as a fraction of the half width.
+const TRACK: f64 = 0.66;
 
 fn floor(ground: &Ground, p: P) -> Option<usize> {
     ground.cuts.iter().enumerate().filter(|(_, c)| c.contains(p))
         .min_by(|(_, a), (_, b)| a.at(ground, p).total_cmp(&b.at(ground, p))).map(|(i, _)| i)
+}
+
+/// Even a short run can clip two triangles between consecutive probes
+/// close to a grid corner. Split the sampling intervals at all three
+/// families of grid lines and visit the interior of every piece.
+fn probes(ground: &Ground, line: [P; 2], n: usize) -> impl Iterator<Item = f64> {
+    let [p, q] = line.map(|p| (p - ground.origin) / ground.step);
+    let mut cuts: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
+    for axis in [P::X, P::Y, P::ONE] {
+        let (s, t) = (p.dot(axis), q.dot(axis));
+        if s == t { continue; }
+        for k in s.min(t).ceil() as i64..=s.max(t).floor() as i64 {
+            let f = (k as f64 - s) / (t - s);
+            if f > 0. && f < 1. { cuts.push(f); }
+        }
+    }
+    cuts.sort_unstable_by(f64::total_cmp);
+    cuts.dedup();
+    let inside = (1..cuts.len()).map(move |i| (cuts[i - 1] + cuts[i]) / 2.);
+    std::iter::once(0.).chain(inside).chain(std::iter::once(1.))
 }
 
 /// Two consecutive samples of the same carriageway, with a rise in metres.
@@ -20,6 +43,10 @@ pub(super) struct Run {
 }
 
 impl Profile {
+    fn hold_down(&self, i: usize) -> bool {
+        self.cuts[i] > 0.4 || self.samples[i].portal
+    }
+
     /// A ramp may share a lane with the main road long before their
     /// common node. Walk out along both arms until the pavements part.
     /// Limit the rise between the two profiles before choosing which
@@ -81,7 +108,7 @@ impl Profile {
                 let excess = heights[hi] - heights[lo] - limit;
                 if excess < 1e-5 { return; }
                 let high = &self.samples[hi];
-                let up = if turn >= BALANCE_PASSES || self.cuts[lo] > 0.4 || self.samples[lo].portal {
+                let up = if turn >= BALANCE_PASSES || self.hold_down(lo) {
                     0.
                 } else if high.head.is_some_and(|(p, _)| p == high.at) && !high.portal {
                     0.9
@@ -98,32 +125,79 @@ impl Profile {
         }
     }
 
+    /// At a skew abutment the cut for the street below can take in the
+    /// outside lane of the motorway. Return it to its own surface before
+    /// fitting the grades, keeping the other road's travel paths intact.
+    fn reserve_lanes(&self, ground: &mut Ground, sunk: &Sunk) {
+        if ground.cuts.is_empty() { return; }
+        let layers: BTreeSet<_> = self.samples.iter().enumerate().filter(|(_, s)| s.highway)
+            .map(|(i, _)| sunk.cut[i]).collect();
+        let width = |s: &super::Sample| s.half * TRACK;
+        let paths = vec![std::cell::OnceCell::new(); sunk.ends.len()];
+        for layer in layers {
+            let owner = ground.cuts.iter().position(|c| Some(c.id) == layer);
+            if layer.is_some() && owner.is_none() { continue; }
+            // Leave room for the 5 cm cut rim, also at the butt cap
+            // where the motorway continues onto a bridge.
+            let claim = self.strips(|i| self.samples[i].highway && sunk.cut[i] == layer, width).buffer(0.1);
+            if claim.is_empty() { continue; }
+            let bounds = claim.bounds();
+            let mut add = vec![];
+            for cut in &mut ground.cuts {
+                let id = cut.id;
+                if Some(id) == layer || !geom::overlaps(cut.bounds, bounds) { continue; }
+                let nearby = Shape(claim.0.iter().filter(|p| geom::overlaps(p.bounds(), cut.bounds)).cloned().collect());
+                if nearby.is_empty() { continue; }
+                let own = paths[id].get_or_init(|| self.strips(|i| sunk.cut[i] == Some(id), width));
+                let strip = nearby.minus(own);
+                let give = cut.shape.and(&strip);
+                if give.is_empty() { continue; }
+                *cut = Cut::new(id, cut.shape.minus(&strip), std::mem::take(&mut cut.heights));
+                add.extend(give.0);
+            }
+            if add.is_empty() { continue; }
+            if let Some(k) = owner {
+                let cut = &mut ground.cuts[k];
+                *cut = Cut::new(cut.id, cut.shape.or(&Shape(add)), std::mem::take(&mut cut.heights));
+            }
+        }
+        ground.cuts.retain(|c| !c.shape.is_empty());
+    }
+
     /// Apply the grade limits to the finished triangles, after the cut
     /// mouths borrow their shared corners from the surrounding terrain.
     /// The road profile alone cannot constrain a triangle between samples,
     /// or a triangle carrying an outside lane on a diagonal carriageway.
-    pub(super) fn fit_grades(&self, ground: &mut Ground, levels: &[f64]) {
+    pub(super) fn fit_grades(&self, ground: &mut Ground, levels: &[f64], sunk: &Sunk) {
         if self.runs.is_empty() { return; }
+        self.reserve_lanes(ground, sunk);
         let mut mesh = Mesh::default();
         for &Run { a, b, .. } in &self.runs {
             let (start, end) = (&self.samples[a], &self.samples[b]);
             let Some(along) = (end.at - start.at).try_normalize() else { continue };
-            let across = along.perp() * start.half.min(end.half) * 0.66;
+            let across = along.perp() * start.half.min(end.half) * TRACK;
             let n = (start.at.distance(end.at) / (0.5 * start.metre)).ceil().max(1.) as usize;
             for side in [0., -1., 1.] {
                 let mut last = None;
-                for j in 0..=n {
-                    let p = start.at.lerp(end.at, j as f64 / n as f64) + across * side;
+                let line = [start.at, end.at].map(|p| p + across * side);
+                for t in probes(ground, line, n) {
+                    let p = line[0].lerp(line[1], t);
                     let cut = floor(ground, p);
                     let triangle = ground.corners(p);
-                    let key = (cut, triangle[0].0);
-                    if j != n && last == Some(key) { continue; }
-                    last = Some(key);
-                    let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
-                    if side == 0. && (j == 0 || j == n) {
-                        let level = levels[if j == 0 { a } else { b }];
-                        mesh.anchors.push(Constraint::new(ids, triangle.map(|(_, w)| w), level));
+                    let key = (cut, triangle.map(|(i, _)| i));
+                    let before = last.replace(key);
+                    if let Some((other, corners)) = before.filter(|(layer, _)| *layer != cut) {
+                        mesh.join(ground, [other, cut], corners.into_iter().chain(key.1));
                     }
+                    if t != 1. && before == Some(key) { continue; }
+                    let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
+                    if side == 0. && (t == 0. || t == 1.) {
+                        let i = if t == 0. { a } else { b };
+                        let anchor = Constraint::new(ids, triangle.map(|(_, w)| w), levels[i]);
+                        if self.hold_down(i) { mesh.ceilings.push(mesh.anchors.len()); }
+                        mesh.anchors.push(anchor);
+                    }
+                    if before == Some(key) { continue; }
                     // The second and third corners are a grid step from
                     // the first along x and y, both positive or both
                     // negative. Only the absolute rise matters here.
@@ -159,8 +233,10 @@ struct Mesh {
     vertices: std::collections::HashMap<(Option<usize>, usize), usize>,
     heights: Vec<f64>,
     anchors: Vec<Constraint>,
+    ceilings: Vec<usize>,
     slopes: Vec<Constraint>,
     spans: Vec<(Constraint, Constraint, f64)>,
+    joins: BTreeSet<[usize; 2]>,
 }
 
 impl Mesh {
@@ -172,35 +248,100 @@ impl Mesh {
         })
     }
 
+    // A shallow fork can carry a lane through the side of a cut.
+    // Match the two floors throughout the triangles at that crossing.
+    fn join(&mut self, ground: &Ground, layers: [Option<usize>; 2], corners: impl Iterator<Item = usize>) {
+        for i in corners {
+            let mut pair = layers.map(|layer| self.vertex(ground, layer, i));
+            if pair[0] == pair[1] { continue; }
+            pair.sort_unstable();
+            self.joins.insert(pair);
+        }
+    }
+
     fn fit(mut self, ground: &mut Ground) {
+        let mut incident = vec![vec![]; self.heights.len()];
+        for (k, s) in self.slopes.iter().enumerate() {
+            for i in s.ids { incident[i].push(k); }
+        }
+        let mut active: Vec<_> = (0..self.slopes.len()).collect();
+        let mut next = vec![];
+        let mut seen = vec![0; self.heights.len()];
+        let mut queued = vec![0; self.slopes.len()];
         // Start near the smoothed profiles, especially at portals and
         // abutments where a single high bank can bias the mean height.
-        // Then allow movement along the road to meet the slope limits.
-        for turn in 0..48 {
+        // After releasing the anchors all remaining constraints admit
+        // a common level below the ceilings, so the projections can
+        // continue to convergence even on a long, steep approach.
+        const ANCHOR_PASSES: usize = 12;
+        for turn in 0.. {
             let mut worst = 0f64;
-            if turn < 12 {
+            if turn < ANCHOR_PASSES {
                 for anchor in &self.anchors {
                     let error = anchor.target - anchor.value(&self.heights);
                     worst = worst.max(error.abs());
                     anchor.move_by(&mut self.heights, 0.7 * error);
                 }
             }
-            let mut limit = |s: &Constraint| {
+            // A long climb can take many sweeps. Once the anchors are
+            // released only slopes touching moved corners need revisiting.
+            let mut moved = |i: usize| {
+                if turn < ANCHOR_PASSES || seen[i] == turn { return; }
+                seen[i] = turn;
+                for &k in &incident[i] {
+                    if queued[k] == turn { continue; }
+                    queued[k] = turn;
+                    next.push(k);
+                }
+            };
+            let mut limit = |&k: &usize| {
+                let s = &self.slopes[k];
                 let rise = s.value(&self.heights);
                 let change = rise.clamp(-s.target, s.target) - rise;
                 worst = worst.max(change.abs());
-                if change.abs() > 0.002 { s.move_by(&mut self.heights, change); }
+                if change.abs() > 0.002 {
+                    s.move_by(&mut self.heights, change);
+                    s.ids.into_iter().for_each(&mut moved);
+                }
             };
-            if turn % 2 == 0 { self.slopes.iter().for_each(&mut limit); } else { self.slopes.iter().rev().for_each(&mut limit); }
+            if turn % 2 == 0 { active.iter().for_each(&mut limit); } else { active.iter().rev().for_each(&mut limit); }
             for (a, b, limit) in &self.spans {
                 let h = b.value(&self.heights) - a.value(&self.heights);
                 let change = h - h.clamp(-*limit, *limit);
                 if change.abs() < 0.002 { continue; }
-                a.move_by(&mut self.heights, change / 2.);
-                b.move_by(&mut self.heights, -change / 2.);
+                // Both ends move along the same gradient, including
+                // when the two samples share some of their corners.
+                let step = (change / (a.norm2 + b.norm2)).clamp(-1.5, 1.5);
+                for i in 0..3 {
+                    self.heights[a.ids[i]] += step * a.weights[i];
+                    self.heights[b.ids[i]] -= step * b.weights[i];
+                }
+                a.ids.into_iter().chain(b.ids).for_each(&mut moved);
                 worst = worst.max(change.abs());
             }
+            // Spreading a climb must not fill the cut at its low end.
+            for &i in &self.ceilings {
+                let anchor = &self.anchors[i];
+                let change = anchor.target - anchor.value(&self.heights);
+                if change >= -0.002 { continue; }
+                anchor.move_by(&mut self.heights, change);
+                anchor.ids.into_iter().for_each(&mut moved);
+                worst = worst.max(-change);
+            }
+            for &[a, b] in &self.joins {
+                if self.heights[a] == self.heights[b] { continue; }
+                worst = worst.max((self.heights[a] - self.heights[b]).abs());
+                let h = (self.heights[a] + self.heights[b]) / 2.;
+                self.heights[a] = h;
+                self.heights[b] = h;
+                moved(a);
+                moved(b);
+            }
             if worst < 0.003 { break; }
+            if turn >= ANCHOR_PASSES {
+                active.clear();
+                std::mem::swap(&mut active, &mut next);
+            }
         }
         for ((layer, i), k) in self.vertices {
             match layer {
@@ -250,6 +391,47 @@ mod tests {
     }
 
     #[test]
+    fn the_outside_lane_clips_a_triangle_near_a_grid_corner() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        let side = P::ONE.normalize().perp() * 2. * TRACK;
+        let line = [P::new(-1.2, -1.1), P::new(1.2, 1.3)].map(|p| p - side);
+        inputs.features = vec![way(1, "motorway_link", "4", vec![(1, line[0]), (2, line[1])])];
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &ground);
+        let levels = profile.levels();
+        let (sunk, _) = profile.sunk(&levels);
+        // Seven centimetres of the lane cross this triangle. Neither
+        // the centreline nor an evenly spaced probe hits it.
+        let (a, b) = (P::new(-0.09, 0.01), P::new(-0.06, 0.04));
+        let corner = ground.corners(a)[2].0;
+        ground.heights[corner] += 4.;
+        let slope = |g: &Ground| (g.floor(a) - g.floor(b)).abs() / a.distance(b);
+        assert!(slope(&ground) > 0.3);
+        profile.fit_grades(&mut ground, &levels, &sunk);
+        assert!(slope(&ground) < 0.1);
+    }
+
+    #[test]
+    fn the_wall_of_a_lower_street_stops_before_the_outer_lane() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        inputs.features = vec![
+            way(1, "motorway", "10", vec![(1, P::new(-150., 0.)), (2, P::new(150., 0.))]),
+            way(2, "secondary", "6", vec![(3, P::new(-110., 6.6)), (4, P::new(110., 6.6))]),
+        ];
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+        profile.cut(&[(profile.node(3).unwrap(), 0.)], 6., 220.);
+        let ground = profile.shape(&bare);
+        for x in -50..50 {
+            let x = f64::from(x);
+            assert!(ground.floor(P::new(x, 3.3)) > 399.);
+            assert!(ground.floor(P::new(x, 6.6)) < 395.);
+        }
+    }
+
+    #[test]
     fn a_ramp_climbs_to_the_shared_lane_before_the_junction() {
         let mut inputs = fixture::town();
         inputs.features = vec![
@@ -293,6 +475,45 @@ mod tests {
         for &Run { a, b, limit } in &profile.runs {
             let rise = (levels[a] - levels[b]).abs();
             assert!(rise <= limit + 0.001, "rise {rise} exceeds {limit}");
+        }
+        let ground = profile.shape(&bare);
+        let height = |s| ground.floor(along * s);
+        assert!(height(0.) < 395. && height(340.) > 409.);
+        for i in 0..600 {
+            let s = f64::from(i) * 0.5;
+            let slope = 2. * (height(s + 0.5) - height(s)).abs();
+            assert!(slope < 0.10, "{s} m up the ramp: {slope}");
+        }
+    }
+
+    #[test]
+    fn a_lane_runs_smoothly_across_the_side_of_a_merging_ramps_cut() {
+        let along = P::from_angle(2.28);
+        let at = |x: f64, y: f64| along * x + along.perp() * y;
+        let mut inputs = fixture::town();
+        inputs.features = vec![
+            way(1, "motorway", "7", vec![(1, at(-160., 0.)), (2, P::ZERO), (3, at(155., 0.))]),
+            way(2, "motorway_link", "3.5", vec![(4, at(-160., -12.)), (5, at(-30., -6.)), (2, P::ZERO)]),
+        ];
+        // The link comes up from a lower terrace. A ridge at the
+        // junction can also put a cut mouth on the through road.
+        for ridge in [false, true] {
+            let t = &mut inputs.terrain;
+            for (i, h) in t.heights.iter_mut().enumerate() {
+                let p = t.origin + P::new((i % t.columns) as f64, (i / t.columns) as f64) * t.step;
+                let (x, y) = (p.dot(along), p.dot(along.perp()));
+                *h = 400. + if ridge {
+                    8. * (1. - (x / 40.).abs()).max(0.) + 2. * ((y + 6.) / 8.).clamp(0., 1.)
+                } else {
+                    6. * ((y + 8.) / 6.).clamp(0., 1.) * ((-x - 22.) / 38.).clamp(0., 1.)
+                } as f32;
+            }
+            let (_, ground) = crate::build(&inputs);
+            for k in -500..0 {
+                let x = f64::from(k) / 10.;
+                let rise = ground.floor(at(x + 0.1, 0.)) - ground.floor(at(x, 0.));
+                assert!(rise.abs() < 0.01, "at {x}, ridge {ridge}: {rise}");
+            }
         }
     }
 }
