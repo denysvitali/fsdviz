@@ -10,7 +10,74 @@ struct Bank {
     lanes: u32,
 }
 
-pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &Roads) -> Vec<Polygon> {
+/// The edge of a light forecourt. Require a persistent drop on most
+/// strips across the bank. A shadow or a painted line can fool one strip.
+fn boundary(photo: &map_core::Photo, bank: &Bank, sign: f64, m: f64) -> Option<f64> {
+    let strips: [[Option<f32>; 91]; 9] = std::array::from_fn(|i| {
+        let offset = (i as f64 - 4.) * bank.half / 5.;
+        let start = bank.centre + bank.along.perp() * offset;
+        std::array::from_fn(|d| {
+            let [r, g, b] = photo.at(start + bank.along * (sign * d as f64 * m))?;
+            (r.max(g).max(b) - r.min(g).min(b) < 36.).then_some((r + g + b) / 3.)
+        })
+    });
+    let mut best = None;
+    for d in 35..=80 {
+        let mut sharpness = 0.;
+        let mut votes = 0;
+        for strip in &strips {
+            let middle = |start: usize| {
+                let mut values = [0.; 7];
+                for (k, v) in values.iter_mut().enumerate() { *v = strip[start + k]?; }
+                values.sort_by(f32::total_cmp);
+                Some(values[3])
+            };
+            let (Some(light), Some(dark), Some(a), Some(b)) = (middle(d - 9), middle(d + 3), strip[d - 1], strip[d + 1]) else { continue };
+            if light >= 170. && light - dark >= 25. && a - b > 0.45 * (light - dark) {
+                votes += 1;
+                sharpness += (a - b).min(60.);
+            }
+        }
+        if votes >= 6 && best.is_none_or(|(_, score)| sharpness > score) { best = Some((d, sharpness)); }
+    }
+    best.map(|(d, _)| sign * d as f64 * m)
+}
+
+/// A light pavement through a plaza has the same two ends on both
+/// carriageways. In particular, a patch of fresh paving beside the road
+/// or a single approach in shadow is insufficient.
+fn light_slab(inputs: &Inputs, here: &[&Bank], m: f64) -> Option<Polygon> {
+    let [a, b] = here else { return None };
+    if a.lanes < 3 || b.lanes < 3 || a.along.dot(b.along) > -0.995 { return None; }
+    let photo = inputs.photo.as_ref()?;
+    let along = (a.along - b.along).normalize();
+    let gap = along.perp_dot(b.centre - a.centre) - a.half - b.half;
+    if gap < -m || gap > 10. * m { return None; }
+    let centre = (a.centre + b.centre) / 2.;
+    let end = |sign| {
+        let x = a.centre + a.along * boundary(photo, a, sign, m)?;
+        let y = b.centre + b.along * boundary(photo, b, -sign, m)?;
+        (along.dot(x - y).abs() < 5. * m).then_some(along.dot((x + y) * 0.5 - centre))
+    };
+    let (back, front) = (end(-1.)?, end(1.)?);
+    let (right, left) = (along.perp_dot(a.centre - centre) - a.half, along.perp_dot(b.centre - centre) + b.half);
+    let at = |x, y| centre + along * x + along.perp() * y;
+    // The banks can straddle a grass median. Only continue their
+    // common pavement while the gap itself also looks paved.
+    let middle = (a.half - b.half) * 0.5;
+    if gap > m {
+        for limit in [front, back] {
+            let paved = (4..=9).filter(|&k| {
+                let p = at(limit * f64::from(k) / 10., middle);
+                photo.at(p).is_some_and(|[r, g, b]| r.min(g).min(b) > 90. && r.max(g).max(b) - r.min(g).min(b) < 40.)
+            }).count();
+            if paved < 4 { return None; }
+        }
+    }
+    Some(Polygon::quad([at(back, right), at(front, right), at(front, left), at(back, left)]))
+}
+
+pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &mut Roads) -> Vec<Polygon> {
     let mut banks = vec![];
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
@@ -54,6 +121,7 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &Roads) -> Vec<P
                 && here.iter().all(|b| area.contains(b.centre)) => Some(area),
             _ => None,
         });
+        let slab = light_slab(inputs, &here, m);
         let apron = if let Some(area) = mapped {
             // Keep the decision local even if the road area continues.
             Shape::from(area.clone()).and(&Shape::from(roof.clone()).buffer(55. * m))
@@ -68,7 +136,7 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &Roads) -> Vec<P
                 point(start, lo), point(a.x, right), point(b.x, right), point(end, lo),
                 point(end, hi), point(b.x, left), point(a.x, left), point(start, hi),
             ]]);
-            Shape::from(plan)
+            Shape::union([plan].into_iter().chain(slab.iter().cloned()))
         };
         let bounds = apron.bounds();
         let mut keep = vec![];
@@ -85,7 +153,11 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &Roads) -> Vec<P
                 _ => {}
             }
         }
-        out.extend(apron.minus(&Shape::union(keep)).0);
+        let surface = apron.minus(&Shape::union(keep));
+        if let Some(slab) = slab {
+            roads.toll_slabs = roads.toll_slabs.or(&surface.and(&slab.into()));
+        }
+        out.extend(surface.0);
     }
     out
 }

@@ -258,6 +258,9 @@ impl TollTaper {
 pub struct Roads {
     pub roads: Vec<Road>,
     pub toll_fans: Vec<TollFan>,
+    /// Lighter sections of the same running surface, measured on both
+    /// approaches to a toll canopy. Clip to the finished pavement.
+    pub toll_slabs: Shape,
     /// Corrected positions of gates attached to offset banks. The original
     /// OSM positions and identifiers remain available on the input features.
     pub toll_centres: std::collections::BTreeMap<Id, P>,

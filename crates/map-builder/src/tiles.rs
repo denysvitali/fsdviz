@@ -442,11 +442,30 @@ impl<'a> World<'a> {
     }
 
     fn cover(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, cover: &Cover, close: bool) {
+        // A measured change in pavement colour still belongs to the
+        // road mesh. Split on the same terrain planes as all other
+        // asphalt, including where the approach is in a cut.
+        let pavement = |meshes: &mut Meshes, rest: &mut Shape, (kind, rise, shape): &(Material, f64, Shape), height: &dyn Fn(P) -> f64| {
+            let slabs = &self.roads.toll_slabs;
+            if *kind == Material::Asphalt && !slabs.is_empty() && map_core::geom::overlaps(local.rim, slabs.bounds()) {
+                let light = rest.and(shape).and(slabs);
+                if !light.is_empty() {
+                    let out = mesh(meshes, Material::Asphalt);
+                    out.edge();
+                    cells(&light, local.rim, surface.step(), &mut |piece| {
+                        out.tinted_fan(true, piece, |p| local.at(p, height(p) + rise), 0x898885);
+                    });
+                    out.edge();
+                    *rest = rest.minus(&light);
+                }
+            }
+            spread(meshes, local, surface, rest, *kind, *rise, shape, height, None);
+        };
         for (i, layers) in &cover.cuts {
             let cut = &self.ground.cuts[*i];
             let height = |p: P| cut.at(self.ground, p);
             let mut rest = layers[layers.len() - 1].2.clone();
-            for (material, raise, shape) in layers { spread(meshes, local, surface, &mut rest, *material, *raise, shape, &height, None); }
+            for layer in layers { pavement(meshes, &mut rest, layer, &height); }
             self.kerb(meshes, local, surface, &layers[WALKS].2, |p| cut.rows.contains(p), &height);
         }
         let layers = &cover.ground;
@@ -457,9 +476,7 @@ impl<'a> World<'a> {
         }
         let base = |p| self.surface_height(surface, p);
         // Asphalt shares the terrain triangles with its paint.
-        for (material, raise, shape) in &layers[..2] {
-            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &base, None);
-        }
+        for layer in &layers[..2] { pavement(meshes, &mut rest, layer, &base); }
         // A coarse river bank can poke through the deck at either end.
         // Keep the land and its edge together, below the running surface.
         let bridges: Vec<_> = self.roads.decks.iter().filter(|d| d.structure == Structure::Bridge)

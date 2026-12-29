@@ -47,15 +47,18 @@ pub(super) fn build(site: &mut Site, edges: &[(u32, Axis, bool)]) -> Vec<Barrier
             let along = (a.unit - b.unit).normalize();
             let gap = along.perp_dot(delta);
             let shared = measured && facing && gap.abs() < 0.1;
-            if !(shared || (1. ..=6.).contains(&gap)) || along.dot(delta).abs() > 6. { continue; }
             let centre = (a.centre + b.centre) / 2.;
+            let wide = gap > 6. && gap <= 10. && site.roads.toll_slabs.contains(centre);
+            if !(shared || wide || (1. ..=6.).contains(&gap)) || along.dot(delta).abs() > 6. { continue; }
             if !site.buildings[roof as usize].polygon.contains(centre) { continue; }
             let near = site.lines.around([centre - 145. * m, centre + 145. * m]);
             for sign in [-1., 1.] {
                 // Start beyond the islands and stop at the first side
                 // road, mapped barrier, crossing, or converging lane.
                 let point = |k| centre + along * (sign * m * f64::from(k) * 0.5);
-                let Some(last) = (14..=144).take_while(|&k| clear(site, &obstacles, &near, point(k), m)).last() else { continue };
+                let Some(last) = (14..=144).take_while(|&k| {
+                    (!wide || site.roads.toll_slabs.contains(point(k))) && clear(site, &obstacles, &near, point(k), m)
+                }).last() else { continue };
                 if last < 38 { continue; }
                 let line = vec![point(14), point(last)];
                 let (lat, lon) = site.inputs.frame.unproject(line[0]);

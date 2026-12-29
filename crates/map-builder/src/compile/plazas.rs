@@ -270,6 +270,55 @@ fn short_guides_and_both_verges_are_needed_before_a_nearby_split() {
     }
 }
 
+#[test]
+fn only_a_shared_pavement_change_extends_the_plaza_between_banks() {
+    let mut inputs = synthetic(false, false);
+    for (k, side) in [(0, 1.), (10, -1.)] {
+        let p = P::new(0., -11.5 * side);
+        let mut stop = inputs.features[0].clone();
+        let mut way = inputs.features[1].clone();
+        stop.id = Id::new(Kind::OsmNode, k + 2);
+        stop.geometry = Geometry::Point(p);
+        way.id = Id::new(Kind::OsmWay, k + 3);
+        way.geometry = Geometry::Line(vec![(k + 1, p - P::X * 95. * side), (k + 2, p), (k + 3, p + P::X * 95. * side)]);
+        way.tags.insert("lanes".into(), "4".into());
+        if k == 0 { inputs.features[0] = stop; inputs.features[1] = way; }
+        else { inputs.features.extend([stop, way]); }
+    }
+    let photo = |other: f64, median: bool| {
+        let pixels: Vec<_> = (0..800 * 200).map(|i| {
+            let x = f64::from(i % 800 - 400) / 4.;
+            let y = f64::from(i / 800 - 100) / 4.;
+            if median && y.abs() < 3. { return [97, 157, 81]; }
+            if x.abs() < if y > 0. { other } else { 56. } { [193, 190, 187] } else { [136, 137, 140] }
+        }).collect();
+        Photo::new(800, &pixels, P::new(400., 100.), glam::DMat2::from_diagonal(P::new(4., -4.)), 0.25, 0)
+    };
+    for (other, median) in [(0., false), (73., false), (55., true)] {
+        inputs.photo = Some(photo(other, median));
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_slabs.is_empty());
+        assert!(!roads.asphalt.contains(P::new(49., 0.)));
+    }
+    inputs.photo = Some(photo(55., false));
+    let (roads, mut ground) = map_roads::build(&inputs);
+    for sign in [-1., 1.] {
+        assert!(roads.asphalt.contains(P::new(52. * sign, 0.)));
+        assert!(roads.toll_slabs.contains(P::new(52. * sign, 0.)));
+        assert!(!roads.toll_slabs.contains(P::new(60. * sign, -10.)));
+    }
+    let paint = map_markings::build(&inputs, &roads);
+    let mut env = map_environment::build(&inputs, &roads, &mut ground);
+    let dividers: Vec<_> = env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86).collect();
+    assert_eq!(dividers.len(), 2);
+    assert!(dividers.iter().all(|b| b.line.iter().all(|p| p.y.abs() < 0.1 && p.x.abs() <= 56.)));
+    let world = crate::tiles::World::new(&inputs, &roads, &ground, &paint, &mut env);
+    let id = inputs.frame.tile.descendants(16).find(|&id| inputs.frame.bounds(id)[0] == P::ZERO).unwrap();
+    let tile = world.detail(id);
+    let surface = tile.meshes.iter().find(|m| m.kind() == Material::Asphalt).unwrap();
+    for rgb in [0, 0x898885] { assert!(surface.runs.iter().any(|r| r.rgb == rgb)); }
+}
+
 fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let mut counts = vec![];
     let (roads, mut ground) = map_roads::build(inputs);
@@ -284,6 +333,13 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let islands = env.platforms.iter().filter(|p| gates.iter().any(|&(id, _)| id == p.id)
             && p.bottom < ground.floor(p.polygon.centroid())).count();
         assert_eq!(islands, 9, "expected eight channels with a single shared centre island");
+    }
+    if name == "at/bosruck" {
+        let area = roads.toll_slabs.area();
+        assert!((5_000. ..6_500.).contains(&area), "{name} lost pavement at the booths: {area} m²");
+        assert_eq!(medians, 2, "{name} missing median on the measured apron");
+    } else {
+        assert!(roads.toll_slabs.is_empty(), "{name} unconfirmed pavement change");
     }
     println!("{name} {medians} median sections");
     if name.starts_with("it/") {
