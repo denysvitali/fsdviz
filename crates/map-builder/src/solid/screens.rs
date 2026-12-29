@@ -1,7 +1,7 @@
-//! Acoustic screens. Placement owns the footprint, including every gap. Only
-//! the spacing of the uprights comes from the original, uncut way.
+//! Acoustic screens and crash barriers. Placement owns the footprint,
+//! including every gap. The uncut way sets the rhythm of the uprights.
 use super::{mesh, stations, Barrier, Bore, Deck, Geometry, Inputs, Local, Material, Meshes, Shape, Surface, Vertex, P};
-use map_core::geom::{bounds, length, overlaps, project};
+use map_core::geom::{bounds, length, overlaps, project, simplify};
 use map_core::{Cut, Evidence, Feature, Ground};
 use map_format::proto::Finish;
 
@@ -20,11 +20,13 @@ struct Paint(Material, u32, Finish);
 const BASE: Paint = Paint(Material::Concrete, 0x96938b, Finish::Unspecified);
 const STEEL: Paint = Paint(Material::Metal, 0x586366, Finish::Unspecified);
 const CAP: Paint = Paint(Material::Metal, 0x758184, Finish::Unspecified);
+const ZINC: Paint = Paint(Material::Metal, 0xaab4ba, Finish::Unspecified);
 
 #[derive(Clone, Copy)]
 enum Infill {
     Panels(Paint),
     Clear,
+    GuardRail,
     /// A bank or masonry wall has no panel frame.
     Solid(Paint),
 }
@@ -60,12 +62,20 @@ impl Infill {
 
 /// Keep the generic wall path for railings, retaining walls with surveyed
 /// tops and other objects which may also carry a source id.
-fn source<'a>(inputs: &'a Inputs, b: &Barrier) -> Option<&'a Feature> {
-    if b.material != Material::Concrete || !b.tops.is_empty() { return None; }
+fn source<'a>(inputs: &'a Inputs, b: &Barrier) -> Option<(&'a Feature, Infill)> {
+    if !matches!(b.material, Material::Concrete | Material::Metal) || !b.tops.is_empty() { return None; }
     // Inputs are sorted by id. Resolve once per placed piece, before tiling.
     let i = inputs.features.binary_search_by_key(&b.id, |f| f.id).ok()?;
     let f = &inputs.features[i];
-    (matches!(f.evidence, Evidence::Mapped | Evidence::Surveyed | Evidence::Measured) && map_environment::is_noise_screen(f)).then_some(f)
+    if !matches!(f.evidence, Evidence::Mapped | Evidence::Surveyed | Evidence::Measured) { return None; }
+    match b.material {
+        Material::Concrete if map_environment::is_noise_screen(f) => Some((f, Infill::of(f))),
+        // A mapped rail can have its own dimensions. The inferred ones
+        // carry the motorway's id and the standard crash barrier section.
+        Material::Metal if f.is("barrier", "guard_rail") || (f.is("highway", "motorway")
+            && f.tag("barrier").is_none() && b.height == 0.75 && b.thickness == 0.12) => Some((f, Infill::GuardRail)),
+        _ => None,
+    }
 }
 
 /// Distances along the placed line for the way's regular posts. Moving
@@ -125,20 +135,26 @@ impl<'a> Barriers<'a> {
         let mut out = Self { plain: vec![], screens: vec![] };
         let reach = P::splat(inputs.frame.side / 2. + POST);
         for b in barriers {
-            let Some(f) = source(inputs, b) else { out.plain.push(b); continue };
+            let Some((f, infill)) = source(inputs, b) else { out.plain.push(b); continue };
             let Some(&first) = b.line.first() else { continue };
-            let way: Vec<P> = match &f.geometry {
+            let mut way: Vec<P> = match &f.geometry {
                 Geometry::Line(nodes) => nodes.iter().map(|n| n.1).collect(),
                 Geometry::Area(area) => area.rings.iter().map(|r| r.iter().chain(r.first()).copied().collect::<Vec<_>>())
                     .min_by(|a, b| project(a, first).1.total_cmp(&project(b, first).1)).unwrap_or_default(),
                 Geometry::Point(_) => continue,
             };
+            // Inferred rails follow the direction of travel.
+            if matches!(infill, Infill::GuardRail) && f.is("highway", "motorway") && matches!(f.tag("oneway"), Some("-1" | "reverse")) {
+                way.reverse();
+            }
             let pitch = BAY * inputs.frame.metre(way.first().copied().unwrap_or(first));
-            let infill = Infill::of(f);
             // Never interpolate up from a cut floor to a bank or through the
             // mouth of a tunnel. The two ends at a step have different feet.
             let extent = bounds(&b.line);
-            let mut parts = vec![(b.line.clone(), Foot::Ground)];
+            // Shoulder clearance checks can leave many collinear samples.
+            // Only discard redundant points, never cut across a bend.
+            let line = if matches!(infill, Infill::GuardRail) { simplify(&b.line, 1e-6) } else { b.line.clone() };
+            let mut parts = vec![(line, Foot::Ground)];
             for cut in ground.cuts.iter().filter(|c| overlaps(c.bounds, extent)) {
                 parts = super::split_on(parts, &cut.shape, Foot::Cut(cut));
             }
@@ -233,10 +249,10 @@ struct Draw<'a> {
 }
 
 impl Draw<'_> {
-    /// A rectangular section, normally open where the next piece meets it.
-    /// `width` is a fraction of the permitted thickness. Negative depths
+    /// Normally open where the next strip meets it. Widths at the bottom
+    /// and top are fractions of the permitted thickness. Negative depths
     /// are relative to the downhill edge of the footing.
-    fn strip(&mut self, run: [Section; 2], Paint(material, rgb, finish): Paint, width: f64, [low, high]: [f64; 2], ends: [bool; 2], lids: [bool; 2]) {
+    fn strip(&mut self, run: [Section; 2], Paint(material, rgb, finish): Paint, [base, top]: [f64; 2], [low, high]: [f64; 2], ends: [bool; 2], lids: [bool; 2]) {
         let [a, b] = run.map(|s| {
             let corner = |side, h| Vertex {
                 at: self.local.at(s.at + s.side * side, s.foot + h),
@@ -245,7 +261,7 @@ impl Draw<'_> {
                 uv: if material == Material::Wall { [h, self.height].map(|v| (v * 100.).round() as i32) } else { [0; 2] },
             };
             let low = if low < 0. { s.bottom - s.foot + low } else { low };
-            [corner(-width, low), corner(width, low), corner(width, high), corner(-width, high)]
+            [corner(-base, low), corner(base, low), corner(top, high), corner(-top, high)]
         });
         let out = mesh(self.meshes, material);
         let mut face = |[a, b, c, d]: [Vertex; 4]| {
@@ -267,6 +283,8 @@ impl Draw<'_> {
         let Paint(material, rgb, _) = match infill {
             Infill::Solid(p) | Infill::Panels(p) => p,
             Infill::Clear => BASE,
+            // Like the other rails, too low to show in the overview.
+            Infill::GuardRail => return,
         };
         let top = if matches!(infill, Infill::Clear) { sill } else { self.height };
         let out = mesh(self.meshes, material);
@@ -280,6 +298,10 @@ impl Draw<'_> {
 impl Screen<'_> {
     fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface) {
         let mut draw = Draw { meshes, local, height: self.height };
+        let sill = match self.infill {
+            Infill::GuardRail => self.height - (self.height * 0.55).min(0.31),
+            _ => (self.height * 0.18).min(0.44),
+        };
         let last = self.line.len() - 1;
         let mut station = 0.;
         for (i, w) in self.line.windows(2).enumerate() {
@@ -303,28 +325,52 @@ impl Screen<'_> {
                     .map_or(Foot::Ground, Foot::Cut),
                 other => other,
             };
-            for pair in stations(surface, a + d * from, a + d * to).windows(2) {
-                let points = [pair[0], pair[1]];
-                let run = points.map(|p| foot.section(surface, p, left.lerp(right, (p - a).dot(d) / n)));
-                let sill = (self.height * 0.18).min(0.44);
-                if surface.stride == 1 {
-                    self.detail(&mut draw, run, points.map(|p| start + (p - a).dot(d)), sill);
-                } else {
-                    draw.far(run, self.infill, sill);
+            let mut sections = stations(surface, a + d * from, a + d * to).into_iter().map(|p| {
+                let along = (p - a).dot(d);
+                (start + along, foot.section(surface, p, left.lerp(right, along / n)))
+            }).peekable();
+            let Some((mut lo, mut p)) = sections.next() else { continue };
+            while let Some((mut hi, mut q)) = sections.next() {
+                // Continue a straight beam across terrain triangles on the
+                // same grade. Compare every sample with the original slope
+                // so small changes cannot accumulate over a long run.
+                if matches!(self.infill, Infill::GuardRail) {
+                    let grade = (q.foot - p.foot) / (hi - lo);
+                    while let Some(next) = sections.next_if(|(s, r)| (r.foot - p.foot - grade * (s - lo)).abs() < 0.002) {
+                        (hi, q) = next;
+                    }
                 }
+                if surface.stride == 1 {
+                    self.detail(&mut draw, [p, q], [lo, hi], sill);
+                } else {
+                    draw.far([p, q], self.infill, sill);
+                }
+                (lo, p) = (hi, q);
             }
         }
     }
 
     fn detail(&self, draw: &mut Draw, run: [Section; 2], [a, b]: [f64; 2], sill: f64) {
         let ends = [!self.closed && a < 1e-6, !self.closed && b > self.length - 1e-6];
-        let cap = self.height - 0.085_f64.min(self.height * 0.08);
         if let Infill::Solid(paint) = self.infill {
-            draw.strip(run, paint, 1., [-BURY, self.height], ends, [false, true]);
+            draw.strip(run, paint, [1.; 2], [-BURY, self.height], ends, [false, true]);
             return;
         }
-        draw.strip(run, BASE, 1., [-BURY, sill], ends, [false, true]);
-        draw.strip(run, CAP, 1., [cap, self.height], ends, [true, true]);
+        if let Infill::GuardRail = self.infill {
+            // Two pressed ribs, visible from either carriageway. The folds
+            // catch the light on their own. Close only the exposed edges.
+            let widths = [0.65, 1., 0.4, 1., 0.65];
+            let quarter = (self.height - sill) / 4.;
+            for i in 0..4 {
+                let heights = [i, i + 1].map(|k| sill + k as f64 * quarter);
+                draw.strip(run, ZINC, [widths[i], widths[i + 1]], heights, ends, [i == 0, i == 3]);
+            }
+            self.posts(draw, run, [a, b], [-BURY, sill], 0.);
+            return;
+        }
+        let cap = self.height - 0.085_f64.min(self.height * 0.08);
+        draw.strip(run, BASE, [1.; 2], [-BURY, sill], ends, [false, true]);
+        draw.strip(run, CAP, [1.; 2], [cap, self.height], ends, [true, true]);
         let width = POST.min(self.length * 0.25);
         let rim = if let Infill::Panels(paint) = self.infill {
             // A few courses of recessed panels, with a dark seal at the joints.
@@ -334,8 +380,8 @@ impl Screen<'_> {
             for i in 1..=count {
                 let top = sill + (cap - sill) * i as f64 / count as f64;
                 let seam = if i == count { 0. } else { 0.032 };
-                draw.strip(run, paint, 0.62, [bottom, top - seam], [false; 2], [false; 2]);
-                if seam > 0. { draw.strip(run, STEEL, 0.62, [top - seam, top], [false; 2], [false; 2]); }
+                draw.strip(run, paint, [0.62; 2], [bottom, top - seam], [false; 2], [false; 2]);
+                if seam > 0. { draw.strip(run, STEEL, [0.62; 2], [top - seam, top], [false; 2], [false; 2]); }
                 bottom = top;
             }
             0.
@@ -343,11 +389,19 @@ impl Screen<'_> {
             // Solid meshes have no alpha and the building glass finish shows
             // rooms. Tint the four edges and leave the sightline open.
             let edge = ((cap - sill) * 0.1).min(width / 2.);
-            draw.strip(run, GLASS, 0.26, [sill, sill + edge], [false; 2], [false, true]);
-            draw.strip(run, GLASS, 0.26, [cap - edge, cap], [false; 2], [true, false]);
+            draw.strip(run, GLASS, [0.26; 2], [sill, sill + edge], [false; 2], [false, true]);
+            draw.strip(run, GLASS, [0.26; 2], [cap - edge, cap], [false; 2], [true, false]);
             edge
         };
+        self.posts(draw, run, [a, b], [sill, cap], rim);
+    }
 
+    fn posts(&self, draw: &mut Draw, run: [Section; 2], [a, b]: [f64; 2], [sill, cap]: [f64; 2], rim: f64) {
+        let (paint, depth, width) = match self.infill {
+            Infill::GuardRail => (CAP, 0.65, 0.12),
+            _ => (STEEL, 0.95, POST),
+        };
+        let width = width.min(self.length * 0.25);
         // Intersect the width of each post with this span, too. A post can
         // straddle a tile edge, a bend or a change of slope.
         let slice = |from: f64, to: f64| {
@@ -360,11 +414,11 @@ impl Screen<'_> {
         };
         let mut post = |from: f64, to: f64| {
             if let Some((part, ends)) = slice(from, to) {
-                draw.strip(part, STEEL, 0.95, [sill, cap], ends, [false; 2]);
+                draw.strip(part, paint, [depth; 2], [sill, cap], ends, [false; 2]);
             }
             if rim > 0. {
                 if let Some((part, ends)) = slice(from - rim, to + rim) {
-                    draw.strip(part, GLASS, 0.26, [sill + rim, cap - rim], ends, [false; 2]);
+                    draw.strip(part, GLASS, [0.26; 2], [sill + rim, cap - rim], ends, [false; 2]);
                 }
             }
         };
@@ -381,5 +435,155 @@ impl Screen<'_> {
                 post(centre - width / 2., centre + width / 2.);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod guardrails {
+    use super::*;
+    use map_core::{fixture, Polygon};
+    use map_format::RENDER_EXTENT;
+    use std::collections::BTreeSet;
+
+    fn rail(line: &[P]) -> (Inputs, Barrier) {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(410.);
+        inputs.features.retain(|f| f.is("highway", "motorway"));
+        let way = &mut inputs.features[0];
+        way.geometry = Geometry::Line(line.iter().enumerate().map(|(i, &p)| (i as u64, p)).collect());
+        let b = Barrier { id: way.id, material: Material::Metal, line: line.to_vec(), height: 0.75, thickness: 0.12, tops: vec![] };
+        (inputs, b)
+    }
+
+    #[test]
+    fn only_the_mapped_rail_or_a_motorway_crash_barrier_gets_a_beam() {
+        let (mut inputs, mut b) = rail(&[P::ONE, P::splat(20.)]);
+        let beam = |i: &Inputs, b: &Barrier| matches!(source(i, b), Some((_, Infill::GuardRail)));
+        assert!(beam(&inputs, &b));
+        b.thickness = 0.1;
+        assert!(!beam(&inputs, &b));
+        b.thickness = 0.12;
+        b.height = 1.4;
+        assert!(!beam(&inputs, &b));
+        b.height = 0.75;
+        for (key, value) in [("highway", "primary"), ("highway", "motorway_link"), ("barrier", "fence"), ("barrier", "railing")] {
+            inputs.features[0].tags = [(key.into(), value.into())].into();
+            assert!(!beam(&inputs, &b));
+        }
+        inputs.features[0].tags = [("barrier".into(), "guard_rail".into())].into();
+        b.height = 0.9;
+        assert!(beam(&inputs, &b));
+        b.tops = vec![412.; 2];
+        assert!(!beam(&inputs, &b));
+        b.tops.clear();
+        b.material = Material::Concrete;
+        assert!(!beam(&inputs, &b));
+    }
+
+    /// Finished triangles from all the detail tiles, in one frame in mm.
+    fn faces(inputs: &Inputs, ground: &Ground, rails: &[Barrier]) -> Vec<[[i32; 3]; 3]> {
+        let built = Barriers::new(inputs, rails, ground, &[], &[]);
+        assert!(built.plain.is_empty());
+        let mut out = vec![];
+        for tile in inputs.frame.tile.descendants(16) {
+            let bounds = inputs.frame.bounds(tile);
+            let local = Local { tile, bounds, rim: bounds, base: 410., grain: [1.; 2] };
+            let mut meshes = Meshes::new();
+            built.screens(&mut meshes, &local, &Surface { ground, stride: 1 });
+            let Some(steel) = meshes.remove(&(Material::Metal as i32)) else { continue };
+            let mesh = steel.finish();
+            let step = (bounds[1].x - bounds[0].x) / RENDER_EXTENT;
+            let point = |i: u32| {
+                let [x, y, h] = mesh.vertices[i as usize].at;
+                let mm = |v: f64| (v * 1000.).round() as i32;
+                [mm(bounds[0].x + f64::from(x) * step), mm(bounds[1].y - f64::from(y) * step), h]
+            };
+            for t in mesh.indices.chunks_exact(3) { out.push([t[0], t[1], t[2]].map(point)); }
+        }
+        assert!(!out.is_empty());
+        out
+    }
+
+    #[test]
+    fn folded_beam_closes_only_at_the_ends_and_preserves_the_gap() {
+        let p = |x| P::new(x, 30.);
+        let line = [p(-20.), p(15.), P::new(21., 38.)];
+        let (mut inputs, rail) = rail(&line);
+        inputs.features[0].tags = [("barrier".into(), "guard_rail".into())].into();
+        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let parts = [Barrier { line: vec![p(-11.), p(5.5)], ..rail.clone() }, Barrier { line: vec![p(8.5), line[1], line[2]], ..rail }];
+        let mut edges = BTreeSet::new();
+        let mut seam = BTreeSet::new();
+        let mut post = BTreeSet::new();
+        for t in faces(&inputs, &ground, &parts) {
+            assert!(t.iter().all(|v| v[0] <= 5504) || t.iter().all(|v| v[0] >= 8496));
+            for [x, y, z] in t {
+                assert!(project(&line, P::new(x.into(), y.into()) / 1000.).1 < 0.065);
+                if x == 0 && z >= 440 { seam.insert([y, z]); }
+                if z < 440 && x.abs() < 3000 { post.insert(x); }
+            }
+            // Neither half of the beam or post may cap the tile edge.
+            assert!(!t.iter().all(|v| v[0] == 0));
+            if t.iter().all(|v| v[2] >= 440) {
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] { assert!(edges.insert([t[i], t[j]]), "{t:?}"); }
+            } else {
+                assert!(t.iter().all(|v| v[2] <= 440));
+                assert!(t.iter().all(|v| v[0] < 1900) || t.iter().all(|v| v[0] > 2100));
+            }
+        }
+        assert_eq!(seam.len(), 10);
+        assert!(edges.iter().all(|&[a, b]| edges.contains(&[b, a])));
+        assert_eq!(post.len(), 3, "{post:?}");
+        assert!(post.iter().zip([-60, 0, 60]).all(|(&x, p)| (x - p).abs() < 5));
+    }
+
+    #[test]
+    fn steel_steps_onto_the_cut_floor_and_tracks_its_grade() {
+        let p = |x| P::new(x, 30.);
+        let (inputs, rail) = rail(&[p(10.), p(210.)]);
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        for i in 0..ground.heights.len() {
+            let x = ground.node(i).x;
+            ground.heights[i] += x * 0.04 + (x / 10.).sin() * 0.6;
+        }
+        let shape = Polygon::rectangle([p(45.) - 5., p(155.) + 5.]);
+        let mut floor = std::collections::HashMap::new();
+        ground.around(p(100.), 85., |i, _| { floor.insert(i, ground.heights[i] - 4.); });
+        ground.cuts.push(Cut::new(0, shape.into(), floor));
+        let mut seen = [false; 2];
+        for t in faces(&inputs, &ground, &[rail]) {
+            let h = t.map(|[x, _, z]| 410. + f64::from(z) * 0.001 - ground.at(p(f64::from(x) * 0.001)));
+            let cut = h[0] < -2.;
+            let rise = if cut { 4. } else { 0. };
+            assert!(h.iter().all(|&z| (-0.085..=0.755).contains(&(z + rise))), "{t:?}");
+            if cut {
+                assert!(t.iter().all(|v| (39996..=160004).contains(&v[0])));
+            } else {
+                assert!(t.iter().all(|v| v[0] <= 40004) || t.iter().all(|v| v[0] >= 159996));
+            }
+            if h.iter().all(|&z| z + rise > 0.74) {
+                let x = f64::from(t.iter().map(|v| v[0]).sum::<i32>()) / 3000.;
+                let top = 410. + f64::from(t.iter().map(|v| v[2]).sum::<i32>()) / 3000.;
+                assert!((top + rise - ground.at(p(x)) - 0.75).abs() < 0.01);
+                seen[usize::from(cut)] = true;
+            }
+        }
+        assert_eq!(seen, [true; 2]);
+    }
+
+    #[test]
+    fn a_straight_shoulder_does_not_pay_for_every_placement_sample() {
+        let (inputs, mut rail) = rail(&[P::new(10., 30.), P::new(210., 30.)]);
+        rail.line = (10..=210).map(|x| P::new(f64::from(x), 37.)).collect();
+        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let rails = [rail];
+        let count = faces(&inputs, &ground, &rails).len();
+        assert!(count < 600, "{count} triangles in 200 metres");
+        let tile = inputs.frame.tile;
+        let bounds = inputs.frame.bounds(tile);
+        let local = Local { tile, bounds, rim: bounds, base: 410., grain: [8., 50.] };
+        let mut overview = Meshes::new();
+        Barriers::new(&inputs, &rails, &ground, &[], &[]).screens(&mut overview, &local, &Surface { ground: &ground, stride: 4 });
+        assert!(overview.is_empty());
     }
 }
