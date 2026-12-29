@@ -7,6 +7,7 @@ use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
 pub mod landmarks;
+mod lining;
 mod screens;
 pub use screens::Barriers;
 
@@ -532,7 +533,7 @@ fn ends_of(deck: &Deck) -> impl Iterator<Item = [P; 2]> + '_ {
 /// Walls and ceiling of a tunnel, all the way, and from outside whatever of it
 /// the ground doesn't cover (`hood`).
 #[expect(clippy::too_many_arguments)]
-fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], outline: &Shape, sides: &[[P; 2]]) {
+fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], [outline, asphalt, walk]: [&Shape; 3], sides: &[[P; 2]]) {
     let tile = local.shape();
     let ceiling = |p: P| deck.ceiling(p, surface.at(p));
     let top = |p: P| ceiling(p) + Bore::COVER;
@@ -551,9 +552,11 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
         let p = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.15;
         near.iter().any(|o| (o.height(p) - deck.height(p)).abs() < 1.5 && o.outline.contains(p))
     };
+    let mut profile = lining::Profile::new(deck, &near, local, surface);
     let lining = mesh(meshes, Material::TunnelLining);
     run(sides, &mut |a, b| {
         if joined(a, b) { return; }
+        if let Some(profile) = &mut profile { return profile.side(surface, a, b); }
         lining.edge();
         // One two-sided wall down to the ground, even on the exposed
         // side of a hillside gallery. Extend to the top of the slab so
@@ -562,7 +565,11 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
         wall(lining, local, [b, a], [foot(b), foot(a)], [top(b), top(a)], 0);
     });
     lining.edge();
-    cells(outline, local.rim, surface.step(), &mut |piece| lining.fan(false, piece, |p| local.at(p, ceiling(p))));
+    if let Some(profile) = profile {
+        profile.draw(lining, local, surface, asphalt, walk);
+    } else {
+        cells(outline, local.rim, surface.step(), &mut |piece| lining.fan(false, piece, |p| local.at(p, ceiling(p))));
+    }
     // The face above each mouth, from the ceiling up. Not where it goes on.
     let out = mesh(meshes, Material::Concrete);
     let ends: Vec<[P; 2]> = ends_of(deck).collect();
@@ -632,7 +639,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
             }
         }
     };
-    if deck.structure == Structure::Tunnel { return bore(meshes, local, surface, deck, open, decks, &outline, &sides); }
+    if deck.structure == Structure::Tunnel { return bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], &sides); }
     flat(mesh(meshes, Material::Concrete), &outline, -SLAB, false);
     // One bridge has no edge where its decks meet.
     let bounds = deck.outline.bounds();
