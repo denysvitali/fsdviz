@@ -120,7 +120,8 @@ enum Foot<'a> {
 
 struct Screen<'a> {
     line: Vec<P>,
-    closed: bool,
+    /// Next point on the other side of either end, if the run continues.
+    adjacent: [Option<P>; 2],
     bounds: [P; 2],
     length: f64,
     uprights: Vec<f64>,
@@ -128,6 +129,36 @@ struct Screen<'a> {
     height: f64,
     infill: Infill,
     foot: Foot<'a>,
+}
+
+/// Two ways can describe a single continuous rail. Share the section and
+/// post at an exact join, even when the ways run in opposite directions.
+/// Never reach across a gap or join through a step in the ground.
+fn join_rails(screens: &mut [Screen]) {
+    let mut ends = std::collections::BTreeMap::new();
+    for (i, s) in screens.iter().enumerate() {
+        if !matches!(s.infill, Infill::GuardRail) || s.adjacent[0].is_some() { continue; }
+        let last = s.line.len() - 1;
+        for (end, k, near) in [(0, 0, 1), (1, last, last - 1)] {
+            let point = s.line[k];
+            ends.entry(point.to_array().map(f64::to_bits)).or_insert_with(Vec::new).push((i, end, point, s.line[near]));
+        }
+    }
+    for pair in ends.values() {
+        let &[(i, first, p, a), (j, second, _, b)] = pair.as_slice() else { continue };
+        let (s, t) = (&screens[i], &screens[j]);
+        if s.height != t.height || s.half != t.half || (a - p).dot(b - p) > 0. { continue; }
+        let same = match (s.foot, t.foot) {
+            (Foot::Ground, Foot::Ground) => true,
+            (Foot::Cut(a), Foot::Cut(b)) => std::ptr::eq(a, b),
+            (Foot::Roof(a), Foot::Roof(b)) => std::ptr::eq(a, b),
+            _ => false,
+        };
+        if same {
+            screens[i].adjacent[first] = Some(b);
+            screens[j].adjacent[second] = Some(a);
+        }
+    }
 }
 
 impl<'a> Barriers<'a> {
@@ -165,12 +196,14 @@ impl<'a> Barriers<'a> {
                 let length = length(&line);
                 if length < 0.01 { continue; }
                 let uprights = if matches!(infill, Infill::Solid(_)) { vec![] } else { uprights(&way, &line, pitch, reach) };
+                let adjacent = if line.first() == line.last() { [Some(line[line.len() - 2]), Some(line[1])] } else { [None; 2] };
                 out.screens.push(Screen {
-                    closed: line.first() == line.last(), bounds: bounds(&line), line, length, uprights,
+                    adjacent, bounds: bounds(&line), line, length, uprights,
                     half: b.thickness / 2., height: b.height, infill, foot,
                 });
             }
         }
+        join_rails(&mut out.screens);
         out
     }
 
@@ -279,14 +312,7 @@ impl Draw<'_> {
 
     /// One two-sided silhouette from afar. Give it the same owner as its
     /// detailed replacement, even where rounding would put it on a border.
-    fn far(&mut self, run: [Section; 2], infill: Infill, sill: f64) {
-        let Paint(material, rgb, _) = match infill {
-            Infill::Solid(p) | Infill::Panels(p) => p,
-            Infill::Clear => BASE,
-            // Like the other rails, too low to show in the overview.
-            Infill::GuardRail => return,
-        };
-        let top = if matches!(infill, Infill::Clear) { sill } else { self.height };
+    fn far(&mut self, run: [Section; 2], Paint(material, rgb, _): Paint, top: f64) {
         let out = mesh(self.meshes, material);
         out.part(self.local.part((self.local.rim[0] + self.local.rim[1]) / 2.));
         out.edge();
@@ -302,6 +328,13 @@ impl Screen<'_> {
             Infill::GuardRail => self.height - (self.height * 0.55).min(0.31),
             _ => (self.height * 0.18).min(0.44),
         };
+        let overview = match (surface.stride, self.infill) {
+            (1, _) => None,
+            // Like other rails, too low to show from afar.
+            (_, Infill::GuardRail) => return,
+            (_, Infill::Solid(p) | Infill::Panels(p)) => Some((p, self.height)),
+            (_, Infill::Clear) => Some((BASE, sill)),
+        };
         let last = self.line.len() - 1;
         let mut station = 0.;
         for (i, w) in self.line.windows(2).enumerate() {
@@ -313,10 +346,10 @@ impl Screen<'_> {
             station += n;
             let Some([from, to]) = within(a, d, n, local.rim) else { continue };
             let normal = |u: P| (d + u.normalize_or_zero()).try_normalize().unwrap_or(d).perp() * self.half;
-            let prev = if self.closed && i == 0 { last - 1 } else { i.saturating_sub(1) };
-            let next = if self.closed && i + 1 == last { 1 } else { (i + 2).min(last) };
-            let left = normal(a - self.line[prev]);
-            let right = normal(self.line[next] - b);
+            let prev = if i == 0 { self.adjacent[0].unwrap_or(a) } else { self.line[i - 1] };
+            let next = if i + 1 == last { self.adjacent[1].unwrap_or(b) } else { self.line[i + 2] };
+            let left = normal(a - prev);
+            let right = normal(next - b);
             // Shape clipping leaves edges along a cut's rim in the outside
             // piece. Ground::floor includes that rim.
             let foot = match self.foot {
@@ -340,10 +373,10 @@ impl Screen<'_> {
                         (hi, q) = next;
                     }
                 }
-                if surface.stride == 1 {
-                    self.detail(&mut draw, [p, q], [lo, hi], sill);
+                if let Some((paint, top)) = overview {
+                    draw.far([p, q], paint, top);
                 } else {
-                    draw.far([p, q], self.infill, sill);
+                    self.detail(&mut draw, [p, q], [lo, hi], sill);
                 }
                 (lo, p) = (hi, q);
             }
@@ -351,7 +384,7 @@ impl Screen<'_> {
     }
 
     fn detail(&self, draw: &mut Draw, run: [Section; 2], [a, b]: [f64; 2], sill: f64) {
-        let ends = [!self.closed && a < 1e-6, !self.closed && b > self.length - 1e-6];
+        let ends = [self.adjacent[0].is_none() && a < 1e-6, self.adjacent[1].is_none() && b > self.length - 1e-6];
         if let Infill::Solid(paint) = self.infill {
             draw.strip(run, paint, [1.; 2], [-BURY, self.height], ends, [false, true]);
             return;
@@ -408,8 +441,8 @@ impl Screen<'_> {
             let (lo, hi) = (a.max(from), b.min(to));
             if hi - lo < 1e-6 { return None; }
             let part = [lo, hi].map(|s| run[0].lerp(run[1], (s - a) / (b - a)));
-            let first = lo - from < 1e-6 && (!self.closed || from > 0.);
-            let last = to - hi < 1e-6 && (!self.closed || to < self.length);
+            let first = lo - from < 1e-6 && (self.adjacent[0].is_none() || from > 0.);
+            let last = to - hi < 1e-6 && (self.adjacent[1].is_none() || to < self.length);
             Some((part, [first, last]))
         };
         let mut post = |from: f64, to: f64| {
@@ -422,11 +455,11 @@ impl Screen<'_> {
                 }
             }
         };
-        // A closed ring has one post across the join. At openings each
-        // end gets a full post on the inside of the accepted footprint.
-        let end = if self.closed { width / 2. } else { width };
-        post(0., end);
-        post(self.length - end, self.length);
+        // Half a post on either side of a join. At openings each end gets
+        // a full post on the inside of the accepted footprint.
+        let [first, last] = self.adjacent.map(|p| if p.is_some() { width / 2. } else { width });
+        post(0., first);
+        post(self.length - last, self.length);
         let reach = width / 2. + rim;
         let first = self.uprights.partition_point(|&s| s + reach <= a);
         for &centre in &self.uprights[first..] {
@@ -535,6 +568,70 @@ mod guardrails {
         assert!(edges.iter().all(|&[a, b]| edges.contains(&[b, a])));
         assert_eq!(post.len(), 3, "{post:?}");
         assert!(post.iter().zip([-60, 0, 60]).all(|(&x, p)| (x - p).abs() < 5));
+    }
+
+    #[test]
+    fn two_ways_ending_at_the_same_point_share_one_post_and_no_caps() {
+        let p = |x| P::new(x, 30.);
+        let (mut inputs, west) = rail(&[p(-12.), p(0.)]);
+        let (mut other, mut east) = rail(&[p(12.), p(0.)]);
+        east.id = map_core::Id::new(map_core::Kind::OsmWay, 100);
+        other.features[0].id = east.id;
+        inputs.features.extend(other.features);
+        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut post = BTreeSet::new();
+        for t in faces(&inputs, &ground, &[west, east]) {
+            assert!(!t.iter().all(|v| v[0] == 0), "internal cap at the join: {t:?}");
+            for [x, _, z] in t {
+                if z < 0 && x.abs() < 1000 { post.insert(x); }
+            }
+        }
+        assert_eq!(post.len(), 3, "{post:?}");
+        assert!(post.iter().zip([-60, 0, 60]).all(|(&x, p)| (x - p).abs() < 5));
+    }
+
+    #[test]
+    fn finished_motorway_rails_cross_the_way_split_and_leave_the_ramp_open() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(410.);
+        inputs.features.clear();
+        let mut way = |id, class: &str, nodes: &[(u64, f64, f64)]| {
+            inputs.features.push(Feature {
+                id: map_core::Id::new(map_core::Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped,
+                tags: [("highway".into(), class.into()), ("lanes".into(), "2".into()), ("width".into(), "8".into())].into(),
+                geometry: Geometry::Line(nodes.iter().map(|&(i, x, y)| (i, P::new(x, y))).collect()),
+            });
+        };
+        way(1, "motorway", &[(1, -150., 50.), (2, 0., 50.)]);
+        way(2, "motorway", &[(2, 0., 50.), (3, 55., 50.), (4, 150., 50.)]);
+        way(3, "motorway", &[(5, 150., 59.2), (6, -150., 59.2)]);
+        way(4, "motorway_link", &[(3, 55., 50.), (7, 150., 15.)]);
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let mut env = map_environment::build(&inputs, &roads, &mut ground);
+        let marks = map_core::Markings::default();
+        let world = crate::tiles::World::new(&inputs, &roads, &ground, &marks, &mut env);
+        let mut joined = 0;
+        for tile in inputs.frame.tile.descendants(16) {
+            let [lo, hi] = inputs.frame.bounds(tile);
+            if !(lo.y..hi.y).contains(&50.) || lo.x > 0. || hi.x < 0. { continue; }
+            let rendered = world.detail(tile);
+            let steel = rendered.meshes.iter().find(|m| m.kind() == Material::Metal).unwrap().decode().unwrap();
+            assert!(steel.runs.iter().any(|r| r.rgb == ZINC.1));
+            let step = (hi.x - lo.x) / RENDER_EXTENT;
+            let mut median = false;
+            for f in steel.indices.chunks_exact(3) {
+                let t = [f[0], f[1], f[2]].map(|i| {
+                    let [x, y, _] = steel.vertices[i as usize].at;
+                    P::new(lo.x + f64::from(x) * step, hi.y - f64::from(y) * step)
+                });
+                assert!(!t.iter().all(|p| p.x.abs() < 0.001), "cap on the tile edge: {t:?}");
+                median |= t.iter().any(|p| p.x.abs() < 0.001 && (54. ..55.2).contains(&p.y));
+                // A long face can span a ramp even if both ends are clear.
+                assert!(roads.asphalt.clip(&[t[0], t[1], t[2], t[0]], true).is_empty(), "steel on the pavement: {t:?}");
+            }
+            joined += usize::from(median);
+        }
+        assert_eq!(joined, 2);
     }
 
     #[test]
