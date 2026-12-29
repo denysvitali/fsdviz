@@ -124,7 +124,7 @@ impl Site<'_> {
         [a, b].iter().all(|r| {
             let w = r.way;
             matches!(w.tag("highway"), Some("motorway_link" | "trunk_link"))
-                && w.is("toll", "yes") && w.is("oneway", "yes") && (1..=50).contains(&r.speed)
+                && matches!(w.tag("toll"), None | Some("yes")) && w.is("oneway", "yes") && (1..=50).contains(&r.speed)
                 && !w.tags.keys().any(|k| k.split(':').any(|s| s == "lanes" || s == "width"))
                 && !w.is("lane_markings", "no") && w.tag("est_width").is_none() && r.usable()
         }).then_some([(a.at, a.along), (b.at, b.along)])
@@ -134,8 +134,8 @@ impl Site<'_> {
     /// the stop belongs to one of two distinct, opposing toll roads.
     fn opposite(&self, point: P, measured: bool) -> Option<&Bank<'_>> {
         let [a, b] = self.banks.as_slice() else { return None };
-        if !self.near(point, 1.) || ![a, b].iter().all(|r| (measured || r.plausible())
-            && r.speed > 0 && r.way.is("toll", "yes") && r.way.is("oneway", "yes")) { return None; }
+        if !self.near(point, 1.) || ![a, b].iter().all(|r| (measured || r.plausible() && r.way.is("toll", "yes"))
+            && r.speed > 0 && r.way.is("oneway", "yes")) { return None; }
         let offset = (b.at - a.at) / self.metre;
         if a.along.dot(b.along) > -0.98 || offset.dot(a.along.perp()) < 8.
             || offset.dot(a.along).abs() > 8. { return None; }
@@ -417,6 +417,10 @@ mod tests {
         assert!(points.iter().any(|p| p.length() < 0.01));
         assert!(points.iter().any(|p| p.distance(P::new(0., 20.)) < 0.01));
         inputs.photo = None;
+        recognize_plazas(&mut inputs);
+        assert_eq!(inputs.features.len(), 4);
+        for f in &mut inputs.features { f.tags.remove("toll"); }
+        assert_eq!(photo_points(&inputs.frame, &inputs.features).len(), 2);
         recognize_plazas(&mut inputs);
         assert_eq!(inputs.features.len(), 4);
         inputs.features[3].tags.insert("toll".into(), "no".into());

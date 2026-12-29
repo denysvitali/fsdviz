@@ -198,10 +198,18 @@ fn two_unmarked_links_share_a_measured_row_of_eight_payment_channels() {
 
 #[test]
 fn a_likely_roof_without_booth_or_lane_tags_needs_both_approaches_in_the_photo() {
-    for (noses, stripes, mapped, expected) in [
-        (true, true, 0, 2), (true, true, 1, 2), (false, true, 0, 0), (true, false, 1, 1),
+    for (noses, stripes, fee, mapped, expected) in [
+        (true, true, Some("yes"), 0, 2), (true, true, Some("yes"), 1, 2),
+        (false, true, Some("yes"), 0, 0), (true, false, Some("yes"), 1, 1),
+        (true, true, None, 0, 2), (true, true, None, 1, 2),
+        (false, true, None, 0, 0), (true, false, None, 0, 0),
+        (true, true, Some("no"), 0, 0), (true, true, Some("no"), 1, 1),
     ] {
         let mut inputs = compact(noses, stripes);
+        for f in inputs.features.iter_mut().filter(|f| f.is("highway", "motorway_link")) {
+            if let Some(value) = fee { f.tags.insert("toll".into(), value.into()); }
+            else { f.tags.remove("toll"); }
+        }
         inputs.features.retain(|f| !f.is("barrier", "toll_booth") || (mapped == 1 && f.id.number() == 10));
         map_ingest::recognize_plazas(&mut inputs);
         map_ingest::recognize_plazas(&mut inputs);
