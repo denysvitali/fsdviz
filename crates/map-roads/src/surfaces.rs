@@ -7,6 +7,9 @@ use map_core::{geom, Feature, Frame, Geometry, Inputs, Polygon, Roads, Shape, Si
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+mod roundabouts;
+use roundabouts::Circuits;
+
 /// The widest median that is an island, kerb to kerb.
 const MEDIAN: f64 = 4.5;
 /// How far a kerb return may reach along a road.
@@ -28,7 +31,7 @@ struct Survey {
 }
 
 impl Survey {
-    fn new(inputs: &Inputs, net: &Network) -> Self {
+    fn new(inputs: &Inputs, net: &Network, circles: &Circuits) -> Self {
         let of = |kind: &str| {
             let ground = |f: &&Feature| f.is("survey:surface", kind) && tags::structure(&f.tags) == Structure::Ground;
             Shape::union(inputs.features.iter().filter(ground).filter_map(|f| match &f.geometry { Geometry::Area(p) => Some(p.clone()), _ => None }))
@@ -48,7 +51,9 @@ impl Survey {
             let radius = RETURN * net.frame.metre(node);
             Some(Polygon::new(vec![(0..24).map(|i| node + P::from_angle(TAU * f64::from(i) / 24.) * radius).collect()]))
         });
-        let road = if road.is_empty() { road } else { road.and(&Shape::union(driven.chain(returns))) };
+        // A wide paved apron, or a paved middle, may reach much farther
+        // inwards than the usual allowance either side of a centreline.
+        let road = if road.is_empty() { road } else { road.and(&Shape::union(driven.chain(returns).chain(circles.interiors().cloned()))) };
         Self { road: road.minus(&walk).minus(&island), walk, island }
     }
 }
@@ -232,7 +237,7 @@ fn radius(class: &str) -> f64 {
 }
 
 /// Kerb returns, the outside of bends, and tapers where a width changes.
-fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
+fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], circles: &Circuits, out: &mut Corner) {
     // At a straight abutment use the deck width as a target for the
     // approach. Only the ground side can receive a taper.
     let structure = |a: &Arm| net.roads[a.road].structure;
@@ -264,9 +269,18 @@ fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
         let straight = (gap - PI).abs() < 0.3;
         if abutment && !straight { return; }
         let mut filled = false;
-        if gap < PI - 0.12 && !(straight && arms.len() == 2) {
+        // Between circulating arms this is a bend. Looking for the return
+        // of a side street can take us all the way across a small island.
+        let bend = circles.lane[a.1.road] && circles.lane[b.1.road];
+        if !bend && gap < PI - 0.12 && !(straight && arms.len() == 2) {
             if let Some(c) = corner(&a.2, &b.2, half, walks, radius(&ra.class).min(radius(&rb.class)), gap, m) {
-                out.asphalt.extend(c.asphalt);
+                // A tight entry can double back on itself. Resolve its
+                // winding alone so it cannot cancel the approach lane.
+                if circles.lane[a.1.road] || circles.lane[b.1.road] {
+                    out.asphalt.extend(Shape::union(c.asphalt).0);
+                } else {
+                    out.asphalt.extend(c.asphalt);
+                }
                 out.sidewalk.extend(c.sidewalk);
                 filled = true;
             }
@@ -361,31 +375,6 @@ fn between(net: &Network) -> Between {
         }
     }
     out
-}
-
-/// The middle of each roundabout.
-fn centres(net: &Network) -> Vec<P> {
-    let mut group: BTreeMap<u64, u64> = BTreeMap::new();
-    fn root(group: &BTreeMap<u64, u64>, mut n: u64) -> u64 {
-        while group[&n] != n { n = group[&n]; }
-        n
-    }
-    let rings = || net.roads.iter().filter(|r| r.roundabout && r.structure == Structure::Ground);
-    for road in rings() {
-        for n in [road.from, road.to] { group.entry(n).or_insert(n); }
-        let (a, b) = (root(&group, road.from), root(&group, road.to));
-        group.insert(a.max(b), a.min(b));
-    }
-    let mut sums: BTreeMap<u64, (P, f64)> = BTreeMap::new();
-    for road in rings() {
-        let sum = sums.entry(root(&group, road.from)).or_default();
-        for w in road.line.windows(2) {
-            let n = w[0].distance(w[1]);
-            sum.0 += (w[0] + w[1]) / 2. * n;
-            sum.1 += n;
-        }
-    }
-    sums.into_values().filter(|s| s.1 > 0.).map(|(p, n)| p / n).collect()
 }
 
 /// Paths and squares for pedestrians, paved ones only.
@@ -583,7 +572,8 @@ fn shoulders(road: &map_core::Road, tags: &map_core::Tags, m: f64) -> [f64; 2] {
 }
 
 pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
-    let survey = Survey::new(inputs, net);
+    let circles = Circuits::new(inputs, net);
+    let survey = Survey::new(inputs, net, &circles);
     let mut edges = photo_edges(inputs, net, &survey);
     let mainlines: BTreeMap<_, _> = inputs.features.iter().filter(|f| f.is("highway", "motorway")).map(|f| (f.id, &f.tags)).collect();
     for (road, edge) in net.roads.iter().zip(&mut edges) {
@@ -593,6 +583,7 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
             for i in 0..2 { edge[i] = edge[i].max(road.width / 2. + extra[i]); }
         }
     }
+    let mut circulating = circles.paving(&survey);
     let mut paved = Corner { asphalt: vec![], sidewalk: vec![] };
     let (kerbs, squares) = (Kerbs::new(&survey.road), Kerbs::new(&survey.walk));
     let (kerbs_index, squares_index) = (kerbs.index(), squares.index());
@@ -606,7 +597,8 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
                 // A driveway crosses a sidewalk without interrupting it.
                 if inside && (road.class != "service" || geom::length(&part) > 6. * net.frame.metre(road.line[0])) { lanes.extend(band(&part, left_h, right_h).0); }
             }
-            paved.asphalt.extend(band(&line, left_h, right_h).0);
+            let surface = if circles.lane[i] { &mut circulating } else { &mut paved.asphalt };
+            surface.extend(band(&line, left_h, right_h).0);
             if road.left.sidewalk > 0. { paved.sidewalk.extend(band(&line, left_h + road.left.sidewalk, 0.).0); }
             if road.right.sidewalk > 0. { paved.sidewalk.extend(band(&line, 0., right_h + road.right.sidewalk).0); }
         }
@@ -614,7 +606,10 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     for arms in net.arms.values() {
         let road = &net.roads[arms[0].road];
         let node = if arms[0].start { road.line[0] } else { road.line[road.line.len() - 1] };
-        if !survey.road.contains(node) { junction(net, &edges, arms, &mut paved); }
+        if !survey.road.contains(node) {
+            circulating.extend(circles.join(arms, &edges, node));
+            junction(net, &edges, arms, &circles, &mut paved);
+        }
     }
     for f in &inputs.features {
         match &f.geometry {
@@ -632,11 +627,17 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     let between = between(net);
     paved.asphalt.extend(between.fill);
     let lanes = Shape::union(lanes).minus(&survey.island);
-    let asphalt = Shape::union(paved.asphalt).minus(&survey.walk).minus(&survey.island).or(&survey.road).or(&lanes);
+    // Keep the circulating pavement separate through the junction
+    // fills. Crossing refuges on the approaches must leave it clear.
+    let (circulating, mapped) = circles.surfaces(inputs, &survey, circulating);
+    let asphalt = Shape(paved.asphalt).or(&circulating).minus(&survey.walk).minus(&survey.island).or(&survey.road).or(&lanes);
     // Crumbs of a guessed width that stick out behind surveyed sidewalks.
     let roads = Index::new(net.roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] }));
     let mut asphalt = Shape(asphalt.0.into_iter().filter(|p| {
-        p.area() > 60. * net.frame.metre(p.rings[0][0]).powi(2) || !whole(p, &net.frame) || roads.segments(p.bounds()).into_iter().any(|(r, j)| {
+        if p.area() > 60. * net.frame.metre(p.rings[0][0]).powi(2) || !whole(p, &net.frame) { return true; }
+        // A small painted centre is road even without a line through it.
+        if !mapped.is_empty() && !mapped.and(&p.clone().into()).is_empty() { return true; }
+        roads.segments(p.bounds()).into_iter().any(|(r, j)| {
             let w = [net.roads[r].line[j], net.roads[r].line[j + 1]];
             let ring = &p.rings[0];
             p.contains(w[0]) || p.contains(w[1]) || (0..ring.len()).any(|i| cross(w, [ring[i], ring[(i + 1) % ring.len()]]).is_some())
@@ -644,8 +645,8 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     }).collect());
 
     // Holes: the middle of a roundabout is an island, crumbs are road.
-    let centres = centres(net);
     let mut islands = survey.island.0.clone();
+    islands.extend(mapped.0.iter().cloned());
     for polygon in &mut asphalt.0 {
         let outer = polygon.rings.remove(0);
         polygon.rings.retain(|hole| {
@@ -654,8 +655,17 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
             let area = solid.area() / (m * m);
             if survey.island.contains(solid.centroid()) || survey.walk.contains(solid.centroid()) { return true; }
             if !whole(&solid, &net.frame) { return true; }
-            if area < 4. || 2. * area / (geom::length(hole) + hole[0].distance(hole[hole.len() - 1])) * m < 0.35 { return false; }
-            if area < 3000. && centres.iter().any(|&c| solid.contains(c)) { islands.push(solid); }
+            let middle = area < 3000. && circles.encloses(hole);
+            if middle {
+                // Even an off-centre survey patch owns its footprint.
+                let part = Shape::from(solid.clone());
+                if [&mapped, &survey.island, &survey.walk].into_iter().any(|s| !s.is_empty() && !s.and(&part).is_empty()) { return true; }
+            }
+            if area < 4. || 2. * area / (geom::length(hole) + hole[0].distance(hole[hole.len() - 1])) * m < 0.35 {
+                // A small hole cut by the survey is still real.
+                return middle && hole.iter().all(|&p| !kerbs_index.near(p, 0.01 * m).is_empty());
+            }
+            if middle { islands.push(solid); }
             true
         });
         polygon.rings.insert(0, outer);
@@ -675,6 +685,8 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
         if survey.road.contains(p) { continue; }
         refuges.extend(refuge(p + along.perp() * (left + right) / 2., along));
     }
+    // A crossing on an approach may have room for only the far half.
+    if !circulating.is_empty() { refuges.retain(|p| circulating.and(&p.clone().into()).is_empty()); }
     let refuges = Shape::union(refuges).and(&asphalt);
     let asphalt = asphalt.minus(&refuges);
     islands.extend(refuges.0);
