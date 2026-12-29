@@ -50,7 +50,14 @@ pub struct Cut {
 }
 
 impl Cut {
-    pub fn new(id: usize, shape: Shape, heights: HashMap<usize, f64>) -> Self {
+    pub fn new(id: usize, mut shape: Shape, heights: HashMap<usize, f64>) -> Self {
+        // Subtracting the same edge twice can leave a thread of the
+        // lower cut across the upper road. Even a sub-millimetre remnant
+        // gets a 5 cm rim in contains() and can pull down an entire lane.
+        shape.0.retain(|p| {
+            let [lo, hi] = p.bounds();
+            p.area() > 0.001 * lo.distance(hi)
+        });
         Self { id, bounds: shape.bounds(), rows: Rows::new(&shape), shape, heights }
     }
 
@@ -176,7 +183,7 @@ fn split(polygon: &[P], axis: P, level: f64) -> (Vec<P>, Vec<P>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::ring_area;
+    use crate::geom::{ring_area, Polygon};
     use map_format::TileId;
 
     fn hills() -> (Frame, Ground) {
@@ -187,6 +194,18 @@ mod tests {
             g.heights[i] = 300. + (p.x * 0.03).sin() * 9. + (p.y * 0.05).cos() * 6.;
         }
         (frame, g)
+    }
+
+    #[test]
+    fn a_clipping_sliver_does_not_take_a_strip_out_of_the_next_lane() {
+        let (_, mut g) = hills();
+        let road = Polygon::rectangle([P::new(-6., -6.), P::new(6., -2.)]);
+        let sliver = Polygon::new(vec![vec![P::new(-4., 0.), P::new(4., 0.), P::new(1., 0.00024)]]);
+        let (lane, rim) = (P::new(0., 0.03), P::new(0., -1.97));
+        let heights = [lane, rim].into_iter().flat_map(|p| g.corners(p)).map(|(i, _)| (i, 295.)).collect();
+        g.cuts.push(Cut::new(0, Shape(vec![road, sliver]), heights));
+        assert_eq!(g.floor(lane), g.at(lane));
+        assert!((g.floor(rim) - 295.).abs() < 0.001, "lost the real rim");
     }
 
     #[test]
