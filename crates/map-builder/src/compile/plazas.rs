@@ -1161,6 +1161,10 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
 #[ignore = "requires the fetched toll regions in FSDVIZ_MAP_CACHE"]
 fn check_plazas() {
     let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE");
+    // Each Maps job has one region in its offline cache. Keep the local
+    // all-sites check and make a mistyped or missing case fail in CI.
+    let selected = std::env::var("FSDVIZ_TEST_PLAZA").ok();
+    let mut checked = 0;
     for (name, expected) in [
         ("it/a21-cremona", &[3, 5][..]), ("it/a21-manerbio", &[2, 4]),
         ("it/a58-paullo", &[3, 5]), ("it/a1-milano-sud", &[9, 22]), ("it/a9-grandate", &[2, 11]),
@@ -1168,6 +1172,7 @@ fn check_plazas() {
         ("it/a22-brennero", &[1, 1, 1, 5, 6, 13]), ("it/a1-roma-sud", &[7, 15]),
         ("it/a1-napoli-nord", &[1, 1, 1, 1, 2, 3, 4, 11]),
     ] {
+        if selected.as_ref().is_some_and(|id| *id != name.replace('/', "-")) { continue; }
         let region = Region::read(&Path::new("../../regions").join(format!("{name}.toml"))).unwrap();
         let library = Library::open(&region, Path::new(&cache)).unwrap();
         let mut counts = vec![];
@@ -1218,5 +1223,7 @@ fn check_plazas() {
         }
         counts.sort_unstable();
         assert_eq!(counts, expected, "{name}");
+        checked += 1;
     }
+    assert!(checked > 0, "no plaza check matched {selected:?}");
 }

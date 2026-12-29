@@ -80,7 +80,10 @@ export function buildPlan(wish, readRegion = read) {
     if (!parts) throw Error(`No build parts for ${name}`);
     return parts;
   });
-  return { ...result, extracts: [...extracts].sort() };
+  // Keep individual plaza builds in the same seam check as the corridor.
+  const plazas = result.jobs.filter((job) => /^it-a[0-9]+-/.test(job) || job === "at-bosruck" || job === "si-hrusica");
+  const highways = result.jobs.filter((job) => /^[a-z]{2}-transit(?:-|@|$)/.test(job) || plazas.includes(job));
+  return { ...result, highways, plazas, extracts: [...extracts].sort() };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
@@ -92,5 +95,5 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     : event === "push" && ref === "refs/heads/main" ? { messages: payload.commits.map((c) => c.message) } : {};
   const result = buildPlan(wish);
   console.log(result);
-  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${result.extracts.join(";")}\nkey=${result.key}\n`);
+  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\nhighways=${JSON.stringify(result.highways)}\nplazas=${JSON.stringify(result.plazas)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${result.extracts.join(";")}\nkey=${result.key}\n`);
 }

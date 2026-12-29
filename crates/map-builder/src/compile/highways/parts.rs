@@ -36,10 +36,10 @@ struct Edge {
 
 fn report(name: &str, units: &BTreeMap<TileId, Unit>) -> Part {
     let tiles = units.iter().map(|(tile, unit)| {
-        let edges = unit.edges.iter().filter_map(|(&(other, id), crossings)| {
-            // Within-part joins have already passed the same seam check.
-            if units.contains_key(&other) { return None; }
-            Some(Edge { x: other.x, y: other.y, way: id.0, crossings: crossings.clone() })
+        // A neighbouring extract can replace either tile of an internal
+        // join when snapshots are assembled. Keep both sides for that check.
+        let edges = unit.edges.iter().map(|(&(other, id), crossings)| Edge {
+            x: other.x, y: other.y, way: id.0, crossings: crossings.clone(),
         }).collect();
         Boundary { x: tile.x, y: tile.y, edges }
     }).collect();
@@ -95,13 +95,36 @@ fn review(parts: impl IntoIterator<Item = Result<Vec<u8>>>) -> Result<usize> {
     }
     if corridors.is_empty() { return Err("no highway reports".into()); }
     let mut total = 0;
-    for (name, group) in corridors {
+    let mut owners = BTreeMap::new();
+    let mut visible = BTreeMap::new();
+    let combined = corridors.len() > 1;
+    for (index, (name, group)) in corridors.into_iter().enumerate() {
         if group.total != group.seen.len() {
             return Err(format!("{name} has {} of {} highway reports", group.seen.len(), group.total).into());
         }
         let (count, errors) = seams(&group.units);
         if !errors.is_empty() { return Err(format!("{name}: {}", errors.join("\n")).into()); }
-        println!("{name}: {count} highway crossings between {} parts", group.total);
+        println!("{name}: {count} highway crossings in {} part(s)", group.total);
+        total += count;
+        if combined {
+            // Store::assemble takes street tiles in ascending region name
+            // order. Bare backdrop tiles never enter a highway report.
+            for (tile, unit) in group.units {
+                visible.entry(tile).or_insert_with(|| {
+                    owners.insert(tile, index);
+                    unit
+                });
+            }
+        }
+    }
+    if combined {
+        // Each region was checked above. Only compare newly adjacent edges.
+        for (tile, unit) in &mut visible {
+            unit.edges.retain(|(next, _), _| owners.get(tile) != owners.get(next));
+        }
+        let (count, errors) = seams(&visible);
+        if !errors.is_empty() { return Err(format!("between regions: {}", errors.join("\n")).into()); }
+        println!("{count} highway crossings between regions");
         total += count;
     }
     Ok(total)
@@ -117,6 +140,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_plaza_overriding_part_of_an_extract_must_match_its_new_neighbours() {
+        let a = map_core::fixture::town().frame.tile;
+        let b = TileId { x: a.x + 1, ..a };
+        let edge = |to, lanes| {
+            let p = Crossing { along: 0.4, height: 410., width: 7.5, lanes, forward: lanes, structure: Structure::Ground as i32 };
+            let mut unit = Unit::default();
+            unit.edges.insert((to, Id(17)), vec![p]);
+            unit
+        };
+        let route = || Ok(report("ch-transit", &BTreeMap::from([(a, edge(b, 2)), (b, edge(a, 2))])).encode_to_vec());
+        let plaza = |lanes| Ok(report("ch-plaza", &BTreeMap::from([(a, edge(b, lanes))])).encode_to_vec());
+        assert_eq!(review([route(), plaza(2)]).unwrap(), 2);
+        assert!(review([route(), plaza(3)]).unwrap_err().to_string().contains("between regions"));
+        assert!(review([plaza(3), route()]).is_err());
+        let missing = report("ch-plaza", &BTreeMap::from([(a, Unit::default())])).encode_to_vec();
+        assert!(review([Ok(missing), route()]).is_err());
+    }
+
+    #[test]
     fn combine_independent_parts_and_reject_missing_or_mismatched_edges() {
         let a = map_core::fixture::town().frame.tile;
         let b = TileId { x: a.x + 1, ..a };
@@ -130,8 +172,10 @@ mod tests {
         };
         let first = || part("ch-town.1-2", a, b, Some(410.));
         let next = |height| part("ch-town.2-2", b, a, height);
-        let also = part("ch-nearby", a, b, Some(460.));
-        assert_eq!(review([next(Some(410.04)), also, first()]).unwrap(), 1);
+        let hidden = part("ch-wide", a, b, Some(460.));
+        assert_eq!(review([next(Some(410.04)), hidden, first()]).unwrap(), 1);
+        let visible = part("ch-nearby", a, b, Some(460.));
+        assert!(review([next(Some(410.04)), visible, first()]).is_err());
         assert!(review([first(), next(Some(410.06))]).is_err());
         assert!(review([first(), next(None)]).is_err());
         assert!(review([first()]).is_err());

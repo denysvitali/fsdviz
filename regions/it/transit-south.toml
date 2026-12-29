@@ -5,7 +5,8 @@ country = "IT"
 start = [41.0267892, 14.3222911, 1.2]
 parts = 11
 backdrop = 2.0
-photo = []
+photo = ["lazio-2020", "campania-2020"]
+plaza_photo_bbox = { lazio-2020 = [12.35, 41.4, 13.95, 42.6], campania-2020 = [13.95, 40.78, 14.6, 41.46] }
 survey = []
 # Regenerate with scripts/maps-highways.py and A1 A2 A2dir A2dirNA A2dirRC.
 columns = [

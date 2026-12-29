@@ -20,6 +20,16 @@ describe("maps-plan", () => {
     ]);
   });
 
+  it("checks every part and every adjacent toll plaza even on a dry run", () => {
+    const plazas = ["it-a1-napoli-nord", "it-a21-cremona", "it-a21-manerbio", "si-hrusica", "at-bosruck"];
+    const { jobs, highways, publish, plazas: checked } = buildPlan({ regions: ["ch-lugano", "it-transit-nw", ...plazas] });
+    expect(publish).toBe(false);
+    expect(highways).toEqual(jobs.filter((job) => job !== "ch-lugano"));
+    expect(checked).toEqual(plazas);
+    expect(highways.filter((job) => job.startsWith("it-transit-nw@")).length).toBeGreaterThan(1);
+    expect(buildPlan({ messages: ["Maps: pack"] }).highways).toEqual([]);
+  });
+
   it("shares downloads across parts while keeping separate country extracts", () => {
     const { jobs, extracts } = buildPlan({ regions: ["ch-ticino-south", "si-hrusica"] });
     expect(jobs.length).toBeGreaterThan(2);

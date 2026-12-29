@@ -85,14 +85,21 @@ followed by `map build ch-transit@1/48` and `map validate`.
 | `ch-transit` | Switzerland | A1 A2 A4 A14 |
 | `at-transit` | Austria | A1 A2 A9 A10 A11 A13 A14 |
 | `si-transit` | Slovenia | A1 A2 A3 A4 A5 |
-| `it-transit-nw` | Nord-Ovest | A1 A4 A9 A58 |
-| `it-transit-ne` | Nord-Est | A1 A1var A4 A22 A23 |
+| `it-transit-nw` | Nord-Ovest | A1 A4 A9 A21 A21racc A58 |
+| `it-transit-ne` | Nord-Est | A1 A1var A4 A21 A21dir A22 A23 |
 | `it-transit-centre` | Centro | A1 A1dir A1var |
 | `it-transit-south` | Sud | A1 A2 A2dir A2dirNA A2dirRC |
 
 The four Italian corridors use [regional extracts](https://download.geofabrik.de/europe/italy.html),
-which overlap at their borders. They use OSM and terrain data. Fetch the
-individual plaza regions for the local orthophotos and photo-derived paint.
+which overlap at their borders. They fetch regional orthophotos within
+96 m of toll stops and candidate canopies in Lombardy, South Tyrol, Lazio
+and Campania. The rest of the route uses OSM and terrain. Keep the same
+photo providers on both sides of an extract boundary. The optional
+`plaza_photo_bbox` limits photo requests to plaza centres in
+`[west, south, east, north]` in degrees. Supply a single box for all
+providers or one per named provider as in [northeast Italy](../regions/it/transit-ne.toml).
+Where boxes overlap, `photo` order determines priority. Omit
+`plaza_photo_bbox` to include ordinary roads as well.
 
 Check the columns against the pinned country extract after updating its
 URL and checksum. Add `--emit` to print replacement columns for review.
@@ -117,7 +124,8 @@ parts together to check the joins between them.
 ```sh
 map highways ch-transit@8/48 ch-transit@9/48 --jobs 2
 map highways it-a9-grandate it-a1-milano-sud it-a58-paullo at-bosruck si-hrusica
-map highways it-a22-brennero it-a1-roma-sud
+map highways it-a22-brennero it-a1-roma-sud it-a1-napoli-nord
+map highways it-a21-cremona it-a21-manerbio
 ```
 
 This compiles the roads without writing tiles. It checks every motorway,
@@ -134,11 +142,12 @@ slabs, tunnel linings and the bore's minimum height, including signed low
 tunnels. This geometric check complements the lane-by-lane asphalt and
 headroom checks on the finished render tiles.
 
-In the Maps workflow each transit part runs this check before building.
-A small file carries the outside edges into the merge job. The job
-compares the two sides of every join across parts of the same corridor
-and rejects missing or duplicate parts before publication. These files
-stay out of the map store. To do the same locally with all parts fetched,
+The Maps workflow checks every transit part and toll plaza before
+building. A separate job reads their edge reports on dry runs and before
+publication. It rejects missing or duplicate parts and checks the joins
+within each corridor. It then uses the same region priority as the map
+store to check the visible joins between regions in the run. These files
+stay out of the map store. To run the checks with all parts fetched,
 
 ```sh
 reports=$(mktemp -d)
@@ -148,9 +157,10 @@ done
 map highway-seams "$reports"/*.pb
 ```
 
-Run the checks for neighbouring regions separately if their tiles overlap.
-The joint check above covers internal part boundaries, leaving borders
-between distinct extracts for separate review.
+For overlapping regions, write a report per region or part and pass all
+reports to one `map highway-seams` call. Include both sides of a border
+in the same build to check it. An unchanged neighbour from an older
+snapshot has no report in the run.
 
 Local grades over 15% are listed with coordinates and way IDs for review. A steep reading can come
 from just one terrain triangle. Long bridges and tunnels use terrain at
@@ -171,7 +181,10 @@ blocks publication. Debug notes give the location, way, structure and lane.
 One OSM `barrier=toll_booth` node can stand for a whole row of booths.
 The compiler keeps through lanes separate from the extra channels that
 fan out under a canopy. The build log counts nodes with room for a cabin.
-Use the following sites to check both approaches and the merge.
+The Maps workflow tests each of these sites with booth labels hidden,
+then checks the original layout, lane counts, markings and clearances
+on the fetched data. Set `FSDVIZ_TEST_PLAZA` to one region ID to run
+`check_plazas` on that site alone. Use both approaches to check the merge.
 
 | Region | What to check in the pinned data |
 | --- | --- |
@@ -211,6 +224,9 @@ For each side of the canopy the compiler looks for white taper markings
 on at least three dividers across both banks. Matching tapers set the
 ends of the concrete islands and their painted tips. A row of coloured
 chevrons can continue onto the narrowing approach beyond the island tips.
+Where the two rims of a bending median stay visible, the barrier follows
+them. Only pavement can extend the approach to the barrier. A short yellow
+mark needs bare pavement beyond it before the taper can continue.
 
 A long canopy can span two main carriageways and both links. The
 [shared row detector](../crates/map-core/src/toll_photo/shared.rs) requires
