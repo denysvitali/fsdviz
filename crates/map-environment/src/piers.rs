@@ -101,7 +101,7 @@ fn stations(frame: &Frame, unit: &Shape, deck: &Deck) -> Vec<Vec<P>> {
 struct Span<'a> {
     deck: &'a Deck,
     index: u32,
-    room: &'a Room,
+    room: &'a Room<'a>,
     inputs: &'a Inputs,
     roads: &'a Roads,
     ground: &'a Ground,

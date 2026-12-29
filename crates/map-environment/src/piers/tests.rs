@@ -274,6 +274,26 @@ fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
 }
 
 #[test]
+fn keep_clear_of_the_coping_and_a_steep_bank_beyond_the_cap() {
+    let (inputs, roads, mut ground) = span();
+    let clear = |g: &Ground, p| Room::new(&inputs, &roads, g, &Environment::default()).clear(p, 1.5, 0, 1.);
+    let cut = Polygon::rectangle([P::new(-8., 2.8), P::new(8., 6.)]);
+    ground.cuts.push(Cut::new(0, cut.into(), Default::default()));
+    // The cut is 1.30 m beyond the cap. The coping leaves only 1.08 m.
+    assert!(!clear(&ground, P::ZERO));
+    assert!(clear(&ground, -P::Y * 0.25));
+    ground.cuts.clear();
+
+    // The cap is entirely on flat ground, with the bank beginning a
+    // metre beyond it. A small shift gives the foot its whole ledge.
+    for i in 0..ground.heights.len() {
+        if ground.node(i).x > 0.1 { ground.heights[i] -= ground.step * 1.5; }
+    }
+    assert!(!clear(&ground, -P::X * 2.5));
+    assert!(clear(&ground, -P::X * 3.));
+}
+
+#[test]
 fn a_gap_in_asphalt_is_not_a_gap_in_the_shoulder_or_a_place_in_the_median() {
     let (inputs, mut roads, ground) = span();
     let lower = |y: f64| {

@@ -11,7 +11,8 @@ struct Strip {
     divided: bool,
 }
 
-pub(super) struct Room {
+pub(super) struct Room<'a> {
+    ground: &'a Ground,
     areas: Segments,
     next: u32,
     lines: Segments,
@@ -19,7 +20,7 @@ pub(super) struct Room {
     reach: f64,
 }
 
-impl Room {
+impl<'a> Room<'a> {
     fn area(&mut self, polygon: &Polygon) {
         self.areas.area(&polygon.rings, self.next);
         self.next += 1;
@@ -60,9 +61,9 @@ impl Room {
         }
     }
 
-    pub(super) fn new(inputs: &Inputs, roads: &Roads, ground: &Ground, env: &Environment) -> Self {
+    pub(super) fn new(inputs: &Inputs, roads: &Roads, ground: &'a Ground, env: &Environment) -> Self {
         let mut out = Self {
-            areas: Segments::new(&inputs.frame), next: roads.decks.len() as u32,
+            ground, areas: Segments::new(&inputs.frame), next: roads.decks.len() as u32,
             lines: Segments::new(&inputs.frame), strips: vec![], reach: 0.,
         };
         // The deck index identifies the sole permitted area. Give every
@@ -75,7 +76,7 @@ impl Room {
             }
         }
         for shape in [&roads.asphalt, &roads.sidewalk, &roads.island, &roads.toll_slabs]
-            .into_iter().chain(ground.cuts.iter().map(|c| &c.shape)).chain(env.water.iter().map(|w| &w.0))
+            .into_iter().chain(env.water.iter().map(|w| &w.0))
             .chain(env.land.iter().filter(|l| matches!(l.0, Material::Asphalt | Material::Paving | Material::Gravel
                 | Material::Pitch | Material::Ballast | Material::Rail | Material::Water)).map(|l| &l.1)) {
             for a in &shape.0 { out.area(a); }
@@ -133,6 +134,32 @@ impl Room {
                 sides.push(side);
             }
         }
-        true
+        self.level_footing(p, gap)
+    }
+
+    fn level_footing(&self, p: P, gap: f64) -> bool {
+        // Use the finished retaining face. Its 22 cm coping can extend
+        // behind the cut, with a little rounding in the render mesh.
+        let rim = gap + 0.24;
+        let bounds = [p - rim, p + rim];
+        if self.ground.cuts.iter().any(|c| geom::overlaps(bounds, c.bounds)
+            && (c.rows.contains(p) || c.rows.edges(bounds).any(|e| geom::project(&e, p).1 < rim))) { return false; }
+
+        // Leave a ledge around the footing, even beside a drop that
+        // starts just outside its corners. Slopes over 1.1 can become
+        // concrete banks when the builder draws the ground.
+        let u = P::X * gap;
+        let v = P::Y * gap;
+        let [a, b, c, d] = [p - u - v, p + u - v, p + u + v, p - u + v];
+        let mut clear = true;
+        for triangle in [[a, b, c], [a, c, d]] {
+            self.ground.cut(triangle, |part| {
+                let centre = part.iter().copied().sum::<P>() / part.len() as f64;
+                // Each grid triangle has both legs at the first corner.
+                let [z, x, y] = self.ground.corners(centre).map(|(i, _)| self.ground.heights[i]);
+                clear &= (x - z).hypot(y - z) <= 1.1 * self.ground.step;
+            });
+        }
+        clear
     }
 }
