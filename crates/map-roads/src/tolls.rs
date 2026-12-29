@@ -160,8 +160,46 @@ fn stripes(photo: &map_core::Photo, net: &Network, parts: &[(usize, f64)], limit
     rows
 }
 
+/// The roof often has its own short covered way. Do not pinch a bank
+/// down to the single-lane default between matching tagged approaches.
+fn connect(inputs: &Inputs, net: &mut Network, i: usize, at: f64) {
+    let stop = &net.roads[i];
+    if stop.lanes > 2 || stop.speed > 60 || stop.width_evidence != Evidence::Inferred { return; }
+    let Some((p, _)) = geom::at(&stop.line, at) else { return };
+    let parts = pieces(net, i, at);
+    let tag = |r: &Road| inputs.features.iter().find(|w| w.id == r.id);
+    if parts.iter().any(|&(j, _)| {
+        let r = &net.roads[j];
+        r.class != stop.class || tag(r).is_none_or(|f| f.tags.keys().any(|k| k.split(':').any(|s| s == "lanes"))
+            || f.tag("est_width").is_some() || f.is("lane_markings", "no"))
+    }) { return; }
+    let end = |ahead: bool| {
+        let (distance, node) = parts.iter().map(|&(j, gate)| {
+            let r = &net.roads[j];
+            if ahead { (geom::length(&r.line) - gate, r.to) } else { (gate, r.from) }
+        }).max_by(|a, b| a.0.total_cmp(&b.0))?;
+        if distance > 25. * inputs.frame.metre(p) { return None; }
+        let arms = net.arms.get(&node)?;
+        if arms.len() != 2 || arms[0].away.dot(arms[1].away) > -0.96 { return None; }
+        let arm = arms.iter().find(|a| !parts.iter().any(|v| v.0 == a.road))?;
+        let r = &net.roads[arm.road];
+        if !valid(r) || r.class != stop.class || r.layer != stop.layer || r.oneway != stop.oneway
+            || r.oneway && arm.start != ahead || r.lanes <= stop.lanes
+            || tag(r)?.tag("lanes")?.trim().parse::<u32>().ok()? != r.lanes { return None; }
+        let forward = if arm.start == ahead { r.forward } else { r.lanes - r.forward };
+        Some(((r.lanes, forward, r.divider), r.width))
+    };
+    let (Some((a, before)), Some((b, after))) = (end(false), end(true)) else { return };
+    if a != b || (before - after).abs() > 0.1 || !inputs.features.iter().any(|w| w.is("building", "roof")
+        && matches!(&w.geometry, Geometry::Area(poly) if poly.contains(p))) { return; }
+    for (j, _) in parts {
+        let r = &mut net.roads[j];
+        (r.lanes, r.forward, r.divider) = a;
+        r.width = 0.5 * (before + after);
+    }
+}
+
 pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
-    let Some(photo) = &inputs.photo else { return };
     let mut gates = vec![];
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
@@ -172,6 +210,8 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
         }).min_by(|a, b| a.2.total_cmp(&b.2)) else { continue };
         gates.push((i, at, f.id));
     }
+    for &(i, at, _) in &gates { connect(inputs, net, i, at); }
+    let Some(photo) = &inputs.photo else { return };
     // Resolve the widest bank first. It constrains the opposite apron.
     gates.sort_by_key(|&(i, _, id)| (std::cmp::Reverse(net.roads[i].lanes), id));
     banks::align(inputs, net, out, &gates);

@@ -54,6 +54,29 @@ fn a_toll_roof_is_not_an_underground_road() {
 }
 
 #[test]
+fn a_split_toll_canopy_keeps_the_matching_lanes_on_both_approaches() {
+    let build = |other: u32, extra: &str, fork: bool| {
+        let mut place = Place::new(flat);
+        let link = "highway=motorway_link oneway=no maxspeed=40";
+        place.way(&format!("{link} lanes=7"), &[[-85., -1.], [-6., 0.]])
+            .way(&format!("{link} name=Bank covered=yes {extra}"), &[[-6., 0.], [0., 0.]])
+            .way(&format!("{link} name=Bank covered=yes {extra}"), &[[0., 0.], [6., 0.]])
+            .way(&format!("{link} lanes={other}"), &[[6., 0.], [100., 2.]])
+            .area("building=roof", &[[-6., -20.], [6., -20.], [6., 20.], [-6., 20.]])
+            .node("barrier=toll_booth", 0., 0.);
+        if fork { place.way("highway=service", &[[6., 0.], [30., 36.]]); }
+        place.build().0
+    };
+    let roads = build(7, "", false);
+    let banks = named(&roads, "Bank");
+    assert_eq!(banks.len(), 2);
+    assert!(banks.iter().all(|r| (r.lanes, r.forward) == (7, 3) && r.width > 24.));
+    for (n, tags, fork) in [(6, "", false), (7, "lanes=2", false), (7, "width=7", false), (7, "", true)] {
+        assert!(named(&build(n, tags, fork), "Bank").iter().all(|r| r.lanes == 2));
+    }
+}
+
+#[test]
 fn the_town_holds_together() {
     let inputs = fixture::town();
     let (roads, ground) = map_roads::build(&inputs);
