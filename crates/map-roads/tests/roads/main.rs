@@ -1,4 +1,5 @@
 mod place;
+mod viaducts;
 use map_core::{fixture, geom, *};
 use map_format::TileId;
 use place::{check, frame, id, Place};
