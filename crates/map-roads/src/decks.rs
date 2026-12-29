@@ -1133,6 +1133,7 @@ impl<'a> Decks<'a> {
     fn shapes(&self) -> (Vec<[Shape; 2]>, Vec<Vec<Gore>>) {
         let kerbs = crate::graph::surveyed_kerbs(self.inputs, "road");
         let walks = crate::graph::surveyed_kerbs(self.inputs, "walk");
+        let shoulders = crate::surfaces::shoulders(self.inputs);
         let whole: Vec<[Shape; 2]> = self.chains.iter().zip(&self.bores).map(|(chain, bore)| {
             if let Some(measured) = self.surveyed(chain, &kerbs, &walks) { return measured; }
             let mut all = [vec![], vec![]];
@@ -1141,19 +1142,21 @@ impl<'a> Decks<'a> {
                 let road = &self.net.roads[r];
                 // Never a wall right beside a lane.
                 let least = if road.structure == Structure::Tunnel && bore.inside > Bore::SERVICE.inside { Bore::WALK * self.net.frame.metre(road.line[0]) } else { 0. };
-                let half = road.width / 2.;
-                let sides = [&road.left, &road.right].map(|s| half + s.sidewalk.max(least) + EDGE);
-                if forward { (road.line.clone(), sides, half) } else { (road.line.iter().rev().copied().collect(), [sides[1], sides[0]], half) }
+                let asphalt = shoulders(road).unwrap_or_default().map(|w| road.width / 2. + w);
+                let outer = [0, 1].map(|i| asphalt[i] + [&road.left, &road.right][i].sidewalk.max(least) + EDGE);
+                if forward { (road.line.clone(), outer, asphalt) } else {
+                    (road.line.iter().rev().copied().collect(), [outer[1], outer[0]], [asphalt[1], asphalt[0]])
+                }
             }).collect();
-            let mut add = |line: &[P], sides: [f64; 2], half: f64| {
-                all[0].extend(band(line, sides[0], sides[1]).0);
-                all[1].extend(band(line, half, half).0);
+            let mut add = |line: &[P], outer: [f64; 2], asphalt: [f64; 2]| {
+                all[0].extend(band(line, outer[0], outer[1]).0);
+                all[1].extend(band(line, asphalt[0], asphalt[1]).0);
             };
-            for (line, sides, half) in &runs { add(line, *sides, *half); }
+            for (line, outer, asphalt) in &runs { add(line, *outer, *asphalt); }
             // Two that meet in a bend leave a gap outside of it.
             for w in runs.windows(2) {
-                let [(a, wide, half), (b, other, slim)] = w else { continue };
-                add(&[a[a.len() - 2], b[0], b[1]], [wide[0].min(other[0]), wide[1].min(other[1])], half.min(*slim));
+                let [(a, wide, first), (b, other, second)] = w else { continue };
+                add(&[a[a.len() - 2], b[0], b[1]], [0, 1].map(|i| wide[i].min(other[i])), [0, 1].map(|i| first[i].min(second[i])));
             }
             all.map(Shape::union)
         }).collect();

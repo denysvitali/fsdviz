@@ -826,22 +826,33 @@ fn photo_edges(inputs: &Inputs, net: &Network, survey: &Survey) -> Vec<[f64; 2]>
 /// Shoulders extend the paved surface without moving the lane paint. Where
 /// a survey gives the outline we use that instead. Don't infer extra asphalt
 /// at toll fans, ramps, in roadworks or on a width mapped edge to edge.
-fn shoulders(road: &map_core::Road, tags: &map_core::Tags, m: f64) -> [f64; 2] {
+pub(super) fn shoulders(inputs: &Inputs) -> impl Fn(&map_core::Road) -> Option<[f64; 2]> + '_ {
+    let mainlines: BTreeMap<_, _> = inputs.features.iter().filter(|f| f.is("highway", "motorway")).map(|f| (f.id, &f.tags)).collect();
+    move |road| {
+        if !road.oneway || road.unpaved || road.structure == Structure::Tunnel { return None; }
+        let tags = mainlines.get(&road.id)?;
+        Some(shoulder_widths(road, tags, inputs.frame.metre(road.line[0])))
+    }
+}
+
+fn shoulder_widths(road: &map_core::Road, tags: &map_core::Tags, m: f64) -> [f64; 2] {
     let reverse = matches!(tags.get("oneway").map(String::as_str), Some("-1" | "reverse"));
-    let default = road.lanes >= 2 && (road.speed == 0 || road.speed >= 80)
+    // A span can be narrower than its approaches. Require mapped
+    // shoulders on the bridge itself, and keep surveyed decks intact.
+    let default = road.structure == Structure::Ground && road.lanes >= 2 && (road.speed == 0 || road.speed >= 80)
         && !tags.contains_key("width") && !tags.contains_key("est_width") && !tags.contains_key("construction");
     [0, 1].map(|i| {
         let side = ["left", "right"][i ^ usize::from(reverse)];
         let specific = tags.get(&format!("shoulder:{side}")).or_else(|| tags.get("shoulder:both"));
         let usual = if i == 0 { 0.5 } else { 2.5 };
+        let width = tags.get(&format!("shoulder:{side}:width")).or_else(|| tags.get("shoulder:both:width"))
+            .or_else(|| tags.get("shoulder:width").filter(|_| i == 1)).and_then(|v| tags::metres(v, 0., 5.));
         let present = match specific.or_else(|| tags.get("shoulder")).map(String::as_str) {
             Some("no" | "none") => false,
             Some("left" | "right") => tags.get("shoulder").is_some_and(|v| v == side),
             Some("yes" | "both" | "hard") => true,
-            _ => default,
+            _ => default || width.is_some(),
         };
-        let width = tags.get(&format!("shoulder:{side}:width")).or_else(|| tags.get("shoulder:both:width"))
-            .or_else(|| tags.get("shoulder:width").filter(|_| i == 1)).and_then(|v| tags::metres(v, 0., 5.));
         m * if present { width.unwrap_or(usual) } else { 0. }
     })
 }
@@ -851,11 +862,10 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     let (paths, cycles) = paths(inputs);
     let survey = Survey::new(inputs, net, &circles, &cycles);
     let mut edges = photo_edges(inputs, net, &survey);
-    let mainlines: BTreeMap<_, _> = inputs.features.iter().filter(|f| f.is("highway", "motorway")).map(|f| (f.id, &f.tags)).collect();
+    let shoulders = shoulders(inputs);
     for (road, edge) in net.roads.iter().zip(&mut edges) {
-        if !road.oneway || road.structure != Structure::Ground || road.unpaved { continue; }
-        if let Some(tags) = mainlines.get(&road.id) {
-            let extra = shoulders(road, tags, net.frame.metre(road.line[0]));
+        if road.structure != Structure::Ground { continue; }
+        if let Some(extra) = shoulders(road) {
             for i in 0..2 { edge[i] = edge[i].max(road.width / 2. + extra[i]); }
         }
     }

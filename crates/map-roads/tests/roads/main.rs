@@ -1068,6 +1068,26 @@ fn motorway_shoulders_do_not_widen_lanes_or_pave_a_toll_fan() {
 }
 
 #[test]
+fn motorway_bridge_shoulders_follow_the_traffic_side_across_pieces() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=2 shoulder:right=yes", &[[-120., 0.], [-65., 0.]])
+        .way("highway=motorway lanes=2 bridge=yes shoulder:right=yes", &[[-65., 0.], [0., 0.]])
+        .way("highway=motorway lanes=2 bridge=yes oneway=-1 shoulder:left=yes", &[[65., 0.], [0., 0.]])
+        .way("highway=motorway lanes=2 shoulder:right=yes", &[[65., 0.], [120., 0.]])
+        .way("highway=motorway lanes=2 bridge=yes shoulder=no", &[[-65., 25.], [65., 25.]])
+        .way("highway=motorway lanes=2 bridge=yes shoulder:left:width=1.6 shoulder:right=no", &[[-65., 50.], [65., 50.]]);
+    let (roads, _) = place.build();
+    let paved = |x, y| roads.decks.iter().any(|deck| deck.asphalt.contains(P::new(x, y)));
+    for x in [-64.9, -30., -0.1, 0.1, 30., 64.9] {
+        assert!(paved(x, -6.) && !paved(x, 5.), "shoulder at {x}");
+    }
+    assert!(roads.asphalt.contains(P::new(-65.1, -6.)) && roads.asphalt.contains(P::new(65.1, -6.)));
+    assert!(!paved(0., 20.) && !paved(0., 30.));
+    assert!(paved(0., 55.2) && !paved(0., 55.6) && !paved(0., 45.));
+    assert!(roads.roads.iter().all(|r| (r.width - 7.5).abs() < 0.01 && r.lanes == 2));
+}
+
+#[test]
 fn a_reversed_duplicate_cannot_hide_a_motorway_bridge() {
     let mut place = Place::new(flat);
     place.way("highway=service", &[[80., 0.], [0., 0.], [-80., 0.]])
