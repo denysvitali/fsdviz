@@ -110,6 +110,7 @@ enum Foot<'a> {
 
 struct Screen<'a> {
     line: Vec<P>,
+    closed: bool,
     bounds: [P; 2],
     length: f64,
     uprights: Vec<f64>,
@@ -149,7 +150,7 @@ impl<'a> Barriers<'a> {
                 if length < 0.01 { continue; }
                 let uprights = if matches!(infill, Infill::Solid(_)) { vec![] } else { uprights(&way, &line, pitch, reach) };
                 out.screens.push(Screen {
-                    bounds: bounds(&line), line, length, uprights,
+                    closed: line.first() == line.last(), bounds: bounds(&line), line, length, uprights,
                     half: b.thickness / 2., height: b.height, infill, foot,
                 });
             }
@@ -279,6 +280,7 @@ impl Draw<'_> {
 impl Screen<'_> {
     fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface) {
         let mut draw = Draw { meshes, local, height: self.height };
+        let last = self.line.len() - 1;
         let mut station = 0.;
         for (i, w) in self.line.windows(2).enumerate() {
             let (a, b) = (w[0], w[1]);
@@ -289,8 +291,10 @@ impl Screen<'_> {
             station += n;
             let Some([from, to]) = within(a, d, n, local.rim) else { continue };
             let normal = |u: P| (d + u.normalize_or_zero()).try_normalize().unwrap_or(d).perp() * self.half;
-            let left = normal(a - self.line[i.saturating_sub(1)]);
-            let right = normal(self.line.get(i + 2).copied().unwrap_or(b) - b);
+            let prev = if self.closed && i == 0 { last - 1 } else { i.saturating_sub(1) };
+            let next = if self.closed && i + 1 == last { 1 } else { (i + 2).min(last) };
+            let left = normal(a - self.line[prev]);
+            let right = normal(self.line[next] - b);
             // Shape clipping leaves edges along a cut's rim in the outside
             // piece. Ground::floor includes that rim.
             let foot = match self.foot {
@@ -313,7 +317,7 @@ impl Screen<'_> {
     }
 
     fn detail(&self, draw: &mut Draw, run: [Section; 2], [a, b]: [f64; 2], sill: f64) {
-        let ends = [a < 1e-6, b > self.length - 1e-6];
+        let ends = [!self.closed && a < 1e-6, !self.closed && b > self.length - 1e-6];
         let cap = self.height - 0.085_f64.min(self.height * 0.08);
         if let Infill::Solid(paint) = self.infill {
             draw.strip(run, paint, 1., [-BURY, self.height], ends, [false, true]);
@@ -350,7 +354,9 @@ impl Screen<'_> {
             let (lo, hi) = (a.max(from), b.min(to));
             if hi - lo < 1e-6 { return None; }
             let part = [lo, hi].map(|s| run[0].lerp(run[1], (s - a) / (b - a)));
-            Some((part, [lo - from < 1e-6, to - hi < 1e-6]))
+            let first = lo - from < 1e-6 && (!self.closed || from > 0.);
+            let last = to - hi < 1e-6 && (!self.closed || to < self.length);
+            Some((part, [first, last]))
         };
         let mut post = |from: f64, to: f64| {
             if let Some((part, ends)) = slice(from, to) {
@@ -362,8 +368,11 @@ impl Screen<'_> {
                 }
             }
         };
-        post(0., width);
-        post(self.length - width, self.length);
+        // A closed ring has one post across the join. At openings each
+        // end gets a full post on the inside of the accepted footprint.
+        let end = if self.closed { width / 2. } else { width };
+        post(0., end);
+        post(self.length - end, self.length);
         let reach = width / 2. + rim;
         let first = self.uprights.partition_point(|&s| s + reach <= a);
         for &centre in &self.uprights[first..] {

@@ -181,6 +181,30 @@ fn a_screen_exactly_on_a_tile_edge_has_one_owner() {
 }
 
 #[test]
+fn a_closed_screen_shares_one_corner_section_and_post_at_the_join() {
+    let p = P::splat(21.);
+    let ring = [p, p + P::X * 16., p + P::splat(16.), p + P::Y * 16., p];
+    let (mut inputs, _) = place("barrier=wall wall=noise_barrier area=yes", &ring);
+    inputs.features[0].geometry = Geometry::Area(Polygon::new(vec![ring.to_vec()]));
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let env = map_environment::build(&inputs, &Roads::default(), &mut ground);
+    let tile = local(&inputs, p);
+    let mut meshes = detail(&Barriers::new(&inputs, &env.barriers, &ground, &[], &[]), &ground, &tile);
+    let unit = (tile.bounds[1].x - tile.bounds[0].x) / RENDER_EXTENT;
+    let near = |v: Vertex| {
+        let at = P::new(tile.bounds[0].x, tile.bounds[1].y) + P::new(f64::from(v.at[0]), -f64::from(v.at[1])) * unit;
+        at.distance(p) < 0.3
+    };
+    let base = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
+    let corner: std::collections::BTreeSet<_> = base.vertices.iter().filter(|&&v| near(v)).map(|v| [v.at[0], v.at[1]]).collect();
+    assert_eq!(corner.len(), 2);
+    // Two halves of one upright, each with two sides and an outer end.
+    let steel = meshes.remove(&(Material::Metal as i32)).unwrap().finish();
+    let faces = steel.indices.chunks_exact(3).filter(|f| f.iter().all(|&i| near(steel.vertices[i as usize]))).count();
+    assert_eq!(faces, 12);
+}
+
+#[test]
 fn only_prepare_posts_close_enough_to_show_in_this_unit() {
     let line = [P::new(-3000., 20.), P::new(2500., 20.)];
     let (inputs, b) = place("barrier=noise_wall", &line);
