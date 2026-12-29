@@ -2,7 +2,7 @@
 //! still belong to the same deck as any continuous stretch of tunnel.
 use crate::index::{cross, Index};
 use crate::tags;
-use map_core::{geom, Deck, Ground, Inputs, Road, Roads, Structure, P};
+use map_core::{geom, Bore, Deck, Ground, Inputs, Road, Roads, Structure, Terrain, P};
 use std::collections::HashMap;
 
 /// Which side of a road, looking along its line.
@@ -72,24 +72,15 @@ impl Galleries {
                         };
                         // Use the actual rim. Two bores can have their
                         // walks narrowed where they share a divider.
-                        let ray = [p, p + normal * (sign * reach)];
-                        let t = rim.edges(geom::bounds(&ray)).filter_map(|edge| cross(ray, edge).map(|v| v.0)).reduce(f64::min)?;
+                        let outward = normal * sign;
+                        let ray = [p, p + outward * reach];
+                        let t = rim.edges(geom::bounds(&ray))
+                            .filter_map(|edge| cross(ray, edge).map(|v| v.0)).reduce(f64::min)?;
                         let wall = p.lerp(ray[1], t);
                         let h = (deck.heights[i] + deck.heights[i + 1]) * 0.5;
-                        // Keep the wall if there is less than 1.5 m of sky.
-                        inputs.terrain.at(wall)?;
-                        if ground.at(wall) > h + deck.bore.low - 1.5 { return None; }
-                        let outside = [wall, wall + normal * (sign * 12.)];
-                        for (k, j) in neighbours.segments(geom::bounds(&outside)) {
-                            let other = &roads.decks[k];
-                            if std::ptr::eq(other, deck) { continue; }
-                            let line = [other.line[j], other.line[j + 1]];
-                            if let Some((_, u)) = cross(outside, line) {
-                                let z = other.heights[j] + u * (other.heights[j + 1] - other.heights[j]);
-                                if (z - h).abs() < deck.bore.low { return None; }
-                            }
-                        }
-                        Some(sign)
+                        if !exposed(&inputs.terrain, ground, deck.bore, h, wall, outward) { return None; }
+                        let outside = [wall, wall + outward * 12.];
+                        (!blocked(roads, neighbours, deck, h, outside)).then_some(sign)
                     }).unwrap_or(0.);
                     // Keep closed neighbours in the index too. Otherwise
                     // an opening would extend past the end of its way.
@@ -102,6 +93,7 @@ impl Galleries {
                 }
             }
         }
+        out.cells.retain(|_, segments| segments.iter().any(|&(_, sign)| sign != 0.));
         out
     }
 
@@ -116,15 +108,46 @@ impl Galleries {
         for &(i, sign) in near {
             let (a, b) = (deck.line[i], deck.line[i + 1]);
             let d = b - a;
-            let t = ((p - a).dot(d) / d.length_squared()).clamp(0., 1.);
-            let dist = p.distance_squared(a + d * t);
+            let t = (p - a).dot(d) / d.length_squared();
+            let dist = p.distance_squared(a + d * t.clamp(0., 1.));
             if dist < best {
                 best = dist;
-                open = d.perp_dot(p - a) * sign > 0.;
+                open = d.perp_dot(p - a) * sign > 0. && (i > 0 || t >= 0.) && (i + 2 < deck.line.len() || t <= 1.);
+            } else if dist == best && sign == 0. {
+                // Right at a transition, keep the ordinary tunnel closed.
+                open = false;
             }
         }
         open
     }
+}
+
+/// A ground triangle can carry the roof out over the cliff. Look about
+/// one cell beyond the rim for 1.5 m of daylight. If only the finer
+/// terrain sees the drop, the ground must catch up in the next cell.
+fn exposed(terrain: &Terrain, ground: &Ground, bore: Bore, h: f64, wall: P, outward: P) -> bool {
+    if terrain.at(wall).is_none() { return false; }
+    let limit = h + bore.low - 1.5;
+    if ground.at(wall) <= limit { return true; }
+    let [a, b, c] = [4., 8., 12.].map(|d| wall + outward * d);
+    let (Some(near), Some(far)) = (terrain.at(a), terrain.at(b)) else { return false };
+    let falling = |x: f64, y: f64| x < h + bore.depth() && x.min(y) <= limit;
+    falling(ground.at(a), ground.at(b)) || falling(near, far) && ground.at(c) <= limit
+}
+
+/// A parallel bore can sit on the downhill side. Leave its divider
+/// intact where the two cross sections overlap in height.
+fn blocked(roads: &Roads, neighbours: &Index, deck: &Deck, h: f64, outside: [P; 2]) -> bool {
+    for (k, j) in neighbours.segments(geom::bounds(&outside)) {
+        let other = &roads.decks[k];
+        if std::ptr::eq(other, deck) { continue; }
+        let line = [other.line[j], other.line[j + 1]];
+        if let Some((_, u)) = cross(outside, line) {
+            let z = other.heights[j] + u * (other.heights[j + 1] - other.heights[j]);
+            if z < h + deck.bore.depth() && h < z + other.bore.depth() { return true; }
+        }
+    }
+    false
 }
 
 /// Look beyond the roof and road shoulders. A weak crossfall or a
@@ -186,9 +209,20 @@ mod tests {
         let (inputs, roads, ground) = site(&[(TUNNEL, -60, -12, 0), (&middle, 12, -12, 0), (TUNNEL, 12, 60, 0)], 0.);
         assert_eq!(roads.decks.len(), 1);
         let g = Galleries::new(&inputs, &roads, &ground);
-        for x in [-12.1, -11.9, 0., 11.9, 12.1] {
+        for x in [-12.1, -12., -11.9, 0., 11.9, 12., 12.1] {
             assert_eq!(sides(&g, &roads.decks[0], x, 0.), [false, x.abs() < 12.], "{x}");
         }
+    }
+
+    #[test]
+    fn an_explicit_open_side_can_mark_a_gallery_on_tunnel_yes() {
+        let marked = format!("{TUNNEL} avalanche_protector:right=open");
+        let (inputs, roads, ground) = site(&[(&marked, -40, 40, 0)], 0.);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let d = &roads.decks[0];
+        assert_eq!(sides(&g, d, 0., 0.), [false, true]);
+        assert_eq!(sides(&g, d, 41., 0.), [false; 2]);
+        assert_eq!(sides(&Galleries::default(), d, 0., 0.), [false; 2]);
     }
 
     #[test]
@@ -203,6 +237,45 @@ mod tests {
         assert_eq!(check(&ground), [false; 2]);
         ground.heights.fill(400.);
         assert_eq!(check(&ground), [false; 2]);
+    }
+
+    #[test]
+    fn a_steep_drop_just_outside_the_roof_leaves_room_for_daylight() {
+        let (mut inputs, roads, mut ground) = site(&[(GALLERY, -80, 80, 0)], 0.8);
+        let deck = &roads.decks[0];
+        for z in &mut ground.heights { *z += 9.; }
+        assert!(ground.at(P::new(0., -5.)) > 400. + deck.bore.low);
+        assert_eq!(sides(&Galleries::new(&inputs, &roads, &ground), deck, 0., 0.), [false, true]);
+        inputs.terrain.heights.fill(f32::NAN);
+        assert_eq!(sides(&Galleries::new(&inputs, &roads, &ground), deck, 0., 0.), [false; 2]);
+    }
+
+    #[test]
+    fn a_drop_in_the_finer_terrain_needs_confirmation_beyond_the_roof() {
+        let (mut inputs, roads, mut ground) = site(&[(GALLERY, -80, 80, 0)], 0.75);
+        let t = &mut inputs.terrain;
+        for (i, z) in t.heights.iter_mut().enumerate() {
+            *z = (407.5 + 0.75 * (t.origin.y + (i / t.columns) as f64 * t.step)) as f32;
+        }
+        for z in &mut ground.heights { *z += 14.; }
+        let check = |ground: &Ground| sides(&Galleries::new(&inputs, &roads, ground), &roads.decks[0], 0., 0.);
+        assert_eq!(check(&ground), [false, true]);
+        for z in &mut ground.heights { *z += 6.; }
+        assert_eq!(check(&ground), [false; 2]);
+    }
+
+    #[test]
+    fn only_the_outside_of_parallel_galleries_faces_the_valley() {
+        let (inputs, mut roads, ground) = site(&[(GALLERY, -80, 80, 0), (GALLERY, 80, 0, -12)], 0.4);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let [upper, lower] = &roads.decks[..] else { panic!("two bores") };
+        assert_eq!(sides(&g, upper, -40., 0.), [false, true]);
+        assert_eq!(sides(&g, upper, 40., 0.), [false; 2]);
+        assert_eq!(sides(&g, lower, 40., -12.), [false, true]);
+        // A separate tunnel altogether below the road does not block it.
+        roads.decks[1].heights.fill(390.);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        assert_eq!(sides(&g, &roads.decks[0], 40., 0.), [false, true]);
     }
 
     #[test]
