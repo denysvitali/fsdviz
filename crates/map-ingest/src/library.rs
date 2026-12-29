@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// Raise it when the same files give different inputs than before.
 const VERSION: u32 = 14;
 /// Raise it when an [`Extract`] holds something else than before.
-const EXTRACT: u32 = 4;
+const EXTRACT: u32 = 5;
 /// The coarsest tiles that viewers draw.
 const BACKDROP: u8 = 12;
 /// Downloads at a time.
@@ -203,15 +203,14 @@ fn fetch_osm(region: &Region, store: &Store) -> Result<Extract, Error> {
         Some(md5) => return Err(Error(format!("{url}: MD5 is {md5} instead of {}", region.osm.md5))),
         None => return Err(Error(format!("{url}: not found. Old extracts are deleted: pin a newer one"))),
     }
-    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for unit in &region.units {
+    let bounds: Vec<_> = region.units.iter().map(|unit| {
         let frame = Frame::new(*unit);
         // A metre more, for rounding.
         let reach = P::splat(frame.side / 2. + MARGIN + 1.);
         let ((s, w), (n, e)) = (frame.unproject(-reach), frame.unproject(reach));
-        bounds = [bounds[0].min(w), bounds[1].min(s), bounds[2].max(e), bounds[3].max(n)];
-    }
-    let extract = osm::extract(&pbf, bounds)?;
+        [w, s, e, n]
+    }).collect();
+    let extract = osm::extract(&pbf, &bounds)?;
     extract.write(&full)?;
     store.made(&path)?;
     Ok(extract)

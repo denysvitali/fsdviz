@@ -8,6 +8,9 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 
+mod coverage;
+use coverage::{common, Coverage, NOWHERE};
+
 /// Blobs decoded at a time, one thread each. A blob is up to 32 MB.
 const THREADS: usize = 4;
 /// Degrees to the units of the file format.
@@ -100,14 +103,6 @@ impl Codes {
     }
 }
 
-/// Which sides of the box a point is beyond, a bit each. Something none of
-/// whose bits are common to all its points may reach into the box.
-fn code([w, s, e, n]: Bounds, lat: f64, lon: f64) -> u8 {
-    u8::from(lon < w) | u8::from(lon > e) << 1 | u8::from(lat < s) << 2 | u8::from(lat > n) << 3
-}
-
-const NOWHERE: u8 = 0xf;
-
 type Tagged = (i64, Vec<(String, String)>);
 type Way = (Tagged, Vec<i64>);
 
@@ -138,7 +133,7 @@ struct Relation {
 fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
     let mut out = Ways { codes: vec![], kept: vec![], outside: vec![] };
     for way in block.groups().flat_map(|g| g.ways()) {
-        let code = way.refs().filter_map(|n| nodes.get(n)).fold(NOWHERE, |a, b| a & b);
+        let code = way.refs().filter_map(|n| nodes.get(n)).fold(NOWHERE, common);
         out.codes.push((way.id(), code));
         if code == 0 {
             let tags = tags(way.tags());
@@ -175,7 +170,7 @@ fn relations(block: &PrimitiveBlock, ways: &Codes) -> Vec<Relation> {
     block.groups().flat_map(|g| g.relations()).filter(|r| r.tags().any(|t| t == ("type", "multipolygon"))).filter_map(|r| {
         let members: Vec<_> = r.members().filter(|m| m.member_type == RelMemberType::Way)
             .map(|m| (m.member_id, m.role().is_ok_and(|r| r == "inner"))).collect();
-        let code = members.iter().filter(|m| !m.1).filter_map(|m| ways.get(m.0)).fold(NOWHERE, |a, b| a & b);
+        let code = members.iter().filter(|m| !m.1).filter_map(|m| ways.get(m.0)).fold(NOWHERE, common);
         let mut tags = tags(r.tags());
         tags.retain(|t| t.0 != "type");
         (code == 0 && !tags.is_empty()).then(|| Relation { tagged: (r.id(), tags), members })
@@ -199,9 +194,10 @@ fn batches<'a>(blobs: impl Iterator<Item = Result<osmpbf::Blob, osmpbf::Error>> 
     })
 }
 
-/// Everything tagged that touches the box. Three passes, the last two only
+/// Everything tagged that touches a requested box. Three passes, the last two only
 /// over the parts of the file that matter. Peaks at some 5 bytes a node.
-pub fn extract(pbf: &Path, bounds: Bounds) -> Result<Extract, Error> {
+pub fn extract(pbf: &Path, units: &[Bounds]) -> Result<Extract, Error> {
+    let coverage = Coverage::new(units);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(THREADS).build().map_err(Error::at(pbf))?;
     pool.install(|| {
         let (mut node_codes, mut way_codes) = (Codes::default(), Codes::default());
@@ -212,7 +208,7 @@ pub fn extract(pbf: &Path, bounds: Bounds) -> Result<Extract, Error> {
             let nodes: Vec<_> = batch.par_iter().map(|(_, block)| {
                 let (mut codes, mut points) = (vec![], vec![]);
                 each_node(block, |id, lat, lon, tags| {
-                    let code = code(bounds, f64::from(lat) / DEGREE, f64::from(lon) / DEGREE);
+                    let code = coverage.code(f64::from(lat) / DEGREE, f64::from(lon) / DEGREE);
                     codes.push((id, code));
                     if code == 0 {
                         let tags = tags();
@@ -459,7 +455,13 @@ pub mod tests {
         let temp = crate::cache::tests::Temp::new("osm");
         let (pbf, out) = (temp.0.join("a.osm.pbf"), temp.0.join("a.gz"));
         std::fs::write(&pbf, sample()).unwrap();
-        let extract = extract(&pbf, [8.538, 47.368, 8.542, 47.372]).unwrap();
+        let bounds = [8.538, 47.368, 8.542, 47.372];
+        // A second, empty unit lies beyond way 101 and its tagged node.
+        // Leave both in the gap while retaining the crossing road and
+        // every member of the enclosing wood, including its clearing.
+        let sparse = extract(&pbf, &[bounds, [8.62, 47.368, 8.625, 47.372]]).unwrap();
+        let extract = extract(&pbf, &[bounds]).unwrap();
+        assert_eq!(extract, sparse);
         extract.write(&out).unwrap();
         let read = Extract::read(&out).unwrap();
         assert_eq!(read, extract);
