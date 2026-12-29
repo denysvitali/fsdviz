@@ -79,6 +79,7 @@ pub struct Gallery {
     panels: Vec<[Section; 2]>,
     walls: Vec<[P; 2]>,
     joins: Vec<f64>,
+    above: Vec<usize>,
     pub bank: Shape,
 }
 
@@ -105,7 +106,7 @@ impl Gallery {
         }
         let mut near = None;
         for ([a, b], _) in rim(deck).filter(|e| !e.1) {
-            for pair in result.cuts(deck, surface, a, b).windows(2) {
+            for pair in result.cuts(deck, surface, &roads.decks, a, b).windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 if !galleries.open(deck, (a + b) / 2.)
                     || joined(deck, near.get_or_insert_with(|| joining(deck, &roads.decks)), a, b)
@@ -128,20 +129,61 @@ impl Gallery {
         result
     }
 
-    /// A lower bore can remove the ground over a buried part of the
-    /// gallery. Give just that part a slab too, on the gallery's grade.
-    pub fn roof(&self, index: usize, decks: &[Deck], hoods: &mut [Shape]) {
+    /// A low corner of a steep terrain triangle can fall between all
+    /// the samples in the hood. Trim that face over the lanes, leaving
+    /// graded cuts and the gallery's edge alone.
+    pub fn expose(&self, deck: &Deck, surface: &Surface, hood: &mut Shape) {
         if self.panels.is_empty() { return; }
-        let deck = &decks[index];
-        let mut extra = vec![];
-        for (other, hood) in decks.iter().zip(hoods.iter()) {
-            if std::ptr::eq(deck, other) || hood.is_empty() { continue; }
-            for piece in hood.and(&deck.outline).0 {
-                let p = piece.centroid();
-                if other.height(p) + other.bore.depth() < deck.height(p) { extra.push(piece); }
+        let ground = surface.ground;
+        let area = [ground.origin, ground.origin + ground.step * (map_core::Ground::NODES - 1) as f64];
+        let mut buried = deck.asphalt.minus(hood);
+        let bounds = buried.bounds();
+        for cut in ground.cuts.iter().filter(|c| geom::overlaps(bounds, c.bounds)) { buried = buried.minus(&cut.shape); }
+        let mut low = vec![];
+        cells(&buried, area, ground.step, &mut |piece| {
+            let sample = |p: P| p.extend(ground.at(p) - deck.height(p) - deck.bore.low - Bore::COVER);
+            let mut a = sample(piece[piece.len() - 1]);
+            let mut edge = vec![];
+            for b in piece.iter().copied().map(sample) {
+                if (a.z < 0.) != (b.z < 0.) { edge.push(a.lerp(b, a.z / (a.z - b.z)).truncate()); }
+                if b.z < 0. { edge.push(b.truncate()); }
+                a = b;
+            }
+            if edge.len() >= 3 { low.push(Polygon::new(vec![edge])); }
+        });
+        if !low.is_empty() { *hood = hood.or(&Shape(low)); }
+    }
+
+    /// A lower bore can remove the ground over a buried part of the
+    /// gallery. Give that part a slab too, and stop the lower cut's
+    /// retaining face at the gallery floor.
+    pub fn roofs(galleries: &mut [Self], decks: &[Deck], hoods: &mut [Shape]) {
+        for (i, deck) in decks.iter().enumerate() {
+            if galleries[i].panels.is_empty() { continue; }
+            let mut extra = vec![];
+            for (j, (other, hood)) in decks.iter().zip(hoods.iter()).enumerate() {
+                if i == j || hood.is_empty() { continue; }
+                let before = extra.len();
+                for piece in hood.and(&deck.outline).0 {
+                    let p = piece.centroid();
+                    if other.height(p) + other.bore.depth() < deck.height(p) { extra.push(piece); }
+                }
+                if extra.len() > before { galleries[j].above.push(i); }
+            }
+            if !extra.is_empty() { hoods[i] = hoods[i].or(&Shape(extra)); }
+        }
+    }
+
+    pub(super) fn bank_height(&self, deck: &Deck, decks: &[Deck], surface: &Surface, ends: [P; 2]) -> [f64; 2] {
+        let mut high = ends.map(|p| surface.at(p));
+        for &i in &self.above {
+            let gallery = &decks[i];
+            let p = (ends[0] + ends[1]) / 2.;
+            if gallery.outline.contains(p) && deck.height(p) + deck.bore.depth() < gallery.height(p) {
+                for k in 0..2 { high[k] = high[k].min(gallery.height(ends[k])); }
             }
         }
-        if !extra.is_empty() { hoods[index] = hoods[index].or(&Shape(extra)); }
+        high
     }
 
     pub(super) fn seal(&self, out: &mut Builder, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape) {
@@ -154,16 +196,21 @@ impl Gallery {
 
     /// A straight rim can lose a collinear vertex between ways. Keep
     /// both the opening and its fascia on the gallery side of that cut.
-    pub(super) fn cuts(&self, deck: &Deck, surface: &Surface, a: P, b: P) -> Vec<P> {
+    pub(super) fn cuts(&self, deck: &Deck, surface: &Surface, decks: &[Deck], a: P, b: P) -> Vec<P> {
         let mut cuts = stations(surface, a, b);
-        if self.joins.is_empty() { return cuts; }
-        let [from, to] = [a, b].map(|p| geom::project(&deck.line, p).0);
-        for &s in &self.joins {
-            if s <= from.min(to) || s >= from.max(to) { continue; }
-            let p = a.lerp(b, (s - from) / (to - from));
-            if cuts.iter().any(|q| q.distance(p) < 0.001) { continue; }
+        let mut insert = |p| {
+            if cuts.iter().any(|q| q.distance(p) < 0.001) { return; }
             let i = cuts.partition_point(|q| q.distance_squared(a) < p.distance_squared(a));
             cuts.insert(i, p);
+        };
+        for &i in &self.above {
+            for p in decks[i].outline.clip(&[a, b], true).into_iter().flatten() { insert(p); }
+        }
+        if !self.joins.is_empty() {
+            let [from, to] = [a, b].map(|p| geom::project(&deck.line, p).0);
+            for &s in &self.joins {
+                if s > from.min(to) && s < from.max(to) { insert(a.lerp(b, (s - from) / (to - from))); }
+            }
         }
         cuts
     }
@@ -306,26 +353,64 @@ mod tests {
     #[test]
     fn the_open_cut_of_a_lower_tunnel_exposes_the_gallery_roof() {
         let town = fixture::town();
-        let ground = Ground::new(&town.frame, &town.terrain);
+        let mut ground = Ground::new(&town.frame, &town.terrain);
+        ground.heights.fill(407.);
+        let surface = Surface { ground: &ground, stride: 1 };
         let gallery = tunnel(vec![P::new(20., 80.), P::new(140., 80.)]);
-        let mut crossing = tunnel(vec![P::new(80., 20.), P::new(80., 140.)]);
-        let mut opening = Gallery::default();
+        // Both the portal and part of the lower cut's side lie under
+        // the gallery. Neither can extend into its lanes.
+        let mut crossing = tunnel(vec![P::new(80., 20.), P::new(80., 82.)]);
         let edge = [P::new(72., 75.), P::new(78., 75.)];
-        assert!(opening.add(&gallery, &Surface { ground: &ground, stride: 1 }, edge));
         let exposed = Shape::from(Polygon::rectangle([P::new(20., 75.), P::new(65., 85.)]));
         for drop in [0., 15.] {
             crossing.heights.fill(400. - drop);
             let decks = [gallery.clone(), crossing.clone()];
             let mut roofs = [exposed.clone(), crossing.outline.clone()];
-            Gallery::default().roof(0, &decks, &mut roofs);
+            let mut frames = [Gallery::default(), Gallery::default()];
+            Gallery::roofs(&mut frames, &decks, &mut roofs);
             assert!(!roofs[0].contains(P::splat(80.)));
-            opening.roof(0, &decks, &mut roofs);
+            assert!(frames[0].add(&gallery, &surface, edge));
+            Gallery::roofs(&mut frames, &decks, &mut roofs);
             assert_eq!(roofs[0].contains(P::splat(80.)), drop > 0.);
             assert!(roofs[0].contains(P::new(55., 80.)));
             assert!(!roofs[0].contains(P::new(70., 80.)));
             assert!(!roofs[0].contains(P::new(80., 90.)));
             assert_eq!(roofs[1].area(), crossing.outline.area());
+            if drop > 0. {
+                let roads = Roads { decks: decks.into(), ..Default::default() };
+                let tile = local(town.frame, P::splat(80.));
+                let mut meshes = Meshes::new();
+                deck(&mut meshes, &tile, &surface, &roads.decks[1], &roofs[1], &roads, &frames[1]);
+                let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
+                let at = |y| tile.at(P::new(80., y), 400.)[1];
+                // A tall face outside the gallery still reaches the soil.
+                assert!(concrete.vertices.iter().any(|v| v.at[1] > at(75.) && v.at[2] == 7000));
+                assert!(concrete.vertices.iter().any(|v| v.at[1] < at(81.) && v.at[2] == 0));
+                for t in concrete.indices.chunks_exact(3) {
+                    let points = [t[0], t[1], t[2]].map(|i| concrete.vertices[i as usize].at);
+                    if points.iter().any(|v| v[1] < at(75.01)) { assert!(points.iter().all(|v| v[2] <= 0)); }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_low_grid_corner_between_hood_samples_stays_out_of_the_lanes() {
+        let town = fixture::town();
+        let mut ground = Ground::new(&town.frame, &town.terrain);
+        let i = (Ground::NODES / 2 + 12) * (Ground::NODES + 1);
+        let p = ground.node(i);
+        ground.heights.fill(418.);
+        ground.heights[i] = 403.8;
+        let surface = Surface { ground: &ground, stride: 1 };
+        let d = tunnel(vec![p + P::new(-60., 0.75), p + P::new(60., 0.75)]);
+        let mut roof = hood(&d, &surface);
+        assert!(!roof.contains(p));
+        let mut frame = Gallery::default();
+        assert!(frame.add(&d, &surface, [p + P::new(-3., -4.25), p + P::new(3., -4.25)]));
+        frame.expose(&d, &surface, &mut roof);
+        assert!(roof.contains(p));
+        assert!(!roof.contains(p + P::Y));
     }
 
     #[test]

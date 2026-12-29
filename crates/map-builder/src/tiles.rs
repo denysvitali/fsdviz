@@ -134,7 +134,8 @@ impl<'a> World<'a> {
         let sides = Galleries::new(inputs, roads, ground);
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
         let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
-        let galleries: Vec<_> = roads.decks.iter().map(|d| solid::Gallery::new(&sides, d, roads, &surface, &taken, &environment.land)).collect();
+        let mut galleries: Vec<_> = roads.decks.iter().map(|d| solid::Gallery::new(&sides, d, roads, &surface, &taken, &environment.land)).collect();
+        for ((g, d), hood) in galleries.iter().zip(&roads.decks).zip(&mut hoods) { g.expose(d, &surface, hood); }
         let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
         let paved = landmarks.paving(paved, &environment.buildings);
@@ -183,7 +184,7 @@ impl<'a> World<'a> {
             (t, Cover { ground: layers, cuts })
         }).collect();
         let barriers = solid::Barriers::new(inputs, &environment.barriers, ground, &roads.decks, &hoods);
-        for (i, g) in galleries.iter().enumerate() { g.roof(i, &roads.decks, &mut hoods); }
+        solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
         Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, planted, landmarks, pools, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 

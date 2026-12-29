@@ -556,10 +556,13 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     let tile = local.shape();
     let ceiling = |p: P| deck.ceiling(p, surface.at(p));
     let top = |p: P| ceiling(p) + Bore::COVER;
-    let run = |edges: &[[P; 2]], emit: &mut dyn FnMut(P, P)| {
+    let run = |edges: &[[P; 2]], mouth: bool, emit: &mut dyn FnMut(P, P)| {
         for [a, b] in edges {
             for part in tile.clip(&[*a, *b], true) {
-                for w in part.windows(2) { for s in stations(surface, w[0], w[1]).windows(2) { emit(s[0], s[1]); } }
+                for w in part.windows(2) {
+                    let cuts = if mouth { gallery.cuts(deck, surface, decks, w[0], w[1]) } else { stations(surface, w[0], w[1]) };
+                    for s in cuts.windows(2) { emit(s[0], s[1]); }
+                }
             }
         }
     };
@@ -577,7 +580,7 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     };
     if !gallery.walls(local, &mut side) {
         let sides: Vec<_> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
-        run(&sides, &mut side);
+        run(&sides, false, &mut side);
     }
     lining.edge();
     if let Some(profile) = profile {
@@ -595,10 +598,14 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
         let inward = (b - a).normalize_or_zero().perp() * 0.03;
         [a + inward, b + inward]
     }).collect();
-    run(&faces, &mut |a, b| {
+    let bank = |ends: [P; 2], low: [f64; 2]| {
+        let high = gallery.bank_height(deck, decks, surface, ends);
+        [0, 1].map(|k| low[k].max(high[k]))
+    };
+    run(&faces, true, &mut |a, b| {
         if joined(deck, &near, a, b) { return; }
         out.edge();
-        wall(out, local, [a, b], [ceiling(a), ceiling(b)], [top(a).max(surface.at(a)), top(b).max(surface.at(b))], 0);
+        wall(out, local, [a, b], [ceiling(a), ceiling(b)], bank([a, b], [top(a), top(b)]), 0);
     });
     let hood = hood.and(&tile);
     if hood.is_empty() { return; }
@@ -611,7 +618,7 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
             // The mouths have their faces.
             let mouth = |p: P| ends.iter().any(|e| geom::project(e, p).1 < 0.05);
             if on_rim(local, a, b) || mouth((a + b) / 2.) { continue; }
-            for w in gallery.cuts(deck, surface, a, b).windows(2) {
+            for w in gallery.cuts(deck, surface, decks, a, b).windows(2) {
                 // Leave the same opening in the outer shell as in the lining.
                 if joined(deck, &near, w[0], w[1]) { continue; }
                 out.edge();
@@ -619,7 +626,7 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
                 // its triangles flicker through the inside of the bore.
                 let ends = [w[0], w[1]];
                 let low = ends.map(top);
-                let high = ends.map(|p| top(p).max(surface.at(p)));
+                let high = bank(ends, low);
                 if high != low && !gallery.framed(ends) { wall(out, local, ends, low, high, 0); }
             }
         }
