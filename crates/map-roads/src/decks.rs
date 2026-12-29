@@ -884,10 +884,14 @@ impl<'a> Decks<'a> {
                         let (x, d) = geom::project(&chain.line, p);
                         let k = chain.stations.partition_point(|&t| t < x).saturating_sub(1).min(chain.line.len() - 2);
                         let road = &self.net.roads[chain.road_at(k)];
-                        if !road.oneway || d < road.width * 0.3 { return None; }
-                        Some((chain.line[k + 1] - chain.line[k]).normalize_or_zero())
+                        if d < road.width * 0.3 { return None; }
+                        Some(((chain.line[k + 1] - chain.line[k]).normalize_or_zero(), road.oneway))
                     };
-                    if let (Some(a), Some(b)) = (outside(c), outside(o)) { a.dot(b).abs() > 0.94 } else { false }
+                    let (Some((a, first)), Some((b, second))) = (outside(c), outside(o)) else { return false };
+                    // A two-way bore can run beside one motorway tube.
+                    // Partition their verges only if there is a clear
+                    // strip between the carriageways, never a crossing.
+                    a.dot(b).abs() > 0.94 && (first && second || shapes[c][1].and(&shapes[o][1]).is_empty())
                 }).collect());
                 if level.is_empty() { continue; }
                 let kept = shapes[c][1].minus(&shapes[o][1]);
@@ -1180,6 +1184,29 @@ mod tests {
         for road in &network.roads {
             assert_eq!(road.lanes, 3);
             assert!((9.4..9.6).contains(&road.width), "width {}", road.width);
+        }
+    }
+
+    #[test]
+    fn a_parallel_two_way_bore_keeps_its_wall_off_the_motorway() {
+        let a = ("highway=motorway lanes=2 width=7.5 tunnel=yes layer=-2", &[[-80, 0], [80, 0]][..]);
+        let b = ("highway=primary lanes=3 width=9.6 tunnel=yes layer=-1", &[[-80, 14], [0, 9], [80, 14]][..]);
+        for ways in [[a, b], [b, a]] {
+            let inputs = roads(&ways);
+            let net = crate::graph::build(&inputs);
+            let decks = Decks::new(&net, &inputs);
+            assert_eq!(decks.chains.len(), 2);
+            for gap in [2.4, 9.] {
+                let (mut shapes, _) = decks.shapes();
+                let levels: Vec<_> = decks.chains.iter().enumerate().map(|(i, chain)| {
+                    vec![400. + i as f64 * gap; chain.stations.len()]
+                }).collect();
+                let overlap = |s: &[[Shape; 2]]| s[0][0].and(&s[1][1]).area() + s[1][0].and(&s[0][1]).area();
+                assert!(overlap(&shapes) > 0.5);
+                decks.part(&levels, &mut shapes);
+                assert_eq!(overlap(&shapes) < 0.01, gap < 5., "gap {gap}, overlap {}", overlap(&shapes));
+                for [shell, road] in shapes { assert!(road.minus(&shell).area() < 0.01); }
+            }
         }
     }
 
