@@ -97,7 +97,10 @@ pub(super) fn place<'a>(b: Building, roads: &Roads, ground: &Ground, blocks: &Bl
         for r in roads.roads.iter().filter(|r| r.structure == Structure::Ground) {
             let half = r.width / 2. + 1.;
             if !geom::overlaps([lo - half, hi + half], geom::bounds(&r.line)) { continue; }
-            let lanes = if r.class == "service" { &mut aisles } else { &mut streets };
+            // A rounded end cap often reaches just past the door. Set
+            // that edge back; do not split the entire building in two.
+            let enters = r.class == "service" && home.clip(&r.line, true).iter().any(|line| geom::length(line) > 1.);
+            let lanes = if enters { &mut aisles } else { &mut streets };
             lanes.extend(geom::stroke(&r.line, half * 2., geom::Cap::Round).0);
         }
         let service = drive.and(&Shape::union(aisles)).minus(&Shape::union(streets));
@@ -248,6 +251,19 @@ mod tests {
         let all = crate::build(&inputs, &roads, &mut ground).buildings;
         assert!(all.iter().all(|b| !b.polygon.contains(P::new(30., 15.))));
         assert!(all.iter().any(|b| b.min_height >= 2.4 && b.polygon.contains(P::new(10., 15.))));
+    }
+
+    #[test]
+    fn a_drive_ending_at_the_door_only_sets_the_wall_back() {
+        let (mut inputs, ..) = crossing("building=parking height=9.4 building:levels=3", "highway=service");
+        inputs.features[1].geometry = Geometry::Line(vec![(3, P::new(-20., 15.)), (4, P::new(0.2, 15.))]);
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let all = crate::build(&inputs, &roads, &mut ground).buildings;
+        assert_eq!(all.len(), 1);
+        let garage = &all[0];
+        assert_eq!((garage.min_height, garage.height, garage.levels), (0., 9.4, 3));
+        assert!((1750.0..1800.).contains(&garage.polygon.area()));
+        assert!(roads.asphalt.and(&garage.polygon.clone().into()).is_empty());
     }
 
     #[test]

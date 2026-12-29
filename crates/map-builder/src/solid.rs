@@ -182,7 +182,7 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     let looks = Run { rgb: b.wall_rgb, ..Default::default() };
     walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
     let rings = if parking && part == 0 && planes.len() == 1 {
-        garages::walls(walls, local, around.inputs, b, [floor, eaves]);
+        garages::walls(walls, local, surface, around, b, [floor, eaves]);
         &[][..]
     } else { b.polygon.rings.as_slice() };
     for ring in rings {

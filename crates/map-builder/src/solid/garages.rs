@@ -1,12 +1,49 @@
 //! Parking decks. The outer edge of every band stays on the footprint.
 //! Recess the openings into it, including beside a ramp or an inner well.
-use super::{geom, wall, Builder, Building, Geometry, Inputs, Local, Polygon, Shape, P};
-use std::f64::consts::{PI, TAU};
+use super::{geom, wall, Around, Builder, Building, Geometry, Inputs, Local, Polygon, Shape, Surface, P};
+use std::f64::consts::TAU;
 
 const BAY: f64 = 7.5;
-const SHADOW: u32 = 0x30383c;
+const SHADOW: u32 = 0x455053;
 const SOFFIT: u32 = 0x827f79;
 const RAIL: u32 = 0x757c7e;
+const GUARD: u32 = 0x9ea5a7;
+
+/// A drive ending at the wall. Inside the setback made for its paved
+/// end, the opening starts at the road, even on an upper storey.
+struct Door {
+    at: P,
+    into: P,
+    floor: f64,
+}
+
+impl Door {
+    fn entrances(around: &Around, surface: &Surface, home: &Shape, [bottom, top]: [f64; 2]) -> Vec<Self> {
+        let [lo, hi] = home.bounds();
+        let mut doors = vec![];
+        for f in &around.inputs.features {
+            let Geometry::Line(nodes) = &f.geometry else { continue };
+            let n = nodes.len();
+            if n < 2 || !f.is("highway", "service") || f.is("bridge", "yes") || f.is("tunnel", "yes") { continue; }
+            for (at, next) in [(nodes[0].1, nodes[1].1), (nodes[n - 1].1, nodes[n - 2].1)] {
+                if !geom::overlaps([lo - 3., hi + 3.], [at, at]) { continue; }
+                let into = (at - next).normalize_or_zero();
+                let street = at - into * 2.;
+                if home.contains(street) || !home.contains(at + into * 3.) || !around.streets[0].contains(street) { continue; }
+                let floor = surface.ground.floor(at);
+                if floor + 0.3 >= bottom && floor + 2.5 < top { doors.push(Self { at, into, floor }); }
+            }
+        }
+        doors
+    }
+
+    fn faces(&self, [a, b]: [P; 2]) -> bool {
+        let wall = b - a;
+        let v = (a + b) / 2. - self.at;
+        wall.length() <= 5.5 && wall.normalize_or_zero().perp().dot(self.into) > 0.4
+            && (-0.5..3.).contains(&v.dot(self.into)) && v.dot(self.into.perp()).abs() < 2.4
+    }
+}
 
 struct Front<'a> {
     out: &'a mut Builder,
@@ -108,7 +145,8 @@ impl Ramp {
                 if !home.contains((a + b) / 2.) { return None; }
                 turn += (a - centre).angle_to(b - centre);
             }
-            if turn.abs() <= PI { return None; }
+            // Avoid flipping a half-turn in adjacent projections.
+            if !turn.is_finite() || turn.abs().to_degrees().round() <= 180. { return None; }
             let (a, b) = (*nodes.first()?, *nodes.last()?);
             let (door, direction) = match (lower(a), lower(b)) {
                 (true, false) => (a.1, 1.),
@@ -140,12 +178,17 @@ impl Front<'_> {
     fn spiral(&mut self, ends: [P; 2], back: [P; 2], phase: [f64; 2], levels: u32, pitch: f64) {
         let along = (ends[1] - ends[0]).normalize();
         let rail = ends.map(|p| p + along.perp() * 0.07);
-        self.face(ends, self.bottom, self.bottom + 0.76, self.colour);
+        let base = self.top - f64::from(levels) * pitch;
+        self.face(ends, self.bottom, base + 0.68, self.colour);
         for i in 1..levels {
-            let h = phase.map(|t| self.bottom + (f64::from(i) + t) * pitch);
+            let h = phase.map(|t| base + (f64::from(i) + t) * pitch);
             let low = h.map(|z| z - 0.3);
-            self.band(ends, low, h.map(|z| z + 0.68), self.colour);
+            self.band(ends, low, h.map(|z| z + 0.08), self.colour);
+            self.band(rail, h.map(|z| z + 0.22), h.map(|z| z + 0.64), GUARD);
             self.band(rail, h.map(|z| z + 0.92), h.map(|z| z + 1.), RAIL);
+            // An inner kerb and the underside of the actual turn. Keep
+            // daylight through the centre between successive turns.
+            self.band([back[1], back[0]], [low[1], low[0]], [h[1] + 0.55, h[0] + 0.55], SOFFIT);
             let [a, b] = [0, 1].map(|k| self.local.at(ends[k], low[k]));
             let [c, d] = [0, 1].map(|k| self.local.at(back[k], low[k]));
             self.out.edge();
@@ -158,26 +201,34 @@ impl Front<'_> {
         }
     }
 
-    fn ring(&mut self, home: &Shape, ring: &[P], ramps: &[Ramp], base: f64, levels: u32) {
+    fn ring(&mut self, home: &Shape, ring: &[P], ramps: &[Ramp], doors: &[Door], base: f64, levels: u32) {
         let (bottom, top, colour) = (self.bottom, self.top, self.colour);
         for (i, &a) in ring.iter().enumerate() {
             let ends = [a, ring[(i + 1) % ring.len()]];
+            let mut low = bottom;
+            let door = doors.iter().find(|d| d.faces(ends));
+            if let Some(d) = door {
+                let foot = d.floor.max(bottom);
+                low = d.floor + 2.4;
+                self.face(ends, bottom, foot, colour);
+                self.face(ends, foot, low, SHADOW);
+            }
             if levels == 0 || a.distance(ends[1]) < 0.75 {
-                self.upright(ends, colour);
+                self.face(ends, low, top, colour);
                 continue;
             }
             let pitch = (top - base) / f64::from(levels);
-            if let Some((back, phase)) = ramps.iter().find_map(|r| r.arc(home, ends)) {
+            if let Some((back, phase)) = ramps.iter().filter(|_| door.is_none()).find_map(|r| r.arc(home, ends)) {
                 self.spiral(ends, back, phase, levels, pitch);
                 continue;
             }
-            let recess = pocket(home, ends);
+            let recess = if door.is_none() { pocket(home, ends) } else { None };
             if let Some(corners) = recess { self.frame(ends, corners); }
             let edge = recess.map_or(ends, |[p, q, ..]| [p, q]);
-            let mut low = bottom;
             for k in 0..levels {
                 let floor = base + f64::from(k) * pitch;
                 let (sill, beam) = (floor + 0.76, floor + pitch - 0.33);
+                if sill <= low { continue; }
                 self.face(edge, low, sill, colour);
                 if let Some(corners) = recess {
                     self.ledge(&corners, sill, true);
@@ -196,21 +247,22 @@ impl Front<'_> {
 
 /// The close mesh only. Short facets around curves keep the same bands
 /// without paying for posts and reveals on every little edge.
-pub(super) fn walls(out: &mut Builder, local: &Local, inputs: &Inputs, building: &Building, [bottom, top]: [f64; 2]) {
+pub(super) fn walls(out: &mut Builder, local: &Local, surface: &Surface, around: &Around, building: &Building, [bottom, top]: [f64; 2]) {
     let home = Shape::from(building.polygon.clone());
     let base = top - (building.height - building.min_height);
     let levels = building.levels.min(((top - base) / 2.3) as u32).min(16);
     let mut front = Front { out, local, bottom, top, colour: building.wall_rgb };
+    let doors = Door::entrances(around, surface, &home, [bottom, top]);
     let ramps: Vec<_> = building.polygon.rings.iter().skip(1).filter(|_| levels >= 2)
-        .filter_map(|hole| Ramp::mapped(inputs, &home, hole)).collect();
+        .filter_map(|hole| Ramp::mapped(around.inputs, &home, hole)).collect();
     for (i, ring) in building.polygon.rings.iter().enumerate() {
         if i > 0 && ramps.iter().any(|r| geom::ring_contains(ring, r.centre)) {
-            // The bare wall of the central well shades the open ramp.
+            // The lip around the opening in the flat roof.
             for (i, &p) in ring.iter().enumerate() {
-                front.upright([p, ring[(i + 1) % ring.len()]], SHADOW);
+                front.face([p, ring[(i + 1) % ring.len()]], top - 0.3, top, SOFFIT);
             }
         } else {
-            front.ring(&home, ring, &ramps, base, levels);
+            front.ring(&home, ring, &ramps, &doors, base, levels);
         }
     }
 }
@@ -218,7 +270,7 @@ pub(super) fn walls(out: &mut Builder, local: &Local, inputs: &Inputs, building:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solid::{building, tests::house, Around, Material, Meshes, Roof, Surface};
+    use crate::solid::{building, tests::house, Material, Meshes, Roof};
     use map_core::{fixture, Evidence, Feature, Ground, Id, Kind};
 
     fn draw(b: &Building, part: u32) -> Meshes {
@@ -277,6 +329,30 @@ mod tests {
     }
 
     #[test]
+    fn an_uphill_door_follows_the_actual_approach() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(405.);
+        let line = [P::new(20., 0.), P::new(20., 10.)];
+        inputs.features = vec![Feature {
+            id: Id::new(Kind::OsmWay, 45), evidence: Evidence::Mapped, source: 0,
+            tags: [("highway".into(), "service".into())].into(),
+            geometry: Geometry::Line(vec![(46, line[0]), (47, line[1])]),
+        }];
+        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let surface = Surface { ground: &ground, stride: 1 };
+        let home = Shape::from(house(Roof::Flat).polygon);
+        let street = geom::stroke(&line, 4., geom::Cap::Butt);
+        let empty = Shape::default();
+        let doors = |roads| Door::entrances(&Around::new(&inputs, &[], [roads, &empty]), &surface, &home, [399.7, 409.4]);
+        let opening = doors(&street);
+        assert_eq!(opening.len(), 1);
+        assert!((opening[0].floor - 405.).abs() < 0.01);
+        assert!(opening[0].faces([P::new(18., 10.6), P::new(22., 10.6)]));
+        assert!(!opening[0].faces([P::new(18., 10.6), P::new(18., 11.6)]));
+        assert!(doors(&empty).is_empty());
+    }
+
+    #[test]
     fn a_spiral_needs_both_a_winding_way_and_its_lower_connection() {
         let centre = P::splat(20.);
         let radial = |i: u64, radius: f64| centre + P::from_angle(i as f64 * TAU / 20.) * radius;
@@ -301,7 +377,7 @@ mod tests {
         assert!(t.vertices.iter().all(|v| {
             let [x, y, h] = v.at;
             let radius = (P::new(f64::from(x), f64::from(65536 - y)) / 100.).distance(centre);
-            (3.99..=9.51).contains(&radius) && (-300..=9000).contains(&h)
+            (3.99..=9.51).contains(&radius) && (-300..=9000).contains(&h) && (radius > 4.1 || h >= 8700)
         }));
         assert!(t.indices.chunks_exact(3).any(|face| {
             let [a, b, c] = [face[0], face[1], face[2]].map(|i| t.vertices[i as usize].at[2]);
