@@ -45,6 +45,7 @@ pub struct Provider {
     /// and south.
     origin: [f64; 2],
     service: Service,
+    bounds: Option<[f64; 4]>,
     credit: String,
     license: String,
     url: String,
@@ -62,7 +63,7 @@ fn provider(id: &str) -> Option<Provider> {
             _ => "https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10",
         };
         Some(Provider {
-            id: id.into(), crs: Crs::epsg(epsg)?, epsg, step, side, origin: [0.; 2], url: url.into(), service, credit: credit.into(), license: license.into(),
+            bounds: None, id: id.into(), crs: Crs::epsg(epsg)?, epsg, step, side, origin: [0.; 2], url: url.into(), service, credit: credit.into(), license: license.into(),
         })
     };
     match id {
@@ -126,7 +127,7 @@ impl Provider {
         if step > 0.25 || (step - vertical).abs() > 1e-9 { return Err(Error(format!("{}: pixels must be square and at most 25 cm", path.display()))); }
         let middle = if key(1025) == Some(2) { 0.5 } else { 0. };
         Ok(Self {
-            id: file.id()?, crs, epsg: key(3072).unwrap_or_default(), step, side: 1 << 32, origin: [x / step - i - middle, -y / step - j - middle],
+            bounds: None, id: file.id()?, crs, epsg: key(3072).unwrap_or_default(), step, side: 1 << 32, origin: [x / step - i - middle, -y / step - j - middle],
             service: Service::Local(file.cached("photo")), credit: file.credit.clone(), license: file.license.clone(), url: String::new(),
         })
     }
@@ -136,6 +137,14 @@ impl Provider {
             PhotoSource::Named(id) => Self::named(id),
             PhotoSource::File(file) => Self::local(cache, file),
         }
+    }
+
+    /// Apply the same rule to downloads, offline decoding and tile digests.
+    pub fn scoped(mut self, bounds: Option<&crate::PlazaBounds>) -> Self {
+        if let Some(crate::PlazaBounds::BySource(areas)) = bounds {
+            self.bounds = areas.get(&self.id).copied();
+        }
+        self
     }
 
     /// Pixels from the raster's corner, not whole.
@@ -186,7 +195,10 @@ impl Provider {
     fn blocks(&self, frame: &Frame, roads: &[(P, f64)]) -> BTreeSet<Cell> {
         let placed = placed(self, frame);
         let scale = placed.matrix.determinant().abs().sqrt();
-        roads.iter().flat_map(|&(p, near)| {
+        roads.iter().filter(|&&(p, _)| self.bounds.is_none_or(|area| {
+            let (lat, lon) = frame.unproject(p);
+            crate::PlazaBounds::All(area).covers(None, lat, lon)
+        })).flat_map(|&(p, near)| {
             let (at, near) = (placed.pixel(p), near * scale);
             let block = |v: f64| (v.floor() as i64).div_euclid(BLOCK);
             let ((x0, y0), (x1, y1)) = ((block(at.x - near), block(at.y - near)), (block(at.x + near), block(at.y + near)));
@@ -296,7 +308,7 @@ fn placed(provider: &Provider, frame: &Frame) -> Sheet {
 /// Points along the roads that vehicles use, a few metres apart, and how far
 /// beside them there may be paint: half a carriageway, a stop or parked cars,
 /// and some metres of error.
-pub fn roads(frame: &Frame, features: &[Feature], plaza_bbox: Option<[f64; 4]>) -> Vec<(P, f64)> {
+pub fn roads(frame: &Frame, features: &[Feature], plaza_bbox: Option<&crate::PlazaBounds>) -> Vec<(P, f64)> {
     const APART: f64 = 8.;
     let reach = frame.side / 2. + BEYOND;
     let mut out: Vec<_> = crate::plazas::photo_points(frame, features).into_iter()
@@ -334,12 +346,12 @@ pub fn roads(frame: &Frame, features: &[Feature], plaza_bbox: Option<[f64; 4]>) 
             out.extend((0..=n as usize).map(|i| w[0].1.lerp(w[1].1, i as f64 / n)).filter(|p| p.abs().max_element() <= reach).map(|p| (p, near)));
         }
     }
-    if let Some([west, south, east, north]) = plaza_bbox {
+    if let Some(bounds) = plaza_bbox {
         // Test the bank centre, not the tile or the photo sheet. The
         // same spot must get the same photo from either side of a seam.
         out.retain(|&(p, _)| {
             let (lat, lon) = frame.unproject(p);
-            (west..=east).contains(&lon) && (south..=north).contains(&lat)
+            bounds.covers(None, lat, lon)
         });
     }
     out
@@ -350,8 +362,16 @@ fn filter_uncovered(photo: &Photo, roads: &mut Vec<(P, f64)>) {
     roads.retain(|&(p, near)| around.iter().any(|&d| photo.at(p + d * near).is_none()));
 }
 
-/// Road points not yet covered by `providers`.
-pub fn uncovered(cache: &Path, files: &Files, frame: &Frame, roads: &[(P, f64)], providers: &[(u32, Provider)]) -> Result<Vec<(P, f64)>, Error> {
+/// Only check fallback imagery for points in this provider's own area.
+/// Fetch and offline lock validation must agree on which providers were needed.
+pub fn needed(cache: &Path, files: &Files, units: Vec<Targets>, earlier: &[(u32, Provider)]) -> Result<Vec<Targets>, Error> {
+    if earlier.is_empty() { return Ok(units); }
+    Ok(units.into_par_iter().map(|(frame, roads)| {
+        Ok((frame, uncovered(cache, files, &frame, &roads, earlier)?))
+    }).collect::<Result<Vec<_>, Error>>()?.into_iter().filter(|(_, roads)| !roads.is_empty()).collect())
+}
+
+fn uncovered(cache: &Path, files: &Files, frame: &Frame, roads: &[(P, f64)], providers: &[(u32, Provider)]) -> Result<Vec<(P, f64)>, Error> {
     let mut remaining = roads.to_vec();
     if let Some(photo) = load(cache, files, frame, roads, providers)? {
         filter_uncovered(&photo, &mut remaining);
@@ -608,7 +628,7 @@ mod tests {
             geometry: Geometry::Point(P::ZERO),
         };
         let (lat, lon) = frame.unproject(P::ZERO);
-        let area = Some([lon - 0.001, lat - 0.001, lon + 0.001, lat + 0.001]);
+        let area = crate::PlazaBounds::All([lon - 0.001, lat - 0.001, lon + 0.001, lat + 0.001]);
         let mut features = map_core::fixture::town().features;
         features.push(gate.clone());
         gate.geometry = Geometry::Point(P::X * 120.);
@@ -616,7 +636,25 @@ mod tests {
         gate.geometry = Geometry::Point(P::Y * 40.);
         gate.tags.insert("location".into(), "underground".into());
         features.push(gate);
-        assert_eq!(roads(&frame, &features, area), [(P::ZERO, 96.)]);
+        assert_eq!(roads(&frame, &features, Some(&area)), [(P::ZERO, 96.)]);
+    }
+
+    #[test]
+    fn two_plazas_in_one_sheet_can_use_different_providers() {
+        let frame = Frame::new(UNIT);
+        let (lat, lon) = frame.unproject(P::ZERO);
+        let areas = crate::PlazaBounds::BySource(BTreeMap::from([
+            ("swissimage".into(), [lon - 0.01, lat - 0.01, lon, lat + 0.01]),
+            ("lombardy".into(), [lon, lat - 0.01, lon + 0.01, lat + 0.01]),
+        ]));
+        let targets = [(-P::X * 160., 96.), (P::X * 160., 96.)];
+        for (i, name) in ["swissimage", "lombardy"].into_iter().enumerate() {
+            let provider = Provider::named(name).unwrap().scoped(Some(&areas));
+            let blocks = provider.blocks(&frame, &targets);
+            assert!(!blocks.is_empty());
+            assert_eq!(provider.blocks(&frame, &[targets[i]]), blocks);
+            assert!(provider.blocks(&frame, &[targets[1 - i]]).is_empty());
+        }
     }
 
     #[test]

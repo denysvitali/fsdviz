@@ -36,7 +36,11 @@ fn config(region: &Region) -> String {
     for source in &mut survey {
         if let SurveySource::File(f) = source { f.path = f.cached("survey").into(); }
     }
-    let scope = plaza_photo_bbox.map_or_else(String::new, |area| format!(" plazas {area:?}"));
+    let scope = match plaza_photo_bbox {
+        None => String::new(),
+        Some(crate::PlazaBounds::All(area)) => format!(" plazas {area:?}"),
+        Some(crate::PlazaBounds::BySource(areas)) => format!(" plazas {areas:?}"),
+    };
     hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?} {neighbour:?} {part:?}{scope}")))
 }
 
@@ -135,9 +139,22 @@ fn photo_plan(region: &Region, items: &[Item]) -> Vec<photo::Targets> {
     region.units.iter().filter_map(|&u| {
         let frame = Frame::new(u);
         let features: Vec<_> = items.iter().filter_map(|i| i.feature(&frame, 0, Evidence::Mapped)).collect();
-        let wanted = photo::roads(&frame, &features, region.plaza_photo_bbox);
+        let wanted = photo::roads(&frame, &features, region.plaza_photo_bbox.as_ref());
         (region.plaza_photo_bbox.is_none() || !wanted.is_empty()).then_some((frame, wanted))
     }).collect()
+}
+
+fn scoped_targets(region: &Region, source: &PhotoSource, mut units: Vec<photo::Targets>) -> Vec<photo::Targets> {
+    if let (Some(bounds @ crate::PlazaBounds::BySource(_)), PhotoSource::Named(name)) = (&region.plaza_photo_bbox, source) {
+        units.retain_mut(|(frame, targets)| {
+            targets.retain(|&(p, _)| {
+                let (lat, lon) = frame.unproject(p);
+                bounds.covers(Some(name), lat, lon)
+            });
+            !targets.is_empty()
+        });
+    }
+    units
 }
 
 fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue) -> Result<Lock, Error> {
@@ -181,19 +198,14 @@ fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue)
     // only fetch where earlier ones left road points uncovered.
     let mut fetched_photos: Vec<(u32, Provider)> = vec![];
     for (i, source) in region.photo.iter().enumerate() {
-        let wanted: Vec<_> = if i == 0 {
-            units.clone()
-        } else {
-            let files = store.snapshot();
-            units.par_iter().map(|(frame, roads)| {
-                Ok((*frame, photo::uncovered(cache, &files, frame, roads, &fetched_photos)?))
-            }).collect::<Result<Vec<_>, Error>>()?
-                .into_iter().filter(|(_, roads)| !roads.is_empty()).collect()
-        };
+        let mut wanted = scoped_targets(region, source, units.clone());
+        if !fetched_photos.is_empty() && !wanted.is_empty() {
+            wanted = photo::needed(cache, &store.snapshot(), wanted, &fetched_photos)?;
+        }
         if (i > 0 || region.plaza_photo_bbox.is_some()) && wanted.is_empty() { continue; }
         let (info, provider) = match source {
             crate::PhotoSource::Named(id) => {
-                let provider = Provider::named(id)?;
+                let provider = Provider::named(id)?.scoped(region.plaza_photo_bbox.as_ref());
                 (provider.fetch(&store, &wanted, &mut index)?, provider)
             }
             // The user's own file must be there.
@@ -340,11 +352,14 @@ impl Library {
         for (i, photo) in region.photo.iter().enumerate() {
             let id = match photo { PhotoSource::Named(id) => id.clone(), PhotoSource::File(f) => f.id()? };
             let Some(source) = source(&id) else {
-                let unused = i > 0 || (region.plaza_photo_bbox.is_some() && photo_plan(region, &found).is_empty());
+                let unused = if region.plaza_photo_bbox.is_some() {
+                    let targets = scoped_targets(region, photo, photo_plan(region, &found));
+                    photo::needed(cache, &lock.files, targets, &photos)?.is_empty()
+                } else { i > 0 };
                 if unused && !lock.missing.contains(&id) { continue; }
                 return Err(Error(format!("{}: missing aerial photos {id}", region.id)));
             };
-            photos.push((source, Provider::read(cache, photo)?));
+            photos.push((source, Provider::read(cache, photo)?.scoped(region.plaza_photo_bbox.as_ref())));
         }
         let mut items: Vec<_> = found.into_iter().map(|i| (0, Evidence::Mapped, i)).collect();
         for survey in &region.survey {
@@ -461,7 +476,7 @@ impl Library {
     pub fn inputs(&self, unit: TileId) -> Result<Inputs, Error> {
         let (frame, features) = self.features(unit)?;
         let photo = if self.photos.is_empty() { None } else {
-            let wanted = photo::roads(&frame, &features, self.region.plaza_photo_bbox);
+            let wanted = photo::roads(&frame, &features, self.region.plaza_photo_bbox.as_ref());
             photo::load(&self.cache, &self.lock.files, &frame, &wanted, &self.photos)?
         };
         let borders = self.region.neighbour.map(|n| {
@@ -504,7 +519,7 @@ impl Library {
         }
         for sha in dem::hashes(&self.lock.files, Layer::Terrain, dem::terrain_tiles(unit)) { all.update(sha); }
         if !self.photos.is_empty() {
-            let roads = photo::roads(&frame, &features, self.region.plaza_photo_bbox);
+            let roads = photo::roads(&frame, &features, self.region.plaza_photo_bbox.as_ref());
             for (_, provider) in &self.photos {
                 for sha in provider.hashes(&self.lock.files, &frame, &roads) { all.update(sha); }
             }
@@ -576,6 +591,26 @@ mod tests {
     }
 
     #[test]
+    fn a_second_provider_can_be_the_only_photo_at_a_plaza() {
+        let temp = Temp::new("second-provider");
+        let mut region = stage(&temp);
+        let frame = map_core::fixture::town().frame;
+        let (lat, lon) = frame.unproject(P::ZERO);
+        let first = PhotoSource::Named("swissimage".into());
+        let second = PhotoSource::Named("lombardy".into());
+        region.plaza_photo_bbox = Some(crate::PlazaBounds::BySource(BTreeMap::from([
+            ("swissimage".into(), [lon - 0.002, lat - 0.01, lon - 0.001, lat + 0.01]),
+            ("lombardy".into(), [lon - 0.001, lat - 0.01, lon + 0.001, lat + 0.01]),
+        ])));
+        let targets = vec![(frame, vec![(P::ZERO, 96.)])];
+        let scoped = |source| scoped_targets(&region, source, targets.clone());
+        assert!(scoped(&first).is_empty());
+        let earlier = Provider::named("swissimage").unwrap().scoped(region.plaza_photo_bbox.as_ref());
+        let wanted = photo::needed(&temp.0, &BTreeMap::new(), scoped(&second), &[(1, earlier)]).unwrap();
+        assert_eq!(wanted[0].1, targets[0].1);
+    }
+
+    #[test]
     fn a_part_without_plazas_needs_no_aerial_files() {
         let temp = Temp::new("plaza-scope");
         let mut region = stage(&temp);
@@ -583,7 +618,7 @@ mod tests {
         let mut lock = Lock::read(&path).unwrap();
         region.photo.push(PhotoSource::Named("swissimage".into()));
         let all = config(&region);
-        region.plaza_photo_bbox = Some([8.53, 47.36, 8.55, 47.38]);
+        region.plaza_photo_bbox = Some(crate::PlazaBounds::All([8.53, 47.36, 8.55, 47.38]));
         lock.config = config(&region);
         assert_ne!(lock.config, all);
         lock.write(&path).unwrap();

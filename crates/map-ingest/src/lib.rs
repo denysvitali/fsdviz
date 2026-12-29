@@ -91,7 +91,7 @@ pub struct Region {
     osm: Vec<OsmSource>,
     photo: Vec<PhotoSource>,
     /// When set, only fetch imagery around toll plazas in these bounds.
-    plaza_photo_bbox: Option<[f64; 4]>,
+    plaza_photo_bbox: Option<PlazaBounds>,
     survey: Vec<SurveySource>,
     scan: Vec<String>,
     neighbour: Option<Country>,
@@ -107,6 +107,30 @@ struct OsmSource {
     /// A dated extract. The hash pins it.
     url: String,
     md5: String,
+}
+
+/// A provider list can cover separate stretches of a corridor. Key
+/// the coverage by source so changing fallback order cannot move it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum PlazaBounds {
+    All([f64; 4]),
+    BySource(std::collections::BTreeMap<String, [f64; 4]>),
+}
+
+impl PlazaBounds {
+    fn covers(&self, id: Option<&str>, lat: f64, lon: f64) -> bool {
+        let inside = |&[west, south, east, north]: &[f64; 4]| {
+            (west..=east).contains(&lon) && (south..=north).contains(&lat)
+        };
+        match self {
+            Self::All(area) => inside(area),
+            Self::BySource(areas) => match id {
+                Some(name) => areas.get(name).is_some_and(inside),
+                None => areas.values().any(inside),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -150,7 +174,7 @@ struct RegionFile {
     #[serde(default)]
     photo: Vec<PhotoSource>,
     /// When set, only fetch imagery around toll plazas in these bounds.
-    plaza_photo_bbox: Option<[f64; 4]>,
+    plaza_photo_bbox: Option<PlazaBounds>,
     #[serde(default)]
     survey: Vec<SurveySource>,
     /// Laser scans to find trees in.
@@ -251,9 +275,20 @@ impl Region {
         let valid = |[west, south, east, north]: [f64; 4]| {
             -180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.
         };
-        if let Some(area) = file.plaza_photo_bbox {
-            if !valid(area) { return bad("plaza_photo_bbox: west, south, east, north in degrees"); }
+        if let Some(bounds) = &file.plaza_photo_bbox {
             if file.photo.is_empty() { return bad("plaza_photo_bbox needs an aerial photo provider"); }
+            let valid = match bounds {
+                PlazaBounds::All(area) => valid(*area),
+                PlazaBounds::BySource(areas) => {
+                    if areas.len() != file.photo.len() || !areas.keys().all(|key| {
+                        file.photo.iter().any(|source| matches!(source, PhotoSource::Named(name) if name == key))
+                    }) {
+                        return bad("plaza_photo_bbox needs one area for each named photo provider");
+                    }
+                    areas.values().copied().all(valid)
+                }
+            };
+            if !valid { return bad("plaza_photo_bbox: west, south, east, north in degrees"); }
         }
         let columns = match (file.bbox, file.columns) {
             (Some([west, south, east, north]), None) => {
@@ -326,6 +361,26 @@ mod tests {
         assert!(region("8.56, 47.375, 8.535, 47.38").is_err());
         assert!(region("8.55, 47.4, 8.56, 47.4").is_err());
         assert!(region("8.55, 47.4, 8.56, 91.0").is_err());
+    }
+
+    #[test]
+    fn per_provider_plaza_coverage_checks_every_source_and_every_box() {
+        let base = REGION.lines().filter(|line| !line.contains("photo =")).collect::<Vec<_>>().join("\n");
+        let parse = |areas: &str| Region::parse(&format!("{base}\nphoto = ['swissimage', 'lombardy']\n[plaza_photo_bbox]\n{areas}"), Path::new(""));
+        let first = "swissimage = [8.5, 47.3, 8.55, 47.4]";
+        let second = "lombardy = [8.55, 47.3, 8.6, 47.4]";
+        let area = parse(&format!("{first}\n{second}")).unwrap().plaza_photo_bbox.unwrap();
+        assert!(area.covers(None, 47.35, 8.58));
+        assert!(area.covers(Some("lombardy"), 47.35, 8.58));
+        assert!(!area.covers(Some("swissimage"), 47.35, 8.58));
+        assert!(!area.covers(None, 47.35, 8.62));
+        assert!(area.covers(Some("swissimage"), 47.35, 8.55));
+        assert!(area.covers(Some("lombardy"), 47.35, 8.55));
+        let duplicated = format!("{base}\nphoto = ['swissimage', 'swissimage']\n[plaza_photo_bbox]\n{first}\n{second}");
+        assert!(Region::parse(&duplicated, Path::new("")).is_err());
+        assert!(parse(first).is_err());
+        assert!(parse(&format!("{first}\n{second}\nextra = [8.5, 47.3, 8.6, 47.4]")).is_err());
+        assert!(parse(&format!("{first}\nlombardy = [8.6, 47.3, 8.5, 47.4]")).is_err());
     }
 
     #[test]
