@@ -4,6 +4,7 @@
 //! two profiles: `level` takes all there is, `common` only what every unit
 //! around a place has. On the edge itself the second one counts.
 mod grades;
+mod terrain;
 use crate::grade::{Profile, EDGE};
 use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};
@@ -891,9 +892,7 @@ impl<'a> Decks<'a> {
             let rise = (height - interpolate(&chain.stations, &base, s)).min(GRADE * free);
             if rise > 0. { humps.push((s, half, rise)); }
         };
-        for (&p, &s) in chain.line.iter().zip(&chain.stations) {
-            if sign < 0. { need(s, 0., self.bores[c].depth() - ground.floor(p)); } else if s.min(n - s) > 10. { need(s, 0., ground.floor(p) + 0.05); }
-        }
+        self.clear_terrain(c, ground, &mut need);
         for pass in &self.passes[c] {
             match pass.line.checked_sub(self.net.roads.len()) {
                 None => need(pass.station, pass.half + ROUND, ground.floor(pass.at) * sign + if sign < 0. { self.bores[c].depth() } else { CLEAR }),
@@ -936,13 +935,7 @@ impl<'a> Decks<'a> {
                 if s > 0. && s < n { points.push((s, height.min(limit(s)))); }
             }
         };
-        for (&p, &s) in chain.line.iter().zip(&chain.stations) {
-            if tunnel {
-                need(s, 0., self.bores[c].depth() - ground.floor(p));
-            } else if s.min(n - s) > 10. {
-                need(s, 0., ground.floor(p) + 0.05);
-            }
-        }
+        self.clear_terrain(c, ground, &mut need);
         for pass in &self.passes[c] {
             let other = match pass.line.checked_sub(self.net.roads.len()) {
                 None => ground.floor(pass.at),
@@ -1301,7 +1294,7 @@ mod tests {
     use super::*;
     use map_core::{fixture, Evidence, Feature, Id, Kind};
 
-    fn roads(ways: &[(&str, &[[i32; 2]])]) -> Inputs {
+    pub(super) fn roads(ways: &[(&str, &[[i32; 2]])]) -> Inputs {
         let mut inputs = fixture::town();
         inputs.terrain.heights.fill(400.);
         inputs.features = ways.iter().enumerate().map(|(i, (tags, line))| {
