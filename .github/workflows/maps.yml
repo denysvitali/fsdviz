@@ -96,6 +96,7 @@ jobs:
       - *checkout
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: python3 scripts/maps-highways.test.py
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p map-explorer --lib --target wasm32-unknown-unknown --features inspector -- -D warnings

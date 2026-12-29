@@ -84,9 +84,13 @@ mise exec -- uv run scripts/maps-highways.py regions/ch/transit.toml \
   ~/.cache/fsdviz-maps/osm/switzerland-261226.osm.pbf A1 A2 A4 A14
 ```
 
-The source audit counts OSM ways with matching `ref` values and follows
-links to their ends. A shared way counts once in the combined total.
-Unnumbered mainlines and roads outside the extract need separate review.
+The audit follows matching OSM way numbers, road route relations and
+connecting ramps. It treats `A 1` and `A1` alike and keeps named variants
+such as `A1var` separate. A shared way counts once in the combined total.
+National route prefixes distinguish numbers reused across a border.
+An unnumbered motorway gap inherits a number only if there is a unique
+directed continuation with that number at both ends. Check forks, missing
+route tags and extract boundaries separately.
 
 Run `map highways` on fetched regions to check the road geometry offline.
 It accepts the same region names and parts as `map build`. Pass adjacent
