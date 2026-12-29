@@ -2,6 +2,7 @@
 //! Follow its tagged lanes over way splits on either side of the canopy.
 mod chevrons;
 mod measured;
+mod noses;
 
 use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure, Track};
 use map_core::{Divider, Road, Shape};
@@ -75,6 +76,7 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
     let half = road.width / 2.;
     let station = |d| gate + sign * d;
     let ink = Ink { material: Material::PaintWhite, kind: Marking::Lane, evidence: Evidence::Inferred, confidence: 0., deck: None };
+    let noses = scene.inputs.photo.as_ref().map_or_else(Vec::new, |photo| noses::paint(photo, canvas, track, road, gate, sign, [near, far]));
     let mut stripe = |a: f64, b: f64, colour: Ink, offset: &dyn Fn(f64) -> f64| {
         let (mut start, end) = (near.max(a), far.min(b));
         while end - start >= 0.05 {
@@ -97,19 +99,25 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         let first = strokes.first().filter(|s| s.start <= 24.);
         let join = first.map_or(left, |s| s.left);
         let taper = |s: f64| ((14. - (s - gate).abs()) / 10.).clamp(0., 1.);
-        if spread > 0.1 && road.lanes >= 3 {
+        let nose = noses.get(k as usize - 1).copied().flatten();
+        if let Some(nose) = nose {
+            for side in [-1., 1.] {
+                stripe(0., nose.start, ink, &|_| left + side * (nose.half - 0.08));
+            }
+        } else if spread > 0.1 && road.lanes >= 3 {
             for side in [-1., 1.] {
                 stripe(0., 14., ink, &|s| join + (left + side * spread - join) * taper(s));
             }
         } else {
             stripe(0., 14., ink, &|s| join + (left - join) * taper(s));
         }
-        stripe(14., first.map_or(24., |s| s.start), ink, &|_| join);
-        for s in strokes { stripe(s.start, s.end, s.ink, &|_| s.left); }
+        if nose.is_none() { stripe(14., first.map_or(24., |s| s.start), ink, &|_| join); }
+        let after = nose.map_or(0., |n| n.end);
+        for s in strokes { stripe(s.start.max(after), s.end, s.ink, &|_| s.left); }
         // Retain the gaps beside measured dashes. Where the image gives
         // no usable evidence, keep the usual lane selection guides.
         for d in (26..66).step_by(5).map(f64::from) {
-            if !strokes.iter().any(|s| s.start < d + 2.5 + 3. && s.end > d - 3.) {
+            if d > after && !strokes.iter().any(|s| s.start < d + 2.5 + 3. && s.end > d - 3.) {
                 stripe(d, d + 2.5, ink, &|_| left);
             }
         }

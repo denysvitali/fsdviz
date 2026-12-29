@@ -837,3 +837,39 @@ fn toll_dividers_keep_measured_offsets_gaps_and_pigment() {
     assert!(!lines.iter().any(|p| p.polygon.contains(P::new(-34., 2.4)) || p.polygon.contains(P::new(-32., 2.))));
     assert!(lines.iter().any(|p| p.evidence == Evidence::Inferred && p.polygon.contains(P::new(-32., -2.))));
 }
+
+#[test]
+fn painted_payment_islands_need_several_tapers_across_the_same_bank() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[123, 124, 125]; 1200 * 400];
+    for (i, c) in pixels.iter_mut().enumerate() {
+        let x = ((i % 1200) as f64 - 600.) * 0.1;
+        let y = (200. - (i / 1200) as f64) * 0.1;
+        for left in [-10., -5., 0., 5., 10.] {
+            // Three white triangles, one white truck and a narrow lane
+            // line. The opposite side has just one convincing triangle.
+            let half = if x > 0. && left == 0. || x < 0. && left < 5. {
+                (34. - x.abs()) * 0.1
+            } else if left == 5. { 1.1 } else { 0.1 };
+            if (24. ..=34.).contains(&x.abs()) && (y - left - 0.3).abs() <= half { *c = [230, 230, 230]; }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(1200, &pixels, P::new(600., 200.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 6, forward: 6, speed: 40, width: 30., ..motorway(&[[-60., 0.], [60., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let noses = of(&m, Marking::Hatch);
+    assert_eq!(noses.len(), 3);
+    for (k, left) in [-10., -5., 0.].into_iter().enumerate() {
+        let nose = noses.iter().find(|n| n.polygon.contains(P::new(-26., left))).unwrap_or_else(|| panic!("missing nose {k}"));
+        assert_eq!((nose.evidence, nose.material), (Evidence::Detected, Material::PaintWhite));
+        assert!(nose.polygon.area() > 5.);
+        assert!(nose.polygon.rings[0].iter().all(|p| (p.y - left).abs() <= 1.));
+        assert!(!nose.polygon.contains(P::new(-33., left + 0.7)));
+    }
+}
