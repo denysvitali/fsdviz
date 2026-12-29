@@ -101,7 +101,7 @@ fn ledge(part: &Shape) -> Shape {
 }
 
 impl Gallery {
-    pub fn new(galleries: &Galleries, deck: &Deck, roads: &Roads, surface: &Surface, taken: &Shape, land: &[(Material, Shape)]) -> Self {
+    pub fn new(galleries: &Galleries, deck: &Deck, roads: &Roads, surface: &Surface, hood: &mut Shape, taken: &Shape, land: &[(Material, Shape)]) -> Self {
         if deck.structure == Structure::Bridge && !galleries.shelters().is_empty() {
             return Self { covered: shelter::covered(galleries.shelters(), deck), ..Self::default() };
         }
@@ -124,14 +124,23 @@ impl Gallery {
             }
         }
         if result.panels.is_empty() { return Self::default(); }
+        result.expose(deck, surface, hood);
         let banks = result.panels.iter().map(|&[a, b]| Polygon::quad([a.at, b.at, b.outside(surface), a.outside(surface)]));
-        let mut bank = Shape::union(banks);
+        let mut bank = Shape::union(banks).minus(&deck.outline);
+        // The hood and bank meet along the frame. After separate cuts
+        // even a submillimetre seam can round to a strip of hillside
+        // suspended in the opening. Overlap only at this shared edge.
+        if !bank.is_empty() && !hood.is_empty() {
+            let seam = bank.buffer(0.01).and(&hood.buffer(0.01));
+            bank = bank.or(&seam);
+        }
         // A road, trail or railway beside the gallery keeps its own
         // level. Use the same footprint for the slope, its skirt and props.
         let area = bank.bounds();
         let paths = land.iter().filter(|(m, _)| matches!(m, Material::Asphalt | Material::Paving | Material::Gravel | Material::Rail | Material::Ballast | Material::Pitch));
         let fixed = [taken, &roads.asphalt, &roads.sidewalk, &roads.island].into_iter()
-            .chain(roads.decks.iter().map(|d| &d.outline)).chain(surface.ground.cuts.iter().map(|c| &c.shape)).chain(paths.map(|(_, s)| s));
+            .chain(roads.decks.iter().filter(|d| !std::ptr::eq(*d, deck)).map(|d| &d.outline))
+            .chain(surface.ground.cuts.iter().map(|c| &c.shape)).chain(paths.map(|(_, s)| s));
         for shape in fixed.filter(|s| geom::overlaps(area, s.bounds())) { bank = bank.minus(shape); }
         result.bank = bank;
         result
@@ -140,7 +149,7 @@ impl Gallery {
     /// A low corner of a steep terrain triangle can fall between all
     /// the samples in the hood. Trim that face over the lanes, leaving
     /// graded cuts and the gallery's edge alone.
-    pub fn expose(&self, deck: &Deck, surface: &Surface, hood: &mut Shape) {
+    fn expose(&self, deck: &Deck, surface: &Surface, hood: &mut Shape) {
         if self.panels.is_empty() { return; }
         let ground = surface.ground;
         let area = [ground.origin, ground.origin + ground.step * (map_core::Ground::NODES - 1) as f64];
@@ -160,6 +169,10 @@ impl Gallery {
             if edge.len() >= 3 { low.push(Polygon::new(vec![edge])); }
         });
         if !low.is_empty() { *hood = hood.or(&Shape(low)); }
+        // Adjacent cross-sections can end at different widths. After
+        // rounding, a hairline between them can carry a terrain triangle
+        // right through the lanes, even where the slab covers both sides.
+        *hood = hood.close(0.01).and(&deck.outline);
     }
 
     /// A lower bore can remove the ground over a buried part of the
@@ -488,18 +501,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_gallery_along_a_tile_boundary_keeps_its_edge_beam() {
-        let mut town = fixture::town();
+    fn roadside_gallery(town: &mut map_core::Inputs, y: f64) -> (Roads, Ground) {
         town.features = vec![Feature {
             id: Id::new(Kind::OsmWay, 1), source: 0, evidence: Evidence::Mapped,
             tags: [("highway", "motorway"), ("lanes", "2"), ("tunnel", "avalanche_protector"), ("covered", "yes"), ("layer", "-1"), ("avalanche_protector:right", "open")]
                 .map(|(k, v)| (k.into(), v.into())).into(),
-            geometry: Geometry::Line(vec![(1, P::new(20., 5.)), (2, P::new(140., 5.))]),
+            geometry: Geometry::Line(vec![(1, P::new(20., y + 5.)), (2, P::new(140., y + 5.))]),
         }];
-        let (mut roads, mut ground) = map_roads::build(&town);
+        let (mut roads, ground) = map_roads::build(town);
         roads.decks[0].outline = geom::stroke(&roads.decks[0].line, 10., geom::Cap::Butt);
         roads.decks[0].heights.fill(400.);
+        (roads, ground)
+    }
+
+    #[test]
+    fn rounded_cuts_leave_no_strip_of_hillside_across_a_gallery() {
+        let mut town = fixture::town();
+        let step = town.frame.side / (4. * map_format::RENDER_EXTENT);
+        let y = step / 2. - 0.0005;
+        let (roads, mut ground) = roadside_gallery(&mut town, y);
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 401.5 + ground.node(i).y.clamp(-6., 6.);
+        }
+        let surface = Surface { ground: &ground, stride: 1 };
+        let sides = Galleries::new(&town, &roads, &ground);
+        let d = &roads.decks[0];
+        // Two almost coincident edges round to separate render vertices.
+        let p = P::new(80., y);
+        let tile = local(town.frame, p);
+        assert_ne!(tile.at(p, 400.), tile.at(p + P::Y * 0.001, 400.));
+        let slit = Polygon::rectangle([P::new(73., -1.), P::new(73.001, 4.)]);
+        let mut roof = d.outline.buffer(-0.001).minus(&slit.into());
+        let path = Polygon::rectangle([P::new(90., -3.), P::new(96., y)]);
+        let gallery = Gallery::new(&sides, d, &roads, &surface, &mut roof, &Shape::default(), &[(Material::Paving, path.into())]);
+        let edge = Shape::from(Polygon::rectangle([p - P::new(1., 0.1), p + P::new(1., 0.1)]));
+        assert!(edge.minus(&roof).minus(&gallery.bank).is_empty());
+        assert!(roof.contains(P::new(73.0005, 0.7)));
+        assert!(!gallery.bank.contains(P::new(92., y - 0.005)));
+    }
+
+    #[test]
+    fn a_gallery_along_a_tile_boundary_keeps_its_edge_beam() {
+        let mut town = fixture::town();
+        let (roads, mut ground) = roadside_gallery(&mut town, 0.);
         // The roof is under the bank, which falls away immediately
         // outside it. There is no exposed slab to close the upper seam.
         for i in 0..ground.heights.len() {
@@ -510,10 +554,10 @@ mod tests {
         let d = &roads.decks[0];
         assert!(galleries.open(d, P::new(80., 0.)));
         let path = Polygon::rectangle([P::new(72., -4.), P::new(88., -2.)]);
-        let gallery = Gallery::new(&galleries, d, &roads, &surface, &Shape::default(), &[(Material::Paving, path.into())]);
+        let mut roof = hood(d, &surface);
+        let gallery = Gallery::new(&galleries, d, &roads, &surface, &mut roof, &Shape::default(), &[(Material::Paving, path.into())]);
         assert!(gallery.bank.contains(P::new(80., -1.)));
         assert!(!gallery.bank.contains(P::new(80., -3.)));
-        let roof = hood(d, &surface);
         for y in [-1., 1.] {
             let tile = local(town.frame, P::new(80., y));
             let mut meshes = Meshes::new();

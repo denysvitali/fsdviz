@@ -182,8 +182,9 @@ impl<'a> World<'a> {
         let shelters = solid::Shelters::new(sides.shelters(), roads, &inputs.frame, ground);
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
         let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
-        let mut galleries: Vec<_> = roads.decks.iter().map(|d| solid::Gallery::new(&sides, d, roads, &surface, &taken, &environment.land)).collect();
-        for ((g, d), hood) in galleries.iter().zip(&roads.decks).zip(&mut hoods) { g.expose(d, &surface, hood); }
+        let mut galleries: Vec<_> = roads.decks.iter().zip(&mut hoods).map(|(d, hood)| {
+            solid::Gallery::new(&sides, d, roads, &surface, hood, &taken, &environment.land)
+        }).collect();
         let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
         let paved = landmarks.paving(paved, &environment.buildings);
@@ -476,7 +477,11 @@ impl<'a> World<'a> {
                     spread(meshes, local, surface, &mut rest, Material::Land, 0., &bed, &height, Some(&self.banks));
                 }
                 if gallery.bank.is_empty() { continue; }
-                let part = spread(meshes, local, surface, &mut rest, Material::Unspecified, 0., &gallery.bank, &height, None);
+                // Subtract the whole footprint. Cutting again along
+                // the clipped edge would lose its overlap with the hood.
+                let part = rest.and(&gallery.bank);
+                if part.is_empty() { continue; }
+                rest = rest.minus(&gallery.bank);
                 solid::Gallery::slope(meshes, local, surface, deck, &part);
             }
         }
