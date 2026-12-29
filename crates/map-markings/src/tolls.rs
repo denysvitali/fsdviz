@@ -19,6 +19,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
     for f in &scene.inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
+        let p = scene.roads.toll_point(f.id, p);
         let Some((start, at)) = scene.locate(p, 0.6).into_iter().next() else { continue };
         let road = &roads[start];
         if !approach(road) { continue; }
@@ -38,8 +39,13 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 continue;
             }
         }
-        for mut sign in [-1., 1.] {
-            let (mut i, mut gate) = (start, at);
+        // Classify the approach in one pass. A row of chevrons or an
+        // island tip may straddle the join of two collinear OSM ways.
+        let Some(first) = &scene.tracks[start] else { continue };
+        for side in [-1., 1.] {
+            let (mut i, mut gate, mut sign) = (start, at, side);
+            let mut line = road.line.clone();
+            if side < 0. { line.reverse(); }
             let mut seen = vec![];
             while !seen.contains(&i) {
                 seen.push(i);
@@ -47,10 +53,6 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let r = &roads[i];
                 let end = if sign > 0. { track.length() } else { 0. };
                 let distance = sign * (end - gate);
-                let from = (distance - track.length()).max(0.);
-                if distance > from {
-                    guides(scene, canvas, track, r, gate, sign, [from, distance.min(REACH)]);
-                }
                 if distance >= REACH { break; }
                 let node = if sign > 0. { r.to } else { r.from };
                 let mut next = roads.iter().enumerate().filter(|&(j, o)| j != i && (o.from == node || o.to == node) && o.layer == r.layer);
@@ -62,10 +64,18 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let (join, direction) = if other.from == node { (0., 1.) } else { (t.length(), -1.) };
                 let forward = if direction == sign { other.forward } else { other.lanes - other.forward };
                 if r.forward != forward || track.along(end).dot(t.along(join)) * sign * direction < 0.9 { break; }
+                if seen.contains(&j) { break; }
+                if direction > 0. { line.extend(other.line.iter().skip(1)); }
+                else { line.extend(other.line.iter().rev().skip(1)); }
                 i = j;
                 sign = direction;
                 gate = join - sign * distance;
             }
+            if side < 0. { line.reverse(); }
+            let Some(track) = Track::new(&line) else { continue };
+            let gate = if side < 0. { at + track.length() - first.length() } else { at };
+            let reach = if side < 0. { gate } else { track.length() - gate };
+            if reach > 0. { guides(scene, canvas, &track, road, gate, side, [0., reach.min(REACH)]); }
         }
     }
 }

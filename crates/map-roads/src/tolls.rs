@@ -2,6 +2,7 @@
 //! carriageway width is known. Require a row of repeated stripes across
 //! the bank. A single line, or a vehicle, is insufficient.
 mod apron;
+mod banks;
 mod paving;
 mod tapers;
 
@@ -173,7 +174,9 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
     }
     // Resolve the widest bank first. It constrains the opposite apron.
     gates.sort_by_key(|&(i, _, id)| (std::cmp::Reverse(net.roads[i].lanes), id));
+    banks::align(inputs, net, out, &gates);
     for (i, at, id) in gates {
+        if out.toll_centres.contains_key(&id) { continue; }
         let r = &net.roads[i];
         if !matches!(r.width_evidence, Evidence::Mapped | Evidence::Inferred) { continue; }
         let Some((p, along)) = geom::at(&r.line, at) else { continue };

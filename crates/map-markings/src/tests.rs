@@ -902,7 +902,10 @@ fn thin_toll_guides_need_pigment_between_repeated_chevrons() {
     }
     let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
     input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
-    let roads = town(vec![Road { lanes: 5, forward: 5, speed: 40, width: 25., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    // Split the row between the second and third arrows. Neither way
+    // alone carries enough chevrons to identify the coloured guides.
+    let part = |a, b| Road { lanes: 5, forward: 5, speed: 40, width: 25., ..motorway(&[[a, 0.], [b, 0.]], false) };
+    let roads = town(vec![part(-36., 10.), part(-66., -36.)], vec![]);
     let m = build(&input, &roads);
     check(&m, &roads);
     for (y, material, rgb) in [(7.5, Material::PaintYellow, 0), (-2.5, Material::PaintWhite, 0x248abc)] {

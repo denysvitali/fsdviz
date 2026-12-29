@@ -7,7 +7,7 @@ use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
 
 /// A strip wider than a lane line and brighter than the asphalt on
 /// either side. Look both ways since part of a plaza can be in shadow.
-fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<f64> {
+pub(super) fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<f64> {
     let mut peaks = vec![];
     let left = along.perp();
     for k in -(reach[1] * 5.).floor() as i32..=(reach[0] * 5.).floor() as i32 {
@@ -103,6 +103,10 @@ fn fit(peaks: &[f64], reach: [f64; 2], lanes: u32) -> Option<Grid> {
 
 /// At least three different boundaries also need a repeated classifier
 /// response on the approach away from the wide portions of the noses.
+pub(super) fn confirms_lanes(photo: &Photo, centre: P, along: P, pitch: f64, lanes: u32) -> bool {
+    confirmed(photo, centre, along, Grid { pitch, shift: 0., extra: [0, 0] }, lanes)
+}
+
 fn confirmed(photo: &Photo, centre: P, along: P, grid: Grid, lanes: u32) -> bool {
     let n = grid.channels(lanes);
     let mid = grid.shift + f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5;

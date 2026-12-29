@@ -14,9 +14,9 @@ mod tips;
 const HALF_ROAD: f64 = 61.;
 const ROOF_SPAN: f64 = 180.;
 
-fn booth(f: &Feature) -> Option<P> {
+fn booth(roads: &Roads, f: &Feature) -> Option<P> {
     let Geometry::Point(p) = f.geometry else { return None };
-    (f.is("barrier", "toll_booth") && !hidden(f) && !yes(f, "bridge") && !f.is("access", "no")).then_some(p)
+    (f.is("barrier", "toll_booth") && !hidden(f) && !yes(f, "bridge") && !f.is("access", "no")).then(|| roads.toll_point(f.id, p))
 }
 
 fn feature(inputs: &Inputs, id: Id) -> Option<&Feature> {
@@ -35,7 +35,7 @@ fn canopy(inputs: &Inputs, b: &Building) -> bool {
 /// building storeys to a tagged clearance would produce a wall above it.
 pub(super) fn canopies(inputs: &Inputs, roads: &Roads, buildings: &mut [Building]) {
     let gates: Vec<_> = inputs.features.iter().filter_map(|f| {
-        let p = booth(f)?;
+        let p = booth(roads, f)?;
         let gap = 0.6 * inputs.frame.metre(p);
         let limit = |f| length(f, "maxheight:physical").or_else(|| length(f, "maxheight")).filter(|h| *h < 9.).unwrap_or(0.);
         let headroom = roads.roads.iter().filter(|r| is_street(r) && project(&r.line, p).1 < gap)
@@ -496,7 +496,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
     let mut housings = Points::default();
     let mut trimmed = BTreeSet::new();
     for f in &site.inputs.features {
-        let Some(p) = booth(f) else { continue };
+        let Some(p) = booth(site.roads, f) else { continue };
         let metre = site.inputs.frame.metre(p);
         // Platforms are clipped to tiles, unlike the roof itself. A wide
         // bank can reach into this unit from a node well outside it.

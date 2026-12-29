@@ -15,6 +15,7 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &Roads) -> Vec<P
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
+        let p = roads.toll_point(f.id, p);
         let m = net.frame.metre(p);
         let Some((r, s, _)) = net.roads.iter().filter_map(|r| {
             if r.structure != Structure::Ground || r.unpaved || r.roundabout || !r.oneway || r.speed > 80

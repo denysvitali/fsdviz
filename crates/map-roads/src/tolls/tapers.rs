@@ -22,7 +22,7 @@ fn next(net: &Network, i: usize, forward: bool) -> Option<Arm> {
         && o.lanes <= r.lanes && o.width <= r.width + 0.1).then_some(arm)
 }
 
-fn obstructed(inputs: &Inputs, apron: &Polygon, line: &[P], width: f64) -> bool {
+pub(super) fn obstructed(inputs: &Inputs, apron: &Polygon, line: &[P], width: f64) -> bool {
     let bounds = apron.bounds();
     // Only consider what the taper would add to the mapped carriageway.
     let extra = Shape::from(apron.clone()).minus(&geom::stroke(line, width, geom::Cap::Butt));
@@ -45,6 +45,7 @@ pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Poly
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
+        let p = out.toll_point(f.id, p);
         let m = net.frame.metre(p);
         for (i, road) in net.roads.iter().enumerate().filter(|(_, r)| r.lanes >= 6 && r.speed <= 80 && eligible(r)) {
             let (s, d) = geom::project(&road.line, p);

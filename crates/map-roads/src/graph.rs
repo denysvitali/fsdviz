@@ -28,6 +28,19 @@ pub struct Network {
 }
 
 impl Network {
+    /// Recompute both end directions after changing the shape of a road.
+    pub fn refresh_arms(&mut self, i: usize) {
+        let road = &self.roads[i];
+        let n = geom::length(&road.line);
+        let reach = 4. * self.frame.metre(road.line[0]);
+        for (node, start) in [(road.from, true), (road.to, false)] {
+            let Some(arms) = self.arms.get_mut(&node) else { continue };
+            let Some(arm) = arms.iter_mut().find(|a| a.road == i && a.start == start) else { continue };
+            let (end, inner) = if start { (0., n.min(reach)) } else { (n, (n - reach).max(0.)) };
+            if let (Some(a), Some(b)) = (geom::at(&road.line, end), geom::at(&road.line, inner)) { arm.away = (b.0 - a.0).normalize_or_zero(); }
+        }
+    }
+
     /// A road's line seen from an arm's node.
     pub fn outward(&self, arm: Arm) -> Vec<P> {
         let mut line = self.roads[arm.road].line.clone();
@@ -136,16 +149,8 @@ pub fn build(inputs: &Inputs) -> Network {
         let (line, stations) = smooth(&points, ends, cut.road.roundabout);
         net.nodes.push(cut.nodes.iter().map(|n| n.0).zip(stations.into_iter().map(|s| s * m)).collect());
         net.roads.push(Road { line: line.into_iter().map(|p| p * m).collect(), ..cut.road });
+        net.refresh_arms(net.roads.len() - 1);
         assumed.push(!cut.walks_known);
-    }
-    for arms in net.arms.values_mut() {
-        for arm in arms.iter_mut() {
-            let road = &net.roads[arm.road];
-            let n = geom::length(&road.line);
-            let reach = 4. * inputs.frame.metre(road.line[0]);
-            let (end, inner) = if arm.start { (0., n.min(reach)) } else { (n, (n - reach).max(0.)) };
-            if let (Some(a), Some(b)) = (geom::at(&road.line, end), geom::at(&road.line, inner)) { arm.away = (b.0 - a.0).normalize_or_zero(); }
-        }
     }
     bores(&mut net, &known);
     bridge_crossings(inputs, &mut net);

@@ -1216,3 +1216,58 @@ fn a_short_ridge_does_not_make_a_motorway_or_its_link_follow_the_dem() {
         }
     }
 }
+
+#[test]
+fn complete_paid_lane_rows_can_separate_two_overlapping_motorway_banks() {
+    // The two mapped ways overlap by more than two metres. The photo has
+    // a full row of 15 islands for the 8 + 6 tagged lanes, separated by a
+    // wider reservation. Both approach ends must stay where they were.
+    let run = |lines: bool, obstacle: bool, missing: bool| {
+        let mut place = Place::new(flat);
+        for (y, sign, tags) in [(0., 1., "lanes=8 width=40"), (29., -1., "lanes=6")] {
+            let tags = format!("highway=motorway oneway=yes maxspeed=50 toll=yes {tags}");
+            place.way(&tags, &[[-110. * sign, y], [-6. * sign, y]])
+                .way(&tags, &[[-6. * sign, y], [0., y], [6. * sign, y]])
+                .way(&tags, &[[6. * sign, y], [110. * sign, y]])
+                .node("barrier=toll_booth", 0., y);
+        }
+        place.area("building=roof", &[[-6., -26.], [6., -26.], [6., 50.], [-6., 50.]]);
+        if obstacle { place.way("barrier=wall", &[[-20., 46.], [20., 46.]]); }
+        let mut input = place.inputs_for(frame());
+        let mut pixels = vec![[120, 119, 118]; 1400 * 800];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let x = ((i % 1400) as f64 * 0.1 - 70.).abs();
+            let y = 52. - (i / 1400) as f64 * 0.1;
+            if x < 18. || missing && (2. ..10.).contains(&y) { continue; }
+            let left = if y < 14. { -24. } else { 23. };
+            let k = ((y - left) / 5.).round().clamp(0., if left < 0. { 7. } else { 5. });
+            let d = (y - left - k * 5.).abs().min((y - 17.).abs());
+            if d < (32. - x) * 0.1 || lines && (35. ..56.).contains(&x) && d < 0.12 { *pixel = [233, 231, 229]; }
+        }
+        input.photo = Some(Photo::new(1400, &pixels, P::new(700., 520.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+        let (roads, ground) = map_roads::build(&input);
+        check(&roads, &ground);
+        roads
+    };
+    let adjusted = run(true, false, false);
+    assert_eq!(adjusted.toll_centres.len(), 2);
+    for (lanes, y, mapped, width) in [(8, -4., 0., 40.), (6, 33., 29., 30.)] {
+        let pieces: Vec<_> = adjusted.roads.iter().filter(|r| r.lanes == lanes).collect();
+        assert_eq!(pieces.len(), 3);
+        for r in pieces {
+            assert!((r.width - width).abs() < 0.05);
+            for &p in &r.line {
+                if p.x.abs() < 20. { assert!((p.y - y).abs() < 0.3); }
+                if p.x.abs() > 109. { assert!((p.y - mapped).abs() < 0.01); }
+            }
+        }
+    }
+    for (lines, obstacle, missing) in [(false, false, false), (true, true, false), (true, false, true)] {
+        let original = run(lines, obstacle, missing);
+        assert!(original.toll_centres.is_empty(), "{lines} {obstacle} {missing}");
+        for r in original.roads {
+            let y = if r.lanes == 8 { 0. } else { 29. };
+            assert!(r.line.iter().all(|p| (p.y - y).abs() < 0.01));
+        }
+    }
+}

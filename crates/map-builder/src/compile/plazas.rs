@@ -55,6 +55,11 @@ fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes:
 /// the roof. Each channel needs space all the way past the island ends.
 fn clear_islands(env: &Environment, id: Id, line: &[P]) {
     let path = geom::stroke(line, 2.96, geom::Cap::Butt);
+    for b in env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86) {
+        if geom::overlaps(path.bounds(), geom::bounds(&b.line)) {
+            assert!(path.and(&geom::stroke(&b.line, 0.58, geom::Cap::Butt)).is_empty(), "median crosses a lane at {id:?}");
+        }
+    }
     for p in env.platforms.iter().filter(|p| p.id == id && p.material == Material::Concrete) {
         if !geom::overlaps(path.bounds(), p.polygon.bounds()) { continue; }
         assert!(path.and(&Shape::from(p.polygon.clone())).is_empty(), "obstructed approach at {id:?}");
@@ -108,7 +113,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let env = map_environment::build_with_paint(inputs, &roads, &mut ground, &paint.paint);
     let medians = env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86).count();
     if name == "it/a9-grandate" { assert!(medians > 0, "missing separation of opposing banks"); }
-    if name == "it/a1-milano-sud" { assert_eq!(medians, 0, "the tagged bank widths leave no safe gap"); }
+    if name == "it/a1-milano-sud" { assert_eq!(medians, 2, "missing median between the measured banks"); }
     println!("{name} {medians} median sections");
     if name.starts_with("it/") {
         let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite
@@ -128,22 +133,39 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
         assert!(arrows().filter(|p| p.rgb != 0).count() >= 3, "missing blue chevrons");
         assert!(arrows().filter(|p| p.material == Material::PaintYellow).count() >= 3, "missing yellow chevrons");
-        // Count long stripes, not the small fragments where a stroke is
-        // clipped at a way split. A masked gate can shift the search window.
-        let guides = || paint.paint.iter().filter(|p| p.kind == Marking::Lane && p.evidence == Evidence::Detected && p.polygon.area() > 1.);
-        let blue = guides().filter(|p| p.rgb == 0x248abc).count();
-        let yellow = guides().filter(|p| p.material == Material::PaintYellow).count();
-        println!("{name} {blue} blue and {yellow} yellow lane guides");
-        assert!(blue >= 6 && yellow >= 1, "lost coloured payment lanes");
+        assert_eq!(roads.toll_centres.len(), 2);
+        assert!(roads.toll_fans.is_empty());
         for rgb in [0x248abc, 0xffc127] {
             assert!(env.platforms.iter().any(|p| p.material == Material::Metal && p.rgb == rgb), "missing trim {rgb:x}");
         }
     }
     for &(id, p) in gates {
+        let p = roads.toll_point(id, p);
         let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
         let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
         assert_eq!(road.structure, map_core::Structure::Ground);
         counts.push(road.lanes);
+        if name == "it/a1-milano-sud" {
+            assert!((road.width - f64::from(road.lanes) * 5.).abs() < 0.1);
+            let approach = || paint.paint.iter().filter(|p| {
+                let d = p.polygon.centroid() - q;
+                p.evidence == Evidence::Detected && (-66. ..-15.).contains(&d.dot(dir))
+                    && d.dot(dir.perp()).abs() < road.width * 0.5
+            });
+            if road.lanes == 22 {
+                // Check separate lane positions. Short fragments at a
+                // way split must not compensate for a missing stripe.
+                for (kind, offsets) in [(Material::PaintYellow, &[50., 45.][..]), (Material::PaintWhite, &[35., 30., 25., 20., 15., 10., 5.][..])] {
+                    for &y in offsets {
+                        let rgb = if kind == Material::PaintWhite { 0x248abc } else { 0 };
+                        assert!(approach().any(|p| p.kind == Marking::Lane && p.rgb == rgb && p.material == kind && p.polygon.area() > 1.
+                            && ((p.polygon.centroid() - q).dot(dir.perp()) - y).abs() < 0.5), "no guide at {y} m");
+                    }
+                }
+            } else {
+                assert!(approach().filter(|p| p.kind == Marking::Arrow && p.material == Material::PaintYellow).count() >= 6);
+            }
+        }
         if name == "it/a9-grandate" && road.lanes == 2 {
             let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing A9 payment channels");
             assert_eq!(fan.channels, 8);

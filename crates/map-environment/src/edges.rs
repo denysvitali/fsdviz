@@ -461,7 +461,7 @@ impl RailGaps {
         let mut out = Self { gates: new(), blocked: new(), areas: new(), booths: Points::default() };
         for (i, f) in site.inputs.features.iter().enumerate() {
             if f.is("barrier", "toll_booth") && !hidden(f) {
-                if let Geometry::Point(p) = f.geometry { out.booths.push(p, 0); }
+                if let Geometry::Point(p) = f.geometry { out.booths.push(site.roads.toll_point(f.id, p), 0); }
             }
             let wall = if crate::street::is_gate(f) { &mut out.gates }
                 else if yes(f, "barrier") && !hidden(f) { &mut out.blocked }

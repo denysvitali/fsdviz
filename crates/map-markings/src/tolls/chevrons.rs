@@ -78,7 +78,8 @@ fn guide(at: &impl Fn(f64, f64) -> Option<[f32; 3]>, rows: &[Vec<Chevron>], left
     };
     // Allow the same narrow offset as a longitudinal stripe. Keep the
     // rendered line aligned with the gate instead of moving the lane.
-    let confidence = (-10..=10).flat_map(|k| {
+    let radius = (rise * 1.15 / 0.1).floor() as i32;
+    let confidence = (-radius..=radius).flat_map(|k| {
         let y = left + f64::from(k) * 0.1;
         (-2..=2).map(move |m| score(y, f64::from(m) * 0.0125))
     }).fold(0., f64::max);
@@ -103,7 +104,8 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, gat
         let mut d = near.max(12.) + 0.5;
         // The arms of the last chevron can extend over a way split.
         while d < far {
-            for lateral in -8..=8 {
+            let span = (pitch * 0.45 / 0.2).floor() as i32;
+            for lateral in -span..=span {
                 let left = centre + f64::from(lateral) * 0.2;
                 let Some(colour) = at(d, left) else { continue };
                 // Bright vehicles, longitudinal paint and canopy stripes
@@ -130,7 +132,7 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, gat
         }
         for v in &peaks {
             // Three neighbouring chevrons of the same colour and position.
-            if peaks.iter().filter(|p| p.colour == v.colour && (p.left - v.left).abs() <= 0.75
+            if peaks.iter().filter(|p| p.colour == v.colour && (p.left - v.left).abs() <= 0.5 + (p.distance - v.distance).abs() * 0.12
                 && (p.distance - v.distance).abs() <= 15.).count() < 3 { continue; }
             let (material, rgb) = v.colour.pigment();
             let ink = Ink { material, kind: Marking::Arrow, deck: None, evidence: Evidence::Detected, confidence: v.support as f64 / 12. };

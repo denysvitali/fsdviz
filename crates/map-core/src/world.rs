@@ -236,6 +236,9 @@ impl TollFan {
 pub struct Roads {
     pub roads: Vec<Road>,
     pub toll_fans: Vec<TollFan>,
+    /// Corrected positions of gates attached to offset banks. The original
+    /// OSM positions and identifiers remain available on the input features.
+    pub toll_centres: std::collections::BTreeMap<Id, P>,
     /// Additional pavement on each side, by road index. Interpolate
     /// between the ends, then clamp at zero where the taper runs out.
     pub toll_tapers: std::collections::BTreeMap<usize, [f64; 2]>,
@@ -247,6 +250,12 @@ pub struct Roads {
     /// Raised, within the road: refuges, medians, the middle of roundabouts.
     pub island: Shape,
     pub notes: Vec<Note>,
+}
+
+impl Roads {
+    pub fn toll_point(&self, id: Id, mapped: P) -> P {
+        self.toll_centres.get(&id).copied().unwrap_or(mapped)
+    }
 }
 
 /// One painted polygon. On the ground, or on a deck.
