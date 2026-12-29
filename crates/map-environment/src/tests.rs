@@ -647,6 +647,27 @@ mod motorway_rails {
     }
 
     #[test]
+    fn a_shared_beam_stays_whole_around_a_bend() {
+        let mut inputs = fixture::town();
+        inputs.features.clear();
+        let tags = [("highway", "motorway"), ("lanes", "2"), ("width", "8")];
+        // Different vertex spacing on the two sides of the same curve.
+        for (id, radius, steps, sweep) in [(1, 240., 20, 1.3), (2, 230., 23, -1.3)] {
+            let nodes = (0..=steps).map(|k| {
+                let angle = 1. + sweep * (k as f64 / steps as f64 - 0.5);
+                (100 * id + k, P::from_angle(angle) * radius)
+            }).collect();
+            add(&mut inputs, id, &tags, Geometry::Line(nodes));
+        }
+        let rails = inferred(&inputs);
+        assert_eq!(rails.len(), 3);
+        // Even the shortest, on the inside, must span the whole turn
+        // apart from end panels where the opposite carriageway runs out.
+        assert!(rails.iter().all(|b| b.line[0].angle_to(*b.line.last().unwrap()).abs() > 1.27));
+        assert_eq!(rails.iter().filter(|b| b.line.iter().all(|p| (p.length() - 235.).abs() < 0.2)).count(), 1);
+    }
+
+    #[test]
     fn a_lane_added_across_a_short_way_has_a_continuous_flare() {
         let mut inputs = divided(16.);
         for f in inputs.features.iter_mut().filter(|f| matches!(f.id.number(), 3 | 5)) {
