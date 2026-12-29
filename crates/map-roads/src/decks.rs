@@ -892,7 +892,8 @@ impl<'a> Decks<'a> {
             let rise = (height - interpolate(&chain.stations, &base, s)).min(GRADE * free);
             if rise > 0. { humps.push((s, half, rise)); }
         };
-        self.clear_terrain(c, ground, &mut need);
+        let mut ridges = self.ridges(c, reference);
+        self.clear_terrain(c, ground, ridges.as_mut(), &mut need);
         for pass in &self.passes[c] {
             match pass.line.checked_sub(self.net.roads.len()) {
                 None => need(pass.station, pass.half + ROUND, ground.floor(pass.at) * sign + if sign < 0. { self.bores[c].depth() } else { CLEAR }),
@@ -903,7 +904,7 @@ impl<'a> Decks<'a> {
             }
         }
         humps.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let risen: Vec<f64> = chain.stations.iter().zip(&base).map(|(&s, base)| {
+        let mut risen: Vec<f64> = chain.stations.iter().zip(&base).map(|(&s, base)| {
             let from = humps.partition_point(|h| h.0 < s - 2. * RISE);
             base + humps[from..].iter().take_while(|h| h.0 < s + 2. * RISE).map(|&(at, half, rise)| {
                 let free = if s < at { at } else { n - at };
@@ -914,6 +915,7 @@ impl<'a> Decks<'a> {
                 hump.min(GRADE * s.min(n - s))
             }).fold(0., f64::max)
         }).collect();
+        if let Some(ridges) = ridges { ridges.raise(&base, &mut risen, fade); }
         rounded(&chain.stations, &chain.stations, &risen).map(|h| sign * h).collect()
     }
 
@@ -935,7 +937,7 @@ impl<'a> Decks<'a> {
                 if s > 0. && s < n { points.push((s, height.min(limit(s)))); }
             }
         };
-        self.clear_terrain(c, ground, &mut need);
+        self.clear_terrain(c, ground, None, &mut need);
         for pass in &self.passes[c] {
             let other = match pass.line.checked_sub(self.net.roads.len()) {
                 None => ground.floor(pass.at),
@@ -1317,7 +1319,7 @@ mod tests {
 
     const BRIDGE: &str = "highway=motorway lanes=3 bridge=yes layer=1";
 
-    fn terrain(inputs: &mut Inputs, height: impl Fn(f64) -> f64) {
+    pub(super) fn terrain(inputs: &mut Inputs, height: impl Fn(f64) -> f64) {
         let t = &mut inputs.terrain;
         for (i, z) in t.heights.iter_mut().enumerate() {
             let x = t.origin.x + (i % t.columns) as f64 * t.step;
