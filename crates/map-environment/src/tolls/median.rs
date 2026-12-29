@@ -4,9 +4,18 @@ use super::{hidden, yes, Axis, Site};
 use crate::index::Segments;
 use map_core::{geom, Barrier, Geometry, Id, Material, P};
 
+#[derive(Clone, Copy)]
+pub(super) struct Edge {
+    pub roof: u32,
+    pub axis: Axis,
+    pub road: u32,
+    /// Straight lengths before and after a measured row with both end islands.
+    pub reach: Option<[f64; 2]>,
+}
+
 /// Cover the half-metre between successive samples including the base
 /// of a concrete divider. Check against the full road and its flare.
-fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64) -> bool {
+fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64, shared: Option<[u32; 2]>) -> bool {
     let radius = 0.44 * m;
     if site.keep.within(p, radius) || site.built(p, radius, 1.) || site.wet.within(p, radius)
         || site.walks.within(p, radius) || other.nearest(p, 1.5 * m).is_some()
@@ -18,15 +27,27 @@ fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64) -> bool {
     for &i in roads {
         let r = site.road(i);
         let (s, d) = geom::project(&r.line, p);
-        let flare = site.roads.toll_tapers.get(&(i as usize)).map_or(0., |t| {
+        let taper = site.roads.toll_tapers.get(&(i as usize));
+        let flare = taper.map_or(0., |t| {
             t.extra(s / geom::length(&r.line).max(0.01))
         });
-        if d < r.width / 2. + flare + radius { return false; }
+        // At a measured end island the pitch includes half the island
+        // on each side. Reserve the swept lane as well as every payment
+        // path above. Adjacent roads still need their complete width.
+        let belongs = |j| {
+            let bank = site.road(j);
+            i == j || taper.is_some_and(|t| t.bank.is_some()) && r.oneway && r.lanes == bank.lanes
+                && r.class == bank.class && r.layer == bank.layer && (r.from == bank.to || r.to == bank.from)
+        };
+        let spare = if shared.is_some_and(|pair| pair.into_iter().any(belongs)) {
+            (r.toll_width(s, taper) / (2. * f64::from(r.lanes)) - 1.51 * m).max(0.)
+        } else { 0. };
+        if d < r.width / 2. + flare + radius - spare { return false; }
     }
     true
 }
 
-pub(super) fn build(site: &mut Site, edges: &[(u32, Axis, bool)]) -> Vec<Barrier> {
+pub(super) fn build(site: &mut Site, edges: &[Edge]) -> Vec<Barrier> {
     let mut out = vec![];
     if edges.len() < 2 { return out; }
     let mut obstacles = Segments::new(&site.inputs.frame);
@@ -38,18 +59,20 @@ pub(super) fn build(site: &mut Site, edges: &[(u32, Axis, bool)]) -> Vec<Barrier
             Geometry::Area(area) => obstacles.area(&area.rings, 0),
         }
     }
-    for (i, &(roof, a, measured)) in edges.iter().enumerate() {
+    for (i, &first) in edges.iter().enumerate() {
+        let (roof, a) = (first.roof, first.axis);
         let m = a.unit.length();
-        for &(_, b, facing) in edges[i + 1..].iter().filter(|e| e.0 == roof) {
+        for &second in edges[i + 1..].iter().filter(|e| e.roof == roof) {
+            let b = second.axis;
             // Only the two facing, left-hand edges of one-way banks.
             if a.unit.dot(b.unit) > -0.985 * m * m { continue; }
             let delta = (b.centre - a.centre) / m;
             let along = (a.unit - b.unit).normalize();
             let gap = along.perp_dot(delta);
-            let shared = measured && facing && gap.abs() < 0.1;
+            let shared = first.reach.zip(second.reach).filter(|_| gap.abs() < 0.1);
             let centre = (a.centre + b.centre) / 2.;
             let wide = gap > 6. && gap <= 10. && site.roads.toll_slabs.contains(centre);
-            if !(shared || wide || (1. ..=6.).contains(&gap)) || along.dot(delta).abs() > 6. { continue; }
+            if !(shared.is_some() || wide || (1. ..=6.).contains(&gap)) || along.dot(delta).abs() > 6. { continue; }
             if !site.buildings[roof as usize].polygon.contains(centre) { continue; }
             let near = site.lines.around([centre - 145. * m, centre + 145. * m]);
             for sign in [-1., 1.] {
@@ -57,7 +80,13 @@ pub(super) fn build(site: &mut Site, edges: &[(u32, Axis, bool)]) -> Vec<Barrier
                 // road, mapped barrier, crossing, or converging lane.
                 let point = |k| centre + along * (sign * m * f64::from(k) * 0.5);
                 let Some(last) = (14..=144).take_while(|&k| {
-                    (!wide || site.roads.toll_slabs.contains(point(k))) && clear(site, &obstacles, &near, point(k), m)
+                    let p = point(k);
+                    let inside = |axis: Axis, [before, after]: [f64; 2]| {
+                        (-before..=after).contains(&(p - axis.centre).dot(axis.unit / m))
+                    };
+                    let measured = shared.filter(|&(x, y)| inside(a, x) && inside(b, y))
+                        .map(|_| [first.road, second.road]);
+                    (!wide || site.roads.toll_slabs.contains(p)) && clear(site, &obstacles, &near, p, m, measured)
                 }).last() else { continue };
                 if last < 38 { continue; }
                 let line = vec![point(14), point(last)];

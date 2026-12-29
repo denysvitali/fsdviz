@@ -665,7 +665,10 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             if compact { island.terminal(&mut parts, centre); } else { island.build(&mut parts, support); }
         }
         let Some(roof) = roof else { continue };
-        if road.oneway && channels >= 3 && path.is_some() { edges.push((roof.index, axis.offset(half), ends)); }
+        if road.oneway && channels >= 3 && path.is_some() {
+            edges.push(median::Edge { roof: roof.index, axis: axis.offset(half), road: i,
+                reach: fan.filter(|f| f.outer_islands).map(|f| f.approach) });
+        }
         let mut parts = Parts { out: &mut out, id: roof.building.id };
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }
         if regular && (channels == 1 || path.is_some()) {

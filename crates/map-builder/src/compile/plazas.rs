@@ -129,6 +129,12 @@ fn one_roof_can_serve_both_links_and_a_lane_drop_without_blocking_the_passages()
     counts.sort_unstable();
     assert_eq!(counts, [2, 3, 4, 7]);
     clear(&env, &ground, P::ZERO, P::X, 16, 5., 3.);
+    for x in [-24., 24.] {
+        let at = P::new(x, -10.);
+        let walls = env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height > 0.5
+            && geom::project(&b.line, at).1 < 0.25).count();
+        assert_eq!(walls, 1, "missing separation between opposing banks at {at}");
+    }
     for i in -7..=7 {
         let p = P::Y * (5. * f64::from(i));
         let bases = env.platforms.iter().filter(|v| v.bottom < ground.floor(p) && v.polygon.contains(p)).count();
@@ -803,7 +809,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         }
     }
     if name == "it/a9-grandate" { assert!(medians > 0, "missing separation of opposing banks"); }
-    if matches!(name, "it/a1-milano-sud" | "it/a58-paullo") {
+    if matches!(name, "it/a1-milano-sud" | "it/a58-paullo" | "it/a1-napoli-nord") {
         assert_eq!(medians, 2, "missing median between the measured banks");
     }
     if name == "it/a58-paullo" {
