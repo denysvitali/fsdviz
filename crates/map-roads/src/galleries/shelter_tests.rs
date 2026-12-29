@@ -41,6 +41,8 @@ fn only_positive_evidence_can_put_a_roof_on_a_surface_road() {
         ("tunnel=building_passage avalanche_protector:left=open", 0., false),
         ("tunnel=no avalanche_protector:left=open", 0., false),
         ("tunnel=yes avalanche_protector:left=open", 0., false),
+        ("tunnel=avalanche_protector covered=no", 0.15, false),
+        ("tunnel=avalanche_protector avalanche_protector:both=open", 0.15, false),
         ("covered=yes name=Galerie", 0.15, false),
         ("bridge=yes layer=1", 0.15, false),
     ] {
@@ -117,4 +119,72 @@ fn ground_supports_follow_each_triangle_and_stop_at_a_drop() {
 fn merged_asphalt_does_not_put_columns_in_the_next_carriageway() {
     let (inputs, roads, ground) = site(&[(OPEN, -60, 60, 0), ("", 60, -60, 8)], 0.);
     assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+}
+
+#[test]
+fn a_wide_bridge_above_and_a_shallow_tunnel_below_leave_no_room() {
+    let (inputs, roads, ground) = site(&[(OPEN, -60, 60, 0), ("bridge=yes lanes=9 width=36", 80, -80, 20)], 0.);
+    assert!(roads.roads.iter().any(|r| r.width > 35.));
+    assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+
+    let (inputs, mut roads, ground) = site(&[(OPEN, -60, 60, 0), ("tunnel=yes", 80, -80, 5)], 0.);
+    roads.decks[0].heights.fill(395.2);
+    assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+    roads.decks[0].heights.fill(390.);
+    assert_eq!(Galleries::new(&inputs, &roads, &ground).shelters().len(), 1);
+}
+
+#[test]
+fn a_solid_bank_beyond_the_columns_leaves_the_mapped_side_closed() {
+    let (inputs, roads, mut ground) = site(&[(OPEN, -60, 60, -5)], 0.);
+    for i in 0..ground.heights.len() {
+        if ground.node(i).y > 4. { ground.heights[i] = 420.; }
+    }
+    assert_eq!(ground.floor(P::new(0., -0.5)), 400.);
+    assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+}
+
+#[test]
+fn a_shared_node_does_not_excuse_overlapping_carriageways() {
+    let (inputs, roads, ground) = site(&[(OPEN, -60, 60, 0), (OPEN, 60, -58, 0)], 0.);
+    assert_eq!(roads.roads.len(), 2);
+    assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+}
+
+#[test]
+fn the_highest_lane_sets_the_soffit_even_after_a_direction_change() {
+    let tags = format!("{OPEN} oneway=-1 maxheight=4.1 maxheight:lanes:backward=4.1|5.8");
+    let (inputs, roads, ground) = site(&[(&tags, -60, 60, 0)], 0.);
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [run] = g.shelters() else { panic!("one signed roof") };
+    assert!(run.sections.iter().all(|s| s.ceiling >= 405.8));
+}
+
+#[test]
+fn a_long_roof_agrees_across_the_unit_edge_and_ignores_remote_terrain() {
+    let mut template = plan(&[(OPEN, &[[0, -90], [0, 90]])]);
+    template.terrain.heights.fill(400.);
+    let south = template.frame;
+    let mut tile = south.tile;
+    tile.y -= 1;
+    let north = map_core::Frame::new(tile);
+    let edge = P::new(0., south.side * 0.5);
+    let ends = [-300., 300.].map(|d| south.unproject(edge + P::Y * d));
+    let [a, b] = [south, north].map(|frame| {
+        let mut inputs = template.clone();
+        inputs.frame = frame;
+        let map_core::Geometry::Line(points) = &mut inputs.features[0].geometry else { unreachable!() };
+        for (node, (lat, lon)) in points.iter_mut().zip(ends) { node.1 = frame.project(lat, lon); }
+        let (roads, ground) = crate::build(&inputs);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let [run] = g.shelters() else { panic!("one continuous roof") };
+        assert!(run.sections.iter().all(|s| s.open.y.abs() < frame.side * 0.5 + 30.));
+        let y = frame.side * if frame == south { 0.5 } else { -0.5 };
+        let pair = run.sections.windows(2).find(|s| s[0].open.y <= y && y < s[1].open.y).unwrap();
+        let (a, b) = (pair[0], pair[1]);
+        let t = (y - a.open.y) / (b.open.y - a.open.y);
+        let p = a.open.lerp(b.open, t);
+        [p.x, a.wall.lerp(b.wall, t).x, a.station + (b.station - a.station) * t].map(|d| d / frame.metre(p))
+    });
+    assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.002), "{a:?} {b:?}");
 }

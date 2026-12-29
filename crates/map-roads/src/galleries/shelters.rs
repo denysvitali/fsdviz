@@ -1,8 +1,11 @@
 //! Free-standing avalanche roofs. Use the finished carriageway, including
 //! shoulders and walks. A bridge carries its own supports above the road below.
-use super::{cross, downhill, feature, side, Index, Opening, Shelter, ShelterSection};
+use super::{downhill, feature, side, Opening, Shelter, ShelterSection};
+use crate::grade::EDGE;
+use crate::index::{cross, Index};
 use crate::tags;
-use map_core::{geom::{self, Rows}, Bore, Deck, Feature, Ground, Inputs, Road, Roads, Structure, P};
+use map_core::geom::{self, Rows};
+use map_core::{Bore, Deck, Feature, Ground, Inputs, Road, Roads, Structure, P};
 
 /// Half a support with room for rounding, within a 0.5 m bridge apron.
 const HALF: f64 = 0.21;
@@ -11,12 +14,18 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Shel
     let mut out = vec![];
     let mut scene = None;
     for (i, road) in roads.roads.iter().enumerate() {
-        if road.structure == Structure::Tunnel || road.roundabout || road.unpaved { continue; }
+        if !matches!(road.structure, Structure::Ground | Structure::Bridge) || road.roundabout || road.unpaved { continue; }
         let Some(f) = feature(inputs, road) else { continue };
         // A side tag alone also occurs on a surface road. An explicit
         // denial or an unrelated kind of passage takes precedence.
-        if !matches!(f.tag("tunnel"), None | Some("avalanche_protector" | "yes" | "true" | "1")) { continue; }
+        if !matches!(f.tag("tunnel"), None | Some("avalanche_protector" | "yes" | "true" | "1"))
+            || f.is("covered", "no") || f.is("avalanche_protector", "no") || f.tag("avalanche_protector:both").is_some() { continue; }
         let Some(opening) = side(inputs, f) else { continue };
+        // Long ways come in whole. Out beyond the apron the sampled
+        // terrain is clamped to its rim and can suggest the wrong side.
+        // Keep room for the widest shoulder and a full bay past the tile.
+        let limit = inputs.frame.side / 2. + road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + 16.;
+        if !geom::overlaps(geom::bounds(&road.line), [P::splat(-limit), P::splat(limit)]) { continue; }
         let scene = scene.get_or_insert_with(|| Scene::new(roads, ground));
         let deck = scene.decks[i];
         if road.structure == Structure::Bridge && deck.is_none() { continue; }
@@ -26,15 +35,18 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Shel
             None => (&scene.asphalt, None),
         };
         let site = Site { scene, i, road, asphalt, outline, opening, headroom: headroom(f) };
-        site.runs(&mut out, inputs);
+        site.runs(&mut out, inputs, limit);
     }
     out
 }
 
 fn headroom(f: &Feature) -> f64 {
     let usual = Bore::STREET.inside;
-    let signed = ["maxheight", "maxheight:forward", "maxheight:backward", "maxheight:physical"]
-        .into_iter().filter_map(|key| tags::metres(f.tag(key)?, 1.6, 9.)).reduce(f64::max);
+    // One slab has to serve the highest permitted lane in either direction.
+    let signed = ["maxheight", "maxheight:forward", "maxheight:backward", "maxheight:physical",
+        "maxheight:lanes", "maxheight:lanes:forward", "maxheight:lanes:backward"]
+        .into_iter().filter_map(|key| f.tag(key)).flat_map(|v| v.split('|'))
+        .filter_map(|v| tags::metres(v, 1.6, 9.)).reduce(f64::max);
     signed.map_or(usual, |h| (h + 0.2).max(usual.min(h + 0.8)))
 }
 
@@ -44,6 +56,7 @@ struct Scene<'a> {
     ground: &'a Ground,
     decks: Vec<Option<&'a Deck>>,
     index: Index<'a>,
+    widest: f64,
     asphalt: Rows,
     walks: Rows,
 }
@@ -54,8 +67,10 @@ impl<'a> Scene<'a> {
         for d in &roads.decks {
             for &i in &d.roads { decks[i] = Some(d); }
         }
+        let widest = roads.roads.iter().map(|r| r.width / 2. + r.left.sidewalk.max(r.right.sidewalk))
+            .fold(0., f64::max) + Bore::WALK + EDGE + HALF + 0.2;
         Self {
-            roads, ground, decks, index: Index::roads(&roads.roads),
+            roads, ground, decks, index: Index::roads(&roads.roads), widest,
             asphalt: Rows::new(&roads.asphalt), walks: Rows::new(&roads.sidewalk),
         }
     }
@@ -78,7 +93,7 @@ struct Site<'a> {
 impl Site<'_> {
     /// Sample at the actual bends and subdivide long tangents. The phase
     /// follows the source line, independent of the clipping window.
-    fn runs(&self, out: &mut Vec<Shelter>, inputs: &Inputs) {
+    fn runs(&self, out: &mut Vec<Shelter>, inputs: &Inputs, limit: f64) {
         let road = self.road;
         let m = inputs.frame.metre(road.line[0]);
         let length = geom::length(&road.line);
@@ -103,6 +118,10 @@ impl Site<'_> {
         for (i, q) in geom::offset(&points, 1.).into_iter().enumerate() {
             let p = points[i];
             if i > 0 { station += p.distance(points[i - 1]); }
+            if p.abs().max_element() > limit {
+                flush(&mut run, out);
+                continue;
+            }
             let normal = (q - p).normalize_or_zero();
             let Some((left, s)) = self.section(inputs, station, p, normal) else {
                 flush(&mut run, out);
@@ -142,7 +161,7 @@ impl Site<'_> {
         let h = |p| scene.height(self.i, p);
         let sign = match self.opening {
             Opening::Mapped(s) => s,
-            Opening::Downhill => downhill(scene.ground, p, normal)?,
+            Opening::Downhill => downhill(scene.ground, p, normal * inputs.frame.metre(p))?,
         };
         if !self.asphalt.contains(p) { return None; }
         let left = self.support(p, normal, self.road.left.sidewalk)?;
@@ -157,6 +176,7 @@ impl Site<'_> {
         let half = self.road.width / 2.;
         let floor = [-half, -half / 2., 0., half / 2., half].map(|d| h(p + normal * d));
         let ceiling = floor.into_iter().fold(z, f64::max) + self.headroom;
+        if [2., 4.].iter().all(|d| scene.ground.floor(open + normal * (sign * d)) > ceiling - 1.5) { return None; }
         if self.conflict(p, normal, open, wall, z) { return None; }
         if scene.roads.sites.iter().any(|s| s.road == self.i && (s.station - station).abs() < 5.) { return None; }
         Some((sign > 0., ShelterSection { station, open, wall, open_z, wall_z, ceiling }))
@@ -166,17 +186,28 @@ impl Site<'_> {
     /// A parallel carriageway can pass beside the supports if it fits.
     fn conflict(&self, p: P, normal: P, open: P, wall: P, z: f64) -> bool {
         let radius = open.distance(p).max(wall.distance(p));
-        for near in self.scene.index.near(p, radius + 12.) {
+        for near in self.scene.index.near(p, radius + self.scene.widest) {
             if near.line == self.i { continue; }
             let other = &self.scene.roads.roads[near.line];
             let delta = near.at - p;
             let facing = if delta.dot(open - p) > 0. { open } else { wall };
-            let reach = facing.distance(p) + HALF + other.width / 2. + 0.2;
+            let walk = if near.along.perp_dot(-delta) > 0. { other.left } else { other.right }.sidewalk;
+            let extra = match other.structure {
+                Structure::Ground => walk,
+                Structure::Bridge => walk + EDGE,
+                Structure::Tunnel => walk.max(Bore::WALK) + EDGE,
+            };
+            let reach = facing.distance(p) + HALF + other.width / 2. + extra + 0.2;
             if near.distance > reach { continue; }
-            if [other.from, other.to].iter().any(|id| *id == self.road.from || *id == self.road.to)
-                && near.along.dot(normal).abs() < 0.35 && delta.dot(normal).abs() < 1. { continue; }
-            let dz = self.scene.height(near.line, near.at) - z;
-            if dz < -4. && (self.outline.is_some() || other.structure == Structure::Tunnel) { continue; }
+            // An aligned continuation ends at the common node. A road
+            // doubling back from that node still needs its own space.
+            let ends = [(other.from, other.line[0]), (other.to, other.line[other.line.len() - 1])];
+            if near.along.dot(normal).abs() < 0.35 && ends.iter().any(|&(node, at)|
+                (node == self.road.from || node == self.road.to) && near.at.distance(at) < 1e-5) { continue; }
+            if let Some(d) = self.scene.decks[near.line].filter(|d| d.structure == Structure::Tunnel) {
+                // Account for the lower roof, not just its lane height.
+                if d.ceiling(near.at, self.scene.ground.at(near.at)) + Bore::COVER <= z { continue; }
+            } else if self.outline.is_some() && self.scene.height(near.line, near.at) < z - 4. { continue; }
             return true;
         }
         false
