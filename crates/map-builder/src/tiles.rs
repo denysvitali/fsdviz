@@ -63,6 +63,7 @@ pub struct World<'a> {
     planted: Shape,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
+    barriers: solid::Barriers<'a>,
     pub landmarks: Landmarks,
     pub pools: Pools,
 }
@@ -204,7 +205,8 @@ impl<'a> World<'a> {
             }));
             (t, Cover { ground: layers, cuts })
         }).collect();
-        Self { inputs, roads, ground, markings, environment, covers, hoods, planted, landmarks, pools, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        let barriers = solid::Barriers::new(inputs, &environment.barriers, ground, &roads.decks, &hoods);
+        Self { inputs, roads, ground, markings, environment, covers, hoods, planted, landmarks, pools, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -258,7 +260,8 @@ impl<'a> World<'a> {
             if local.owns(b.polygon.centroid()) && !self.landmarks.replaces(b) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
         }
         let roofs: Vec<_> = self.roads.decks.iter().zip(&self.hoods).filter(|r| !r.1.is_empty()).collect();
-        for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b, &roofs); }
+        for b in &self.barriers.plain { solid::barrier(&mut meshes, &local, &surface, b, &roofs); }
+        self.barriers.screens(&mut meshes, &local, &surface);
         for p in &self.environment.platforms {
             if map_core::geom::overlaps(p.polygon.bounds(), local.bounds) { solid::platform(&mut meshes, &local, p); }
         }
@@ -302,6 +305,7 @@ impl<'a> World<'a> {
         for (&tile, cover) in &self.covers {
             let local = Local { rim: self.inputs.frame.bounds(tile), ..local };
             self.cover(&mut meshes, &local, &surface, &self.afar(cover, &local), false);
+            self.barriers.screens(&mut meshes, &local, &surface);
             for p in self.environment.platforms.iter().filter(|p| p.polygon.area() > SPECK && map_core::geom::overlaps(p.polygon.bounds(), local.rim)) {
                 solid::platform(&mut meshes, &local, &map_core::Platform { piles: None, ..p.clone() });
             }

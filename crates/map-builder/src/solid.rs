@@ -7,6 +7,8 @@ use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
 pub mod landmarks;
+mod screens;
+pub use screens::Barriers;
 
 pub type Meshes = BTreeMap<i32, Builder>;
 
@@ -248,6 +250,16 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     }
 }
 
+/// Where the support changes, keep the two heights on separate pieces.
+fn split_on<T: Copy>(parts: Vec<(Vec<P>, T)>, area: &Shape, support: T) -> Vec<(Vec<P>, T)> {
+    let mut out = vec![];
+    for (line, on) in parts {
+        out.extend(area.clip(&line, true).into_iter().map(|l| (l, support)));
+        out.extend(area.clip(&line, false).into_iter().map(|l| (l, on)));
+    }
+    out
+}
+
 /// A wall or fence with some thickness, cut at the tile's edge.
 /// One above a tunnel stands on its roof where that shows.
 pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrier, roofs: &[(&Deck, &Shape)]) {
@@ -256,10 +268,7 @@ pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrie
     let mut parts: Vec<(Vec<P>, Option<&Deck>)> = local.shape().clip(&b.line, true).into_iter().map(|l| (l, None)).collect();
     let bounds = geom::bounds(&b.line);
     for (deck, hood) in roofs.iter().filter(|r| geom::overlaps(r.1.bounds(), bounds)) {
-        parts = parts.into_iter().flat_map(|(l, on)| {
-            let split = |inside| hood.clip(&l, inside).into_iter().map(move |l| (l, if inside { Some(*deck) } else { on })).collect::<Vec<_>>();
-            [split(true), split(false)].concat()
-        }).collect();
+        parts = split_on(parts, hood, Some(*deck));
     }
     for (part, on) in parts {
         let foot = |p: P| { let h = surface.at(p); on.map_or(h, |d| h.max(d.ceiling(p, h) + Bore::COVER)) };
