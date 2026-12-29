@@ -99,8 +99,13 @@ between junctions. A missing piece, differing numbers of edge crossings or
 a height step over 5 cm at a shared node or tile edge fails the check.
 At each edge the two units must agree on lane counts in each direction,
 structure, position and pavement width, including toll tapers. Position
-and width have a 5 cm tolerance. Local grades over 15% are listed with
-coordinates and way IDs for review. A steep reading can come
+and width have a 5 cm tolerance. At grade-separated crossings it samples
+the two road surfaces across the lanes. It checks for space for bridge
+slabs, tunnel linings and the bore's minimum height, including signed low
+tunnels. This geometric check complements the lane-by-lane asphalt and
+headroom checks on the finished render tiles.
+
+Local grades over 15% are listed with coordinates and way IDs for review. A steep reading can come
 from just one terrain triangle. Long bridges and tunnels use terrain at
 both banks or portals, even across extracts. Fetch again after changing
 the source version.

@@ -6,6 +6,8 @@ use map_format::TileId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod clearance;
+
 #[derive(Clone, Copy)]
 struct Crossing {
     along: f64,
@@ -22,6 +24,7 @@ struct Unit {
     ways: BTreeSet<Id>,
     edges: BTreeMap<(TileId, Id), Vec<Crossing>>,
     junctions: usize,
+    crossings: usize,
     steep: Vec<(f64, String)>,
     errors: Vec<String>,
 }
@@ -107,6 +110,7 @@ impl Unit {
                 unit.errors.push(format!("way {} missing at {}", f.id.number(), place(frame, p)));
             }
         }
+        unit.crossings = clearance::check(frame, roads, ground, &mut unit.errors);
         unit
     }
 
@@ -216,8 +220,10 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
     let mut pieces = BTreeMap::<_, (usize, f64)>::new();
     let mut steep = vec![];
     let mut junctions = 0;
+    let mut crossings = 0;
     for (tile, unit) in units {
         junctions += unit.junctions;
+        crossings += unit.crossings;
         errors.extend(unit.errors.iter().map(|e| format!("{tile} {e}")));
         steep.extend(unit.steep);
         ways.extend(unit.ways);
@@ -228,6 +234,7 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
         }
     }
     println!("{} highway ways, {checked} edge crossings, {junctions} shared nodes", ways.len());
+    println!("{crossings} bridge and tunnel crossings checked for clearance");
     for (structure, (count, metres)) in pieces { println!("   {structure:?}  {count} pieces, {:.2} km", metres / 1000.); }
     // The terrain is an estimate. Report high gradients for inspection
     // separately from hard failures in coverage or continuity.
@@ -235,7 +242,7 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
     println!("{} pieces with a local grade over 15%", steep.len());
     for (grade, label) in steep { println!("   {:.1}% {label}", grade * 100.); }
     for e in &errors { eprintln!("{e}"); }
-    if !errors.is_empty() { return Err(format!("{} highway gaps or discontinuities", errors.len()).into()); }
+    if !errors.is_empty() { return Err(format!("{} highway geometry errors", errors.len()).into()); }
     if ways.is_empty() { return Err("no highways in the selected units".into()); }
     Ok(())
 }

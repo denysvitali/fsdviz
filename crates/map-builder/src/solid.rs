@@ -363,7 +363,7 @@ fn block(out: &mut Builder, local: &Local, [a, b]: [P; 2], side: P, low: [f64; 2
     out.face([p, r, s], 0);
 }
 
-const SLAB: f64 = 0.9;
+pub(crate) const SLAB: f64 = 0.9;
 const KERB: f64 = 0.12;
 
 /// Where the roof of a shallow tunnel shows above the ground. Ground surfaces
