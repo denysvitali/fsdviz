@@ -10,11 +10,6 @@ const CROSSFALL: f64 = 0.075;
 /// Outside lane to check as a fraction of the half width.
 const TRACK: f64 = 0.66;
 
-fn floor(ground: &Ground, p: P) -> Option<usize> {
-    ground.cuts.iter().enumerate().filter(|(_, c)| c.contains(p))
-        .min_by(|(_, a), (_, b)| a.at(ground, p).total_cmp(&b.at(ground, p))).map(|(i, _)| i)
-}
-
 /// Even a short run can clip two triangles between consecutive probes
 /// close to a grid corner. Split the sampling intervals at all three
 /// families of grid lines and visit the interior of every piece.
@@ -182,9 +177,10 @@ impl Profile {
                 let line = [start.at, end.at].map(|p| p + across * side);
                 for t in probes(ground, line, n) {
                     let p = line[0].lerp(line[1], t);
-                    let cut = floor(ground, p);
                     let triangle = ground.corners(p);
-                    let key = (cut, triangle.map(|(i, _)| i));
+                    let corners = triangle.map(|(i, _)| i);
+                    let cut = mesh.surface(ground, p, corners);
+                    let key = (cut, corners);
                     let before = last.replace(key);
                     if let Some((other, corners)) = before.filter(|(layer, _)| *layer != cut) {
                         mesh.join(ground, [other, cut], corners.into_iter().chain(key.1));
@@ -215,8 +211,8 @@ impl Profile {
         for &Run { a, b, limit } in &self.spans {
             let [first, last] = [a, b].map(|i| {
                 let p = self.samples[i].at;
-                let cut = floor(ground, p);
                 let triangle = ground.corners(p);
+                let cut = mesh.surface(ground, p, triangle.map(|(i, _)| i));
                 let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
                 Constraint::new(ids, triangle.map(|(_, w)| w), 0.)
             });
@@ -240,6 +236,18 @@ struct Mesh {
 }
 
 impl Mesh {
+    // Where two cut rims meet in a lane, either floor can become
+    // the lower one during fitting. They must agree there even if
+    // the same floor was lower at every probe before fitting.
+    fn surface(&mut self, ground: &Ground, p: P, corners: [usize; 3]) -> Option<usize> {
+        let mut layers = (0..ground.cuts.len()).filter(|&i| ground.cuts[i].contains(p));
+        let first = layers.next()?;
+        for other in layers {
+            self.join(ground, [Some(first), Some(other)], corners.into_iter());
+        }
+        Some(first)
+    }
+
     fn vertex(&mut self, ground: &Ground, cut: Option<usize>, i: usize) -> usize {
         let layer = cut.filter(|&k| ground.cuts[k].heights.contains_key(&i));
         *self.vertices.entry((layer, i)).or_insert_with(|| {
@@ -410,6 +418,30 @@ mod tests {
         assert!(slope(&ground) > 0.3);
         profile.fit_grades(&mut ground, &levels, &sunk);
         assert!(slope(&ground) < 0.1);
+    }
+
+    #[test]
+    fn raising_a_lane_at_a_shared_cut_rim_leaves_no_lower_lip() {
+        let inputs = fixture::town();
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let p = P::new(1., 1.);
+        let triangle = ground.corners(p);
+        let corners = triangle.map(|(i, _)| i);
+        // The opposite cut only reaches this lane with its rim. It
+        // starts higher but would become the lower floor during fitting.
+        for (id, side, z) in [(0, -1., 400.), (1, 1., 400.1)] {
+            let edge = p + P::Y * 0.02;
+            let end = edge + P::Y * side * 10.;
+            let shape = map_core::Polygon::rectangle([edge.min(end) - P::X, edge.max(end) + P::X]);
+            ground.cuts.push(Cut::new(id, shape.into(), corners.map(|i| (i, z)).into()));
+        }
+        let mut mesh = Mesh::default();
+        let cut = mesh.surface(&ground, p, corners);
+        let ids = corners.map(|i| mesh.vertex(&ground, cut, i));
+        mesh.anchors.push(Constraint::new(ids, triangle.map(|(_, w)| w), 401.));
+        mesh.fit(&mut ground);
+        assert!(ground.floor(p) > 400.9);
+        assert!((ground.cuts[0].at(&ground, p) - ground.cuts[1].at(&ground, p)).abs() < 1e-6);
     }
 
     #[test]
