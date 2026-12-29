@@ -269,7 +269,10 @@ pub fn water_area(f: &Feature, polygon: &Polygon) -> Option<bool> {
     })
 }
 
-pub fn water(inputs: &Inputs, ground: &Ground) -> Vec<(Shape, f64)> {
+/// Level surfaces and the original shoreline. Intersecting each height
+/// band separately can round a shared edge to opposite sides of a grid
+/// point. Joining them back up would turn those tiny cracks into banks.
+pub fn water(inputs: &Inputs, ground: &Ground) -> (Vec<(Shape, f64)>, Shape) {
     let window = window(&inputs.frame);
     let height = |p: P| inputs.terrain.at(p).unwrap_or_else(|| ground.at(p));
     let mut lakes = vec![];
@@ -309,7 +312,7 @@ pub fn water(inputs: &Inputs, ground: &Ground) -> Vec<(Shape, f64)> {
         for (cm, part) in parts { out.push((Shape::union(part), cm as f64 / 100.)); }
     }
     let rivers = Shape::union(rivers).minus(&taken);
-    if rivers.is_empty() { return out; }
+    if rivers.is_empty() { return (out, taken); }
     // A river's surface is the lower part of the terrain around each cell,
     // cut into steps of equal height: bridges and banks stay out of it.
     let index = Segments::of(&inputs.frame, &rivers);
@@ -342,7 +345,8 @@ pub fn water(inputs: &Inputs, ground: &Ground) -> Vec<(Shape, f64)> {
         }).collect::<Vec<_>>())).and(&rivers);
         if !area.is_empty() { out.push((area, band as f64 * STEP)); }
     }
-    out
+    let shore = if taken.is_empty() { rivers } else { taken.or(&rivers) };
+    (out, shore)
 }
 
 /// Terrain models are flat where they saw a lake, so its level is the height

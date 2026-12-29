@@ -256,14 +256,14 @@ fn a_lake_is_as_high_in_the_next_unit() {
     };
     let home = inputs.frame;
     tilt(&mut inputs.terrain, &|p| p);
-    let own = land::water(&inputs, &Ground::new(&home, &inputs.terrain));
+    let (own, _) = land::water(&inputs, &Ground::new(&home, &inputs.terrain));
     let level = |water: &[(Shape, f64)], p: P| water.iter().find(|w| w.0.contains(p)).map(|w| w.1).unwrap();
     for (dx, dy, edge) in [(0, 1, P::new(0., -half)), (1, 0, P::new(half, 0.))] {
         let mut other = seen_from(&inputs, next(&home, dx, dy));
         let there = |p: P| { let (lat, lon) = home.unproject(p); other.frame.project(lat, lon) };
         let back = |p: P| { let (lat, lon) = next(&home, dx, dy).unproject(p); home.project(lat, lon) };
         tilt(&mut other.terrain, &back);
-        let theirs = land::water(&other, &Ground::new(&other.frame, &other.terrain));
+        let (theirs, _) = land::water(&other, &Ground::new(&other.frame, &other.terrain));
         for i in 0..160 {
             let along = -half + 7. + (2. * half - 14.) * f64::from(i) / 160.;
             let p = if dx == 0 { edge + P::new(along, 0.1) } else { edge + P::new(0.1, along) };
@@ -273,6 +273,26 @@ fn a_lake_is_as_high_in_the_next_unit() {
     // And level enough: 9 cm from end to end here.
     let levels: Vec<f64> = own.iter().map(|w| w.1).collect();
     assert!(levels.iter().fold(0f64, |a, h| a.max((h - 400.).abs())) < 0.12);
+}
+
+#[test]
+fn the_bank_of_a_sloping_river_ignores_internal_height_steps() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let t = &mut inputs.terrain;
+    for (i, h) in t.heights.iter_mut().enumerate() {
+        let x = t.origin.x + (i % t.columns) as f64 * t.step;
+        *h = (400. + x * 0.017) as f32;
+    }
+    let channel = Polygon::quad([P::new(-440., -93.), P::new(360., 7.), P::new(360., 87.), P::new(-440., -13.)]);
+    add(&mut inputs, 1, &[("natural", "water"), ("water", "river")], Geometry::Area(channel));
+    let (levels, shore) = land::water(&inputs, &Ground::new(&inputs.frame, &inputs.terrain));
+    assert!(levels.len() > 20);
+    let banks = Segments::of(&inputs.frame, &shore);
+    for x in -400..320 {
+        let p = P::new(f64::from(x), f64::from(x) / 8. + 2.);
+        assert!(banks.contains(p) && banks.nearest(p, 35.).is_none(), "false bank at {p}");
+    }
 }
 
 #[test]

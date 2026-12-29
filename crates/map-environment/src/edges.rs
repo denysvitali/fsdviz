@@ -17,10 +17,9 @@ const PLANKS: u32 = 0x8b7a67;
 
 /// Lifts the ground just off a shore to the height of its bank: the grid is
 /// coarser than a quay, which would become a slope.
-pub fn banks(inputs: &Inputs, water: &[(Shape, f64)], ground: &mut Ground) {
-    let all = Shape::union(water.iter().flat_map(|w| w.0.0.iter().cloned()));
-    if all.is_empty() { return; }
-    let shore = Segments::of(&inputs.frame, &all);
+pub fn banks(inputs: &Inputs, footprint: &Shape, ground: &mut Ground) {
+    if footprint.is_empty() { return; }
+    let shore = Segments::of(&inputs.frame, footprint);
     let reach = ground.step * 1.5;
     for i in 0..ground.heights.len() {
         let p = ground.node(i);
