@@ -19,11 +19,17 @@ struct Bank<'a> {
 }
 
 impl Bank<'_> {
+    fn small_exit(&self) -> bool {
+        self.lanes == 2 && (1..=40).contains(&self.speed)
+            && matches!(self.way.tag("highway"), Some("motorway_link" | "trunk_link"))
+            && matches!(self.way.tag("oneway"), Some("yes" | "1" | "true" | "-1"))
+    }
+
     fn plausible(&self) -> bool {
         let w = self.way;
         (2..=24).contains(&self.lanes) && self.speed <= 60
-            && (w.is("toll", "yes") || w.tag("toll").is_none() && self.lanes >= 3
-                && (self.speed > 0 || self.lanes >= 5 && w.is("highway", "motorway_link")))
+            && (w.is("toll", "yes") || w.tag("toll").is_none() && (self.small_exit()
+                || self.lanes >= 3 && (self.speed > 0 || self.lanes >= 5 && w.is("highway", "motorway_link"))))
             && !matches!(w.tag("access"), Some("no" | "private"))
             && !w.is("location", "underground") && !w.is("indoor", "yes")
             // Require additional evidence for building passages. A
@@ -89,10 +95,14 @@ impl Site<'_> {
     fn eligible(&self) -> bool {
         let span = self.span();
         // A disused row of gates can still have its roof across two
-        // ordinary through lanes. Require a widened bank beneath it.
+        // ordinary through lanes. Accept a small bank only on slow
+        // one-way links with a roof sized for that bank. Allow for
+        // six metres per lane and four metres at either eave.
+        let compact = self.banks[0].lanes == 2 && self.banks.iter().all(|b| b.way.tag("highway").is_some_and(|h| h.ends_with("_link")))
+            && span.x <= 8. + 6. * self.banks.iter().map(|b| f64::from(b.lanes)).sum::<f64>();
         !self.other_use && (4. ..=35.).contains(&span.y) && span.x > span.y
             && span.x >= 2.8 * f64::from(self.banks[0].lanes)
-            && self.banks.iter().any(|b| b.lanes >= 3 && b.plausible())
+            && self.banks.iter().any(|b| (b.lanes >= 3 || compact && b.small_exit()) && b.plausible())
             && !self.roof.is("disused", "yes") && !self.roof.is("abandoned", "yes")
             && !self.roof.is("amenity", "fuel")
     }
@@ -228,6 +238,19 @@ mod tests {
         assert_eq!(f.evidence, Evidence::Inferred);
         assert!(f.is("barrier", "toll_booth"));
         assert!(matches!(f.geometry, Geometry::Point(p) if p.length() < 0.01));
+    }
+
+    #[test]
+    fn a_small_slow_exit_is_distinct_from_a_former_mainline_plaza() {
+        for (tags, count) in [
+            ("lanes=2", 1), ("lanes=2 toll=no", 0), ("lanes=2 oneway=no", 0),
+            ("lanes=2 maxspeed=80", 0), ("lanes=2 highway=motorway toll=yes", 0),
+        ] {
+            let mut inputs = plaza(tags);
+            inputs.features[0].geometry = Geometry::Area(Polygon::rectangle([P::new(-5., -8.), P::new(5., 8.)]));
+            recognize_plazas(&mut inputs);
+            assert_eq!(inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")).count(), count, "{tags}");
+        }
     }
 
     #[test]
