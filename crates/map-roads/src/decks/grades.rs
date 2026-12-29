@@ -18,9 +18,49 @@ struct Line<'a> {
 pub(super) struct Group<'a> {
     lines: Vec<Line<'a>>,
     junctions: Vec<Vec<Point>>,
+    ties: Vec<(Point, Point, f64)>,
     ends: Vec<Point>,
     // Maximum change in height between each pair of ground connections.
     rises: Vec<(Point, Point, f64)>,
+}
+
+/// At a shallow exit the shared asphalt continues for some distance
+/// after the graph forks. Bound the height difference between matching
+/// sections until the outside edges separate, allowing the usual rise
+/// for the longitudinal offset of two samples.
+fn shared_pavement(decks: &Decks, lines: &[Line<'_>], junction: &[Point]) -> Vec<(Point, Point, f64)> {
+    let mut out = vec![];
+    for (idx, &(a, start)) in junction.iter().enumerate() {
+        let main = &decks.chains[lines[a].index];
+        for &(b, join) in &junction[..idx] {
+            let exit = &decks.chains[lines[b].index];
+            if lines[a].bridge != lines[b].bridge || a == b || (!main.highway(decks.net) && !exit.highway(decks.net)) { continue; }
+            let m = decks.net.frame.metre(main.line[start]);
+            let rate = lines[a].grade.max(lines[b].grade);
+            for da in [-1isize, 1] {
+                for db in [-1isize, 1] {
+                    let (mut i, mut j) = (start, join);
+                    while let (Some(x), Some(y)) = (i.checked_add_signed(da), j.checked_add_signed(db)) {
+                        if x >= main.line.len() || y >= exit.line.len() { break; }
+                        let u = (main.line[x] - main.line[i]).normalize_or_zero();
+                        let v = (exit.line[y] - exit.line[j]).normalize_or_zero();
+                        if u.dot(v) < 0.65 { break; }
+                        let left = &decks.net.roads[main.road_at(i.min(x))];
+                        let right = &decks.net.roads[exit.road_at(j.min(y))];
+                        if left.layer != right.layer { break; }
+                        let along = (u + v).normalize();
+                        let dx = main.line[x] - exit.line[y];
+                        if dx.perp_dot(along).abs() > (left.width + right.width) / 2. + m { break; }
+                        if (main.stations[x] - main.stations[start]).abs() > 120. * m { break; }
+                        let rise = rate * dx.dot(along).abs() + 0.035;
+                        out.push(((a, x), (b, y), rise));
+                        if dx.dot(along) <= 0. { i = x; } else { j = y; }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Chain {
@@ -82,8 +122,9 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
             let grade = if c.highway(net) { GRADE } else { 0.14 };
             lines.push(Line { index, at: &c.stations, grade: grade / net.frame.metre(c.line[0]), bridge });
         }
+        let ties = links.values().flat_map(|j| shared_pavement(decks, &lines, j)).collect();
         let mut group = Group {
-            lines, junctions: links.into_values().collect(), ends: heads.iter().map(|h| h.1).collect(), rises: vec![],
+            ties, lines, junctions: links.into_values().collect(), ends: heads.iter().map(|h| h.1).collect(), rises: vec![],
         };
         // Give short spans some room to meet their approaches, including
         // where the path between them passes through a fork. Never grade
@@ -231,10 +272,10 @@ impl Group<'_> {
         self.lines.iter().map(|l| vec![f64::INFINITY; l.at.len()]).collect()
     }
 
-    /// Lowest upper bound reachable at each station. Each sweep crosses
-    /// one more junction. Negate the heights for the highest lower bound.
+    /// Lowest upper bound reachable at each station. Each sweep can cross
+    /// one more junction or link between overlapping decks. Negate the heights for the highest lower bound.
     fn spread(&self, z: &mut [Vec<f64>], scale: f64) {
-        for _ in 0..=self.junctions.len() {
+        for _ in 0..=self.junctions.len() + self.ties.len() {
             for (line, values) in self.lines.iter().zip(z.iter_mut()) {
                 let rise = |k: usize| scale * line.grade * (line.at[k] - line.at[k - 1]);
                 for k in 1..values.len() {
@@ -250,6 +291,11 @@ impl Group<'_> {
                 for &(c, k) in junction {
                     if h < z[c][k] { z[c][k] = h; changed = true; }
                 }
+            }
+            for &((a, i), (b, j), rise) in &self.ties {
+                let step = rise * scale;
+                if z[a][i] + step < z[b][j] { z[b][j] = z[a][i] + step; changed = true; }
+                else if z[b][j] + step < z[a][i] { z[a][i] = z[b][j] + step; changed = true; }
             }
             if !changed { break; }
         }

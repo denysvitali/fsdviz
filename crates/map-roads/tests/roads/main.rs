@@ -1903,3 +1903,27 @@ fn a_skew_ramp_climbing_from_a_tunnel_clears_the_link_beneath_it() {
         assert!(gap > 4.7, "ramp at {p}: {gap}");
     }
 }
+
+#[test]
+fn the_lanes_of_a_shallow_fork_share_one_height_until_the_decks_separate() {
+    for tags in ["bridge=yes layer=1", "tunnel=yes layer=-1"] {
+        let mut place = Place::new(|p| 400. + (p.y * 0.4).clamp(0., 8.));
+        let highway = format!("highway=motorway {tags}");
+        place.way(&format!("{highway} lanes=3"), &[[-160., 0.], [0., 0.]])
+            .way(&format!("{highway} lanes=2"), &[[0., 0.], [40., 0.], [160., 0.]])
+            .way(&format!("highway=motorway_link {tags} lanes=1"), &[[0., 0.], [40., 5.], [95., 24.], [160., 24.]])
+            .way("highway=motorway lanes=3", &[[-260., 0.], [-160., 0.]])
+            .way("highway=motorway lanes=2", &[[160., 0.], [260., 0.]])
+            .way("highway=motorway_link lanes=1", &[[160., 24.], [260., 24.]]);
+        let (roads, ground) = place.build();
+        check(&roads, &ground);
+        check_motorway_grades(&roads);
+        let deck = |p| roads.decks.iter().find(|d| d.asphalt.contains(p)).unwrap();
+        let ramp = deck(P::new(100., 24.));
+        for x in [8., 16., 24.] {
+            let p = P::new(x, x / 8.);
+            let step = ramp.height(p) - deck(p).height(p);
+            assert!(step.abs() < 0.2, "{tags} step {step} at {p}");
+        }
+    }
+}
