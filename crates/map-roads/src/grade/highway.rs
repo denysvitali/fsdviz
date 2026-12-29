@@ -211,9 +211,15 @@ impl Profile {
         for layer in layers {
             let owner = ground.cuts.iter().position(|c| Some(c.id) == layer);
             if layer.is_some() && owner.is_none() { continue; }
-            // Leave room for the 5 cm cut rim, also at the butt cap
-            // where the motorway continues onto a bridge.
-            let claim = self.strips(|i| self.samples[i].highway && sunk.cut[i] == layer, width).buffer(0.1);
+            // A strip stops at its last sample. Include the first exposed
+            // sample at each mouth or the run between the two strips can
+            // fall into the opposite carriageway's cut. Keep room for the
+            // 5 cm rim, including at a butt cap leading onto a bridge.
+            let claim = self.strips(|i| {
+                self.samples[i].highway && (sunk.cut[i] == layer
+                    || layer.is_some() && sunk.cut[i].is_none()
+                        && self.links[i].iter().any(|&(j, _)| self.samples[j].highway && sunk.cut[j] == layer))
+            }, width).buffer(0.1);
             let surface = layer.is_none() && !portals.is_empty();
             if claim.is_empty() && !surface { continue; }
             let bounds = claim.bounds();
@@ -698,6 +704,37 @@ mod tests {
             assert!((ground.floor(lane) - 405.).abs() < 0.05);
             assert!((ground.floor(street) - 400.).abs() < 0.05);
         }
+    }
+
+    #[test]
+    fn the_last_run_before_a_cut_stays_clear_of_the_opposite_carriageway() {
+        let mut inputs = fixture::town();
+        let road = |id, y, x| {
+            let mut r = way(id, "motorway", "11.25", vec![
+                (2 * id, P::new(x, y)), (2 * id + 1, P::new(-x, y)),
+            ]);
+            r.tags.insert("lanes".into(), "3".into());
+            r
+        };
+        inputs.features = vec![road(1, 0., -60.), road(2, 9., 60.)];
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &ground);
+        // Only the return carriageway is in a cut west of the origin.
+        // East of it both carriageways have their own cuts.
+        let cut = profile.samples.iter().map(|s| {
+            if s.at.y > 4. { Some(0) } else { (s.at.x >= 0.).then_some(1) }
+        }).collect();
+        let sunk = Sunk { cut, apart: vec![false; profile.samples.len()], ends: vec![vec![], vec![]] };
+        for id in 0..2 {
+            let strip = profile.outline(|i| sunk.cut[i] == Some(id));
+            ground.cuts.push(Cut::new(id, strip, Default::default()));
+        }
+        let arm = profile.runs.iter().find(|r| sunk.cut[r.a] != sunk.cut[r.b]).unwrap();
+        let p = (profile.samples[arm.a].at + profile.samples[arm.b].at) / 2.;
+        assert!(ground.cuts[0].contains(p + P::Y * 3.75));
+        profile.reserve_lanes(&mut ground, &sunk);
+        assert!(!ground.cuts[0].contains(p + P::Y * 3.75));
+        assert!(ground.cuts[0].contains(p + P::Y * (9. - 3.75)));
     }
 
     #[test]
