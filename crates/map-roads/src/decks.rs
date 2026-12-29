@@ -65,9 +65,34 @@ struct Pass {
     under: f64,
     line: usize,
     at: P,
-    /// For a parallel street, the part of the pavement under this
-    /// segment of slab. The street centre can be outside the slab.
+    /// Two cross sections of the pavement under the slab. A crest
+    /// on an outer lane can be well above the street centre.
     footprint: Option<[P; 4]>,
+}
+
+/// The limits of a short strip of street, including both kerbs.
+fn street_strip(road: &Road, start: f64, end: f64) -> Option<[P; 4]> {
+    let section = |s| {
+        let (p, dir) = geom::at(&road.line, s)?;
+        let side = dir.perp() * (road.width / 2.);
+        Some([p - side, p + side])
+    };
+    let [a, b] = section(start)?;
+    let [c, d] = section(end)?;
+    Some([a, b, c, d])
+}
+
+fn bridge_areas(inputs: &Inputs) -> Vec<&Polygon> {
+    inputs.features.iter().filter(|f| f.is("man_made", "bridge")).filter_map(|f| {
+        if let Geometry::Area(p) = &f.geometry { Some(p) } else { None }
+    }).collect()
+}
+
+/// Use the same mapped spans for clearance and the finished slab.
+fn mapped_bridge(line: &[P], area: &Polygon) -> Option<Shape> {
+    let whole = Shape::from(area.clone());
+    let inside: f64 = whole.clip(line, true).iter().map(|l| geom::length(l)).sum();
+    (inside >= geom::length(line) * 0.5).then_some(whole)
 }
 
 fn joined_at(a: &Road, b: &Road, at: P) -> bool {
@@ -79,6 +104,8 @@ struct Decks<'a> {
     net: &'a Network,
     chains: Vec<Chain>,
     passes: Vec<Vec<Pass>>,
+    /// Local bridges with a motorway overhead and their own streets below.
+    middle: BTreeSet<usize>,
     /// Nodes where a deck meets the ground.
     heads: BTreeSet<u64>,
     /// The room in each that is a tunnel.
@@ -147,8 +174,8 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
     }
     let (mut shapes, joins) = decks.shapes();
     let mut levels = decks.levels(&ground, &groups, &joins);
-    // Fitting a cut or the approaches of a bridge can lower the road
-    // over a tunnel. Settle those lower approaches against the new roof.
+    // Fitting a cut or a bridge approach can lower the road over a
+    // tunnel or the middle deck in a stack. Settle the levels underneath.
     for below in [false, true] {
         let cuts = grades::corrections(&decks, &ground, &levels, profile, below);
         if cuts.is_empty() { break; }
@@ -319,9 +346,46 @@ impl<'a> Decks<'a> {
             let sign = roads().filter_map(|r| tags::metres(known.get(&r.id)?.tag("maxheight")?, 1.6, 9.)).reduce(f64::min);
             sign.map_or(usual, |h| { let low = (h + 0.2).min(usual.inside.max(Bore::STREET.low)); Bore { inside: low.max(usual.inside.min(h + 0.8)), low } })
         }).collect();
-        let mut it = Self { net, chains, passes: vec![], heads, bores, next, inputs };
+        let mut it = Self { net, chains, passes: vec![], middle: BTreeSet::new(), heads, bores, next, inputs };
         it.passes = it.passes();
+        it.middle = grades::middle_bridges(&it);
+        it.streets_below();
         it
+    }
+
+    /// The middle bridge must clear the street under its whole slab,
+    /// including sidewalks and any wider mapped bridge outline.
+    fn streets_below(&mut self) {
+        if self.middle.is_empty() { return; }
+        let mapped = bridge_areas(self.inputs);
+        for &c in &self.middle {
+            let chain = &self.chains[c];
+            for pass in &mut self.passes[c] {
+                let Some(street) = self.net.roads.get(pass.line) else { continue };
+                let k = chain.stations.partition_point(|&s| s < pass.station).saturating_sub(1).min(chain.line.len() - 2);
+                let road = &self.net.roads[chain.road_at(k)];
+                let at = geom::project(&street.line, pass.at).0;
+                let Some((_, across)) = geom::at(&street.line, at) else { continue };
+                let along = (chain.line[k + 1] - chain.line[k]).normalize_or_zero();
+                let extra = road.left.sidewalk.max(road.right.sidewalk) + EDGE;
+                let half = pass.under + extra / along.perp_dot(across).abs().max(0.3);
+                let (mut start, mut end) = (at - half, at + half);
+                for area in mapped.iter().filter(|area| area.contains(pass.at)) {
+                    let Some(whole) = mapped_bridge(&chain.line, area) else { continue };
+                    for line in whole.clip(&street.line, true) {
+                        let [first, .., last] = line.as_slice() else { continue };
+                        let [a, b] = [first, last].map(|&p| geom::project(&street.line, p).0);
+                        if a.min(b) <= at && at <= a.max(b) {
+                            start = start.min(a.min(b));
+                            end = end.max(a.max(b));
+                        }
+                    }
+                }
+                pass.under = pass.under.max(at - start).max(end - at);
+                let reach = 24. * self.net.frame.metre(pass.at);
+                pass.footprint = street_strip(street, start.max(at - reach), end.min(at + reach));
+            }
+        }
     }
 
     /// What each deck crosses. A continuous bore can change layer
@@ -428,10 +492,13 @@ impl<'a> Decks<'a> {
                 let under = (b - a).abs() / 2.;
                 let half = under * cos + street.width / 2. * sin;
                 let k = chain.stations.partition_point(|&s| s < station).saturating_sub(1);
-                let width = self.net.roads[chain.road_at(k)].width;
+                let deck = &self.net.roads[chain.road_at(k)];
                 let lateral = under * sin + street.width / 2. * cos;
-                if (at - p).dot(along).abs() > half || (at - p).perp_dot(along).abs() > width / 2. + lateral { break; }
-                out.push(Pass { station, half, under, line, at, footprint: None });
+                if (at - p).dot(along).abs() > half || (at - p).perp_dot(along).abs() > deck.width / 2. + lateral { break; }
+                let footprint = if deck.structure == Structure::Bridge && chain.highway(self.net) {
+                    street_strip(street, a.min(b), a.max(b))
+                } else { None };
+                out.push(Pass { station, half, under, line, at, footprint });
                 left -= (b - a).abs();
                 a = b;
             }
@@ -1111,7 +1178,7 @@ impl<'a> Decks<'a> {
     /// Bridges side by side are one structure if the map says so, or if hardly
     /// anything is between them: what is left there becomes part of a deck.
     fn join(&self, levels: &[Vec<f64>], shapes: &mut [[Shape; 2]]) {
-        let mapped: Vec<&Polygon> = self.inputs.features.iter().filter(|f| f.is("man_made", "bridge")).filter_map(|f| match &f.geometry { Geometry::Area(p) => Some(p), _ => None }).collect();
+        let mapped = bridge_areas(self.inputs);
         let bridges: Vec<usize> = (0..shapes.len()).filter(|&c| self.sign(c) > 0.).collect();
         let height = |c: usize, p: P| interpolate(&self.chains[c].stations, &levels[c], geom::project(&self.chains[c].line, p).0);
         // Not beyond a deck's ends, where the ground takes over.
@@ -1128,10 +1195,7 @@ impl<'a> Decks<'a> {
             let mut more = vec![];
             let line = &self.chains[c].line;
             for area in mapped.iter().filter(|a| geom::overlaps(a.bounds(), [lo, hi])) {
-                let whole = Shape::from((*area).clone());
-                let inside: f64 = whole.clip(line, true).iter().map(|l| geom::length(l)).sum();
-                if inside < geom::length(line) * 0.5 { continue; }
-                more.extend(whole.0);
+                if let Some(whole) = mapped_bridge(line, area) { more.extend(whole.0); }
             }
             if more.is_empty() && slots.is_empty() { continue; }
             let taken = Shape::union(near.iter().flat_map(|&o| shapes[o][0].0.iter().cloned()));

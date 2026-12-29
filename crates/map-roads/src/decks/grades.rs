@@ -78,7 +78,7 @@ impl Chain {
 
 /// A local bridge or underpass can obstruct the motorway it crosses.
 fn affects_highway(decks: &Decks, c: usize) -> bool {
-    decks.chains[c].highway(decks.net) || decks.passes[c].iter().any(|pass| {
+    decks.chains[c].highway(decks.net) || decks.middle.contains(&c) || decks.passes[c].iter().any(|pass| {
         match decks.net.roads.get(pass.line) {
             Some(road) => matches!(tags::kind(&road.class), "motorway" | "trunk"),
             None => decks.chains[pass.line - decks.net.roads.len()].highway(decks.net),
@@ -95,6 +95,14 @@ fn bridges<'a>(decks: &'a Decks) -> impl Iterator<Item = (usize, &'a Pass, usize
             (decks.chains[c].highway(decks.net) || decks.chains[o].highway(decks.net)).then_some((c, pass, o))
         })
     })
+}
+
+/// Only the upper bridge records the crossing. The grade fit and the
+/// street cuts must also see it from the lower bridge.
+pub(super) fn middle_bridges(decks: &Decks) -> BTreeSet<usize> {
+    bridges(decks).map(|(_, _, o)| o).filter(|&o| {
+        !decks.chains[o].highway(decks.net) && decks.passes[o].iter().any(|p| p.line < decks.net.roads.len())
+    }).collect()
 }
 
 /// A ramp and a neighbouring lane can share one bridge for the
@@ -414,8 +422,9 @@ pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], p
     for (c, chain) in decks.chains.iter().enumerate() {
         if !affects_highway(decks, c) { continue; }
         let highway = chain.highway(decks.net);
+        let middle = decks.middle.contains(&c);
         let sign = decks.sign(c);
-        if below && sign > 0. { continue; }
+        if below && sign > 0. && !middle { continue; }
         for pass in &decks.passes[c] {
             let goal = if let Some(o) = pass.line.checked_sub(decks.net.roads.len()) {
                 if sign > 0. { continue; }
@@ -424,7 +433,7 @@ pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], p
                 -target - 0.12
             } else {
                 let road = &decks.net.roads[pass.line];
-                if !highway && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
+                if !highway && !middle && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
                 // Deepening a cut that contains an abutment or portal
                 // can pull both roads down together.
                 let independent = || ground.cuts.iter().find(|cut| cut.contains(pass.at)
@@ -567,6 +576,56 @@ fn a_crest_on_the_cut_floor_can_lie_inside_the_overlapping_lane() {
     ground.cuts.push(Cut::new(0, strip.into(), [(peak, 403.)].into()));
     assert!(ground.floor(pass.at) < 402.);
     assert!((street(&decks, &ground, pass, 1.) - 403.).abs() < 1e-6);
+}
+
+#[test]
+fn a_shallow_crossing_clears_the_high_kerb_between_stations() {
+    let inputs = super::tests::roads(&[
+        ("highway=motorway lanes=3 width=12 bridge=yes layer=1", &[[-90, 0], [90, 0]]),
+        ("highway=primary lanes=2 width=8", &[[-90, -45], [90, 45]]),
+    ]);
+    let net = crate::graph::build(&inputs);
+    let decks = Decks::new(&net, &inputs);
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    ground.heights[Ground::NODES * Ground::NODES / 2 + 1] = 403.;
+    let highest = decks.passes[0].iter().map(|p| street(&decks, &ground, p, 1.)).fold(0., f64::max);
+    assert!((highest - 403.).abs() < 1e-6);
+}
+
+#[test]
+fn the_street_under_a_middle_bridge_clears_the_whole_mapped_slab() {
+    use map_core::{Cut, Geometry, Polygon};
+    let mut inputs = super::tests::roads(&[
+        ("highway=motorway bridge=yes layer=2", &[[-180, 18], [180, 18]]),
+        ("highway=tertiary bridge=yes layer=1 lanes=1 width=4", &[[0, -12], [0, 42]]),
+        ("highway=primary lanes=2 width=8", &[[-120, 0], [120, 0]]),
+        ("man_made=bridge", &[[-10, -13], [10, 43]]),
+    ]);
+    inputs.features.last_mut().unwrap().geometry = Geometry::Area(Polygon::rectangle([P::new(-10., -13.), P::new(10., 43.)]));
+    let net = crate::graph::build(&inputs);
+    let decks = Decks::new(&net, &inputs);
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let profile = Profile::new(&net, &inputs, &ground);
+    // The crest is beyond the tagged lane and the sidewalk, still
+    // underneath the mapped bridge. Only the motorway sees both decks.
+    ground.heights[Ground::NODES * Ground::NODES / 2 + 1] = 402.;
+    let levels: Vec<_> = decks.chains.iter().map(|c| vec![403.; c.line.len()]).collect();
+    let mut common = levels.clone();
+    let mut local = levels.clone();
+    crossings(&decks, &ground, &mut common, &mut local, &mut vec![vec![]; levels.len()], false);
+    let k = decks.chains[0].sample(12.);
+    assert!(common[0][k] >= 402. + CLEAR && local[0][k] >= 402. + CLEAR);
+
+    // If the fixed approach keeps the middle deck at 403 m, the
+    // street must supply the missing four metres instead.
+    let cuts = corrections(&decks, &ground, &levels, &profile, false);
+    assert_eq!(cuts.len(), 2);
+    assert!(cuts.values().all(|d| (d - 4.).abs() < 1e-6));
+    assert!(corrections(&decks, &ground, &levels, &profile, true).is_empty());
+    // Only a separate cut can safely be deepened after the refit.
+    let strip = Polygon::rectangle([P::new(-30., -5.), P::new(30., 5.)]);
+    ground.cuts.push(Cut::new(0, strip.into(), Default::default()));
+    assert_eq!(corrections(&decks, &ground, &levels, &profile, true), cuts);
 }
 
 #[test]
