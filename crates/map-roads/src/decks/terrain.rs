@@ -1,6 +1,11 @@
 use super::{Chain, Decks, GRADE, RISE, ROUND, STEP};
 use map_core::{Frame, Ground, MARGIN, P};
 
+pub(super) fn on_grid(ground: &Ground, p: P) -> bool {
+    let far = ground.origin + ground.step * (Ground::NODES - 1) as f64;
+    p.cmpge(ground.origin).all() && p.cmple(far).all()
+}
+
 /// The ground is piecewise linear. A sharp peak between two deck
 /// stations can lie on any of the three families of triangle edges.
 fn triangle_edges(ground: &Ground, line: [P; 2], cuts: &mut Vec<f64>) {
@@ -27,11 +32,10 @@ impl Decks<'_> {
         let chain = &self.chains[c];
         let n = chain.stations[chain.stations.len() - 1];
         let tunnel = self.sign(c) < 0.;
-        let far = ground.origin + ground.step * (Ground::NODES - 1) as f64;
         let mut previous: Option<(P, f64)> = None;
         let mut cuts = vec![];
         for (&p, &s) in chain.line.iter().zip(&chain.stations) {
-            if !p.cmpge(ground.origin).all() || !p.cmple(far).all() {
+            if !on_grid(ground, p) {
                 previous = None;
                 continue;
             }
@@ -129,6 +133,10 @@ fn a_remote_hillside_cannot_change_the_grade_at_the_edge() {
         let mut inputs = roads(&[
             (tags, &[[-900, -450], [2500, 1250]]),
             ("highway=secondary", &[[-20, 40], [20, -40]]),
+            // The second street crosses beyond the grid. The far bank
+            // also has a mapped approach, but only a reference height.
+            ("highway=secondary", &[[700, 10], [1750, 1060]]),
+            ("highway=motorway", &[[2500, 1250], [2700, 1350]]),
         ]);
         let Geometry::Line(nodes) = &inputs.features[0].geometry else { unreachable!() };
         let reference = |x: f64| 400. + 0.01 * x;
@@ -147,6 +155,7 @@ fn a_remote_hillside_cannot_change_the_grade_at_the_edge() {
         let deck = &network.decks[0];
         let clearance = if sign > 0. { CLEAR } else { deck.bore.depth() };
         assert!(sign * (deck.height(P::ZERO) - ground.floor(P::ZERO)) >= clearance);
+        assert!((deck.height(P::new(2500., 1250.)) - reference(2500.)).abs() < 0.001);
         for offset in [-40., 0., 40.] {
             let x = inputs.frame.side / 2. + offset;
             let z = deck.height(P::new(x, x / 2.));

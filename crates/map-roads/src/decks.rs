@@ -126,6 +126,11 @@ pub(super) fn shared_bores(inputs: &Inputs, net: &Network) -> Vec<[usize; 2]> {
 
 pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, pairs: &[[usize; 2]], notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
     let mut decks = Decks::new(net, inputs);
+    // A street too can extend far beyond the shaped ground. Keep its
+    // crossings where the street has a real floor, and all deck pairs.
+    for passes in &mut decks.passes {
+        passes.retain(|p| p.line >= net.roads.len() || terrain::on_grid(bare, p.at));
+    }
     let floors = grades::align(&mut decks, pairs);
     let groups = grades::groups(&decks, profile, &floors);
     let mut ground = profile.shape(bare);
@@ -677,15 +682,17 @@ impl<'a> Decks<'a> {
             let place = left.iter().position(|&c| ready(c)).unwrap_or(0);
             let c = left.remove(place);
             let chain = &self.chains[c];
-            let end = |node: u64, p: P| on.get(&node).copied().filter(|_| !self.heads.contains(&node)).unwrap_or_else(|| ground.floor(p));
-            let mut ends = [end(chain.from, chain.line[0]), end(chain.to, chain.line[chain.line.len() - 1])];
-            if let Some(reference) = self.reference(c) {
-                // An end of the local chain can be an ordinary way split
-                // on the deck. Only a portal or abutment meets the ground.
-                for (i, node) in [chain.from, chain.to].into_iter().enumerate() {
-                    if !self.heads.contains(&node) && !on.contains_key(&node) { ends[i] = reference[i]; }
-                }
-            } else if self.sign(c) < 0. {
+            let reference = self.reference(c);
+            let end = |i: usize, node: u64, p: P| {
+                // Only a portal or abutment meets the ground. At a way
+                // split or beyond the grid use the span's known grade.
+                if self.heads.contains(&node) {
+                    if terrain::on_grid(ground, p) { return ground.floor(p); }
+                } else if let Some(&height) = on.get(&node) { return height; }
+                reference.map_or_else(|| ground.floor(p), |h| h[i])
+            };
+            let mut ends = [end(0, chain.from, chain.line[0]), end(1, chain.to, chain.line[chain.line.len() - 1])];
+            if reference.is_none() && self.sign(c) < 0. {
                 // A garage's far end is as deep as its entrance.
                 let blind = [chain.from, chain.to].map(|n| self.net.arms[&n].len() == 1);
                 for (i, p) in [(0, chain.line[0]), (1, chain.line[chain.line.len() - 1])] {
