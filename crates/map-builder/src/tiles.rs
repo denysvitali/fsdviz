@@ -31,6 +31,11 @@ struct Cover {
     cuts: Vec<(usize, Layers)>,
 }
 
+struct Banks {
+    shore: shore::Banks,
+    bridges: solid::Abutments,
+}
+
 /// What a surface is made of where it is too steep for that.
 fn steep(material: Material) -> Material {
     match material {
@@ -69,7 +74,6 @@ pub struct World<'a> {
     hoods: Vec<Shape>,
     galleries: Vec<solid::Gallery>,
     bridge_beds: Vec<solid::BridgeBed>,
-    abutments: solid::Abutments,
     shelters: solid::Shelters,
     gantries: Vec<map_environment::TollGantry>,
     planted: Shape,
@@ -81,7 +85,7 @@ pub struct World<'a> {
     pub pools: Pools,
     pub pitches: Pitches,
     pub grounds: Grounds,
-    banks: shore::Banks,
+    banks: Banks,
 }
 
 /// Narrower than anyone plants: where a surveyed kerb and a road's assumed
@@ -281,9 +285,9 @@ impl<'a> World<'a> {
         let mut gantries = map_environment::toll_gantries(inputs, roads, ground);
         gantries.retain(|span| span.clear(environment));
         solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
-        let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
+        let banks = Banks { shore: shore::Banks::surveyed(inputs, roads, &environment.water), bridges: abutments };
         let landings = solid::Landing::collect(&around, &surface, |b| !landmarks.replaces(b));
-        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, bridge_beds, abutments, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, bridge_beds, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -301,7 +305,7 @@ impl<'a> World<'a> {
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, &self.bridge_beds, &self.landings, |p| if walks.contains(p) { RAISED } else { 0. });
-        self.abutments.draw(&mut meshes, &local, &surface, self.roads);
+        self.banks.bridges.draw(&mut meshes, &local, &surface, self.roads);
         let area = local.shape();
         let pavement: Vec<_> = self.roads.decks.iter().zip(&self.hoods).zip(&self.galleries).map(|((deck, open), gallery)| {
             solid::deck(&mut meshes, &local, &surface, deck, (open, gallery), self.roads, (&cover.ground[1].2, &self.barriers.approaches))
@@ -532,7 +536,7 @@ impl<'a> World<'a> {
             if part.is_empty() { continue; }
             let out = mesh(meshes, Material::Water);
             let pool = self.pools.water(index, out, local, &part, *level);
-            if !pool { self.banks.draw(out, local, &part, *level); }
+            if !pool { self.banks.shore.draw(out, local, &part, *level); }
             wet.push((part, *level, pool));
         }
         self.pools.decks(meshes, local, surface, &mut rest);
@@ -567,8 +571,8 @@ impl<'a> World<'a> {
         for (material, raise, shape) in &layers[WALKS + 1..] {
             spread(meshes, local, surface, &mut rest, *material, *raise, shape, &height, Some(&self.banks));
         }
-        spread(meshes, local, surface, &mut rest, Material::Land, 0., &local.shape(), &height, None);
-        solid::shore(meshes, local, surface, &wet, &self.environment.water, &|p| self.banks.profile(p, height(p)).0);
+        spread(meshes, local, surface, &mut rest, Material::Land, 0., &local.shape(), &height, Some(&self.banks));
+        solid::shore(meshes, local, surface, &wet, &self.environment.water, &|p| self.banks.shore.profile(p, height(p)).0);
         let cuts: Vec<_> = cover.cuts.iter().map(|c| &self.ground.cuts[c.0].rows).collect();
         if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| !cuts.iter().any(|c| c.contains(p)), &height); }
     }
@@ -798,7 +802,7 @@ impl<'a> World<'a> {
 /// Covers what is left of an area with a material, as far as a shape goes.
 /// Returns that part.
 #[expect(clippy::too_many_arguments)]
-fn spread(meshes: &mut Meshes, local: &Local, surface: &Surface, rest: &mut Shape, material: Material, raise: f64, shape: &Shape, height: &dyn Fn(P) -> f64, banks: Option<&shore::Banks>) -> Shape {
+fn spread(meshes: &mut Meshes, local: &Local, surface: &Surface, rest: &mut Shape, material: Material, raise: f64, shape: &Shape, height: &dyn Fn(P) -> f64, banks: Option<&Banks>) -> Shape {
     // Millimetre slivers between simplified layers aren't worth a face.
     let part = rest.and(shape);
     if part.is_empty() { return part; }
@@ -806,11 +810,22 @@ fn spread(meshes: &mut Meshes, local: &Local, surface: &Surface, rest: &mut Shap
     if material == Material::Unspecified { return part; }
     let bank = steep(material);
     cells(&part, local.rim, surface.step(), &mut |piece| {
-        let material = if bank != material && slope(piece, height) > STEEP { bank } else { material };
+        // On a graded bridge approach neighbouring triangles of one
+        // embankment can lie either side of STEEP. Let the actual cut
+        // and abutment form the concrete face and keep the soil intact.
+        let grade = if bank == material { 0. } else { slope(piece, height) };
+        let material = match (material, banks) {
+            (Material::Land | Material::Grass, Some(b)) if grade > STEEP && piece.iter().any(|&p| b.bridges.soil.contains(p)) => material,
+            // On a grade too steep for a walk, grey pixels can be the
+            // roadway overhead. Keep mapped walks and raised paving.
+            (Material::Paving, Some(b)) if raise == 0. && grade > 0.35 && b.bridges.aerial.contains(piece.iter().sum::<P>() / piece.len() as f64) => Material::Land,
+            _ if grade > STEEP => bank,
+            _ => material,
+        };
         let out = mesh(meshes, material);
         if let Some(banks) = banks.filter(|_| material == Material::Sand) {
             out.mapped_fan(true, piece, |p| {
-                let (h, damp) = banks.profile(p, height(p));
+                let (h, damp) = banks.shore.profile(p, height(p));
                 Vertex { at: local.at(p, h + raise), uv: [damp, 0] }
             }, 0);
         } else {
@@ -1232,6 +1247,35 @@ mod tests {
         roads.sidewalk = strip(-1.4, -0.8).into();
         roads.island = Shape::default();
         (town, roads, ground)
+    }
+
+    #[test]
+    fn an_earth_bank_keeps_its_ground_cover_beside_an_abutment() {
+        let (mut town, roads, mut ground) = bridge_landing();
+        // A single-cell slope steeper than STEEP, continuing well
+        // beyond the bridge. Grass, a grey patch seen from above,
+        // bare earth and a mapped strip of paving over the grey.
+        for i in 0..ground.heights.len() {
+            let p = ground.node(i);
+            if p.x < -5. && p.y > 16. { ground.heights[i] = 391.; }
+        }
+        town.photo = Some(map_core::Photo::new(128, &[[112; 3]; 128 * 128], P::new(96., 32.), glam::DMat2::IDENTITY, 1., 0));
+        let strip = |a, b| Polygon::rectangle([P::new(-80., a), P::new(-5., b)]).into();
+        let mut env = Environment {
+            land: vec![(Material::Paving, strip(16., 19.)), (Material::Grass, strip(13., 15.)), (Material::Paving, strip(17., 19.))],
+            ..Default::default()
+        };
+        let marks = Markings::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let tile = town.frame.tile.descendants(16).find(|&id| map_core::geom::overlaps(town.frame.bounds(id), [P::new(-15., 16.); 2])).unwrap();
+        let triangles = faces(&world, tile);
+        let slope = |x| [14.3, 15.4, 16.5, 17.9].map(|y| {
+            let p = P::new(x, y);
+            let h = ground.at(p);
+            triangles.iter().find(|(_, t)| hit(p.extend(h - 0.02), p.extend(h + 0.02), *t)).unwrap().0
+        });
+        assert_eq!(slope(-13.8), [Material::Grass, Material::Land, Material::Land, Material::Concrete]);
+        assert_eq!(slope(-61.3), [Material::Concrete; 4]);
     }
 
     #[test]

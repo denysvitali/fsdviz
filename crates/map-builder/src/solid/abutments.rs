@@ -3,7 +3,11 @@
 use super::{ends_of, mesh, on_rim, stations, wall, Local, Meshes, Surface, SLAB};
 use map_core::{geom, Deck, Environment, Feature, Geometry, Inputs, Material, Polygon, Road, Roads, Shape, Structure, P};
 
-pub struct Abutments(Vec<(usize, Shape)>);
+pub struct Abutments {
+    parts: Vec<(usize, Shape)>,
+    pub soil: geom::Rows,
+    pub aerial: geom::Rows,
+}
 
 fn fixed_span(f: &Feature) -> bool {
     matches!(f.tag("bridge:structure"), None | Some("beam" | "girder" | "box_girder"))
@@ -147,6 +151,16 @@ fn crossings(inputs: &Inputs, roads: &Roads, bounds: [P; 2]) -> Shape {
 impl Abutments {
     pub fn new(inputs: &Inputs, roads: &Roads, surface: &Surface, env: &Environment, taken: &Shape) -> Self {
         let mut parts = vec![];
+        let mut landings = vec![];
+        // Reach across the graded shoulder and its fade on both roads.
+        let reach = 5. * surface.step();
+        // Aerial paving, when present, precedes the mapped layers.
+        // Reserve mapped crossings independently, including when the
+        // first layer is a real path because the aerial has a gap.
+        let (grey, land) = match env.land.split_first() {
+            Some(((Material::Paving, area), rest)) if inputs.photo.is_some() => (Some(area), rest),
+            _ => (None, env.land.as_slice()),
+        };
         for (i, d) in roads.decks.iter().enumerate() {
             if d.structure != Structure::Bridge { continue; }
             let seat = seat(inputs, roads, d, surface);
@@ -156,8 +170,8 @@ impl Abutments {
             let fixed = [taken, &roads.asphalt, &roads.sidewalk, &roads.island, &roads.toll_slabs].into_iter()
                 .chain(roads.decks.iter().filter(|deck| !std::ptr::eq(*deck, d)).map(|deck| &deck.outline))
                 .chain(surface.ground.cuts.iter().map(|c| &c.shape))
-                .chain(env.land.iter().filter(|(m, _)| matches!(m, Material::Asphalt | Material::Gravel | Material::Rail | Material::Ballast | Material::Pitch | Material::Water)
-                    || *m == Material::Paving && inputs.photo.is_none()).map(|l| &l.1));
+                .chain(land.iter().filter(|(m, _)| matches!(m, Material::Asphalt | Material::Paving | Material::Gravel | Material::Rail
+                    | Material::Ballast | Material::Pitch | Material::Water)).map(|l| &l.1));
             for shape in fixed { part = part.minus(shape); }
             if part.is_empty() { continue; }
             part = part.minus(&crossings(inputs, roads, part.bounds()));
@@ -168,13 +182,29 @@ impl Abutments {
             // between two exclusions cannot carry a bearing.
             part = part.buffer(-0.1);
             part.0.retain(|p| p.area() > 0.8 && p.area() > 0.18 * geom::length(&p.rings[0]));
-            if !part.is_empty() { parts.push((i, part)); }
+            if !part.is_empty() {
+                // Don't let a distant abutment outside another unit's
+                // margin decide how the near bank looks in this one.
+                landings.extend(seat.0.into_iter().filter(|end| {
+                    let [lo, hi] = end.bounds();
+                    part.0.iter().any(|p| geom::overlaps(p.bounds(), [lo - reach, hi + reach]))
+                }));
+                parts.push((i, part));
+            }
         }
-        Self(parts)
+        let area = Shape::union(landings).buffer(reach);
+        let mut aerial = grey.map(|s| s.and(&area)).unwrap_or_default();
+        if !aerial.is_empty() {
+            aerial = aerial.minus(&crossings(inputs, roads, aerial.bounds()));
+            for (_, layer) in land.iter().filter(|l| l.0 == Material::Paving) {
+                aerial = aerial.minus(layer);
+            }
+        }
+        Self { parts, soil: geom::Rows::new(&area), aerial: geom::Rows::new(&aerial) }
     }
 
     pub fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads) {
-        for (index, shape) in &self.0 {
+        for (index, shape) in &self.parts {
             if !geom::overlaps(shape.bounds(), local.rim) { continue; }
             let d = &roads.decks[*index];
             let out = mesh(meshes, Material::Concrete);
