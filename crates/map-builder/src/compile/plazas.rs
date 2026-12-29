@@ -450,6 +450,36 @@ fn a_likely_roof_without_booth_or_lane_tags_needs_both_approaches_in_the_photo()
 }
 
 #[test]
+fn a_matched_single_through_lane_on_each_link_can_serve_a_wider_row() {
+    for (stripes, restriction, expected) in [
+        (true, None, true), (false, None, false),
+        (true, Some(("width", "4")), false), (true, Some(("lanes:forward", "1")), false),
+        (true, Some(("destination:lanes", "Centre")), false), (true, Some(("toll", "no")), false),
+        (true, Some(("lane_markings", "no")), false),
+    ] {
+        let mut inputs = compact(true, stripes);
+        for link in inputs.features.iter_mut().filter(|w| w.is("highway", "motorway_link")) {
+            link.tags.insert("lanes".into(), "1".into());
+            if link.id.number() == 21 {
+                if let Some((key, value)) = restriction { link.tags.insert(key.into(), value.into()); }
+            }
+        }
+        for masked in [false, true] {
+            if masked { inputs.features.retain(|w| !w.toll_stop()); }
+            map_ingest::recognize_plazas(&mut inputs);
+            let stops = inputs.features.iter().filter(|w| w.toll_stop()).count();
+            assert_eq!(stops, if expected || !masked { 2 } else { 0 }, "{restriction:?}");
+            let (roads, _) = map_roads::build(&inputs);
+            assert!(roads.roads.iter().all(|r| r.lanes == 1 && r.width < 4.1));
+            let mut channels = roads.toll_fans.iter().map(|f| f.channels).collect::<Vec<_>>();
+            channels.sort_unstable();
+            if expected { assert_eq!(channels, [3, 5]); }
+            else { assert!(channels.is_empty(), "{restriction:?}"); }
+        }
+    }
+}
+
+#[test]
 fn missing_width_and_count_need_repeated_islands_and_independent_guides() {
     for (noses, stripes, tag) in [(false, true, None), (true, false, None),
         (true, true, Some(("lanes", "1"))), (true, true, Some(("lane_markings", "no"))),

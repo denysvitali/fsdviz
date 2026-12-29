@@ -50,11 +50,8 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
     let (q, other) = geom::at(&b.line, t)?;
     if dir.dot(other) > -0.98 || (q - p).dot(dir).abs() > 8. { return None; }
     if [a, b].iter().all(|r| r.lanes == 1 && r.width_evidence == Evidence::Inferred && r.speed <= 50) {
-        for r in [a, b] {
-            let f = inputs.features.iter().find(|f| f.id == r.id)?;
-            if f.tags.keys().any(|k| k.split(':').any(|s| s == "lanes")) || f.tag("est_width").is_some()
-                || f.is("toll", "no") || matches!(f.tag("access"), Some("private" | "no")) { return None; }
-        }
+        let [first, second] = [a, b].map(|r| inputs.features.iter().find(|f| f.id == r.id));
+        if !map_core::toll_photo::single_approaches([first?, second?]) { return None; }
         let rows = map_core::toll_photo::paired(photo, roof, [(p, dir), (q, other)])?;
         // Keep each through lane on an actual channel while the extra
         // pavement converges back to the original road at either end.

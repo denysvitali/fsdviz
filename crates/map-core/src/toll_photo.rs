@@ -6,7 +6,7 @@
 mod rows;
 mod shared;
 pub use shared::shared;
-pub use rows::{islands, paired, Channels};
+pub use rows::{islands, paired, single_approaches, Channels};
 
 use crate::{Photo, P};
 use glam::DVec3;

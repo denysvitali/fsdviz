@@ -1,8 +1,27 @@
 //! Repeated islands under a single toll canopy. Use both sides of the
 //! roof and the longitudinal paint classifier before filling in a pair
-//! of missing lane counts.
+//! of missing channel counts.
 use super::{dividers, Photo, P};
-use crate::Polygon;
+use crate::{Feature, Polygon};
+
+/// Both links can describe the single lane that continues beyond the
+/// plaza. Preserve those lanes. Only the apron may fan out, and only on
+/// independent evidence from both ends of both banks. A count on just
+/// one side, a width or a lane assignment makes that interpretation unsafe.
+pub fn single_approaches(ways: [&Feature; 2]) -> bool {
+    let counts = ways.map(|w| w.tag("lanes").map(str::trim));
+    if counts == [Some("1"); 2] {
+        if !ways.iter().all(|w| matches!(w.tag("highway"), Some("motorway_link" | "trunk_link"))
+            && w.is("oneway", "yes") && w.tag("maxspeed").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|v| (1..=50).contains(&v))) {
+            return false;
+        }
+    } else if counts != [None; 2] { return false; }
+    ways.iter().all(|w| {
+        !w.tags.keys().any(|k| k != "lanes" && k.split(':').any(|s| s == "lanes" || s == "width"))
+            && w.tag("est_width").is_none() && !w.is("lane_markings", "no")
+            && matches!(w.tag("toll"), None | Some("yes")) && !matches!(w.tag("access"), Some("private" | "no"))
+    })
+}
 
 /// Centres of wide white patches against darker asphalt. The offsets
 /// are positive to the left. Supply the distance to the eave on each

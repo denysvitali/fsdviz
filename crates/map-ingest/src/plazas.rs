@@ -143,17 +143,16 @@ impl Site<'_> {
         map_core::toll_photo::shared(photo, self.outline, ways).is_some()
     }
 
-    /// These links have no tag supporting a particular number of lanes.
-    /// Use the site only to request imagery until both banks are measured.
-    fn uncounted(&self) -> Option<[(P, P); 2]> {
+    /// One through lane on either side says little about the number of
+    /// payment channels. Only request imagery until both banks are measured.
+    fn photo_pair(&self) -> Option<[(P, P); 2]> {
         let [a, b] = self.banks.as_slice() else { return None };
-        if !self.canopy(self.span()) || a.along.dot(b.along) > -0.98 { return None; }
+        if !self.canopy(self.span()) || a.along.dot(b.along) > -0.98
+            || !map_core::toll_photo::single_approaches([a.way, b.way]) { return None; }
         [a, b].iter().all(|r| {
             let w = r.way;
             matches!(w.tag("highway"), Some("motorway_link" | "trunk_link"))
-                && matches!(w.tag("toll"), None | Some("yes")) && w.is("oneway", "yes") && (1..=50).contains(&r.speed)
-                && !w.tags.keys().any(|k| k.split(':').any(|s| s == "lanes" || s == "width"))
-                && !w.is("lane_markings", "no") && w.tag("est_width").is_none() && r.usable()
+                && w.is("oneway", "yes") && (1..=50).contains(&r.speed) && r.usable()
         }).then_some([(a.at, a.along), (b.at, b.along)])
     }
 
@@ -255,9 +254,9 @@ pub(super) fn photo_points(frame: &Frame, features: &[Feature]) -> Vec<P> {
     let mut points = vec![];
     for site in candidates(frame, features) {
         if predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
-        let uncounted = site.uncounted().is_some();
-        if !uncounted && !site.eligible() { continue; }
-        for bank in site.banks.iter().filter(|b| uncounted || b.plausible()) {
+        let pair = site.photo_pair().is_some();
+        if !pair && !site.eligible() { continue; }
+        for bank in site.banks.iter().filter(|b| pair || b.plausible()) {
             if !features.iter().any(|f| f.is("barrier", "toll_booth")
                 && matches!(f.geometry, Geometry::Point(p) if p.distance(bank.at) <= 6. * site.metre)) {
                 points.push(bank.at);
@@ -313,7 +312,7 @@ pub fn recognize_plazas(inputs: &mut Inputs) {
             site.banks.iter().filter(|b| !existing.iter().any(|&(p, _)| matches(p, b))).collect()
         } else {
             if existing.len() > 1 { continue; }
-            let measured = site.uncounted().is_some_and(|ways| inputs.photo.as_ref()
+            let measured = site.photo_pair().is_some_and(|ways| inputs.photo.as_ref()
                 .is_some_and(|photo| map_core::toll_photo::paired(photo, site.outline, ways).is_some()));
             if !measured && !site.eligible() { continue; }
             match existing.as_slice() {
