@@ -269,6 +269,7 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile, pairs: &Floors
         }
         out.push(group);
     }
+    profile.crossing_links();
     out
 }
 

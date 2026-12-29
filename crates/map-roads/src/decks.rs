@@ -1415,6 +1415,44 @@ mod tests {
     }
 
     #[test]
+    fn a_street_can_rejoin_the_motorway_above_its_underpass() {
+        let motorway = "highway=motorway lanes=2 width=7.5";
+        let inputs = roads(&[
+            (motorway, &[[-180, 0], [-20, 0], [-7, 0]]),
+            ("highway=motorway lanes=2 width=7.5 bridge=yes layer=1", &[[-7, 0], [90, 0]]),
+            (motorway, &[[90, 0], [200, 0]]),
+            ("highway=service width=4", &[[-20, 0], [-20, -38], [0, -38], [0, 130]]),
+        ]);
+        let mut net = crate::graph::build(&inputs);
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&net, &inputs, &bare);
+        let street = net.roads.iter().position(|r| r.class == "service").unwrap();
+        // Both roads are already in one cutting, joined by the climb
+        // around the end of the bridge. The street descends another 6 m.
+        let junction = profile.node(net.roads[street].from).unwrap();
+        profile.cut(&[(junction, 0.)], 3.5, 120.);
+        profile.cut(&profile.around(street, P::ZERO), 9.5, LANDING);
+        let (decks, ground) = build(&inputs, &mut net, &mut profile, &bare, &[], &mut vec![]);
+        let bridge = &decks[0];
+        let end = bridge.line[0];
+        assert!((bridge.heights[0] - ground.floor(end)).abs() < 1e-6);
+        assert!(!ground.cuts.iter().any(|cut| cut.contains(end) && cut.contains(P::ZERO)));
+        for x in [-1.5, 0., 1.5] {
+            for y in [-3., 0., 3.] {
+                let p = P::new(x, y);
+                let gap = bridge.height(p) - ground.floor(p);
+                assert!(gap >= 4.1, "only {gap} m at {p}");
+            }
+        }
+        let line = &net.roads[street].line;
+        let at = |s| ground.floor(geom::at(line, s).unwrap().0);
+        for s in 0..geom::project(line, P::ZERO).0 as usize {
+            let rise = at((s + 1) as f64) - at(s as f64);
+            assert!(rise.abs() < 0.16, "climb of {rise} m at {s}");
+        }
+    }
+
+    #[test]
     fn a_service_tunnel_clears_the_floor_of_a_motorway_cut() {
         let inputs = roads(&[
             ("highway=motorway lanes=2", &[[-220, 0], [220, 0]]),

@@ -212,29 +212,30 @@ impl Profile {
         }
         it.extend_approaches();
         it.cuts = vec![0.; it.samples.len()];
-        it.portal_links();
         it
     }
 
-    /// A driveway connecting a low portal to an upper ramp still has to
-    /// climb the full difference in level. Limit the grade along the
-    /// connecting path, keeping unrelated branches out of the solver.
-    fn portal_links(&mut self) {
+    /// A street below a bridge or at a tunnel mouth can climb back to
+    /// the upper road. Once the crossings are known, limit the grade on
+    /// the connecting paths, keeping unrelated branches out of the fit.
+    pub fn crossing_links(&mut self) {
         let mut pairs = BTreeSet::new();
-        for (i, mouth) in self.samples.iter().enumerate().filter(|(_, s)| s.portal && !s.highway) {
+        for (i, lower) in self.samples.iter().enumerate().filter(|(_, s)| (s.portal || s.underneath) && !s.highway) {
             let distance = self.spread_while(&[(i, 0.)], 2. * START, |j| !self.samples[j].highway);
             for (&j, &far) in &distance {
                 if far < RUNOUT { continue; }
                 for &(h, _) in &self.links[j] {
                     let end = &self.samples[h];
-                    if !end.highway || end.at.distance(mouth.at) > START * mouth.metre { continue; }
+                    if !end.highway || end.at.distance(lower.at) > START * lower.metre { continue; }
+                    if !lower.portal && end.head.is_none() { continue; }
                     pairs.insert((j.min(h), j.max(h)));
-                    // Walk back to the portal along the shortest path.
+                    // Two paths can share the climb but start at different
+                    // crossings. Follow each one all the way back.
                     let mut k = j;
                     while let Some(&(prev, _)) = self.links[k].iter().find(|&&(n, d)| {
                         distance.get(&n).is_some_and(|s| s + d <= distance[&k] + 1e-6)
                     }) {
-                        if !pairs.insert((prev.min(k), prev.max(k))) { break; }
+                        pairs.insert((prev.min(k), prev.max(k)));
                         k = prev;
                     }
                 }
@@ -460,7 +461,7 @@ impl Profile {
                 }
             }
         }
-        self.separate_portals(&mut sunk, levels, &index);
+        self.separate_crossings(&mut sunk, levels, &index);
         let mut last = vec![];
         for &i in reach.keys() {
             let Some(id) = sunk.cut[i] else { continue };
@@ -526,23 +527,24 @@ impl Profile {
         (sunk, banks)
     }
 
-    /// A service road can climb from the tunnel approach to a ramp that
-    /// crosses the same tunnel. The two levels are then in one connected
-    /// cut, asking one triangle for two heights. Split at half the rise
-    /// along the connecting road, where the two cuts can share a landing.
-    fn separate_portals(&self, sunk: &mut Sunk, levels: &[f64], index: &Nearby) {
+    /// A street may join the upper road farther along, putting both
+    /// levels in one connected cut. A triangle at a tunnel mouth or
+    /// bridge abutment then needs two heights. Split at half the rise
+    /// on the connecting street, where the cuts can share a landing.
+    fn separate_crossings(&self, sunk: &mut Sunk, levels: &[f64], index: &Nearby) {
         let widest = self.samples.iter().map(|s| s.reach).fold(0., f64::max);
-        for (i, a) in self.samples.iter().enumerate().filter(|(_, s)| s.portal) {
+        for (i, a) in self.samples.iter().enumerate().filter(|(_, s)| s.portal || s.underneath && !s.highway) {
             let Some(id) = sunk.cut[i] else { continue };
             let reach = a.reach + SHARED * a.metre;
             let upper = index.within(a.at, reach + widest).filter(|&j| {
                 let b = &self.samples[j];
-                b.highway && sunk.cut[j] == Some(id) && a.at.distance(b.at) < reach + b.reach
-                    && levels[j] - levels[i] > 2. * DROP
+                let abutment = !b.portal && b.head.is_some_and(|(at, _)| at == b.at);
+                b.highway && (a.portal || abutment) && sunk.cut[j] == Some(id)
+                    && a.at.distance(b.at) < reach + b.reach && levels[j] - levels[i] > 2. * DROP
             }).map(|j| levels[j]).reduce(f64::min);
             let Some(top) = upper else { continue };
             let lower = self.spread_while(&[(i, 0.)], START, |j| {
-                sunk.cut[j] == Some(id) && levels[j] < (levels[i] + top) / 2.
+                sunk.cut[j] == Some(id) && (a.portal || !self.samples[j].highway) && levels[j] < (levels[i] + top) / 2.
             });
             for j in lower.into_keys() { sunk.cut[j] = Some(sunk.ends.len()); }
             sunk.ends.push(vec![]);
