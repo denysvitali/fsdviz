@@ -27,6 +27,12 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces a check, even one still waiting for a runner. Whatever
+# may publish, and every run by hand, stays on its own.
+concurrency:
+  group: maps-${{ (github.event_name == 'pull_request' || github.event_name == 'push' && !contains(join(github.event.commits.*.message, ' '), 'Maps:')) && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 # Named, bash also fails when a command before a pipe does.
 defaults:
   run:
@@ -40,6 +46,9 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
       drop: ${{ steps.plan.outputs.drop }}
@@ -55,14 +64,19 @@ jobs:
           persist-credentials: false
       - id: plan
         run: node scripts/maps-plan.mjs
-      # Any push may ask for a map, but only some touch the compiler.
+      # Any push may ask for a map, but only some touch the compiler. Compare with
+      # the last push that passed: the runs between may have been replaced. The
+      # API lists at most 300 files.
       - id: changed
         env:
           GH_TOKEN: ${{ github.token }}
-          RANGE: ${{ github.event.before }}...${{ github.sha }}
         run: |
           changed=true
-          if [ "$GITHUB_EVENT_NAME" = push ] && files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RANGE" --jq '.files[].filename')"; then
+          if [ "$GITHUB_EVENT_NAME" = push ] &&
+            base="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/maps.yml/runs?branch=$GITHUB_REF_NAME&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty')" &&
+            [ -n "$base" ] &&
+            files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$GITHUB_SHA" --jq '.files[].filename')" &&
+            [ "$(wc -l <<< "$files")" -lt 300 ]; then
             grep -qE '^(crates/|assets/landmarks/|proto/|regions/|Cargo\.|\.github/workflows/maps\.yml|scripts/maps-)' <<< "$files" || changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
