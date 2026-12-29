@@ -34,6 +34,7 @@ struct Approach<'a> {
     id: Id,
     /// Incoming and outgoing road. Usually one continuous way.
     parts: [usize; 2],
+    /// The motorway side at a change of class, for matching directions.
     road: &'a Road,
     at: P,
     along: P,
@@ -44,6 +45,10 @@ fn open(f: &Feature) -> bool {
         && f.tag("layer").is_none_or(|v| v.trim() == "0")
         && !["bridge", "covered", "tunnel", "construction", "proposed", "disused", "abandoned"].iter().any(|k| yes(f, k))
         && !["motor_vehicle", "vehicle", "access"].iter().any(|k| f.is(k, "no"))
+}
+
+fn mainlines(a: &Road, b: &Road) -> bool {
+    [a, b].iter().all(|r| matches!(r.class.as_str(), "motorway" | "trunk"))
 }
 
 /// Match the source node to its own way before projecting it. A motorway
@@ -83,8 +88,13 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
         outgoing = part(way)?;
         if incoming.1.from == f.id.number() { std::mem::swap(&mut incoming, &mut outgoing); }
         let (a, b) = (incoming.1, outgoing.1);
+        // A motorway may become a trunk road at the toll boundary.
+        // Their default lane widths differ even on the same pavement.
+        let defaults = a.class != b.class && mainlines(a, b)
+            && a.width_evidence == Evidence::Inferred && b.width_evidence == Evidence::Inferred;
         if ways.next().is_some() || a.to != f.id.number() || b.from != f.id.number()
-            || !a.oneway || !b.oneway || a.class != b.class || a.lanes != b.lanes || (a.width - b.width).abs() > 0.1 * m
+            || !a.oneway || !b.oneway || a.lanes != b.lanes
+            || !defaults && (a.class != b.class || (a.width - b.width).abs() > 0.1 * m)
             || a.line.last()?.distance(*b.line.first()?) > 0.05 * m { return None; }
         incoming.2 = geom::length(&a.line);
         outgoing.2 = 0.;
@@ -96,6 +106,7 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
     let before = geom::at(&road.line, s - reach)?.0;
     let after = geom::at(&next.line, t + reach)?.0;
     let along = (after - before).try_normalize()?;
+    let road = if next.class == "motorway" { next } else { road };
     ((after - before).length() >= 1.998 * reach).then_some(Approach { id: f.id, parts: [i, j], road, at, along })
 }
 
@@ -113,7 +124,7 @@ impl Approach<'_> {
     /// If only one direction is tagged or the points are staggered, don't
     /// plant a post between two parallel carriageways.
     fn divided(self, road: &Road, m: f64) -> bool {
-        if !self.road.oneway || !road.oneway || self.road.class != road.class { return false; }
+        if !self.road.oneway || !road.oneway || self.road.class != road.class && !mainlines(self.road, road) { return false; }
         let far = self.at + self.along.perp() * (self.road.width / 2. + MEDIAN * m);
         let median = Zone([self.at, far], road.width / 2. + BEAM);
         road.line.windows(2).any(|w| {
@@ -276,14 +287,21 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         let offset = r.along.perp_dot(r.at - centre) + by;
         centre + across * (offset / along.dot(r.along))
     };
+    // Use the width on the side under the beam. Within a centimetre of
+    // the boundary take the incoming side in both neighbouring units.
+    let under = |r: Approach| {
+        let downstream = (lane(r, 0.) - r.at).dot(r.along) > 0.01 * m;
+        &roads.roads[r.parts[usize::from(downstream)]]
+    };
     let l = b.unwrap_or(a);
-    let left = post(pavement, lane(l, 0.), across, l.road.width / 2., m)?;
-    let right = post(pavement, lane(a, 0.), -across, a.road.width / 2., m)?;
+    let left = post(pavement, lane(l, 0.), across, under(l).width / 2., m)?;
+    let right = post(pavement, lane(a, 0.), -across, under(a).width / 2., m)?;
     if left.distance(right) > MAX_SPAN * m { return None; }
     let mut readers = vec![];
     for r in [Some(a), b].into_iter().flatten() {
-        for k in 0..r.road.lanes {
-            let by = r.road.width * (0.5 - (f64::from(k) + 0.5) / f64::from(r.road.lanes));
+        let road = under(r);
+        for k in 0..road.lanes {
+            let by = road.width * (0.5 - (f64::from(k) + 0.5) / f64::from(road.lanes));
             let p = lane(r, by);
             if !pavement.contains(p) { return None; }
             readers.push(p);
@@ -474,6 +492,28 @@ mod tests {
             assert!(place(&changed).is_empty(), "{k}={v}");
         }
         inputs.features.push(feature(6, tags, Geometry::Line(vec![(1, at(0., 0.)), (21, at(60., 20.))])));
+        assert!(place(&inputs).is_empty());
+    }
+
+    #[test]
+    fn the_motorway_can_start_at_the_gantry() {
+        let mut inputs = motorway(true);
+        let fast = "highway=motorway lanes=2 oneway=yes";
+        let trunk = "highway=trunk lanes=2 oneway=yes";
+        inputs.features.truncate(2);
+        inputs.features.extend([
+            feature(3, fast, Geometry::Line(vec![(10, at(-100., 0.)), (1, at(0., 0.))])),
+            feature(4, trunk, Geometry::Line(vec![(1, at(0., 0.)), (11, at(100., 0.))])),
+            feature(5, trunk, Geometry::Line(vec![(12, at(100., 12.)), (2, at(0.4, 12.))])),
+            feature(6, fast, Geometry::Line(vec![(2, at(0.4, 12.)), (13, at(-100., 12.))])),
+        ]);
+        let spans = place(&inputs);
+        let [span] = spans.as_slice() else { panic!("{spans:?}") };
+        assert_eq!(span.readers.len(), 4);
+        for (&reader, y) in span.readers.iter().zip([13.875, 10.125, 1.7, -1.7]) {
+            assert!(reader.distance(at(0.2, y)) < 0.02, "{reader:?} vs {y}");
+        }
+        inputs.features[3].tags.insert("width".into(), "6".into());
         assert!(place(&inputs).is_empty());
     }
 
