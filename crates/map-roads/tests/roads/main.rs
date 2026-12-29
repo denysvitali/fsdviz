@@ -182,6 +182,35 @@ fn a_bridge_clears_the_street_below() {
 }
 
 #[test]
+fn short_motorway_spans_clear_the_whole_underpass_at_both_abutments() {
+    for (class, width, start, end) in [("primary", 7.4, -8., 10.), ("service", 4.1, -3., 27.)] {
+        let mut place = Place::new(flat);
+        place.way(&format!("highway={class} width={width} name=Below"), &[[0., -150.], [0., 150.]]);
+        for y in [-8., 8.] {
+            let point = |x| [x, y + x * 0.2];
+            place.way("highway=motorway lanes=3", &[point(-140.), point(start)])
+                .way("highway=motorway lanes=3 bridge=viaduct layer=1", &[point(start), point(end)])
+                .way("highway=motorway lanes=3", &[point(end), point(140.)]);
+        }
+        let (roads, ground) = place.build();
+        assert_eq!(roads.decks.len(), 2);
+        for deck in &roads.decks {
+            for &p in [deck.line[0], *deck.line.last().unwrap()].iter() {
+                assert!((deck.height(p) - 400.).abs() < 0.15, "sunken abutment {p:?}");
+            }
+            for y in -17..=17 {
+                for side in [-0.4, 0., 0.4] {
+                    let p = P::new(side * width, f64::from(y));
+                    if !deck.asphalt.contains(p) { continue; }
+                    let gap = deck.height(p) - ground.floor(p);
+                    assert!(gap >= 4.7, "{class} at {p:?} only has {gap:.2} m");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_tunnel_stays_below_the_street() {
     let (with, ground) = crossing("tunnel=yes layer=-1", rolling);
     let deck = &with.decks[0];

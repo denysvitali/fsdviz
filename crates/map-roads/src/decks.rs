@@ -54,6 +54,8 @@ struct Pass {
     station: f64,
     /// Half its width, seen along the deck.
     half: f64,
+    /// Half the deck width, seen along the road below.
+    under: f64,
     line: usize,
     at: P,
 }
@@ -208,7 +210,14 @@ impl<'a> Decks<'a> {
         self.chains.iter().enumerate().map(|(i, chain)| {
             let me = &roads[chain.roads[0].0];
             let mut out = vec![];
+            let mut piece = 0;
             for (k, w) in chain.line.windows(2).enumerate() {
+                while piece + 1 < chain.roads.len() {
+                    let marks = &chain.marks[piece];
+                    if k < marks[0].max(marks[marks.len() - 1]) { break; }
+                    piece += 1;
+                }
+                let deck_width = roads[chain.roads[piece].0].width;
                 for (line, j) in index.segments(geom::bounds(w)) {
                     let (points, width) = match line.checked_sub(roads.len()) {
                         None => (&roads[line].line, roads[line].width),
@@ -224,8 +233,8 @@ impl<'a> Decks<'a> {
                     // Joined there, not crossing.
                     let ends = [chain.line[0], chain.line[chain.line.len() - 1]];
                     if ends.iter().any(|e| e.distance(at) < 1. && [points[0], points[points.len() - 1]].iter().any(|p| p.distance(*e) < 1.)) { continue; }
-                    let sin = (w[1] - w[0]).normalize_or_zero().perp_dot((segment[1] - segment[0]).normalize_or_zero()).abs();
-                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half: (width / 2. + 1.) / sin.max(0.3), line, at });
+                    let sin = (w[1] - w[0]).normalize_or_zero().perp_dot((segment[1] - segment[0]).normalize_or_zero()).abs().max(0.3);
+                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half: (width / 2. + 1.) / sin, under: deck_width / (2. * sin), line, at });
                 }
             }
             out
@@ -323,7 +332,21 @@ impl<'a> Decks<'a> {
                 let mut room = (0..2).filter(|&i| near[i]).map(|i| [a, b][i] + GRADE * (away[i] - pass.half / m).max(0.)).fold(f64::INFINITY, f64::min);
                 // Ends that differ make a short deck steep anyway.
                 if n < 2. * RISE * m { room = room.max(a + (b - a) * pass.station / n); }
-                let short = ground.floor(pass.at) * sign + if tunnel { cover } else { CLEAR } - room;
+                let road = &self.net.roads[pass.line];
+                let under = pass.under.min(24. * m);
+                // A sloping road reaches the edge of a wide, skew bridge
+                // well before the centreline crossing. Clear both edges.
+                let mut below = ground.floor(pass.at);
+                if !tunnel {
+                    let s = geom::project(&road.line, pass.at).0;
+                    let last = geom::length(&road.line);
+                    for x in [s - under, s + under] {
+                        if let Some((p, _)) = geom::at(&road.line, x.clamp(0., last)) {
+                            below = below.max(ground.floor(p));
+                        }
+                    }
+                }
+                let short = below * sign + if tunnel { cover } else { CLEAR } - room;
                 if short < 0.3 { continue; }
                 // The grid can't hold a cut right beside a road that stays up.
                 let depth = short.min(((away[0].min(away[1]) - pass.half / m) * 0.6).max(0.));
@@ -332,7 +355,14 @@ impl<'a> Decks<'a> {
                         if near[i] { portals[i] = (portals[i].0.max(depth.min(cover)), portals[i].1.max(short)); }
                     }
                 } else {
-                    wants.push(Want { at: pass.at, depth: depth.min(CLEAR), short, flat: 8., what: "bridge", road: Some(pass.line), node: 0 });
+                    // A cut with its own walls and floor can go all the way
+                    // down, even a metre from the abutment. Keep the gentler
+                    // slope where either end would sit inside that cut.
+                    let reach = road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + EDGE;
+                    let separate = ends.iter().all(|e| geom::project(&road.line, e.1).1 > reach);
+                    let depth = if separate { short } else { depth };
+                    let flat = ROUND + under / m;
+                    wants.push(Want { at: pass.at, depth: depth.min(CLEAR), short, flat, what: "bridge", road: Some(pass.line), node: 0 });
                 }
             }
             // Its road is as deep where it begins: what leads down is the ramp
