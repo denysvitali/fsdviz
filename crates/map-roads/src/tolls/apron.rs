@@ -167,7 +167,7 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     let [a, b] = endpoint(-1.)?;
     let [c, d] = endpoint(1.)?;
     let side = along.perp() * (width * 0.5);
-    let open = along * 38.;
+    let open = along * TollFan::REACH;
     let apron = Polygon::new(vec![vec![
         a, b, mid - open - side, mid + open - side, d, c, mid + open + side, mid - open + side,
     ]]);

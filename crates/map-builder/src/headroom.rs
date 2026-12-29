@@ -172,6 +172,22 @@ pub fn check(roads: &Roads, terrain: &map_core::Ground, local: &Local, tile: &Re
         let width = |p: P| parts.iter().filter(|r| geom::project(&r.line, p).1 < 1.).map(|r| r.width).fold(f64::INFINITY, f64::min);
         look(&deck.line, &deck.heights, road, &|p| if width(p).is_finite() { width(p) } else { road.width }, true);
     }
+    // The mapped through lanes can cover only a fraction of a payment
+    // plaza. Walk each measured channel separately, between its islands.
+    for bank in &roads.toll_fans {
+        for (i, [a, b]) in bank.paths().enumerate() {
+            let steps = (a.distance(b) / STEP).ceil();
+            for k in 0..steps as usize {
+                let p = a.lerp(b, k as f64 / steps);
+                let q = a.lerp(b, (k + 1) as f64 / steps);
+                if !inside(p) || !inside(q) { continue; }
+                if walls.between(local.at(p, terrain.floor(p) + EYE), local.at(q, terrain.floor(q) + EYE), metre) {
+                    out.push(Note { at: p, stage: STAGE, text: format!("{}: a wall blocks payment channel {}", bank.booth.describe(), i + 1) });
+                    break;
+                }
+            }
+        }
+    }
     out
 }
 
@@ -188,33 +204,49 @@ pub fn pavement(roads: &Roads, ground: &map_core::Ground, local: &Local, tile: &
         let lanes = f64::from(road.lanes);
         for lane in 0..road.lanes {
             let offset = road.width * (0.5 - (f64::from(lane) + 0.5) / lanes);
-            let mut gap = 0.;
-            let mut worst = (0., P::ZERO);
-            for (w, h) in road.line.windows(2).zip(road.heights.windows(2)) {
-                let delta = w[1] - w[0];
-                let length = delta.length();
-                let n = (length / STEP).ceil().max(1.);
-                let side = delta.normalize_or_zero().perp() * offset;
-                for k in 0..n as usize {
-                    let t = (k as f64 + 0.5) / n;
-                    let p = w[0] + delta * t + side;
-                    if !local.owns(p) { gap = 0.; continue; }
-                    let height = if road.structure == Structure::Ground { ground.floor(p) } else { h[0] + (h[1] - h[0]) * t };
-                    if floor.over(local.at(p, height)).any(|up| up.abs() < ABOVE) {
-                        gap = 0.;
-                    } else {
-                        gap += length / n;
-                        if gap > worst.0 { worst = (gap, p); }
-                    }
-                }
-            }
+            let heights = (road.structure != Structure::Ground).then_some(road.heights.as_slice());
+            let worst = longest_gap(floor, ground, local, &road.line, heights, offset);
             if worst.0 >= STEP * FEWEST as f64 {
                 out.push(Note { at: worst.1, stage: "pavement", text: format!("{} {} ({}), {:?} lane {}: {:.0} m without asphalt",
                     road.class, road.name, road.id.describe(), road.structure, lane + 1, worst.0) });
             }
         }
     }
+    for bank in &roads.toll_fans {
+        if !geom::overlaps(bank.apron.bounds(), local.bounds) { continue; }
+        let floor = asphalt.get_or_insert_with(|| Lid::new(tile, |m| m == Material::Asphalt));
+        for (i, path) in bank.paths().enumerate() {
+            let (gap, at) = longest_gap(floor, ground, local, &path, None, 0.);
+            if gap >= STEP * FEWEST as f64 {
+                out.push(Note { at, stage: "pavement", text: format!("{} payment channel {}: {gap:.0} m without asphalt", bank.booth.describe(), i + 1) });
+            }
+        }
+    }
     out
+}
+
+fn longest_gap(floor: &Lid, ground: &map_core::Ground, local: &Local, line: &[P], heights: Option<&[f64]>, offset: f64) -> (f64, P) {
+    let mut gap = 0.;
+    let mut worst = (0., P::ZERO);
+    for (j, w) in line.windows(2).enumerate() {
+        let delta = w[1] - w[0];
+        let length = delta.length();
+        let n = (length / STEP).ceil().max(1.);
+        let side = delta.normalize_or_zero().perp() * offset;
+        for k in 0..n as usize {
+            let t = (k as f64 + 0.5) / n;
+            let p = w[0] + delta * t + side;
+            if !local.owns(p) { gap = 0.; continue; }
+            let height = heights.map_or_else(|| ground.floor(p), |h| h[j] + (h[j + 1] - h[j]) * t);
+            if floor.over(local.at(p, height)).any(|up| up.abs() < ABOVE) {
+                gap = 0.;
+            } else {
+                gap += length / n;
+                if gap > worst.0 { worst = (gap, p); }
+            }
+        }
+    }
+    worst
 }
 
 #[cfg(test)]
@@ -317,6 +349,36 @@ mod tests {
                 assert!(!check(&roads, &terrain, &local, &walls(&[lane])).is_empty(), "{class} lane at {lane}");
             }
         }
+    }
+
+    #[test]
+    fn payment_channels_need_a_clear_path_beyond_the_two_through_lanes() {
+        let inputs = place(|_| 400., &[("highway=motorway lanes=2", &[[10., 64.], [118., 64.]])]);
+        let (mut roads, ground) = map_roads::build(&inputs);
+        let bounds = [P::ZERO, P::splat(128.)];
+        let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        roads.toll_fans.push(map_core::TollFan {
+            booth: Id::new(Kind::OsmNode, 7), centre: P::splat(64.), along: P::X, channels: 8, pitch: 5.,
+            apron: map_core::Polygon::rectangle([P::new(26., 44.), P::new(102., 84.)]),
+        });
+        // The top channel is missing its asphalt. The bottom one has
+        // a wall. Neither fault crosses a lane in the routing graph.
+        let mut asphalt = crate::drape::Builder::default();
+        let at = |x, y| local.at(P::new(x, y), 400.);
+        asphalt.face([at(1., 40.), at(127., 40.), at(127., 79.)], 0);
+        asphalt.face([at(1., 40.), at(127., 79.), at(1., 79.)], 0);
+        let mut wall = crate::drape::Builder::default();
+        crate::solid::wall(&mut wall, &local, [P::new(65., 45.), P::new(65., 48.)], [400.; 2], [402.; 2], 0);
+        let tile = RenderTile {
+            meshes: vec![asphalt.finish().encode(Material::Asphalt), wall.finish().encode(Material::Concrete)],
+            ..Default::default()
+        };
+        let gaps = pavement(&roads, &ground, &local, &tile);
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0].text.contains("payment channel 1"));
+        let blocked = check(&roads, &ground, &local, &tile);
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].text.contains("payment channel 8"));
     }
 
     #[test]

@@ -216,6 +216,20 @@ pub struct TollFan {
     pub apron: Polygon,
 }
 
+impl TollFan {
+    /// Length on each side of the gate before payment lanes converge.
+    pub const REACH: f64 = 38.;
+
+    pub fn paths(&self) -> impl Iterator<Item = [P; 2]> + '_ {
+        let delta = self.along * Self::REACH;
+        (0..self.channels).map(move |i| {
+            let offset = (0.5 * f64::from(self.channels) - f64::from(i) - 0.5) * self.pitch;
+            let p = self.centre + self.along.perp() * offset;
+            [p - delta, p + delta]
+        })
+    }
+}
+
 /// The road stage's result. The surfaces are at ground level, merged over all
 /// roads and disjoint from one another. Decks are extra.
 #[derive(Clone, Debug, Default)]
