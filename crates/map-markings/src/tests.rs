@@ -807,3 +807,33 @@ fn an_arrow_beyond_a_split_is_still_on_the_same_stripe() {
         assert!((station - s).abs() < 1e-6 && (left + 3.8).abs() < 1e-6);
     }
 }
+
+#[test]
+fn toll_dividers_keep_measured_offsets_gaps_and_pigment() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[124, 122, 119]; 800 * 300];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let d = (700. - (i % 800) as f64) * 0.1;
+        let y = (150. - (i / 800) as f64) * 0.1;
+        if (y - 2.4).abs() < 0.11 && ((28. ..=32.).contains(&d) || (36. ..=40.).contains(&d)) {
+            *pixel = [238, 194, 54];
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 3, forward: 3, speed: 40, width: 12., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let lines = of(&m, Marking::Lane);
+    for d in [30., 38.] {
+        let line = lines.iter().find(|p| p.polygon.contains(P::new(-d, 2.4))).expect("measured stroke");
+        assert_eq!((line.evidence, line.material), (Evidence::Detected, Material::PaintYellow));
+        assert!(line.confidence >= 0.95);
+    }
+    assert!(!lines.iter().any(|p| p.polygon.contains(P::new(-34., 2.4)) || p.polygon.contains(P::new(-32., 2.))));
+    assert!(lines.iter().any(|p| p.evidence == Evidence::Inferred && p.polygon.contains(P::new(-32., -2.))));
+}

@@ -899,3 +899,45 @@ fn unequal_parallel_bridges_close_the_median_once() {
     assert!(!a.asphalt.contains(median) && !b.asphalt.contains(median));
     assert!(a.outline.and(&b.outline).area() < 0.1);
 }
+
+#[test]
+fn photo_spacing_recovers_missing_lane_information_only_on_unambiguous_toll_banks() {
+    let mut pixels = vec![[124, 122, 119]; 1400 * 360];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let x = (i % 1400) as f64 * 0.1 - 70.;
+        let y = 18. - (i / 1400) as f64 * 0.1;
+        if (18. ..=56.).contains(&x.abs()) && [-6., -2., 2., 6.].iter().any(|l| (y - l).abs() <= 0.11) {
+            *pixel = [232, 234, 228];
+        }
+    }
+    let test = |tags: &str, next: &str, barrier: &str| {
+        let mut place = Place::new(flat);
+        let way = |tags| format!("highway=motorway_link oneway=yes maxspeed=40 {tags}");
+        place.way(&way(tags), &[[-65., 0.], [-6., 0.]])
+            .way(&way(tags), &[[-6., 0.], [6., 0.]])
+            .way(&way(next), &[[6., 0.], [65., 0.]])
+            .node(&format!("barrier={barrier}"), 0., 0.);
+        let mut input = place.inputs_for(frame());
+        let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+        input.photo = Some(Photo::new(1400, &pixels, P::new(700., 180.), matrix, 0.1, 0));
+        let (roads, ground) = map_roads::build(&input);
+        check(&roads, &ground);
+        roads
+    };
+    let counted = test("width=20", "width=20", "toll_booth");
+    assert_eq!(counted.roads.len(), 3);
+    assert!(counted.roads.iter().all(|r| (r.lanes, r.forward) == (5, 5) && r.divider == Divider::Dashed));
+    assert_eq!(counted.notes.iter().filter(|n| n.stage == "toll-photo").count(), 1);
+    let measured = test("lanes=5", "lanes=5", "toll_booth");
+    assert!(measured.roads.iter().all(|r| r.width_evidence == Evidence::Detected && (r.width - 20.).abs() < 0.15));
+    for (tags, next, marker, expected) in [
+        ("width=20", "width=20 lanes=1", "toll_booth", 1),
+        ("width=20", "width=20", "toll_gantry", 1),
+        ("width=20 lane_markings=no", "width=20", "toll_booth", 1),
+        ("width=20 lanes=4", "width=20 lanes=4", "toll_booth", 4),
+    ] {
+        let control = test(tags, next, marker);
+        assert!(control.roads.iter().all(|r| r.lanes == expected && r.width_evidence == Evidence::Mapped));
+        assert!(!control.notes.iter().any(|n| n.stage == "toll-photo"));
+    }
+}

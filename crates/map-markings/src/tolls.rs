@@ -1,6 +1,7 @@
 //! A toll plaza often has a single centreline for the whole bank of gates.
 //! Follow its tagged lanes over way splits on either side of the canopy.
 mod chevrons;
+mod measured;
 
 use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure, Track};
 use map_core::{Divider, Road, Shape};
@@ -57,29 +58,44 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
     let half = road.width / 2.;
     let station = |d| gate + sign * d;
     let ink = Ink { material: Material::PaintWhite, kind: Marking::Lane, evidence: Evidence::Inferred, confidence: 0., deck: None };
-    let mut stripe = |a: f64, b: f64, kind, offset: &dyn Fn(f64) -> f64| {
-        let (a, b) = (near.max(a), far.min(b));
-        if b - a < 0.05 { return; }
-        let (u, v) = (station(a), station(b));
-        canvas.put(Ink { kind, ..ink }, track.ribbon(u.min(v), u.max(v), 0.16, offset), 0.);
+    let mut stripe = |a: f64, b: f64, colour: Ink, offset: &dyn Fn(f64) -> f64| {
+        let (mut start, end) = (near.max(a), far.min(b));
+        while end - start >= 0.05 {
+            let next = (start + crate::canvas::PIECE).min(end);
+            let (u, v) = (station(start), station(next));
+            canvas.put(colour, track.ribbon(u.min(v), u.max(v), 0.16, offset), 0.);
+            start = next;
+        }
     };
     for side in [-1., 1.] {
-        for d in [0., 22., 44.] { stripe(d, d + 22., Marking::Edge, &|_| side * (half - 0.22)); }
+        stripe(near, far, Ink { kind: Marking::Edge, ..ink }, &|_| side * (half - 0.22));
     }
+    let detections = scene.inputs.photo.as_ref().map(|photo| measured::lines(photo, track, road, gate, sign, [near, far]));
     for k in 1..road.lanes {
         let left = half - f64::from(k) * pitch;
+        let strokes = detections.as_ref().map_or(&[][..], |lines| &lines[k as usize - 1]);
         // Separate the two lane edges around each island, taper to one
         // solid line, then use short dashes in the lane selection area.
         let spread = ((pitch - 3.) / 2.).clamp(0., 0.6);
+        let first = strokes.first().filter(|s| s.start <= 24.);
+        let join = first.map_or(left, |s| s.left);
+        let taper = |s: f64| ((14. - (s - gate).abs()) / 10.).clamp(0., 1.);
         if spread > 0.1 && road.lanes >= 3 {
             for side in [-1., 1.] {
-                stripe(0., 14., Marking::Lane, &|s| left + side * spread * ((14. - (s - gate).abs()) / 10.).clamp(0., 1.));
+                stripe(0., 14., ink, &|s| join + (left + side * spread - join) * taper(s));
             }
         } else {
-            stripe(0., 14., Marking::Lane, &|_| left);
+            stripe(0., 14., ink, &|s| join + (left - join) * taper(s));
         }
-        stripe(14., 24., Marking::Lane, &|_| left);
-        for d in (26..66).step_by(5).map(f64::from) { stripe(d, d + 2.5, Marking::Lane, &|_| left); }
+        stripe(14., first.map_or(24., |s| s.start), ink, &|_| join);
+        for s in strokes { stripe(s.start, s.end, s.ink, &|_| s.left); }
+        // Retain the gaps beside measured dashes. Where the image gives
+        // no usable evidence, keep the usual lane selection guides.
+        for d in (26..66).step_by(5).map(f64::from) {
+            if !strokes.iter().any(|s| s.start < d + 2.5 + 3. && s.end > d - 3.) {
+                stripe(d, d + 2.5, ink, &|_| left);
+            }
+        }
     }
     if let Some(photo) = &scene.inputs.photo {
         chevrons::paint(photo, canvas, track, road, gate, sign, [near, far]);
