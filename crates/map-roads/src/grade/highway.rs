@@ -4,7 +4,7 @@ use super::{on_grid, Profile, Sunk};
 use crate::graph::{Arm, Network};
 use crate::index::{cross, Index};
 use map_core::{geom, Cut, Ground, Shape, Structure, P};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Maximum rise across a carriageway per metre.
 const CROSSFALL: f64 = 0.075;
@@ -115,7 +115,7 @@ impl Profile {
                     if let Some(i) = bank {
                         for k in [i, a, b] { self.samples[k].bridge_merge = true; }
                     }
-                    self.spans.push(Run { a, b, limit: CROSSFALL * self.apart(a, b) });
+                    self.shared.push(Run { a, b, limit: CROSSFALL * self.apart(a, b) });
                     // Advance the arm that is behind, or both at a tie.
                     let offset = delta.dot(along);
                     if offset <= 0. { i += 1; }
@@ -131,6 +131,46 @@ impl Profile {
         if let (Some(a), Some(b)) = (self.node(from), self.node(to)) {
             self.spans.push(Run { a, b, limit });
         }
+    }
+
+    /// Where two lanes descend together onto a rising bridge, fitting
+    /// the bank alone leaves a sharp dip. Round it on the shared pavement
+    /// once the approach and span grades are known. Keep the far bank
+    /// fixed and leave room for the ordinary grade and crossfall limits.
+    pub(super) fn round_merges(&self, heights: &mut [f64]) -> bool {
+        let reach = 2. * super::SMOOTH;
+        let mut lifts = BTreeMap::<usize, f64>::new();
+        for (near, far) in self.spans.iter().flat_map(|r| [(r.a, r.b), (r.b, r.a)]) {
+            let bank = &self.samples[near];
+            if !bank.bridge_merge || !bank.mainline || bank.head.is_some() { continue; }
+            let [(i, u), (j, v)] = self.links[near][..] else { continue };
+            let grade = ((heights[i] - heights[near]) / u).min((heights[j] - heights[near]) / v);
+            if grade <= 0. { continue; }
+            let span = self.apart(near, far);
+            let rise = heights[far] - heights[near];
+            // A parabolic lift h changes the grade at the bank by
+            // 2h/reach on the approach and h/span on the deck. A fork
+            // can reach several banks. Respect the smallest allowance.
+            let lift = if span < reach || rise <= 0. { 0. } else {
+                ((grade + rise / span) / (2. / reach + 1. / span)).min(rise)
+            };
+            lifts.entry(near).and_modify(|h| *h = h.min(lift)).or_insert(lift);
+        }
+        let mut rounded = false;
+        for (near, lift) in lifts {
+            if lift <= 0. { continue; }
+            let approach = self.spread(&[(near, 0.)], reach);
+            if approach.keys().any(|&k| {
+                let s = &self.samples[k];
+                !s.bridge_merge || s.portal || s.underneath || self.cuts[k] > 0.
+                    || self.links[k].len() != 2 || k != near && s.pair.is_none()
+            }) { continue; }
+            for (k, d) in approach {
+                heights[k] += lift * (1. - d / reach).powi(2);
+            }
+            rounded = true;
+        }
+        rounded
     }
 
     /// When a motorway forks at a tunnel mouth there is no single
@@ -191,7 +231,7 @@ impl Profile {
                 heights[lo] += up * excess;
                 heights[hi] -= (1. - up) * excess;
             };
-            let pairs = self.runs.iter().chain(&self.spans);
+            let pairs = self.runs.iter().chain(&self.shared).chain(&self.spans);
             if turn % 2 == 0 { pairs.for_each(&mut adjust); } else { pairs.rev().for_each(&mut adjust); }
             if worst < 1e-4 { break; }
         }
@@ -342,7 +382,7 @@ impl Profile {
         // Side-by-side abutments may differ by only a few centimetres.
         // Preserve their relative rise while fitting the ground triangles
         // or the deck solver has to steepen the entire connected viaduct.
-        for &Run { a, b, limit } in &self.spans {
+        for &Run { a, b, limit } in self.shared.iter().chain(&self.spans) {
             if !on_grid(ground, self.samples[a].at) || !on_grid(ground, self.samples[b].at) { continue; }
             let [first, last] = [a, b].map(|i| {
                 let p = self.samples[i].at;
@@ -625,6 +665,49 @@ mod tests {
                     assert!((ground.floor(a) - ground.floor(b)).abs() <= 0.091 * a.distance(b));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_shared_descent_rounds_onto_a_climbing_bridge() {
+        for sign in [-1., 1.] {
+            let mut inputs = fixture::town();
+            let mut bridge = way(1, "motorway", "8", vec![(2, P::ZERO), (3, 160. * P::X)]);
+            bridge.tags.insert("bridge".into(), "yes".into());
+            inputs.features = vec![
+                bridge,
+                way(2, "motorway", "8", vec![(1, -120. * P::X), (2, P::ZERO)]),
+                way(3, "motorway_link", "4", vec![(4, P::new(-120., sign * 18.)), (2, P::ZERO)]),
+                way(4, "motorway", "8", vec![(3, 160. * P::X), (5, 240. * P::X)]),
+            ];
+            let bare = Ground::new(&inputs.frame, &inputs.terrain);
+            let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+            // Six percent down both arms, then six percent up the deck.
+            for s in &mut profile.samples { s.terrain = 400. + 0.06 * s.at.x.abs(); }
+            let sharp = profile.levels();
+            let [a, b] = [2, 3].map(|n| profile.node(n).unwrap());
+            if sign < 0. { profile.span(2, 3, 12.); } else { profile.span(3, 2, 12.); }
+            let h = profile.levels();
+            assert!(h[a] > sharp[a]);
+            assert_eq!(h[b], sharp[b]);
+            let grade = (h[b] - h[a]) / profile.apart(a, b);
+            for &(k, d) in &profile.links[a] {
+                assert!(((h[a] - h[k]) / d - grade).abs() < 0.02);
+            }
+            for &Run { a, b, limit } in profile.runs.iter().chain(&profile.shared) {
+                assert!((h[b] - h[a]).abs() <= limit + 0.0001);
+            }
+            // A clearance cut in either arm takes priority over rounding.
+            let k = profile.links[a][0].0;
+            profile.cuts[k] = 0.5;
+            let mut guarded = sharp.clone();
+            assert!(!profile.round_merges(&mut guarded));
+            assert_eq!(guarded, sharp);
+            // A lower exit from the same deck also rules out a lift.
+            profile.cuts[k] = 0.;
+            profile.span(2, 5, 18.);
+            guarded[profile.node(5).unwrap()] = sharp[a] - 1.;
+            assert!(!profile.round_merges(&mut guarded));
         }
     }
 

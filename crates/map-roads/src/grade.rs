@@ -77,6 +77,9 @@ pub struct Profile {
     samples: Vec<Sample>,
     links: Vec<Vec<(usize, f64)>>,
     runs: Vec<Run>,
+    /// Crossfall between two arms on the same pavement.
+    shared: Vec<Run>,
+    /// Reachable rise between ground connections of a deck.
     spans: Vec<Run>,
     /// Samples of each road, along it.
     roads: Vec<Vec<usize>>,
@@ -149,7 +152,11 @@ impl Profile {
 
     pub fn new(net: &Network, inputs: &Inputs, bare: &Ground) -> Self {
         let height = |p: P| inputs.terrain.at(p).unwrap_or_else(|| bare.at(p));
-        let mut it = Self { samples: vec![], links: vec![], runs: vec![], spans: vec![], roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![], terrain: inputs.terrain.clone(), frame: inputs.frame };
+        let mut it = Self {
+            samples: vec![], links: vec![], runs: vec![], shared: vec![], spans: vec![],
+            roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![],
+            terrain: inputs.terrain.clone(), frame: inputs.frame,
+        };
         for (i, road) in net.roads.iter().enumerate() {
             if road.structure != Structure::Ground { continue; }
             let half = road.width / 2.;
@@ -437,6 +444,7 @@ impl Profile {
             }
         }
         self.limit_grades(&mut out);
+        if self.round_merges(&mut out) { self.limit_grades(&mut out); }
         out
     }
 
