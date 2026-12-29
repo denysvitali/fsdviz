@@ -291,7 +291,11 @@ mod aerial {
                     if v < 125. || v < at(r, c - 1) || v <= at(r, c + 1) { continue; }
                     let (a, b) = (at(r, c - 3), at(r, c + 3));
                     if a.min(b) < 48. || v - a.max(b) < 25. || (a - b).abs() > 28. { continue; }
-                    peaks.push(metres(c, cols));
+                    // Estimate the peak between pixels. Rounding to the
+                    // brighter pixel makes an oblique stripe jump sideways.
+                    let left = v - at(r, c - 1);
+                    let right = v - at(r, c + 1);
+                    peaks.push(metres(c, cols) + STEP * 0.5 * f64::from((left - right) / (left + right)));
                 }
             }
             active.retain_mut(|points| {
@@ -309,9 +313,11 @@ mod aerial {
                 if x - u < 0.3 { return true; }
                 // A little wear, never join two separate rows across an aisle.
                 let (slope, start) = fit(points);
-                let span = (u - a) * slope.hypot(1.);
+                // Apply the 12 cm tolerance normal to the fitted line.
+                let scale = slope.hypot(1.);
+                let span = (u - a) * scale;
                 if (3.2..=28.).contains(&span) && slope.abs() <= 1. && 0.2 * points.len() as f64 >= (u - a) * 0.85
-                    && points.iter().filter(|&&(x, y)| (slope * x + start - y).abs() < 0.12).count() * 20 >= 19 * points.len() {
+                    && points.iter().filter(|&&(x, y)| (slope * x + start - y).abs() < 0.12 * scale).count() * 20 >= 19 * points.len() {
                     found.push([a, u].map(|x| {
                         let y = slope * x + start;
                         if swap { P::new(y, x) } else { P::new(x, y) }
@@ -641,6 +647,25 @@ mod tests {
                 assert_eq!((stripe.kind, stripe.evidence), (Marking::Parking, Evidence::Detected));
                 assert!((stripe.polygon.area() / 0.12 - length).abs() < 0.6);
             }
+        }
+    }
+
+    #[test]
+    fn oblique_rows_keep_their_colour_between_pixels() {
+        for (degrees, width, paint, rgb) in [
+            (34_f64, 0.12, [225; 3], 0), (46., 0.16, [225; 3], 0), (81., 0.12, [130, 157, 205], 0x248abc),
+        ] {
+            let along = P::from_angle(degrees.to_radians());
+            let lot = photograph(|p| {
+                let p = p - P::new(0.035, -0.025);
+                let ink = [-2.5, 0., 2.5].iter().any(|&c| {
+                    (along.perp_dot(p) - c).abs() < width / 2. && (along.dot(p) - c).abs() < 2.5
+                });
+                if ink { paint } else { [110; 3] }
+            });
+            let marks = crate::build(&lot, &Roads::default());
+            assert_eq!(marks.paint.len(), 3, "{degrees}");
+            assert!(marks.paint.iter().all(|p| p.rgb == rgb && p.material == Material::PaintWhite), "{degrees}");
         }
     }
 
