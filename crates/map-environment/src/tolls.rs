@@ -214,13 +214,38 @@ impl Passage {
             let (s, distance) = project(&r.line, axis.centre);
             let w = bank_width(j, s);
             if distance > (width + w) / 2. + tips::LIMIT * metre { continue; }
-            for line in window.clip(&r.line, true) {
-                if ways.contains(&j) {
-                    for k in 0..r.lanes {
-                        let by = w * (0.5 - (f64::from(k) + 0.5) / f64::from(r.lanes));
-                        paths.extend(geom::stroke(&geom::offset(&line, by), 3.02 * metre, geom::Cap::Butt).0);
+            // Two measured rows under a common roof share an edge
+            // island. Reserve the actual neighbouring lanes there,
+            // leaving the kerb between the rows available exactly once.
+            let shares = site.roads.toll_fans.iter().any(|fan| {
+                if !fan.outer_islands || fan.along.perp_dot(axis.unit).abs() > 0.01 { return false; }
+                let expected = (width + fan.pitch * f64::from(fan.channels)) / 2.;
+                let delta = fan.centre - axis.centre;
+                delta.dot(axis.unit).abs() < 0.3 && (delta.length() - expected).abs() < 0.15
+                    && site.roads.toll_centres.get(&fan.booth).is_some_and(|&p| project(&r.line, p).1 <= at_stop)
+            });
+            if ways.contains(&j) || shares {
+                // A long island can reach the start of a taper. Follow
+                // the changing lane width all the way to its tip.
+                let mut points = r.line.clone();
+                points.dedup_by(|a, b| a.distance(*b) <= 1e-6);
+                let length = geom::length(&points).max(0.01);
+                let taper = site.roads.toll_tapers.get(&(j as usize)).filter(|t| t.bank.is_some());
+                let mut station = 0.;
+                let sides: Vec<_> = geom::offset(&points, 1.).into_iter().enumerate().map(|(k, q)| {
+                    if k > 0 { station += points[k - 1].distance(points[k]); }
+                    let extra = taper.map_or(0., |t| t.extra(station / length));
+                    (q - points[k]) * (r.width + 2. * extra)
+                }).collect();
+                for k in 0..r.lanes {
+                    let by = 0.5 - (f64::from(k) + 0.5) / f64::from(r.lanes);
+                    let path: Vec<_> = points.iter().zip(&sides).map(|(&p, &v)| p + v * by).collect();
+                    for line in window.clip(&path, true) {
+                        paths.extend(geom::stroke(&line, 3.02 * metre, geom::Cap::Butt).0);
                     }
-                } else {
+                }
+            } else {
+                for line in window.clip(&r.line, true) {
                     paths.extend(geom::stroke(&line, w, geom::Cap::Butt).0);
                 }
             }

@@ -116,6 +116,27 @@ impl Site<'_> {
             && !self.roof.is("amenity", "fuel")
     }
 
+    /// A link beside a multi-lane stop may bypass the payment area.
+    /// Extend a positive canopy classification to both links only
+    /// when a complete row and sustained painted lines support each.
+    fn shared(&self, photo: &map_core::Photo) -> bool {
+        let [a, b, c, d] = self.banks.as_slice() else { return false };
+        let link = |bank: &Bank| bank.way.tag("highway").is_some_and(|h| h.ends_with("_link"));
+        if !self.eligible() || self.banks.iter().filter(|b| link(b)).count() != 2 { return false; }
+        if self.banks.iter().any(|b| {
+            let w = b.way;
+            if !b.usable() || w.tag("toll").is_some_and(|v| v != "yes") || w.is("lane_markings", "no") { return true; }
+            if !link(b) { return !b.plausible(); }
+            b.lanes > 2 || !(1..=60).contains(&b.speed)
+                || !matches!(w.tag("oneway"), Some("yes" | "1" | "true" | "-1"))
+        }) { return false; }
+        let ways = [a, b, c, d].map(|b| {
+            let dir = if b.way.is("oneway", "-1") { -b.along } else { b.along };
+            (b.at, dir, b.lanes.max(1))
+        });
+        map_core::toll_photo::shared(photo, self.outline, ways).is_some()
+    }
+
     /// These links have no tag supporting a particular number of lanes.
     /// Use the site only to request imagery until both banks are measured.
     fn uncounted(&self) -> Option<[(P, P); 2]> {
@@ -266,24 +287,33 @@ pub fn recognize_plazas(inputs: &mut Inputs) {
     let mut extra = vec![];
     for site in candidates(&inputs.frame, &inputs.features) {
         if predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
-        let mut existing = inputs.features.iter().filter_map(|f| match f.geometry {
+        let existing: Vec<_> = inputs.features.iter().filter_map(|f| match f.geometry {
             Geometry::Point(p) if f.is("barrier", "toll_booth") && site.near(p, 12.) => Some((p, f.evidence)),
             _ => None,
-        });
-        let known = existing.next();
-        if existing.next().is_some() { continue; }
-        let measured = site.uncounted().is_some_and(|ways| inputs.photo.as_ref()
-            .is_some_and(|photo| map_core::toll_photo::paired(photo, site.outline, ways).is_some()));
-        if !measured && !site.eligible() { continue; }
-        let missing = match known {
-            None => site.banks.as_slice(),
-            Some((p, Evidence::Mapped)) => {
-                let Some(other) = site.opposite(p, measured) else { continue };
-                std::slice::from_ref(other)
+        }).collect();
+        let missing: Vec<_> = if inputs.photo.as_ref().is_some_and(|photo| site.shared(photo)) {
+            // Preserve mapped gates on any subset of the four roads.
+            // An unmatched stop under the roof makes the fit ambiguous.
+            // A service booth outside the roof can remain independent.
+            let matches = |p: P, bank: &Bank| {
+                let d = (p - bank.at) / site.metre;
+                d.dot(bank.along.perp()).abs() < 1.5 && d.dot(bank.along).abs() < 12.
+            };
+            if existing.iter().any(|&(p, _)| site.near(p, 1.)
+                && site.banks.iter().filter(|b| matches(p, b)).count() != 1) { continue; }
+            site.banks.iter().filter(|b| !existing.iter().any(|&(p, _)| matches(p, b))).collect()
+        } else {
+            if existing.len() > 1 { continue; }
+            let measured = site.uncounted().is_some_and(|ways| inputs.photo.as_ref()
+                .is_some_and(|photo| map_core::toll_photo::paired(photo, site.outline, ways).is_some()));
+            if !measured && !site.eligible() { continue; }
+            match existing.as_slice() {
+                [] => site.banks.iter().filter(|b| measured || b.plausible()).collect(),
+                [(p, Evidence::Mapped)] => site.opposite(*p, measured).into_iter().collect(),
+                _ => continue,
             }
-            _ => continue,
         };
-        for bank in missing.iter().filter(|b| measured || b.plausible()) {
+        for bank in missing {
             let (lat, lon) = inputs.frame.unproject(bank.at);
             extra.push(Feature {
                 id: Id::derived("toll_booth", lat, lon),

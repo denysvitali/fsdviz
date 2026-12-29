@@ -2,6 +2,7 @@
 //! another. Use a complete row of islands across a shared canopy, checked
 //! against independent lane paint. Preserve the mapped lane counts, widths
 //! and junctions. Without this evidence use the original ways unchanged.
+mod group;
 use super::{apron, pieces, tapers};
 use crate::graph::Network;
 use map_core::{geom, Evidence, Geometry, Id, Inputs, Note, Polygon, Roads, Shape, Structure, TollFan, TollTaper, P};
@@ -17,7 +18,7 @@ pub(super) struct Bank {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Fit { Full, Compact, Registered, Measured }
+enum Fit { Full, Compact, Registered, Measured, Shared }
 
 struct Part {
     index: usize,
@@ -205,8 +206,9 @@ impl Bank {
 
     fn layout(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64, fit: Fit) -> Option<Self> {
         let main = &net.roads[i];
-        let short = matches!(fit, Fit::Compact | Fit::Registered);
-        let measured = fit == Fit::Measured;
+        let shared = fit == Fit::Shared;
+        let short = matches!(fit, Fit::Compact | Fit::Registered | Fit::Shared);
+        let measured = shared || fit == Fit::Measured;
         let displaced = measured && centre.distance(geom::at(&main.line, at)?.0) > 3.;
         let registered = fit == Fit::Registered;
         if width < main.width - 0.01 || main.width_evidence == Evidence::Mapped && (width - main.width).abs() > 0.01 { return None; }
@@ -268,18 +270,31 @@ impl Bank {
             }
             // The fan already supplies the extra pavement. Only spread
             // its through lanes at the booth, never down a long approach.
-            let widen = k < n && (main.lanes > 3 || index == i) && road.width_evidence == Evidence::Inferred;
+            let widen = k < n && (shared || main.lanes > 3 || index == i) && road.width_evidence == Evidence::Inferred;
             let ends = [line[0], *line.last()?].map(|p| station(p).abs());
             let near = ends[0].min(ends[1]);
             let far = ends[0].max(ends[1]);
             let extra = (width - road.width) / 2.;
             // A long bank can be split exactly at the gate. In that case
             // both arms, including the one owning the node, must taper.
-            let taper = if measured && widen && index == i && near >= 44. && extra >= 4. {
+            let taper = if measured && widen && index == i && near >= 44. && (extra >= 4. || shared && extra > 0.) {
                 // An unsplit road with room on both approaches. Return
                 // the outside lanes to their own width before each fork.
                 let gate = geom::project(&line, centre).0;
                 TollTaper::both(geom::length(&line), gate, 22., extra)
+            } else if shared && widen && near <= 0.6 && far > 36. && extra > 0. {
+                // A link divider can start just beyond the booths.
+                // Restore the approach width early enough to pass it,
+                // or reject the whole layout if no transition fits.
+                let start = 18.;
+                let end = (far - 2.).min(apron::MERGE);
+                let choices = (0..=15).map(|k| end - f64::from(k) * 4.);
+                Some(choices.take_while(|&e| e - start >= (3. * extra).max(12.)).find_map(|e| {
+                    let offsets = ends.map(|d| extra * (e - d) / (e - start));
+                    let taper = TollTaper::new(offsets, Some(extra));
+                    let paved = tapers::bank(&line, road.width, taper);
+                    (!tapers::obstructed(inputs, &paved, &road.line, road.width)).then_some(taper)
+                })?)
             } else if measured && widen && near <= 0.6 && far >= 98. && extra > 0. {
                 // Keep very wide channels away from parallel roads
                 // that turn back in toward the original centreline.
@@ -343,8 +358,12 @@ pub(super) fn align(inputs: &Inputs, net: &mut Network, out: &mut Roads, gates: 
         let under: Vec<_> = gates.iter().copied().filter(|&(i, s, _)| {
             geom::at(&net.roads[i].line, s).is_some_and(|(p, _)| roof.contains(p))
         }).collect();
+        if under.iter().any(|g| out.toll_centres.contains_key(&g.2)) { continue; }
+        if let Ok(four) = <&[Gate; 4]>::try_from(under.as_slice()) {
+            group::align(inputs, net, out, four, roof);
+            continue;
+        }
         let Ok(pair) = <[Gate; 2]>::try_from(under) else { continue };
-        if pair.iter().any(|g| out.toll_centres.contains_key(&g.2)) { continue; }
         if let Some((banks, fans)) = super::register::fit(inputs, net, &pair, roof).or_else(|| fit(inputs, net, &pair, roof)) {
             for bank in banks { bank.apply(net, out); }
             out.toll_fans.extend(fans);

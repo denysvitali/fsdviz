@@ -66,6 +66,95 @@ fn clear_islands(env: &Environment, id: Id, line: &[P], width: f64) {
     }
 }
 
+/// Two directions, each with a separate motorway link. The eastbound
+/// main road loses a lane precisely where the roof crosses the road.
+fn four_roads(lines: bool) -> Inputs {
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(410.);
+    let way = |id, geometry, text: &str| Feature {
+        id: Id::new(Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped, geometry,
+        tags: text.split_whitespace().filter_map(|t| t.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect(),
+    };
+    let roof = Polygon::rectangle([P::new(-5., -40.5), P::new(5., 40.5)]);
+    inputs.features = vec![way(1, Geometry::Area(roof), "building=roof layer=1 min_height=6 height=7")];
+    for (id, y, lanes) in [(2, -35., 1), (3, -20., 4), (4, 7.5, 3), (5, 32.5, 1)] {
+        let sign = if y < 0. { 1. } else { -1. };
+        let at = |n, x| (id * 10 + n, P::new(sign * x, y));
+        let mut nodes = vec![at(0, -125.), at(1, 0.)];
+        if lanes == 4 {
+            inputs.features.push(way(6, Geometry::Line(vec![at(1, 0.), at(2, 50.), at(3, 125.)]),
+                "highway=motorway lanes=3 oneway=yes maxspeed=120"));
+        } else { nodes.push(at(2, 125.)); }
+        let class = if lanes == 1 { "motorway_link" } else { "motorway" };
+        inputs.features.push(way(id, Geometry::Line(nodes), &format!("highway={class} lanes={lanes} oneway=yes toll=yes maxspeed=30")));
+    }
+    let pixels: Vec<_> = (0..1300 * 900).map(|i| {
+        let x = (f64::from(i % 1300 - 650) / 10.).abs();
+        let y = (f64::from(i / 1300 - 450) / 10.).abs();
+        let dy = (y - 5. * (y / 5.).round()).abs();
+        let nose = (20. ..32.).contains(&x) && dy < (32. - x) * 0.1;
+        let line = lines && (35. ..55.).contains(&x) && dy < 0.11;
+        if y < 42. && (line || nose) { [235, 232, 228] } else { [124, 122, 119] }
+    }).collect();
+    let scale = glam::DMat2::from_diagonal(P::new(10., -10.));
+    inputs.photo = Some(Photo::new(1300, &pixels, P::new(650., 450.), scale, 0.1, 0));
+    inputs
+}
+
+#[test]
+fn one_roof_can_serve_both_links_and_a_lane_drop_without_blocking_the_passages() {
+    let mut inputs = four_roads(true);
+    map_ingest::recognize_plazas(&mut inputs);
+    assert_eq!(inputs.features.iter().filter(|f| f.toll_stop()).count(), 4);
+    // Leave one mapped mainline stop in place. Repeating inference
+    // should yield the same four rows and retain that exact identifier.
+    let mut partial = inputs.features.iter().find(|f| f.toll_stop()
+        && matches!(f.geometry, Geometry::Point(p) if (p.y + 20.).abs() < 0.1)).unwrap().clone();
+    partial.id = Id::new(Kind::OsmNode, 31);
+    partial.evidence = Evidence::Mapped;
+    inputs.features.retain(|f| !f.toll_stop());
+    inputs.features.push(partial);
+    for _ in 0..2 { map_ingest::recognize_plazas(&mut inputs); }
+    assert_eq!(inputs.features.iter().filter(|f| f.toll_stop()).count(), 4);
+    assert!(inputs.features.iter().any(|f| f.toll_stop() && f.id.number() == 31));
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    let mut counts: Vec<_> = roads.toll_fans.iter().map(|f| f.channels).collect();
+    counts.sort_unstable();
+    assert_eq!(counts, [2, 3, 4, 7]);
+    clear(&env, &ground, P::ZERO, P::X, 16, 5., 3.);
+    for i in -7..=7 {
+        let p = P::Y * (5. * f64::from(i));
+        let bases = env.platforms.iter().filter(|v| v.bottom < ground.floor(p) && v.polygon.contains(p)).count();
+        assert_eq!(bases, 1, "expected one shared island at {p:?}");
+    }
+    let exit = |node| roads.roads.iter().find(|r| r.from == node).unwrap();
+    assert_eq!((exit(31).lanes, exit(31).to, exit(32).lanes), (4, 32, 3));
+    assert_eq!(exit(31).line.last(), exit(32).line.first());
+    assert_eq!(exit(31).speed, exit(32).speed);
+}
+
+#[test]
+fn narrow_unconfirmed_links_and_free_bypasses_do_not_inherit_a_toll() {
+    let mut bypass = four_roads(true);
+    bypass.features[1].tags.insert("toll".into(), "no".into());
+    for mut inputs in [four_roads(false), bypass] {
+        map_ingest::recognize_plazas(&mut inputs);
+        for gate in inputs.features.iter().filter(|f| f.toll_stop()) {
+            let Geometry::Point(p) = gate.geometry else { panic!() };
+            assert!(p.y.abs() < 25., "unsupported link at {p}");
+        }
+        // The main road may still have its own measured channels.
+        let (roads, _) = map_roads::build(&inputs);
+        for link in roads.roads.iter().filter(|r| r.class == "motorway_link") {
+            assert_eq!(link.lanes, 1);
+            let path = geom::stroke(&link.line, 3., geom::Cap::Butt);
+            assert!(roads.toll_fans.iter().all(|f| path.and(&f.apron.clone().into()).is_empty()));
+        }
+    }
+}
+
 /// The eave is broader than the nominal motorway. Bright island tips
 /// and a dark cabinet on either side of the roof survive a worn apron,
 /// even where the thin white lines have disappeared.
@@ -669,6 +758,24 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let paint = map_markings::build(inputs, &roads);
     let env = map_environment::build_with_paint(inputs, &roads, &mut ground, &paint.paint);
     let medians = env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86).count();
+    if name == "it/a1-napoli-nord" {
+        let rows = &roads.toll_fans;
+        assert_eq!(rows.len(), 4);
+        let left = rows[0].along.perp();
+        let mut channels: Vec<_> = rows.iter().flat_map(|row| {
+            assert!((5.55..5.95).contains(&row.pitch));
+            row.paths().map(move |[p, _]| p + row.along * row.approach[0])
+        }).collect();
+        channels.sort_by(|a, b| a.dot(left).total_cmp(&b.dot(left)));
+        assert_eq!(channels.len(), 20);
+        for pair in channels.windows(2) {
+            let p = (pair[0] + pair[1]) / 2.;
+            assert!((pair[0].distance(pair[1]) - rows[0].pitch).abs() < 0.2);
+            let islands = env.platforms.iter().filter(|v| rows.iter().any(|r| v.id == r.booth)
+                && v.bottom < ground.floor(p) && v.polygon.contains(p)).count();
+            assert_eq!(islands, 1, "expected one separating island at {p:?}");
+        }
+    }
     if name == "it/a9-grandate" { assert!(medians > 0, "missing separation of opposing banks"); }
     if matches!(name, "it/a1-milano-sud" | "it/a58-paullo") {
         assert_eq!(medians, 2, "missing median between the measured banks");
@@ -784,6 +891,11 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                 assert_eq!(mixed.iter().map(|p| p.1).collect::<Vec<_>>(), [0, 0x248abc, 0, 0x248abc]);
             }
             counts.push(fan.channels);
+        } else if name == "it/a1-napoli-nord" {
+            if let Some(fan) = roads.toll_fans.iter().find(|bank| bank.booth == id) {
+                assert!(matches!((road.lanes, fan.channels), (1, 2 | 3) | (3, 11) | (4, 4)));
+                counts.push(fan.channels);
+            } else { counts.push(road.lanes); }
         } else {
             counts.push(road.lanes);
         }
@@ -880,13 +992,14 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
 }
 
 #[test]
-#[ignore = "requires the five fetched toll regions in FSDVIZ_MAP_CACHE"]
+#[ignore = "requires the fetched toll regions in FSDVIZ_MAP_CACHE"]
 fn check_plazas() {
     let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE");
     for (name, expected) in [
         ("it/a58-paullo", &[3, 5][..]), ("it/a1-milano-sud", &[9, 22]), ("it/a9-grandate", &[2, 11]),
         ("at/bosruck", &[5, 6]), ("si/hrusica", &[1, 4]),
         ("it/a22-brennero", &[1, 1, 1, 5, 6, 13]), ("it/a1-roma-sud", &[7, 15]),
+        ("it/a1-napoli-nord", &[1, 1, 1, 1, 2, 3, 4, 11]),
     ] {
         let region = Region::read(&Path::new("../../regions").join(format!("{name}.toml"))).unwrap();
         let library = Library::open(&region, Path::new(&cache)).unwrap();
