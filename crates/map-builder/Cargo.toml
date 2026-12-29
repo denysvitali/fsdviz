@@ -20,6 +20,7 @@ glam.workspace = true
 rayon = "1"
 sha2 = "0.10"
 ureq = "3"
+png = "0.18"
 
 [dev-dependencies]
 map-runtime = { workspace = true, features = ["fixture", "net"] }

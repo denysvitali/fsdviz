@@ -929,6 +929,7 @@ dependencies = [
  "map-markings",
  "map-roads",
  "map-runtime",
+ "png",
  "prost",
  "prost-build",
  "prost-reflect",

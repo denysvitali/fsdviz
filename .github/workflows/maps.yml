@@ -171,6 +171,27 @@ jobs:
           name="region-${REGION//\//-of-}"
           tar -C .maps -cf "$name.tar" maps
           echo "NAME=$name" >> "$GITHUB_ENV"
+      - name: Compare finished road markings with SWISSIMAGE
+        if: matrix.region == 'ch-ticino-south' || startsWith(matrix.region, 'ch-ticino-south@')
+        run: |
+          # Cassarate, a nearby arrow, LAC, Manno and Melide. Each part
+          # compares only its own sites, before the photo cache is dropped.
+          status=0
+          ./map-builder compare "$REGION" --to paint-review \
+            46.00594,8.96106,76 46.00584,8.96084,18 46.006195,8.961078,9 \
+            45.998775,8.948725,50 46.03154,8.92222,72 45.95354,8.95838,100 \
+            | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          if [ "$status" = 2 ]; then
+            echo "::warning title=Road marking differences::Inspect paint-$NAME for aerial overlays and coordinates"
+          else
+            exit "$status"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('paint-review/index.html') != ''
+        with:
+          name: paint-${{ env.NAME }}
+          path: paint-review
+          retention-days: 5
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.NAME }}

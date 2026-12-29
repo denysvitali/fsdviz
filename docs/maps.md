@@ -253,6 +253,22 @@ mise exec -- cargo run --release -p map-explorer --bin map-shot -- --maps "$STOR
   --at 46.005871,8.961031,290,262,-24 --out /tmp/cassarate.png
 ```
 
+### Compare the finished tiles with aerial imagery
+
+After fetching and building a region, run the offline paint audit against the same cache and store. Each site gives the centre latitude, longitude and width of a north-up square in metres (8–200). Use the junction coordinates, which can be some distance from the Explore camera.
+
+```sh
+target/release/map-builder compare ch-ticino-south --store "$STORE" --to /tmp/paint-review \
+  46.00594,8.96106,76 46.00584,8.96084,18 46.006195,8.961078,9 \
+  45.998775,8.948725,50 46.03154,8.92222,72 45.95354,8.95838,100
+```
+
+Open `index.html` to switch between the orthophoto, road mesh and overlay or blend them. Pink marks possible missing paint, orange marks rendered paint without photo support and turquoise shows other rendered paint. `differences.csv` gives the location, colour, estimated pixel area and bounds of each cluster. Site numbers start at zero.
+
+The audit projects the highest surface of the detailed render triangles onto a 10 cm grid. It compares white and yellow road paint against bright stripes with darker flanks on both sides. It allows 30 cm of registration error and reports groups of at least 30 pixels spanning at least 1.2 m on one axis. A wrong colour can register in both directions. Vehicles, shadows, bright kerbs, worn paint and changes between surveys can confound the comparison. It cannot verify missing roads outside the rendered pavement or paint hidden from the aircraft.
+
+Exit status 0 means no findings, 2 requests visual review, and 1 indicates a failed check such as missing tiles or insufficient imagery. A partitioned build checks only the sites in its part. The Southern Ticino Maps workflow posts a warning on 2 and uploads the report as a `paint-region-*` artifact. The warning allows publication while the imagery still needs human interpretation. Input failures stop the job.
+
 ### Controls
 
 | | Keys and mouse | Touch |

@@ -1,5 +1,6 @@
 //! `map-builder`: see [`USAGE`] and docs/maps.md.
 mod archive;
+mod compare;
 mod compile;
 mod drape;
 mod headroom;
@@ -22,6 +23,7 @@ map-builder build REGION...              compile cached sources, offline
 map-builder highways REGION...           check cached highway coverage, seams and grades
 map-builder fixture                      build the synthetic town
 map-builder validate                     check every object of a channel
+map-builder compare REGION LAT,LON,M... --to DIR   audit paint against cached orthophotos
 map-builder inspect [Z/X/Y]              list what a channel holds
 map-builder merge STORE...               take over the regions of other stores
 map-builder point SNAPSHOT               move the channel, also back
@@ -135,6 +137,14 @@ fn run() -> Result<()> {
             let listed = job.listed("synthetic", "Synthetic town", (47.377, 8.54, 90.), tiles)?;
             let source = Source { id: "synthetic".into(), version: "1".into(), credit: "Made up".into(), license: "CC0-1.0".into(), url: String::new() };
             publish(&o, vec![(listed, vec!["synthetic".into()])], &BTreeMap::from([("synthetic".into(), source)]))?;
+        }
+        "compare" => {
+            let (name, sites) = rest.split_first().ok_or(USAGE)?;
+            let region = regions(std::slice::from_ref(name))?.remove(0);
+            let out = &o.to.as_ref().ok_or("choose an output folder with --to")?.root;
+            if compare::run(&o, &region, name.contains('@'), sites, out)? {
+                std::process::exit(2);
+            }
         }
         "validate" => {
             let report = validate::check(&o.store, &current(&o)?)?;

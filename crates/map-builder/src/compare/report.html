@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Road markings · FSDViz</title>
+<style>
+* {box-sizing:border-box}
+body {font:16px/1.45 system-ui,sans-serif; background:#111922;color:#ecf0f4; margin:auto;max-width:1040px;padding:1rem}
+h1 {font-size:1.5rem;margin:0 0 .5rem}
+h2 {font-size:1.1rem}
+p,small {color:#bcc8d2}
+nav,section {margin:1rem 0;padding:1rem;background:#202d3b;border-radius:12px}
+nav {position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:.7rem}
+button {font:inherit;background:#36495d;color:white;border:0;border-radius:6px;padding:.4rem .75rem;cursor:pointer}
+button[aria-pressed=true] {background:#ade4de;color:#102324}
+figure {position:relative;margin:.7rem auto;width:min(100%,75vh)}
+img {display:block;width:100%}
+img+img {position:absolute;inset:0;opacity:var(--render,0)}
+img:last-child {opacity:var(--diff,1)}
+input {vertical-align:middle;accent-color:#ade4de;max-width:35vw}
+b {white-space:nowrap}
+a {color:#ade4de}
+</style>
+<h1>Road markings · FSDViz</h1>
+<p>North up · 10 cm per pixel · <a href="differences.csv">Download findings</a></p>
+<nav>
+<button aria-pressed="true">Differences</button>
+<button>Photo</button>
+<button>Render</button>
+<label>Blend <input type="range" min="0" max="100" value="50"></label>
+<div><b style="color:#ff63b9">● Missing from render</b> &nbsp; <b style="color:#ffa261">● Unsupported by photo</b> &nbsp; <b style="color:#25ddcf">● Other rendered paint</b></div>
+</nav>
+<p>Check highlighted areas for vehicles, shadows and changes since the flight. Small differences and unassessed pixels may remain. The render shows the top surfaces of the finished road meshes.</p>
+<script>
+const buttons = document.querySelectorAll('button')
+const slider = document.querySelector('input')
+function show(index) {
+  buttons.forEach((b,i) => b.setAttribute('aria-pressed',String(i===index)))
+  document.body.style.setProperty('--diff',index===0 ? 1 : 0)
+  document.body.style.setProperty('--render',index===3 ? slider.value/100 : Number(index===2))
+}
+buttons.forEach((b,i) => b.onclick=()=>show(i))
+slider.oninput=()=>show(3)
+</script>
