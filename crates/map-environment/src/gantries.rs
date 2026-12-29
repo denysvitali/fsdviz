@@ -29,7 +29,8 @@ const BEAM: f64 = 0.9;
 #[derive(Clone, Copy)]
 struct Approach<'a> {
     id: Id,
-    index: usize,
+    /// Incoming and outgoing road. Usually one continuous way.
+    parts: [usize; 2],
     road: &'a Road,
     at: P,
     along: P,
@@ -53,28 +54,45 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
         matches!(&way.geometry, Geometry::Line(nodes) if way.tag("highway").is_some()
             && nodes.iter().any(|&(id, q)| id == f.id.number() && p.distance(q) < 0.05 * m))
     });
-    let way = ways.next()?;
-    if ways.next().is_some() || !open(way) { return None; }
-    let mut parts = roads.roads.iter().enumerate().filter(|(_, r)| r.id == way.id)
-        .filter_map(|(i, r)| {
-            let (s, d) = geom::project(&r.line, p);
-            let limit = if way.tag("placement").is_some() { r.width / 2. } else { 0.6 * m };
-            (d <= limit).then_some((i, r, s))
-        });
-    let (index, road, s) = parts.next()?;
-    if parts.next().is_some() || road.structure != Structure::Ground || road.layer != 0 || road.roundabout || road.unpaved
-        || !matches!(road.class.as_str(), "motorway" | "trunk" | "motorway_link" | "trunk_link")
-        || !(1..=6).contains(&road.lanes) || way.tag("lanes")?.trim().parse::<u32>().ok()? != road.lanes
-        || road.carriageway() != [road.width / 2., -road.width / 2.]
-        || !(2.7..=4.5).contains(&(road.width / (f64::from(road.lanes) * m)))
-        || roads.toll_tapers.contains_key(&index) { return None; }
+    let part = |way: &Feature| {
+        if !open(way) { return None; }
+        let mut parts = roads.roads.iter().enumerate().filter(|(_, r)| r.id == way.id)
+            .filter_map(|(i, r)| {
+                let (s, d) = geom::project(&r.line, p);
+                let limit = if way.tag("placement").is_some() { r.width / 2. } else { 0.6 * m };
+                (d <= limit).then_some((i, r, s))
+            });
+        let (index, road, s) = parts.next()?;
+        if parts.next().is_some() || road.structure != Structure::Ground || road.layer != 0 || road.roundabout || road.unpaved
+            || !matches!(road.class.as_str(), "motorway" | "trunk" | "motorway_link" | "trunk_link")
+            || !(1..=6).contains(&road.lanes) || way.tag("lanes")?.trim().parse::<u32>().ok()? != road.lanes
+            || road.carriageway() != [road.width / 2., -road.width / 2.]
+            || !(2.7..=4.5).contains(&(road.width / (f64::from(road.lanes) * m)))
+            || roads.toll_tapers.contains_key(&index) { return None; }
+        Some((index, road, s))
+    };
+    let mut incoming = part(ways.next()?)?;
+    let mut outgoing = incoming;
+    if let Some(way) = ways.next() {
+        // A gantry may mark the boundary of the tolled section. Only
+        // follow a straight continuation with the very same lanes.
+        outgoing = part(way)?;
+        if incoming.1.from == f.id.number() { std::mem::swap(&mut incoming, &mut outgoing); }
+        let (a, b) = (incoming.1, outgoing.1);
+        if ways.next().is_some() || a.to != f.id.number() || b.from != f.id.number()
+            || !a.oneway || !b.oneway || a.class != b.class || a.lanes != b.lanes || (a.width - b.width).abs() > 0.1 * m
+            || a.line.last()?.distance(*b.line.first()?) > 0.05 * m { return None; }
+        incoming.2 = geom::length(&a.line);
+        outgoing.2 = 0.;
+    }
+    let ((i, road, s), (j, next, t)) = (incoming, outgoing);
     let reach = 4. * m;
-    if s < reach || geom::length(&road.line) - s < reach { return None; }
+    if s < reach || geom::length(&next.line) - t < reach { return None; }
     let at = geom::at(&road.line, s)?.0;
     let before = geom::at(&road.line, s - reach)?.0;
-    let after = geom::at(&road.line, s + reach)?.0;
+    let after = geom::at(&next.line, t + reach)?.0;
     let along = (after - before).try_normalize()?;
-    ((after - before).length() >= 1.998 * reach).then_some(Approach { id: f.id, index, road, at, along })
+    ((after - before).length() >= 1.998 * reach).then_some(Approach { id: f.id, parts: [i, j], road, at, along })
 }
 
 impl Approach<'_> {
@@ -237,7 +255,7 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
     if roads.decks.iter().any(|d| d.outline.0.iter().any(|p| beam.area(p)))
         || ground.cuts.iter().any(|c| c.shape.0.iter().any(|p| beam.area(p))) { return None; }
     for (i, road) in roads.roads.iter().enumerate() {
-        if i == a.index || b.is_some_and(|b| i == b.index) { continue; }
+        if a.parts.contains(&i) || b.is_some_and(|b| b.parts.contains(&i)) { continue; }
         // No third carriageway, nor a post in a narrow median next to
         // an opposite carriageway with no matching node.
         let gap = road.width / 2. + if b.is_none() { 3. * m } else { 0. };
@@ -355,6 +373,29 @@ mod tests {
         }
         let mut inputs = motorway(false);
         inputs.features[0].id = Id::new(Kind::OsmNode, 8);
+        assert!(place(&inputs).is_empty());
+    }
+
+    #[test]
+    fn a_way_boundary_must_continue_the_same_lanes_in_the_same_direction() {
+        let mut inputs = motorway(false);
+        let tags = "highway=motorway_link oneway=yes lanes=3";
+        // The smaller way id is downstream. The upstream one runs
+        // against its mapped direction, as permitted by oneway=-1.
+        inputs.features[1] = feature(3, tags, Geometry::Line(vec![(1, at(0., 0.)), (11, at(80., 0.))]));
+        inputs.features.push(feature(4, "highway=motorway_link oneway=-1 lanes=3",
+            Geometry::Line(vec![(1, at(0., 0.)), (10, at(-80., 0.))])));
+        let spans = place(&inputs);
+        let [span] = spans.as_slice() else { panic!("{spans:?}") };
+        assert_eq!(span.readers.len(), 3);
+        assert!(span.readers[1].distance(at(0., 0.)) < 0.01);
+        assert!((span.left - span.right).normalize().dot(DIR.perp()) > 0.99999);
+        for (k, v) in [("lanes", "2"), ("oneway", "-1"), ("covered", "yes"), ("bridge", "yes"), ("tunnel", "yes")] {
+            let mut changed = inputs.clone();
+            changed.features[1].tags.insert(k.into(), v.into());
+            assert!(place(&changed).is_empty(), "{k}={v}");
+        }
+        inputs.features.push(feature(6, tags, Geometry::Line(vec![(1, at(0., 0.)), (21, at(60., 20.))])));
         assert!(place(&inputs).is_empty());
     }
 
