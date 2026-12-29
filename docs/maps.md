@@ -97,8 +97,10 @@ This compiles the roads without writing tiles. It checks every motorway,
 trunk and link in each unit against the source node IDs, including pieces
 between junctions. A missing piece, differing numbers of edge crossings or
 a height step over 5 cm at a shared node or tile edge fails the check.
-Local grades over 15% are
-listed with coordinates and way IDs for review. A steep reading can come
+At each edge the two units must agree on lane counts in each direction,
+structure, position and pavement width, including toll tapers. Position
+and width have a 5 cm tolerance. Local grades over 15% are listed with
+coordinates and way IDs for review. A steep reading can come
 from just one terrain triangle. Long bridges and tunnels use terrain at
 both banks or portals, even across extracts. Fetch again after changing
 the source version.

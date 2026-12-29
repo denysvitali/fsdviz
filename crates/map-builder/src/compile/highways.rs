@@ -1,16 +1,26 @@
 //! Audit the road compiler directly, including way splits before clipping,
 //! and both sides of unit boundaries. No render tiles or store required.
 use super::{spread, Library, Region, Result};
-use map_core::{Frame, Geometry, Ground, Id, Inputs, Road, Roads, Structure, P};
+use map_core::{geom, Frame, Geometry, Ground, Id, Inputs, Road, Roads, Structure, TollTaper, P};
 use map_format::TileId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+#[derive(Clone, Copy)]
+struct Crossing {
+    along: f64,
+    height: f64,
+    width: f64,
+    lanes: u32,
+    forward: u32,
+    structure: Structure,
+}
 
 #[derive(Default)]
 struct Unit {
     pieces: BTreeMap<Structure, (usize, f64)>,
     ways: BTreeSet<Id>,
-    edges: BTreeMap<(TileId, Id), Vec<(f64, f64)>>,
+    edges: BTreeMap<(TileId, Id), Vec<Crossing>>,
     junctions: usize,
     steep: Vec<(f64, String)>,
     errors: Vec<String>,
@@ -68,7 +78,7 @@ impl Unit {
         let frame = inputs.frame;
         let mut ends: BTreeMap<Id, Vec<_>> = BTreeMap::new();
         let mut nodes: BTreeMap<u64, Vec<_>> = BTreeMap::new();
-        for r in roads.roads.iter().filter(|r| highway(&r.class)) {
+        for (i, r) in roads.roads.iter().enumerate().filter(|(_, r)| highway(&r.class)) {
             ends.entry(r.id).or_default().push((r.from, r.to));
             for (node, i) in [(r.from, 0), (r.to, r.line.len() - 1)] {
                 let p = r.line[i];
@@ -76,7 +86,7 @@ impl Unit {
                     nodes.entry(node).or_default().push((r.heights[i], r.id, p));
                 }
             }
-            unit.road(frame, r, ground);
+            unit.road(frame, r, ground, roads.toll_tapers.get(&i));
         }
         // Check only shared graph nodes. Two stacked roads can cross
         // on the map without joining, even within a single tunnel.
@@ -100,7 +110,7 @@ impl Unit {
         unit
     }
 
-    fn road(&mut self, frame: Frame, road: &Road, ground: &Ground) {
+    fn road(&mut self, frame: Frame, road: &Road, ground: &Ground, taper: Option<&TollTaper>) {
         let (mut length, mut worst) = (0., (0., P::ZERO));
         for (w, h) in road.line.windows(2).zip(road.heights.windows(2)) {
             let (a, b) = (w[0], w[1]);
@@ -119,7 +129,12 @@ impl Unit {
                     let edge = if dx == 0 { y } else { x };
                     if (edge - if dx + dy < 0 { 0. } else { 1. }).abs() > 1e-9 { continue; }
                     let other = TileId { x: tile.x.saturating_add_signed(dx), y: tile.y.saturating_add_signed(dy), ..tile };
-                    self.edges.entry((other, road.id)).or_default().push((along, level(u)));
+                    let p = a.lerp(b, u);
+                    let extra = taper.map_or(0., |t| t.extra(geom::project(&road.line, p).0 / geom::length(&road.line).max(0.01)));
+                    self.edges.entry((other, road.id)).or_default().push(Crossing {
+                        along, height: level(u), width: (road.width + 2. * extra) * frame.scale(p),
+                        lanes: road.lanes, forward: road.forward, structure: road.structure,
+                    });
                 }
             }
             if span < 0.3 { continue; }
@@ -154,9 +169,10 @@ fn seams(units: &BTreeMap<TileId, Unit>) -> (usize, Vec<String>) {
             let Some(neighbour) = units.get(&other) else { continue };
             let b = neighbour.edges.get(&(tile, id));
             if other < tile && b.is_some() { continue; }
-            let sorted = |mut v: Vec<(f64, f64)>| {
-                v.sort_by(|a, b| a.0.total_cmp(&b.0));
-                v.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 0.001);
+            let sorted = |mut v: Vec<Crossing>| {
+                v.sort_by(|a, b| a.along.total_cmp(&b.along));
+                v.dedup_by(|a, b| (a.along - b.along).abs() < 1e-9 && (a.height - b.height).abs() < 0.001
+                    && a.lanes == b.lanes && a.forward == b.forward && a.structure == b.structure && (a.width - b.width).abs() < 0.001);
                 v
             };
             let (a, b) = (sorted(a.clone()), sorted(b.cloned().unwrap_or_default()));
@@ -164,9 +180,13 @@ fn seams(units: &BTreeMap<TileId, Unit>) -> (usize, Vec<String>) {
                 errors.push(format!("{tile} / {other} way {} has {} vs {} crossings", id.number(), a.len(), b.len()));
                 continue;
             }
-            for ((x, h), (y, k)) in a.into_iter().zip(b) {
+            for (a, b) in a.into_iter().zip(b) {
                 checked += 1;
-                let (dx, dz) = ((x - y).abs() * tile.metres(), (h - k).abs());
+                let (dx, dz) = ((a.along - b.along).abs() * tile.metres(), (a.height - b.height).abs());
+                if a.lanes != b.lanes || a.forward != b.forward || a.structure != b.structure || (a.width - b.width).abs() > 0.05 {
+                    let describe = |c: Crossing| format!("{:?} {}/{} lanes forward, {:.3} m wide", c.structure, c.forward, c.lanes, c.width);
+                    errors.push(format!("{tile} / {other} way {} changes from {} to {}", id.number(), describe(a), describe(b)));
+                }
                 if dx > 0.05 || dz > 0.05 {
                     errors.push(format!("{tile} / {other} way {} differs by {dx:.3} m across and {dz:.3} m vertically", id.number()));
                 }
@@ -265,11 +285,21 @@ mod tests {
         let b = TileId { x: a.x + 1, ..a };
         let mut units = BTreeMap::from([(a, Unit::default()), (b, Unit::default())]);
         let id = Id(7);
-        units.get_mut(&a).unwrap().edges.insert((b, id), vec![(0.4, 440.), (0.2, 410.), (0.2, 410.)]);
+        let at = |along, height| Crossing { along, height, width: 7.5, lanes: 2, forward: 2, structure: Structure::Tunnel };
+        units.get_mut(&a).unwrap().edges.insert((b, id), vec![at(0.4, 440.), at(0.2, 410.), at(0.2, 410.)]);
         assert_eq!(seams(&units).1.len(), 1);
-        units.get_mut(&b).unwrap().edges.insert((a, id), vec![(0.2, 410.04), (0.4, 440.)]);
+        units.get_mut(&b).unwrap().edges.insert((a, id), vec![at(0.2, 410.04), at(0.4, 440.)]);
         assert_eq!(seams(&units), (2, vec![]));
-        units.get_mut(&b).unwrap().edges.get_mut(&(a, id)).unwrap()[1].1 += 0.06;
-        assert_eq!(seams(&units).1.len(), 1);
+        let original = at(0.4, 440.);
+        for changed in [
+            Crossing { height: 440.06, ..original },
+            Crossing { lanes: 3, ..original },
+            Crossing { forward: 1, ..original },
+            Crossing { width: 7.56, ..original },
+            Crossing { structure: Structure::Bridge, ..original },
+        ] {
+            units.get_mut(&b).unwrap().edges.get_mut(&(a, id)).unwrap()[1] = changed;
+            assert_eq!(seams(&units).1.len(), 1);
+        }
     }
 }
