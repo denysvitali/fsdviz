@@ -1787,3 +1787,23 @@ fn a_bridge_ending_in_divided_approaches_carries_both_halves_over_the_cut() {
         assert!(gap > 4.7, "bridge leaves {gap} m at {p}");
     }
 }
+
+#[test]
+fn a_named_viaduct_and_the_nearest_lane_count_agree_across_a_long_tunnel() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let x = west.side * 0.5;
+    let mut place = Place::new(flat);
+    place.way("highway=motorway_link oneway=yes bridge=yes layer=1 lanes=2 name=Viaduct", &[[x - 120., 0.], [x - 20., 0.]])
+        .way("highway=motorway_link oneway=yes tunnel=yes layer=-1", &[[x - 20., 0.], [x + 270., 0.]])
+        .way("highway=motorway_link oneway=yes lanes=2", &[[x + 270., 0.], [x + 300., 0.]])
+        .way("highway=motorway_link oneway=yes lanes=3 turn:lanes=through|through|right", &[[x + 300., 0.], [x + 380., 0.]]);
+    let lanes = [west, east].map(|unit| {
+        let inputs = place.inputs_for(unit);
+        let (roads, ground) = map_roads::build(&inputs);
+        check(&roads, &ground);
+        let ramp = roads.roads.iter().find(|r| r.structure == Structure::Tunnel).unwrap();
+        (ramp.lanes, ramp.forward)
+    });
+    assert_eq!(lanes, [(2, 2), (2, 2)]);
+}

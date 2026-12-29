@@ -327,19 +327,32 @@ fn bores(net: &mut Network, known: &[bool]) {
     const NEARBY: f64 = 60.;
     let found: Vec<(usize, Road)> = (0..net.roads.len()).filter(|&i| net.roads[i].structure != Structure::Ground && !known[i]).filter_map(|i| {
         let me = &net.roads[i];
+        let highway = matches!(tags::kind(&me.class), "motorway" | "trunk");
         let mut best: Option<(u32, bool, usize)> = None;
         for forward in [true, false] {
             let (mut road, mut ahead, mut far) = (i, forward, 0.);
             while far < NEARBY {
                 let node = if ahead { net.roads[road].to } else { net.roads[road].from };
                 // On along the same street, also past where another joins.
-                let same = |a: &&Arm| a.road != road && { let o = &net.roads[a.road]; o.class == me.class && o.name == me.name && o.oneway == me.oneway };
+                // Motorway spans often have names of their own. An
+                // unbranched continuation carries the same traffic.
+                let same = |a: &&Arm| {
+                    let other = &net.roads[a.road];
+                    a.road != road && other.class == me.class && other.oneway == me.oneway
+                        && (!highway || !me.oneway || a.start == forward)
+                        && (other.name == me.name || highway && net.arms[&node].len() == 2)
+                };
                 let mut next = net.arms[&node].iter().filter(same);
                 let (Some(arm), None) = (next.next(), next.next()) else { break };
                 far += geom::length(&net.roads[arm.road].line) / net.frame.metre(net.roads[arm.road].line[0]);
                 (road, ahead) = (arm.road, arm.start);
                 if road == i { break; }
-                if known[road] && best.is_none_or(|b| net.roads[road].lanes > b.0) { best = Some((net.roads[road].lanes, ahead == forward, road)); }
+                if known[road] {
+                    if best.is_none_or(|b| net.roads[road].lanes > b.0) { best = Some((net.roads[road].lanes, ahead == forward, road)); }
+                    // A turn lane beyond that first count does not run
+                    // through the bridge or tunnel.
+                    if highway { break; }
+                }
             }
         }
         let (lanes, along, from) = best.filter(|b| b.0 > me.lanes)?;
