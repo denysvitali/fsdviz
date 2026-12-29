@@ -27,6 +27,8 @@ const GAP: f64 = 0.2;
 /// Don't infer a low contact line through a train when the mapped rail
 /// bed rises into the bridge. Keep the approaches on both sides.
 const LOW: f64 = 4.6;
+/// Preferred change in contact height per metre of approach.
+const TAPER: f64 = 0.035;
 /// Allow a steep tram grade if the preferred taper would run out of room.
 const GRADE: f64 = 0.12;
 /// Include the outside shoulder, a mast foot and the tips of metal arms.
@@ -98,7 +100,9 @@ impl Knot {
     fn limit(&mut self, level: f64, room: f64) {
         self.level = Some(level);
         self.heights = self.heights.map(|h| h.min(room));
-        self.reach = self.heights[0];
+        // A dip before a rise can need a little headroom above the
+        // nominal height. Reserve it only for the final grade check.
+        self.reach = self.heights[1].min(CONTACT + 0.3);
     }
 
     /// Taper the reduction above the track in both directions. The upper
@@ -111,8 +115,10 @@ impl Knot {
         if let Some((a, b)) = from.level.zip(self.level) {
             drop = a - b;
             self.reach = self.reach.min(from.reach + drop + d * GRADE);
+        } else if self.level.is_some() {
+            self.reach = self.reach.min(CONTACT + d * TAPER);
         }
-        for (i, rate) in [0.035, 0.075].into_iter().enumerate() {
+        for (i, rate) in [TAPER, 0.075].into_iter().enumerate() {
             self.heights[i] = self.heights[i].min((from.heights[i] + drop + d * rate).max(LOW));
         }
     }

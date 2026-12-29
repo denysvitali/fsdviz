@@ -282,3 +282,23 @@ fn a_mast_can_stand_over_a_buried_tunnel_but_must_move_off_an_exposed_roof() {
     let contacts = |w: &&Wire| w.kind == WireKind::Contact;
     assert!(exposed.wires.iter().filter(contacts).eq(buried.wires.iter().filter(contacts)));
 }
+
+#[test]
+fn a_small_rise_above_nominal_keeps_contact_over_a_bump() {
+    let (_, mut roads, mut ground) = crossing();
+    for i in 0..ground.heights.len() {
+        if ground.node(i).x.abs() < 1. { ground.heights[i] += 1.9; }
+    }
+    roads.decks[0].heights.fill(407.9);
+    roads.decks[0].outline = strip(-15., 15.);
+    let wires = lines(&roads, &ground);
+    clear(&roads, &ground, &wires);
+    let w = wires.iter().find(|w| w.kind == WireKind::Contact).unwrap();
+    assert!((geom::length(&w.line) - 320.).abs() < 0.001);
+    assert!(w.heights.iter().any(|&h| h > CONTACT + 0.1));
+    assert!(w.heights.iter().all(|&h| (LOW..=5.8).contains(&h)));
+    for (p, h) in w.line.windows(2).zip(w.heights.windows(2)) {
+        let [a, b] = [0, 1].map(|i| ground.floor(p[i]) + h[i]);
+        assert!((a - b).abs() <= GRADE * p[0].distance(p[1]) + 1e-6);
+    }
+}
