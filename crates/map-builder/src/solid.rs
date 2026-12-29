@@ -7,6 +7,7 @@ use map_format::proto::{Finish, GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
 mod abutments;
+pub mod dividers;
 mod gallery;
 pub mod gantries;
 mod garages;
@@ -958,7 +959,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [height(p), height(p) + KERB]);
     if deck.structure == Structure::Tunnel {
         bore(meshes, local, surface, deck, open, roads, [&outline, &asphalt, &walk], gallery);
-        if !roads.shared_bores.is_empty() { lining::median(mesh(meshes, Material::Concrete), local, deck, roads); }
+        if !roads.shared_bores.is_empty() { dividers::inside(mesh(meshes, Material::Concrete), local, deck, roads); }
         return pavement;
     }
     // The carriageway stays open at the ends.

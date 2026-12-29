@@ -311,6 +311,7 @@ impl<'a> World<'a> {
             solid::deck(&mut meshes, &local, &surface, deck, (open, gallery), self.roads, (&cover.ground[1].2, &self.barriers.approaches))
         }).collect();
         self.shelters.draw(&mut meshes, &local);
+        solid::dividers::approaches(&mut meshes, &local, &surface, self.inputs, self.roads, self.environment);
         for paint in &self.markings.paint {
             if !map_core::geom::overlaps(paint.polygon.bounds(), local.bounds) { continue; }
             let part = area.and(&paint.polygon.clone().into());

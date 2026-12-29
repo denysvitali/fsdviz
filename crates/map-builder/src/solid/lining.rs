@@ -3,37 +3,6 @@ use super::{cells, stations, Bore, Builder, Deck, Local, Shape, Surface, P};
 use glam::DVec3;
 use map_core::geom::{self, Rows};
 
-/// Opposing single lanes have one low divider inside the common roof.
-/// Only its first road builds the divider. Sample both ways in travel
-/// order, independently of the direction the deck was assembled in.
-pub(super) fn median(out: &mut Builder, local: &Local, deck: &Deck, roads: &map_core::Roads) {
-    for &[i, j] in &roads.shared_bores {
-        if !deck.roads.contains(&i) { continue; }
-        let (a, b) = (&roads.roads[i], &roads.roads[j]);
-        if a.lanes != 1 || b.lanes != 1 { continue; }
-        let (x, y) = (geom::length(&a.line), geom::length(&b.line));
-        let n = (x.max(y) / 2.).ceil() as usize;
-        let line: Vec<_> = (0..=n).filter_map(|k| {
-            let t = k as f64 / n as f64;
-            Some(geom::at(&a.line, x * t)?.0.midpoint(geom::at(&b.line, y * (1. - t))?.0))
-        }).collect();
-        for part in local.shape().clip(&line, true) {
-            for w in part.windows(2) {
-                let ends = [w[0], w[1]];
-                let Some(along) = (w[1] - w[0]).try_normalize() else { continue };
-                // Reserve three clear metres at each lane axis, including
-                // on a bend where the middle of the chord cuts the corner.
-                if [ends[0], ends[0].midpoint(ends[1]), ends[1]].iter().any(|&p|
-                    geom::project(&a.line, p).1.min(geom::project(&b.line, p).1) < 1.71) { continue; }
-                let floor = ends.map(|p| deck.height(p));
-                let step = floor.map(|z| z + 0.24);
-                super::block(out, local, ends, along.perp() * 0.20, floor.map(|z| z - 0.06), step, 0);
-                super::block(out, local, ends, along.perp() * 0.13, step, floor.map(|z| z + 0.78), 0);
-            }
-        }
-    }
-}
-
 /// Foot, projecting plinth, return to the wall and top of slab.
 type Section = [DVec3; 4];
 

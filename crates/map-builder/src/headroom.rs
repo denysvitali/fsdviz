@@ -535,6 +535,32 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_divider_tracks_the_approach_but_stops_before_an_opening() {
+        let trunk = "highway=trunk lanes=1 oneway=yes ref=A1 maxspeed=80";
+        let tube = format!("{trunk} tunnel=yes layer=-1");
+        let inputs = place(|p| 401. + (36. - p.x.abs()).clamp(0., 28.) * 0.22, &[
+            (&tube, &[[-36., 70.], [36., 70.]]),
+            (&format!("{tube} placement=left_of:1"), &[[36., 73.6], [-36., 73.6]]),
+            (trunk, &[[36., 70.], [63., 70.], [85., 70.]]),
+            (&format!("{trunk} placement=left_of:1"), &[[85., 73.6], [63., 73.6], [36., 73.6]]),
+            ("highway=service", &[[63., 60.], [63., 70.], [63., 73.6], [63., 86.]]),
+            (trunk, &[[-85., 70.], [-36., 70.]]),
+            (&format!("{trunk} placement=left_of:1"), &[[-36., 73.6], [-85., 73.6]]),
+            ("barrier=gate", &[[-68., 70.], [-68., 73.6]]),
+        ]);
+        let issues = built(&inputs, |_| {}, |roads, over| {
+            assert_eq!(roads.shared_bores.len(), 1);
+            for x in [38.5, -38.5, 52.5, -52.5, 62.5, -66.5, 73.5, -73.5] {
+                let p = P::new(x, 71.85);
+                let lane = over(P::new(x, 70.), 400., &[Material::Asphalt]);
+                let heights = over(p, 400. + lane[0], &[Material::Concrete]);
+                assert_eq!(heights.iter().any(|h| (0.60..0.95).contains(h)), x.abs() < 60., "{p} {heights:?}");
+            }
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
     fn a_close_pair_of_single_lanes_can_share_a_roof_and_a_low_divider() {
         let trunk = "highway=trunk lanes=1 oneway=yes tunnel=yes layer=-1 ref=A1 maxspeed=80";
         let other = format!("{trunk} placement=left_of:1");
