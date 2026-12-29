@@ -67,6 +67,12 @@ fn provider(id: &str) -> Option<Provider> {
         "lombardy" => of(7791, 0.2, 2500, Service::Wms {
             url: "https://www.cartografia.servizirl.it/arcgis5/services/BaseMap/Ortofoto2024/ImageServer/WMSServer", layer: "0",
         }, "Ortofoto 2024 © MASAF, AgEA / Regione Lombardia", CC_BY),
+        "bolzano-2023" => of(25832, 0.2, 2000, Service::Wms {
+            url: "https://geoservices.buergernetz.bz.it/mapproxy/ows", layer: "p_bz-Orthoimagery:Aerial-2023-RGB",
+        }, "Ortofoto 2023 © Provincia Autonoma di Bolzano – Alto Adige", CC_BY),
+        "lazio-2020" => of(25833, 0.2, 2000, Service::Wms {
+            url: "https://geoportale.regione.lazio.it/geoserver/ows", layer: "geonode:2020_AGEA_25833_COG",
+        }, "Ortofoto AGEA 2020 © Regione Lazio", CC_BY),
         "berlin" => of(25833, 0.2, 2500, Service::Wms { url: "https://gdi.berlin.de/services/wms/truedop_2026", layer: "truedop_2026" },
             "Geoportal Berlin, TrueDOP20RGBI 2026", "https://www.govdata.de/dl-de/zero-2-0"),
         "stuttgart" => of(25832, 0.2, 2500, Service::Wms {
@@ -580,7 +586,7 @@ mod tests {
     #[test]
     fn places_pixels_to_a_centimetre() {
         let frame = Frame::new(UNIT);
-        for id in ["swissimage", "lombardy", "france", "slovenia", "slovenia-2023"] {
+        for id in ["swissimage", "lombardy", "bolzano-2023", "lazio-2020", "france", "slovenia", "slovenia-2023"] {
             let provider = Provider::named(id).unwrap();
             let placed = placed(&provider, &frame);
             let reach = frame.side / 2. + MARGIN;

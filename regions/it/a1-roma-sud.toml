@@ -1,0 +1,11 @@
+id = "it-a1-roma-sud"
+name = "A1dir · Roma Sud"
+country = "IT"
+start = [41.8328189, 12.6538262, 295.5]
+bbox = [12.649, 41.831, 12.655, 41.835]
+photo = ["lazio-2020"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/centro-261226.osm.pbf"
+md5 = "cfbeeeab277f244d6d94e3be5cfe1943"

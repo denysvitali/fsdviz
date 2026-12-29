@@ -20,7 +20,8 @@
 //! | `parking`, `bus`, `rail` | | |
 //! | `lake` | | the official shore, cut at parcels |
 //!
-//! Photos: `swissimage`, `lombardy`, `berlin`, `stuttgart`, `france`,
+//! Photos: `swissimage`, `lombardy`, `bolzano-2023`, `lazio-2020`,
+//! `berlin`, `stuttgart`, `france`,
 //! `austria`, `slovenia`, `slovenia-2023`. Photos (projected GeoTIFF) and surveys (GeoJSON in
 //! degrees with a `surface`) can also be local files.
 mod areas;

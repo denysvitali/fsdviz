@@ -193,7 +193,7 @@ jobs:
               ./map-builder highways "$REGION" --jobs 2 --to .maps/highways.pb | tee -a "$GITHUB_STEP_SUMMARY"
               files+=(highways.pb)
               ;;
-            it-a1-milano-sud|it-a9-grandate|it-a58-paullo|at-bosruck|si-hrusica)
+            it-a1-milano-sud|it-a1-roma-sud|it-a9-grandate|it-a22-brennero|it-a58-paullo|at-bosruck|si-hrusica)
               ./map-builder highways "$REGION" --jobs 2 | tee -a "$GITHUB_STEP_SUMMARY"
               ;;
           esac

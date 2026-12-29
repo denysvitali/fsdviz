@@ -117,6 +117,7 @@ parts together to check the joins between them.
 ```sh
 map highways ch-transit@8/48 ch-transit@9/48 --jobs 2
 map highways it-a9-grandate it-a1-milano-sud it-a58-paullo at-bosruck si-hrusica
+map highways it-a22-brennero it-a1-roma-sud
 ```
 
 This compiles the roads without writing tiles. It checks every motorway,
@@ -173,7 +174,9 @@ Use the following sites to check both approaches and the merge.
 | Region | What to check in the pinned data |
 | --- | --- |
 | `it-a1-milano-sud` | 22 and 9 lanes, two groups of transverse bars, coloured guides and the median |
+| `it-a1-roma-sud` | The two angled roofs on the A1dir, 15 and 7 payment lanes ([Regione Lazio, AGEA 2020](https://geoportale.regione.lazio.it/catalogue/csw_to_extra_format/r_lazio%3A92b0f7e3-3b75-4feb-ac5e-2382/ortofoto-agea-v-2020.html)) |
 | `it-a9-grandate` | 11 lanes opposite two through lanes that fan into nine payment channels |
+| `it-a22-brennero` | 13 and 6 motorway lanes, a five-lane link and a change in speed limit at the gate ([Provincia Autonoma di Bolzano, 2023](https://data.civis.bz.it/it/dataset/ortofoto-2023)) |
 | `it-a58-paullo` | Two single-lane links, three and five payment channels, nine islands including one shared in the middle |
 | `at-bosruck` | Five and six through lanes feeding six northbound and seven southbound passages between the A9 bridges and tunnel portals |
 | `si-hrusica` | Three broad warning bars, four through lanes widening to seven channels and a separate service lane (GURS DOF 2023) |
@@ -211,7 +214,7 @@ It also needs the pinned Swiss extract in the cache.
 
 ```sh
 export FSDVIZ_MAP_CACHE=${FSDVIZ_MAP_CACHE:-$HOME/.cache/fsdviz-maps}
-for site in it-a1-milano-sud it-a9-grandate it-a58-paullo at-bosruck si-hrusica
+for site in it-a1-milano-sud it-a1-roma-sud it-a9-grandate it-a22-brennero it-a58-paullo at-bosruck si-hrusica
 do
   map fetch "$site"
 done

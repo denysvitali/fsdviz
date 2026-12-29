@@ -1,0 +1,11 @@
+id = "it-a22-brennero"
+name = "A22 · Brennero / Brenner"
+country = "IT"
+start = [46.8850775, 11.4358357, 291.9]
+bbox = [11.432, 46.883, 11.438, 46.887]
+photo = ["bolzano-2023"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-est-261226.osm.pbf"
+md5 = "22af8d2bfc57855ecb6505c3f2ed3311"
