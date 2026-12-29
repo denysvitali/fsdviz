@@ -77,6 +77,7 @@ pub fn build(inputs: &Inputs, roads: &Roads, asphalt: &Segments, blocks: &Blocks
         let building = describe(inputs, v, near);
         clear(building, &passages, asphalt, blocks, &mut out, &mut notes);
     }
+    crate::tolls::canopies(inputs, roads, &mut out);
     ground_floors(inputs, &mut out);
     (out, notes)
 }

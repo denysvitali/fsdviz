@@ -1,0 +1,283 @@
+//! Relative coordinates in the synthetic Zurich unit.
+use map_core::geom::{overlaps, stroke, Cap};
+use map_core::{fixture, Environment, Evidence, Feature, Geometry, Ground, Id, Inputs, Kind, Material, Platform, Polygon, Shape, P};
+
+fn feature(id: Id, tags: &[(&str, &str)], geometry: Geometry) -> Feature {
+    Feature {
+        id, source: 0, evidence: Evidence::Mapped, geometry,
+        tags: tags.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect(),
+    }
+}
+
+/// One booth on a way boundary. An offset, oblique bank catches assumptions
+/// about node order and the axes of the unit.
+fn plaza() -> Inputs {
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(410.);
+    let tags = [("highway", "motorway_link"), ("oneway", "yes"), ("lanes", "4"), ("maxspeed", "50"), ("toll", "yes")];
+    inputs.features = vec![
+        feature(Id::new(Kind::OsmNode, 2), &[("barrier", "toll_booth")], Geometry::Point(at(0., 0.))),
+        feature(Id::new(Kind::OsmWay, 4), &tags, Geometry::Line(vec![(1, at(-45., 0.)), (2, at(0., 0.))])),
+        feature(Id::new(Kind::OsmWay, 5), &tags, Geometry::Line(vec![(2, at(0., 0.)), (3, at(45., 0.))])),
+    ];
+    inputs
+}
+
+fn at(x: f64, y: f64) -> P {
+    P::new(42., -65.) + P::new(0.8, 0.6) * x + P::new(-0.6, 0.8) * y
+}
+
+fn roof(inputs: &mut Inputs, tags: &[(&str, &str)], half: f64) {
+    let top = Polygon::quad([at(-8., -half), at(9., -half), at(9., half), at(-8., half)]);
+    let mut roof = feature(Id::new(Kind::OsmWay, 6), tags, Geometry::Area(top));
+    roof.tags.insert("building".into(), "roof".into());
+    inputs.features.push(roof);
+}
+
+fn compile(inputs: &Inputs) -> (Ground, Environment) {
+    let (roads, mut ground) = map_roads::build(inputs);
+    let env = crate::build(inputs, &roads, &mut ground);
+    (ground, env)
+}
+
+fn islands(env: &Environment) -> Vec<&Platform> {
+    env.platforms.iter().filter(|p| p.bottom < 410.).collect()
+}
+
+fn clear_lanes(env: &Environment, lanes: u32, width: f64) {
+    for lane in 0..lanes {
+        let y = width * (0.5 - (f64::from(lane) + 0.5) / f64::from(lanes));
+        let passage = stroke(&[at(-12., y), at(12., y)], 3., Cap::Butt);
+        for p in env.platforms.iter().filter(|p| p.bottom < 414.5) {
+            assert!(passage.and(&Shape::from(p.polygon.clone())).is_empty(), "lane {lane}: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn one_mapped_roof_spans_the_split_link_and_all_four_lanes_stay_clear() {
+    let mut inputs = plaza();
+    roof(&mut inputs, &[], 12.);
+    let (ground, env) = compile(&inputs);
+    assert_eq!(env.buildings.len(), 1);
+    let canopy = &env.buildings[0];
+    let foot = canopy.polygon.rings[0].iter().map(|&p| ground.at(p)).fold(f64::INFINITY, f64::min);
+    assert!(canopy.height - canopy.min_height >= 0.6 && canopy.min_height >= 5.);
+    assert_eq!(canopy.height_evidence, Evidence::Inferred);
+    assert_eq!(islands(&env).len(), 4);
+    clear_lanes(&env, 4, 15.);
+    for island in islands(&env) {
+        assert!(island.polygon.rings[0].len() >= 8, "missing tapers");
+        let parts = || env.platforms.iter().filter(|p| island.polygon.contains(p.polygon.centroid()));
+        assert!(parts().any(|p| p.material == Material::Metal && p.top - p.bottom > 3.));
+        assert!(parts().any(|p| (p.top - foot - canopy.min_height).abs() < 0.001));
+    }
+    // Touching is intentional. Two volumes occupying the same space is not.
+    for (i, a) in env.platforms.iter().enumerate() {
+        assert!(a.top > a.bottom && a.polygon.area() > 0.);
+        for b in &env.platforms[..i] {
+            if a.top <= b.bottom || b.top <= a.bottom || !overlaps(a.polygon.bounds(), b.polygon.bounds()) { continue; }
+            let intersection = Shape::from(a.polygon.clone()).and(&Shape::from(b.polygon.clone()));
+            assert!(intersection.area() < 0.001, "{a:?} overlaps {b:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bank_needs_a_cover_and_continuous_lanes_through_the_booth() {
+    let mut inputs = plaza();
+    assert_eq!(islands(&compile(&inputs).1).len(), 1);
+    inputs.features[2].tags.insert("covered".into(), "yes".into());
+    assert_eq!(islands(&compile(&inputs).1).len(), 4);
+    inputs.features[2].tags.insert("lanes".into(), "2".into());
+    assert!(islands(&compile(&inputs).1).len() <= 1);
+    inputs.features[2].tags.insert("lanes".into(), "4".into());
+    let fork = Geometry::Line(vec![(2, at(0., 0.)), (7, at(30., 40.))]);
+    inputs.features.push(feature(Id::new(Kind::OsmWay, 8), &[("highway", "motorway_link")], fork));
+    assert!(islands(&compile(&inputs).1).len() <= 1);
+}
+
+#[test]
+fn the_road_stage_can_supply_a_bank_over_a_hundred_metres_wide() {
+    let mut inputs = plaza();
+    for way in &mut inputs.features[1..] {
+        for (key, value) in [("lanes", "22"), ("width", "110"), ("covered", "yes"), ("layer", "-1")] {
+            way.tags.insert(key.into(), value.into());
+        }
+    }
+    roof(&mut inputs, &[("height", "8"), ("min_height", "6.5")], 59.);
+    let (_, env) = compile(&inputs);
+    assert_eq!(islands(&env).len(), 22);
+    clear_lanes(&env, 22, 110.);
+    let b = &env.buildings[0];
+    assert_eq!((b.height, b.min_height, b.height_evidence), (8., 6.5, Evidence::Mapped));
+
+    // The stop itself can be in the next unit. The outside islands are
+    // clipped here and still need their supports.
+    let edge = inputs.frame.side / 2.;
+    let shift = P::X * (edge + 25. - at(0., 0.).x);
+    for f in &mut inputs.features {
+        match &mut f.geometry {
+            Geometry::Point(p) => *p += shift,
+            Geometry::Line(nodes) => nodes.iter_mut().for_each(|(_, p)| *p += shift),
+            Geometry::Area(poly) => poly.rings.iter_mut().flatten().for_each(|p| *p += shift),
+        }
+    }
+    let (_, env) = compile(&inputs);
+    assert!(islands(&env).iter().any(|p| p.polygon.centroid().x < edge));
+    assert!(env.platforms.iter().any(|p| p.polygon.centroid().x < edge && p.top - p.bottom > 3.));
+}
+
+#[test]
+fn a_narrow_service_road_keeps_both_paths_and_any_walks_clear() {
+    let mut inputs = plaza();
+    for way in &mut inputs.features[1..] {
+        way.tags.insert("highway".into(), "service".into());
+        way.tags.insert("lanes".into(), "2".into());
+        way.tags.insert("width".into(), "5".into());
+    }
+    roof(&mut inputs, &[("building:levels", "3")], 9.);
+    let (_, env) = compile(&inputs);
+    assert_eq!(islands(&env).len(), 1);
+    clear_lanes(&env, 2, 5.);
+    let b = &env.buildings[0];
+    assert!((b.height - 9.4).abs() < 0.001 && b.height - b.min_height > 2.);
+
+    let (mut roads, mut ground) = map_roads::build(&inputs);
+    roads.sidewalk = stroke(&[at(-30., 0.), at(30., 0.)], 10., Cap::Butt).minus(&roads.asphalt);
+    let env = crate::build(&inputs, &roads, &mut ground);
+    assert!(islands(&env).is_empty());
+}
+
+#[test]
+fn fascia_stops_at_the_office_and_a_tagged_clearance_is_not_a_storey_count() {
+    let mut inputs = plaza();
+    roof(&mut inputs, &[("min_height", "6.4"), ("building:colour", "#447788"), ("roof:height", "0.8")], 12.);
+    let wall = Polygon::quad([at(-8., -19.), at(9., -19.), at(9., -12.), at(-8., -12.)]);
+    inputs.features.push(feature(Id::new(Kind::OsmWay, 7), &[("building", "office"), ("height", "12")], Geometry::Area(wall.clone())));
+    let (_, env) = compile(&inputs);
+    let b = env.buildings.iter().find(|b| b.usage == "roof").unwrap();
+    assert!((b.height - 7.2).abs() < 1e-6 && b.min_height == 6.4);
+    assert_eq!(b.wall_rgb, 0x447788);
+    let office = Shape::from(wall);
+    assert!(env.platforms.iter().any(|p| p.id == b.id));
+    for p in env.platforms.iter().filter(|p| p.id == b.id) {
+        assert!(p.bottom >= 410. + b.min_height - 0.001 && p.top <= 410. + b.height + 0.001);
+        assert!(office.and(&Shape::from(p.polygon.clone())).is_empty());
+    }
+}
+
+#[test]
+fn the_edge_of_another_wide_bank_can_reach_a_divider() {
+    let mut inputs = plaza();
+    let other = Geometry::Line(vec![(8, at(45., 13.5)), (9, at(-45., 13.5))]);
+    inputs.features.push(feature(Id::new(Kind::OsmWay, 8), &[
+        ("highway", "motorway"), ("oneway", "yes"), ("lanes", "5"), ("width", "20"), ("maxspeed", "40")
+    ], other));
+    roof(&mut inputs, &[], 26.);
+    inputs.features.sort_by_key(|f| f.id);
+    let (_, env) = compile(&inputs);
+    let bank = stroke(&[at(-45., 13.5), at(45., 13.5)], 20., Cap::Butt);
+    let placed = islands(&env);
+    assert_eq!(placed.len(), 3);
+    for island in placed { assert!(bank.and(&Shape::from(island.polygon.clone())).is_empty()); }
+}
+
+#[test]
+fn a_partial_roof_does_not_prove_a_whole_bank() {
+    let mut inputs = plaza();
+    roof(&mut inputs, &[], 2.);
+    let (_, env) = compile(&inputs);
+    // The driver's verge and the one divider under the roof.
+    assert_eq!(islands(&env).len(), 2);
+    let roof = &env.buildings[0];
+    for part in env.platforms.iter().filter(|p| p.top > 413. && p.id != roof.id) {
+        assert!(Shape::from(part.polygon.clone()).minus(&Shape::from(roof.polygon.clone())).is_empty());
+    }
+    inputs.features[0].tags.insert("access".into(), "no".into());
+    let (_, env) = compile(&inputs);
+    assert!(env.platforms.is_empty());
+    assert_eq!(env.buildings[0].height, 3.2);
+}
+
+#[test]
+fn a_short_two_way_bank_uses_both_neighbours_and_faces_each_approach() {
+    let mut inputs = plaza();
+    inputs.features.truncate(1);
+    let tags = [("highway", "motorway_link"), ("oneway", "no"), ("lanes", "10"),
+        ("lanes:forward", "4"), ("lanes:backward", "6"), ("maxspeed", "30")];
+    let ways = [
+        vec![(1, at(-55., -0.7)), (7, at(-1.6, 0.))],
+        vec![(7, at(-1.6, 0.)), (2, at(0., 0.)), (8, at(1.6, 0.))],
+        vec![(8, at(1.6, 0.)), (3, at(55., 0.6))],
+    ];
+    for (k, nodes) in ways.into_iter().enumerate() {
+        inputs.features.push(feature(Id::new(Kind::OsmWay, 3 + k as u64), &tags, Geometry::Line(nodes)));
+    }
+    let narrow = Polygon::quad([at(-1.6, -22.), at(1.6, -22.), at(1.6, 22.), at(-1.6, 22.)]);
+    let rid = Id::new(Kind::OsmWay, 6);
+    inputs.features.push(feature(rid, &[("building", "roof")], Geometry::Area(narrow)));
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = crate::build(&inputs, &roads, &mut ground);
+    assert_eq!(islands(&env).len(), 10);
+    let roof = &env.buildings[0];
+    let floor = 410. + roof.min_height;
+    for r in &roads.roads {
+        for lane in 0..r.lanes {
+            let offset = r.width * (0.5 - (f64::from(lane) + 0.5) / f64::from(r.lanes));
+            let path = stroke(&map_core::geom::offset(&r.line, offset), 3., Cap::Butt);
+            for p in env.platforms.iter().filter(|p| p.id != rid) {
+                assert!(path.and(&Shape::from(p.polygon.clone())).is_empty());
+            }
+        }
+    }
+    for island in islands(&env) {
+        assert!(env.platforms.iter().any(|p| p.id != rid && (p.top - floor).abs() < 0.001
+            && island.polygon.contains(p.polygon.centroid())));
+    }
+    for lane in 0..10 {
+        let y = 3.75 * (4.5 - f64::from(lane));
+        let entry = if lane < 6 { 1.75 } else { -1.75 };
+        let mounted = |x| env.platforms.iter().any(|p| p.id == rid && p.polygon.contains(at(x, y)));
+        assert!(mounted(entry) && !mounted(-entry), "housing on wrong eave for lane {lane}");
+    }
+    for way in &mut inputs.features[1..4] {
+        way.tags.remove("lanes:forward");
+        way.tags.remove("lanes:backward");
+    }
+    let (_, env) = compile(&inputs);
+    assert_eq!(islands(&env).len(), 10);
+    assert!(env.platforms.iter().filter(|p| p.id == rid).all(|p| p.top - p.bottom <= 0.15));
+}
+
+#[test]
+fn unequal_tagged_lane_widths_do_not_get_evenly_spaced_obstructions() {
+    let mut inputs = plaza();
+    for way in &mut inputs.features[1..] {
+        way.tags.insert("width:lanes".into(), "3|3.5|4.5|4".into());
+    }
+    roof(&mut inputs, &[], 12.);
+    let (_, env) = compile(&inputs);
+    assert_eq!(islands(&env).len(), 1);
+    assert!(islands(&env)[0].polygon.centroid().distance(at(0., 0.)) > 7.5);
+}
+
+#[test]
+fn an_eave_return_can_pass_between_the_corners_of_a_housing() {
+    let mut inputs = plaza();
+    let rim = Polygon::new(vec![vec![
+        at(-8., -12.), at(9., -12.), at(9., 12.), at(-8., 12.),
+        at(-8., 6.2), at(-9., 6.2), at(-9., 5.9), at(-8., 5.9),
+    ]]);
+    let id = Id::new(Kind::OsmWay, 6);
+    inputs.features.push(feature(id, &[("building", "roof")], Geometry::Area(rim)));
+    let (_, env) = compile(&inputs);
+    let footprint = Shape::from(env.buildings[0].polygon.clone());
+    let mut mounted = false;
+    for p in env.platforms.iter().filter(|p| p.id == id) {
+        assert!(footprint.and(&Shape::from(p.polygon.clone())).area() < 0.001);
+        mounted |= p.polygon.contains(at(-8.1, 1.875));
+        assert!(!p.polygon.contains(at(-8.1, 5.625)));
+    }
+    assert!(mounted);
+}

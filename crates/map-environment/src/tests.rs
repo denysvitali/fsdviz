@@ -627,7 +627,8 @@ fn a_single_covered_toll_node_serves_a_bank_of_lanes() {
     let (roads, mut ground) = map_roads::build(&inputs);
     let env = build(&inputs, &roads, &mut ground);
     let road = &roads.roads[0];
-    assert_eq!(env.platforms.len(), 11 * 8);
+    let islands = env.platforms.iter().filter(|p| p.bottom < ground.floor(p.polygon.centroid()));
+    assert_eq!(islands.count(), 11);
     for i in 0..11 {
         let y = road.width * (0.5 - (f64::from(i) + 0.5) / 11.);
         let lane = Shape::from(Polygon::rectangle([P::new(-4., y - 1.45), P::new(4., y + 1.45)]));

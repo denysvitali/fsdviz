@@ -1,81 +1,505 @@
-//! A toll node marks where the driver stops. The cabin stands beside it.
-use crate::{index::Points, street::is_street, tags::hidden, Site};
-use map_core::geom::{at, project};
-use map_core::{Geometry, Material, Platform, Polygon, P};
+//! A booth node locates a stop in a lane. The cabin and columns stand
+//! beside it, on protected islands, under the ordinary mapped roof.
+use crate::tags::{colour, hidden, length, metres, yes};
+use crate::{index::Points, street::is_street, Site};
+use map_core::geom::{self, at, project};
+use map_core::{Building, Evidence, Feature, Geometry, Id, Inputs, Material, Platform, Polygon, Road, Roads, Roof, Shape, P};
+use std::collections::BTreeSet;
+
+// Even a 110 m carriageway or a roof over opposing banks can cross a
+// unit edge. Keep the whole structure within the 250 m input margin.
+const HALF_ROAD: f64 = 61.;
+const ROOF_SPAN: f64 = 180.;
+
+fn booth(f: &Feature) -> Option<P> {
+    let Geometry::Point(p) = f.geometry else { return None };
+    (f.is("barrier", "toll_booth") && !hidden(f) && !yes(f, "bridge") && !f.is("access", "no")).then_some(p)
+}
+
+fn feature(inputs: &Inputs, id: Id) -> Option<&Feature> {
+    let index = inputs.features.binary_search_by_key(&id, |f| f.id).ok()?;
+    Some(&inputs.features[index])
+}
+
+fn canopy(inputs: &Inputs, b: &Building) -> bool {
+    if !matches!(b.usage.as_str(), "roof" | "canopy") || b.levels != 0 || b.min_height < crate::buildings::HEADROOM { return false; }
+    let [lo, hi] = b.polygon.bounds();
+    lo.distance(hi) <= ROOF_SPAN * inputs.frame.metre(lo)
+}
+
+/// Keep the ordinary Building (including its underside, semantic volume,
+/// roof shape and colour). A plaza needs height for trucks. Adding generic
+/// building storeys to a tagged clearance would produce a wall above it.
+pub(super) fn canopies(inputs: &Inputs, roads: &Roads, buildings: &mut [Building]) {
+    let gates: Vec<_> = inputs.features.iter().filter_map(|f| {
+        let p = booth(f)?;
+        let gap = 0.6 * inputs.frame.metre(p);
+        let limit = |f| length(f, "maxheight:physical").or_else(|| length(f, "maxheight")).filter(|h| *h < 9.).unwrap_or(0.);
+        let headroom = roads.roads.iter().filter(|r| is_street(r) && project(&r.line, p).1 < gap)
+            .map(|r| feature(inputs, r.id).map_or(0., limit)).reduce(f64::max)?.max(limit(f));
+        Some((p, (headroom + 0.45).max(5.5)))
+    }).collect();
+    if gates.is_empty() { return; }
+    for b in buildings.iter_mut().filter(|b| canopy(inputs, b)) {
+        let Some(f) = feature(inputs, b.id) else { continue };
+        let ring = &b.polygon.rings[0];
+        let low = ring.iter().filter_map(|&p| inputs.terrain.at(p)).reduce(f64::min);
+        let Some(clear) = gates.iter().filter(|(p, _)| b.polygon.contains(*p)).map(|&(p, h)| {
+            // The building is level, relative to the lowest corner.
+            h + inputs.terrain.at(p).zip(low).map_or(0., |(z, foot)| (z - foot).clamp(0., 3.))
+        }).reduce(f64::max) else { continue };
+        let written = ["height", "building:height", "est_height"].iter().any(|key| length(f, key).is_some());
+        let underside = length(f, "min_height").or_else(|| length(f, "building:min_level")).is_some();
+        let levels = length(f, "building:levels").is_some();
+        let eaves = b.height - b.roof_height;
+        // A high mapped top can accommodate a deeper truss above the
+        // clearance. A pitched roof already accounts for its own rise.
+        let depth = length(f, "roof:height").filter(|h| b.roof == Roof::Flat && (0.2..=2.5).contains(h))
+            .unwrap_or(if written || levels { (eaves - clear).clamp(1.28, 2.4) } else { 1.28 });
+        if !underside {
+            b.min_height = if written {
+                // Leave the tagged top in place, including a low one.
+                (eaves - depth).max(clear.min(b.min_height))
+            } else if levels {
+                clear.max(eaves - depth)
+            } else {
+                clear
+            };
+        }
+        if !written && (!levels || (b.min_height + depth - eaves).abs() > 0.001) {
+            b.height = b.min_height + depth + b.roof_height;
+            b.height_evidence = Evidence::Inferred;
+        }
+        if f.tag("building:colour").is_none() && f.tag("building:material").is_none() {
+            b.wall_rgb = f.tag("colour").and_then(colour).unwrap_or(0x6b8597);
+        }
+    }
+}
+
+/// Along and to the left, in true metres.
+#[derive(Clone, Copy)]
+struct Axis {
+    centre: P,
+    unit: P,
+}
+
+impl Axis {
+    fn point(self, x: f64, y: f64) -> P {
+        self.centre + self.unit * x + self.unit.perp() * y
+    }
+
+    fn offset(self, by: f64) -> Self {
+        Self { centre: self.point(0., by), ..self }
+    }
+
+    fn rect(self, x: f64, y: f64, length: f64, width: f64) -> Polygon {
+        let p = self.point(x, y);
+        let (u, v) = (self.unit * (length / 2.), self.unit.perp() * (width / 2.));
+        Polygon::quad([p - u - v, p + u - v, p + u + v, p - u + v])
+    }
+}
+
+/// A bank has regular lanes all the way across. A parking strip, a
+/// shared turn lane or different tagged widths invalidate that assumption.
+fn bank(inputs: &Inputs, road: &Road) -> bool {
+    if !matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
+        || road.roundabout || road.unpaved || road.speed > 80
+        || road.carriageway() != [road.width / 2., -road.width / 2.] { return false; }
+    let Some(f) = feature(inputs, road.id) else { return true };
+    // Two lanes can be just the road compiler's default for a two-way
+    // road, without any mapped division at the stop.
+    if !road.oneway && road.lanes == 2 && !f.tags.keys().any(|k| k == "lanes" || k.starts_with("lanes:") || k.starts_with("width:lanes")) {
+        return false;
+    }
+    let pitch = road.width / (inputs.frame.metre(road.line[0]) * f64::from(road.lanes));
+    f.tag("lanes:both_ways").is_none_or(|v| v == "0") && ["width:lanes", "width:lanes:forward", "width:lanes:backward"].iter()
+        .filter_map(|key| f.tag(key)).all(|list| list.split('|').all(|v| metres(v).is_some_and(|w| (w - pitch).abs() < 0.02)))
+}
+
+/// On a two-way bank the first lanes from the left face the other way.
+/// Require the direction split to be explicit before fitting lane hardware.
+fn backward(inputs: &Inputs, road: &Road) -> Option<u32> {
+    if road.oneway { return Some(0); }
+    let f = feature(inputs, road.id)?;
+    let count = |key| f.tag(key)?.trim().parse::<u32>().ok();
+    let n = road.lanes - road.forward;
+    (count("lanes:backward") == Some(n) && count("lanes:forward") == Some(road.forward)).then_some(n)
+}
+
+/// One stop may be on a way boundary, or on a very short way just
+/// under the eaves. Follow at most one matching way on either end.
+struct Passage {
+    covered: bool,
+    half: f64,
+    traffic: Shape,
+}
+
+impl Passage {
+    fn new(site: &Site, i: u32, station: f64, axis: Axis) -> Option<Self> {
+        let metre = axis.unit.length();
+        let road = site.road(i);
+        let known = |i| feature(site.inputs, site.road(i).id).is_some_and(|w| w.is("covered", "yes"));
+        let mut covered = known(i);
+        let mut ways = vec![i];
+        let mut half = 6. * metre;
+        for (start, node, point, dist) in [
+            (true, road.from, *road.line.first()?, station),
+            (false, road.to, *road.line.last()?, geom::length(&road.line) - station),
+        ] {
+            if dist >= 8. * metre { continue; }
+            let mut adjacent = site.lines.around([point, point]).into_iter().filter(|&j| {
+                let r = site.road(j);
+                i != j && (r.from == node || r.to == node)
+            });
+            let next = adjacent.next().filter(|&j| {
+                let r = site.road(j);
+                let same = (if start { r.to } else { r.from }) == node;
+                adjacent.next().is_none() && bank(site.inputs, r) && r.oneway == road.oneway
+                    && r.lanes == road.lanes && (if same { r.forward } else { r.lanes - r.forward }) == road.forward
+                    && (r.width - road.width).abs() <= 0.15 * metre
+            });
+            if let Some(j) = next {
+                covered |= dist < 0.6 * metre && known(j);
+                ways.push(j);
+            }
+            half = half.min(dist + next.map_or(0., |j| geom::length(&site.road(j).line)));
+        }
+        if half < 3.2 * metre { return None; }
+
+        // Keep a full three metres clear along each actual offset path,
+        // including the mitres at bends. Reserve other ways at full width,
+        // even when the centre of the opposing bank is many lanes away.
+        let reach = road.width / 2. + (HALF_ROAD + 6.) * metre;
+        let bounds = [axis.centre - reach, axis.centre + reach];
+        let window = Shape::from(Polygon::rectangle(bounds));
+        let mut paths = vec![];
+        for j in site.lines.around(bounds) {
+            let r = site.road(j);
+            if project(&r.line, axis.centre).1 > (road.width + r.width) / 2. + 6. * metre { continue; }
+            for line in window.clip(&r.line, true) {
+                if ways.contains(&j) {
+                    for k in 0..r.lanes {
+                        let by = r.width * (0.5 - (f64::from(k) + 0.5) / f64::from(r.lanes));
+                        paths.extend(geom::stroke(&geom::offset(&line, by), 3.02 * metre, geom::Cap::Butt).0);
+                    }
+                } else {
+                    paths.extend(geom::stroke(&line, r.width, geom::Cap::Butt).0);
+                }
+            }
+        }
+        Some(Self { covered, half: half / metre, traffic: Shape::union(paths) })
+    }
+}
+
+struct Island {
+    axis: Axis,
+    width: f64,
+    half: f64,
+    outline: Polygon,
+    bottom: f64,
+    top: f64,
+}
+
+impl Island {
+    /// Check the actual tapers against the lane paths. On the verge
+    /// overlapping discs keep even the corners off the asphalt.
+    fn fit(site: &Site, axis: Axis, width: f64, passage: Option<&Passage>) -> Option<Self> {
+        let radius = (width / 2.).hypot(0.2) * axis.unit.length();
+        [13, 8].into_iter().find_map(|n| {
+            let half = f64::from(n) * 0.4;
+            let outline = Self::outline(axis, half, width);
+            if let Some(path) = passage {
+                if half > path.half || !path.traffic.and(&Shape::from(outline.clone())).is_empty() { return None; }
+            }
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for j in -n..=n {
+                let x = f64::from(j) * 0.4;
+                let p = axis.point(x, 0.);
+                // A seam can open between two butt ends at a slight bend.
+                let fits = if passage.is_some() { site.asphalt.within(p, 0.02 * axis.unit.length()) } else { !site.asphalt.within(p, radius) };
+                if !fits || site.keep.within(p, radius) || site.built(p, radius, 3.)
+                    || site.wet.within(p, radius) || site.walks.within(p, radius) { return None; }
+                for y in [-width / 2., 0., width / 2.] {
+                    let h = site.ground.floor(axis.point(x, y));
+                    low = low.min(h);
+                    high = high.max(h);
+                }
+            }
+            (high - low < 0.55).then_some(Self { axis, width, half, outline, bottom: low - 0.1, top: high + 0.17 })
+        })
+    }
+
+    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64) -> Option<Self> {
+        // The kerb may flare on either approach. Stay within arm's reach
+        // of the asphalt, even if a survey makes it narrower than the way.
+        let edge = half + (3.02 - pitch).max(0.) / 2.;
+        for side in [1., -1.] {
+            for gap in [0.04, 0.29, 0.54] {
+                for width in [1.36_f64, 1.08, 0.84] {
+                    let by = edge + (width / 2.).hypot(0.2) + gap;
+                    let a = axis.offset(side * by);
+                    if site.asphalt.nearest(a.centre, (width / 2. + 0.8) * axis.unit.length()).is_none() { continue; }
+                    if let Some(island) = Self::fit(site, a, width, None) { return Some(island); }
+                }
+            }
+        }
+        None
+    }
+
+    fn between(site: &Site, axis: Axis, passage: &Passage, pitch: f64) -> Option<Self> {
+        let max = (pitch - 3.08).min(1.36);
+        [max, 0.84, 0.6].into_iter().filter(|&w| w <= max).find_map(|w| Self::fit(site, axis, w, Some(passage)))
+    }
+
+    /// Stay out of unrelated buildings, even a raised building part.
+    /// A low tagged canopy can also leave too little space for a cabin.
+    fn clear(&self, site: &Site, roof: Option<Canopy>) -> bool {
+        let blocked = |i| roof.is_none_or(|r| r.index != i || r.bottom < self.top + 2.45);
+        let bounds = self.outline.bounds();
+        !site.solids.containing(self.axis.centre).into_iter().any(blocked)
+            && !site.solids.around(bounds).into_iter().any(|i| {
+                let b = &site.buildings[i as usize];
+                blocked(i) && geom::overlaps(bounds, b.polygon.bounds())
+                    && !Shape::from(self.outline.clone()).and(&Shape::from(b.polygon.clone())).is_empty()
+            })
+    }
+}
+
+struct Parts<'a> {
+    out: &'a mut Vec<Platform>,
+    id: Id,
+}
+
+impl Parts<'_> {
+    fn add(&mut self, polygon: Polygon, bottom: f64, top: f64, material: Material, rgb: u32) {
+        self.out.push(Platform { id: self.id, polygon, bottom, top, material, rgb, piles: None });
+    }
+}
+
+const STEEL: u32 = 0x60717a;
+const ALLOY: u32 = 0xb7c2c3;
+const GRAPHITE: u32 = 0x303c45;
+const CONCRETE: u32 = 0xbab8ae;
+
+impl Island {
+    fn outline(a: Axis, end: f64, w: f64) -> Polygon {
+        let edge = |side: f64| [
+            a.point(-end, side * 0.12 * w), a.point(-end + 0.3, side * 0.31 * w),
+            a.point(1.25 - end, side * w / 2.), a.point(end - 1.25, side * w / 2.),
+            a.point(end - 0.3, side * 0.31 * w), a.point(end, side * 0.12 * w),
+        ];
+        Polygon::new(vec![edge(-1.).into_iter().chain(edge(1.).into_iter().rev()).collect()])
+    }
+
+    fn build(self, parts: &mut Parts, roof: Option<Canopy>) {
+        let (a, w, z) = (self.axis, self.width, self.top);
+        parts.add(self.outline, self.bottom, z, Material::Concrete, CONCRETE);
+        // A raised plinth, metal skirt, counter, inset wraparound glazing
+        // with corner posts and a sliding pane, then a projecting drip cap.
+        let mut band = |length, width, lo, hi, rgb| parts.add(a.rect(0., 0., length, width), z + lo, z + hi, Material::Metal, rgb);
+        band(2.56, w - 0.06, 0., 0.18, GRAPHITE);
+        band(2.42, w - 0.14, 0.18, 0.78, 0xd5d8d2);
+        band(2.42, w - 0.14, 0.78, 0.92, 0x486879);
+        band(2.48, w - 0.05, 0.92, 1.02, ALLOY);
+        band(2.34, w - 0.24, 1.02, 2.13, 0x395e73);
+        band(2.46, w - 0.10, 2.13, 2.32, STEEL);
+        band(2.72, w, 2.32, 2.43, ALLOY);
+        for side in [-1., 1.] {
+            for x in [-1.12, 0.24, 1.12] {
+                parts.add(a.rect(x, side * (w / 2. - 0.09), 0.1, 0.06), z + 1.02, z + 2.13, Material::Metal, ALLOY);
+            }
+        }
+        // A skewed eave can leave only one of the posts under the roof.
+        let girder = roof.and_then(|r| {
+            let beam = [2. * self.half - 1.2, 4.6].map(|l| a.rect(0., 0., l, 0.42)).into_iter().find(|beam| r.covers(beam))?;
+            parts.add(beam, r.bottom - 0.4, r.bottom - 0.08, Material::Metal, STEEL);
+            for sign in [-1., 1.] {
+                parts.add(a.rect(sign * 1.86, 0., 0.64, 0.4), r.bottom - 0.08, r.bottom, Material::Metal, GRAPHITE);
+            }
+            Some(r.bottom - 0.4)
+        });
+        let mut carried = false;
+        for sign in [-1., 1.] {
+            // Tapered concrete crash cushion, twin rub rails and end cap.
+            let nose = |x, y| a.point(sign * x, y * w);
+            let tip = self.half - 0.24;
+            let shield = Polygon::quad([nose(2.26, -0.34), nose(tip, -0.18), nose(tip, 0.18), nose(2.26, 0.34)]);
+            let rail = Polygon::quad([nose(2.26, -0.39), nose(tip, -0.22), nose(tip, 0.22), nose(2.26, 0.39)]);
+            parts.add(shield.clone(), z, z + 0.36, Material::Concrete, CONCRETE);
+            parts.add(rail.clone(), z + 0.36, z + 0.51, Material::Metal, ALLOY);
+            parts.add(shield, z + 0.51, z + 0.6, Material::Metal, GRAPHITE);
+            parts.add(rail, z + 0.6, z + 0.76, Material::Metal, ALLOY);
+            parts.add(a.rect(sign * (tip + 0.05), 0., 0.1, 0.4 * w), z + 0.24, z + 0.78, Material::Metal, 0xf1b334);
+            // Either a column with a foot and bearing, or a short equipment
+            // pedestal. Nothing extends laterally into the lane.
+            let post = |length, width| a.rect(sign * 1.86, 0., length, width);
+            parts.add(post(0.56, 0.5), z, z + 0.82, Material::Concrete, 0xa8a8a0);
+            let cap = post(0.8, 0.44);
+            if let Some(top) = girder.or_else(|| roof.filter(|r| r.covers(&cap)).map(|r| r.bottom)) {
+                carried = true;
+                parts.add(post(0.36, 0.32), z + 0.82, top - 0.22, Material::Metal, ALLOY);
+                parts.add(cap, top - 0.22, top, Material::Metal, GRAPHITE);
+            } else {
+                parts.add(post(0.36, 0.32), z + 0.82, z + 1.58, Material::Metal, STEEL);
+            }
+            parts.add(a.rect(sign * 2.12, 0., 0.16, 0.44), z + 0.99, z + 1.55, Material::Metal, ALLOY);
+            parts.add(a.rect(sign * 2.22, 0., 0.04, 0.33), z + 1.08, z + 1.47, Material::Metal, 0x18232b);
+        }
+        // A narrow canopy can end before both equipment pedestals. In
+        // that case carry its bearing on the frame of the cabin itself.
+        if let Some(r) = roof.filter(|_| !carried) {
+            let bearing = a.rect(0., 0., 1.8, 0.44);
+            if r.covers(&bearing) {
+                for x in [-0.65, 0.65] {
+                    parts.add(a.rect(x, 0., 0.3, 0.32), z + 2.43, r.bottom - 0.24, Material::Metal, ALLOY);
+                }
+                parts.add(bearing, r.bottom - 0.24, r.bottom, Material::Metal, GRAPHITE);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Canopy<'a> {
+    index: u32,
+    building: &'a Building,
+    bottom: f64,
+    depth: f64,
+}
+
+impl<'a> Canopy<'a> {
+    fn at(site: &Site<'a>, p: P) -> Option<Self> {
+        let roofs = site.solids.containing(p);
+        let &[index] = roofs.as_slice() else { return None };
+        let b = &site.buildings[index as usize];
+        if !canopy(site.inputs, b) { return None; }
+        // As in the building mesh, use the lowest corner of the surface,
+        // not the elevation of this particular lane or a cut under it.
+        let foot = b.polygon.rings[0].iter().map(|&q| site.ground.at(q)).reduce(f64::min)?;
+        Some(Self { index, building: b, bottom: foot + b.min_height, depth: b.height - b.roof_height - b.min_height })
+    }
+
+    fn covers(self, beam: &Polygon) -> bool {
+        Shape::from(beam.clone()).minus(&Shape::from(self.building.polygon.clone())).is_empty()
+    }
+
+    /// Folded metal edges, not another roof. Follow the actual perimeter,
+    /// including the returns of an irregular fascia.
+    fn trim(self, site: &Site, parts: &mut Parts, metre: f64) {
+        let roof = Shape::from(self.building.polygon.clone());
+        let lip = (self.depth * 0.14).min(0.14);
+        let top = self.bottom + self.depth;
+        let mut edges = roof.buffer(0.08 * metre);
+        // A side of a canopy can end flush against the office wall.
+        let bounds = edges.bounds();
+        for i in site.solids.around(bounds) {
+            let b = &site.buildings[i as usize];
+            if i != self.index && geom::overlaps(bounds, b.polygon.bounds()) {
+                // Leave a small joint even after both clip operations round.
+                edges = edges.minus(&Shape::from(b.polygon.clone()).buffer(0.005 * metre));
+            }
+        }
+        for rim in edges.minus(&roof).0 {
+            parts.add(rim.clone(), self.bottom, self.bottom + lip, Material::Metal, GRAPHITE);
+            parts.add(rim, top - lip, top, Material::Metal, ALLOY);
+        }
+    }
+
+    /// The first eave a driver reaches. Bolt a hooded, unlit housing
+    /// directly to its face, entirely above the clear height. Neither a
+    /// payment method nor a gate state can be read from the lane count.
+    fn housing(self, site: &Site, lane: Axis, parts: &mut Parts, seen: &mut Points) {
+        if self.depth < 0.55 || !self.building.polygon.contains(lane.centre) { return; }
+        let ring = &self.building.polygon.rings[0];
+        let metre = lane.unit.length();
+        let edge = (0..ring.len()).filter_map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let y = |p: P| lane.unit.perp_dot(p - lane.centre);
+            let (u, v) = (y(a), y(b));
+            if (u > 0.) == (v > 0.) { return None; }
+            let centre = a.lerp(b, u / (u - v));
+            let back = (lane.centre - centre).dot(lane.unit) / metre.powi(2);
+            let normal = (b - a).perp().try_normalize()?;
+            (back > 0.).then_some((back, Axis { centre, unit: normal * metre }))
+        }).min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((back, a)) = edge else { return };
+        if back > 22. || a.unit.dot(lane.unit) < 0.9 * metre.powi(2) || seen.any(a.centre, 2.4 * metre) { return; }
+        if self.bottom < site.ground.floor(a.centre) + map_core::Bore::STREET.low
+            || site.solids.nearest_of(a.centre, metre, |i| i != self.index).is_some()
+            || site.solids.containing(a.centre).iter().any(|&i| i != self.index) { return; }
+        // Fit the back of the case to the eave. A return in the middle of
+        // the span can obstruct the visor even when both corners are clear.
+        let roof = Shape::from(self.building.polygon.clone());
+        if !self.covers(&a.rect(0.08, 0., 0.04, 1.54)) || !roof.and(&Shape::from(a.rect(-0.27, 0., 0.42, 1.54))).is_empty() { return; }
+        let mut case = Shape::from(a.rect(-0.1, 0., 0.32, 1.54)).minus(&roof).0;
+        if case.len() != 1 { return; }
+        seen.push(a.centre, 0);
+        let z = self.bottom + self.depth / 2.;
+        let h = (self.depth * 0.35).min(0.76);
+        parts.add(case.remove(0), z - h, z + h, Material::Metal, GRAPHITE);
+        parts.add(a.rect(-0.3, 0., 0.08, 1.34), z - h + 0.09, z + h - 0.09, Material::Wall, 0x17242a);
+        parts.add(a.rect(-0.37, 0., 0.22, 1.54), z + h - 0.06, z + h, Material::Metal, STEEL);
+    }
+}
 
 pub fn build(site: &mut Site) -> Vec<Platform> {
     let mut out = vec![];
     let mut seen = Points::default();
+    let mut housings = Points::default();
+    let mut trimmed = BTreeSet::new();
     for f in &site.inputs.features {
-        let Geometry::Point(p) = f.geometry else { continue };
-        if !f.is("barrier", "toll_booth") || hidden(f) || !site.owns_near(p) || seen.any(p, 1.) { continue; }
-        let Some((_, i, _)) = site.lines.nearest_of(p, 0.6, |i| is_street(site.road(i))) else { continue };
-        let road = site.road(i);
+        let Some(p) = booth(f) else { continue };
+        let metre = site.inputs.frame.metre(p);
+        // Platforms are clipped to tiles, unlike the roof itself. A wide
+        // bank can reach into this unit from a node well outside it.
+        if p.abs().max_element() > site.half + ROOF_SPAN * metre || seen.any(p, metre) { continue; }
+        let Some((_, i, _)) = site.lines.nearest_of(p, 0.6 * metre, |i| is_street(site.road(i))) else { continue };
+        let road = &site.roads.roads[i as usize];
         let station = project(&road.line, p).0;
-        let Some((centre, along)) = at(&road.line, station) else { continue };
-        let across = along.perp();
-
-        // Try the driver's side first and a narrower booth in tight plazas.
-        // Discs every half metre cover even the corners of the island, so
-        // neither end can stick into a lane where the approaches converge.
-        let place = |(side, width): (f64, f64)| {
-            let radius = (width / 2.).hypot(0.25);
-            let q = centre + across * side * (road.width / 2. + radius + 0.04);
-            (-5..=5).all(|n| {
-                let a = q + along * (f64::from(n) * 0.5);
-                !site.asphalt.within(a, radius) && !site.built(a, radius, 3.) && !site.wet.within(a, radius) && !site.keep.within(a, radius)
-            }).then_some((q, width))
-        };
-        let mut cabins: Vec<_> = [(1., 1.2), (1., 0.8), (-1., 1.2), (-1., 0.8)].into_iter().find_map(place).into_iter().collect();
-
-        // A single toll node under a canopy often represents the whole
-        // bank. Only infer islands between lanes on a straight, undivided
-        // OSM way. Keep at least three metres clear per lane, even at
-        // the ends of each island. Separate mapped lanes use the verge.
-        let pitch = road.width / f64::from(road.lanes);
-        if road.oneway && road.lanes >= 3 && road.class == "motorway" && road.speed <= 60
-            && (3.7..=5.5).contains(&pitch) && station > 3. && station + 3. < map_core::geom::length(&road.line)
-            && site.inputs.features.iter().any(|w| w.id == road.id && w.is("covered", "yes"))
-        {
-            let width = (pitch - 3.).min(1.2);
-            for k in 1..road.lanes {
-                let by = road.width / 2. - f64::from(k) * pitch;
-                let q = centre + across * by;
-                let clear = (-5..=5).all(|j| {
-                    let d = f64::from(j) * 0.5;
-                    let a = q + along * d;
-                    let Some((point, direction)) = at(&road.line, station + d) else { return false };
-                    a.distance(point + direction.perp() * by) < 0.08 && site.asphalt.contains(a)
-                        && !site.built(a, 0.7, 3.) && !site.keep.within(a, 0.7) && !site.wet.contains(a)
-                        && site.lines.nearest_of(a, 3., |other| other != i).is_none()
-                });
-                if clear { cabins.push((q, width)); }
+        let Some((centre, mut direction)) = at(&road.line, station) else { continue };
+        // At an OSM vertex the incoming tangent can differ from the exit.
+        // Use both sides of the stop when lining up a straight cabin.
+        if let (Some((a, _)), Some((b, _))) = (at(&road.line, station - 3. * metre), at(&road.line, station + 3. * metre)) {
+            direction = (b - a).try_normalize().unwrap_or(direction);
+        }
+        let axis = Axis { centre, unit: direction * metre };
+        let half = road.width / (2. * metre);
+        let roof = Canopy::at(site, centre);
+        let pitch = 2. * half / f64::from(road.lanes);
+        let mut islands: Vec<_> = Island::verge(site, axis, half, pitch).into_iter().collect();
+        let regular = half <= HALF_ROAD && (2.8..=6.01).contains(&pitch) && bank(site.inputs, road);
+        let path = if regular && road.lanes >= 2 && pitch >= 3.68 { Passage::new(site, i, station, axis) } else { None };
+        if let Some(path) = &path {
+            let covered = f.is("covered", "yes") || path.covered;
+            for lane in 1..road.lanes {
+                let fraction = 0.5 - f64::from(lane) / f64::from(road.lanes);
+                let divider = axis.offset(2. * half * fraction);
+                if !covered && !roof.is_some_and(|r| r.building.polygon.contains(divider.centre)) { continue; }
+                if let Some(island) = Island::between(site, divider, path, pitch) { islands.push(island); }
             }
         }
-        if cabins.is_empty() { continue; }
+        islands.retain(|island| island.clear(site, roof));
+        if islands.is_empty() { continue; }
         seen.push(p, 0);
-        for (q, width) in cabins {
-            let rect = |at: P, length: f64, width: f64| {
-                let (u, v) = (along * (length / 2.), across * (width / 2.));
-                Polygon::quad([at - u - v, at + u - v, at + u + v, at - u + v])
-            };
-            let island = rect(q, 5., width);
-            let heights = island.rings[0].iter().map(|&p| site.ground.floor(p));
-            let low = heights.clone().fold(f64::INFINITY, f64::min);
-            let base = heights.fold(f64::NEG_INFINITY, f64::max) + 0.16;
-            site.keep.area(&island.rings, u32::MAX - out.len() as u32);
-            let mut add = |polygon, bottom, top, rgb| out.push(Platform {
-                id: f.id, material: Material::Concrete, rgb, polygon, bottom, top, piles: None,
-            });
-            add(island, low - 0.1, base, 0xbab8ae);
-            add(rect(q, 2.2, width - 0.16), base, base + 1., 0xe3dfd1);
-            add(rect(q, 2.2, width - 0.16), base + 1., base + 2.1, 0x365569);
-            add(rect(q, 2.6, width), base + 2.1, base + 2.32, 0x346898);
-            for end in [-1., 1.] {
-                add(rect(q + along * end, 0.12, width - 0.08), base + 1., base + 2.1, 0xe3dfd1);
-                add(rect(q + along * end * 2., 0.45, width - 0.2), base, base + 0.75, 0xe8b237);
+        for island in islands {
+            site.keep.area(&island.outline.rings, u32::MAX - out.len() as u32);
+            let support = roof.filter(|r| r.bottom > island.top + 3.);
+            island.build(&mut Parts { out: &mut out, id: f.id }, support);
+        }
+        let Some(roof) = roof else { continue };
+        let mut parts = Parts { out: &mut out, id: roof.building.id };
+        if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }
+        if regular && (road.lanes == 1 || path.is_some()) {
+            let Some(back) = backward(site.inputs, road) else { continue };
+            for lane in 0..road.lanes {
+                let mut approach = axis.offset(half - (f64::from(lane) + 0.5) * pitch);
+                if lane < back { approach.unit = -approach.unit; }
+                roof.housing(site, approach, &mut parts, &mut housings);
             }
         }
     }
     out
 }
+
+#[cfg(test)]
+mod tests;
