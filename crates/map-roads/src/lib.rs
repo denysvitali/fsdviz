@@ -1,5 +1,6 @@
 //! From tagged ways to surfaces a car could stand on.
 mod decks;
+mod galleries;
 mod grade;
 mod graph;
 pub mod index;
@@ -8,6 +9,7 @@ mod surfaces;
 mod tags;
 mod tolls;
 
+pub use galleries::Galleries;
 use map_core::{Ground, Inputs, Roads, Structure};
 pub use tags::{drivable, width_limit};
 

@@ -1,0 +1,219 @@
+//! Daylight beside a road in an avalanche gallery. The roof and the road
+//! still belong to the same deck as any continuous stretch of tunnel.
+use crate::index::{cross, Index};
+use crate::tags;
+use map_core::{geom, Deck, Ground, Inputs, Road, Roads, Structure, P};
+use std::collections::HashMap;
+
+/// Which side of a road, looking along its line.
+#[derive(Clone, Copy)]
+enum Opening {
+    Mapped(f64),
+    Downhill,
+}
+
+fn opening(inputs: &Inputs, road: &Road) -> Option<Opening> {
+    if road.structure != Structure::Tunnel { return None; }
+    let features = &inputs.features;
+    let f = &features[features.binary_search_by_key(&road.id, |f| f.id).ok()?];
+    // Some galleries use tunnel=yes with the explicit open side. A
+    // negative layer, covered=yes or a name on its own says nothing.
+    let gallery = f.is("tunnel", "avalanche_protector");
+    if !gallery && !matches!(f.tag("tunnel"), Some("yes" | "true" | "1")) { return None; }
+    let side = match (f.tag("avalanche_protector:left"), f.tag("avalanche_protector:right")) {
+        (Some("open"), None | Some("no" | "closed")) => 1.,
+        (None | Some("no" | "closed"), Some("open")) => -1.,
+        (None, None) if gallery => return Some(Opening::Downhill),
+        _ => return None,
+    };
+    // The tags refer to the OSM way, before the graph turned one-way roads.
+    let reverse = tags::section(&f.tags, inputs.country)?.reverse;
+    Some(Opening::Mapped(if reverse { -side } else { side }))
+}
+
+/// A deck's first road identifies it within its unit. Only index decks
+/// containing a mapped gallery, so ordinary tunnels cost one lookup.
+#[derive(Default)]
+pub struct Galleries {
+    cells: HashMap<(usize, i32, i32), Vec<(usize, f64)>>,
+}
+
+fn cell(p: P) -> (i32, i32) {
+    ((p.x / 24.).floor() as i32, (p.y / 24.).floor() as i32)
+}
+
+impl Galleries {
+    pub fn new(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Self {
+        let mut out = Self::default();
+        let mut bores = None;
+        for deck in roads.decks.iter().filter(|d| d.structure == Structure::Tunnel) {
+            let sides: Vec<_> = deck.roads.iter().map(|&i| opening(inputs, &roads.roads[i])).collect();
+            if sides.iter().all(Option::is_none) { continue; }
+            let neighbours = bores.get_or_insert_with(|| Index::new(roads.decks.iter().map(|d| {
+                if d.structure == Structure::Tunnel { &d.line[..] } else { &[] }
+            })));
+            let rim = geom::Rows::new(&deck.outline);
+            let mut i = 0;
+            for (&r, opening) in deck.roads.iter().zip(sides) {
+                let road = &roads.roads[r];
+                // The deck only subdivides the roads' segments, but may
+                // follow any of them backwards, even in a mixed chain.
+                let forward = deck.line[i].distance(road.line[0]) < 1e-5;
+                let reach = road.width / 2. + road.left.sidewalk.max(road.right.sidewalk).max(1.) + 2.;
+                let mut left = geom::length(&road.line);
+                while left > 1e-6 && i + 1 < deck.line.len() {
+                    let (a, b) = (deck.line[i], deck.line[i + 1]);
+                    let p = (a + b) * 0.5;
+                    let normal = (b - a).normalize_or_zero().perp();
+                    let sign = opening.and_then(|side| {
+                        let sign = match side {
+                            Opening::Mapped(s) => if forward { s } else { -s },
+                            Opening::Downhill => downhill(ground, p, normal)?,
+                        };
+                        // Use the actual rim. Two bores can have their
+                        // walks narrowed where they share a divider.
+                        let ray = [p, p + normal * (sign * reach)];
+                        let t = rim.edges(geom::bounds(&ray)).filter_map(|edge| cross(ray, edge).map(|v| v.0)).reduce(f64::min)?;
+                        let wall = p.lerp(ray[1], t);
+                        let h = (deck.heights[i] + deck.heights[i + 1]) * 0.5;
+                        // Keep the wall if there is less than 1.5 m of sky.
+                        inputs.terrain.at(wall)?;
+                        if ground.at(wall) > h + deck.bore.low - 1.5 { return None; }
+                        let outside = [wall, wall + normal * (sign * 12.)];
+                        for (k, j) in neighbours.segments(geom::bounds(&outside)) {
+                            let other = &roads.decks[k];
+                            if std::ptr::eq(other, deck) { continue; }
+                            let line = [other.line[j], other.line[j + 1]];
+                            if let Some((_, u)) = cross(outside, line) {
+                                let z = other.heights[j] + u * (other.heights[j + 1] - other.heights[j]);
+                                if (z - h).abs() < deck.bore.low { return None; }
+                            }
+                        }
+                        Some(sign)
+                    }).unwrap_or(0.);
+                    // Keep closed neighbours in the index too. Otherwise
+                    // an opening would extend past the end of its way.
+                    let (lo, hi) = (cell(a.min(b) - reach), cell(a.max(b) + reach));
+                    for x in lo.0..=hi.0 {
+                        for y in lo.1..=hi.1 { out.cells.entry((deck.roads[0], x, y)).or_default().push((i, sign)); }
+                    }
+                    left -= a.distance(b);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the side edge with midpoint `p` in this unit should admit daylight.
+    pub fn open(&self, deck: &Deck, p: P) -> bool {
+        if deck.structure != Structure::Tunnel { return false; }
+        let Some(&key) = deck.roads.first() else { return false };
+        let (x, y) = cell(p);
+        let Some(near) = self.cells.get(&(key, x, y)) else { return false };
+        let mut best = f64::INFINITY;
+        let mut open = false;
+        for &(i, sign) in near {
+            let (a, b) = (deck.line[i], deck.line[i + 1]);
+            let d = b - a;
+            let t = ((p - a).dot(d) / d.length_squared()).clamp(0., 1.);
+            let dist = p.distance_squared(a + d * t);
+            if dist < best {
+                best = dist;
+                open = d.perp_dot(p - a) * sign > 0.;
+            }
+        }
+        open
+    }
+}
+
+/// Look beyond the roof and road shoulders. A weak crossfall or a
+/// different low side farther out is too little to choose a wall.
+fn downhill(ground: &Ground, p: P, normal: P) -> Option<f64> {
+    let fall = |d| ground.at(p - normal * d) - ground.at(p + normal * d);
+    let (near, far) = (fall(16.), fall(32.));
+    (near.abs() >= 2. && far.abs() >= 3. && near.signum() == far.signum()).then_some(near.signum())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind};
+
+    const GALLERY: &str = "tunnel=avalanche_protector covered=yes layer=-1";
+    const TUNNEL: &str = "tunnel=yes covered=yes layer=-1";
+
+    /// Straight roads at 400 m, on a hillside with the given crossfall.
+    /// Fix the deck level so these tests are independent of grade fitting.
+    fn site(ways: &[(&str, i32, i32, i32)], slope: f64) -> (Inputs, Roads, Ground) {
+        let mut inputs = fixture::town();
+        inputs.features = ways.iter().enumerate().map(|(i, &(tags, a, b, y))| {
+            let nodes = [a, b].map(|x| ((x + 500) as u64 * 1000 + (y + 500) as u64, P::new(x.into(), y.into())));
+            Feature {
+                id: Id::new(Kind::OsmWay, i as u64), source: 0, evidence: Evidence::Mapped,
+                geometry: Geometry::Line(nodes.into()),
+                tags: format!("highway=motorway lanes=2 {tags}").split_whitespace().map(|s| s.split_once('=').unwrap())
+                    .map(|(k, v)| (k.into(), v.into())).collect(),
+            }
+        }).collect();
+        let (mut roads, mut ground) = crate::build(&inputs);
+        for deck in &mut roads.decks { deck.heights.fill(400.); }
+        for i in 0..ground.heights.len() { ground.heights[i] = 400. + slope * ground.node(i).y; }
+        (inputs, roads, ground)
+    }
+
+    fn sides(g: &Galleries, d: &Deck, x: f64, y: f64) -> [bool; 2] {
+        [5., -5.].map(|offset| g.open(d, P::new(x, y + offset)))
+    }
+
+    #[test]
+    fn mapped_sides_follow_the_way_even_when_the_graph_reverses_it() {
+        for (tag, expected) in [
+            ("avalanche_protector:left=open", [true, false]),
+            ("avalanche_protector:right=open", [false, true]),
+            ("avalanche_protector:left=open oneway=-1", [true, false]),
+            ("avalanche_protector:left=open avalanche_protector:right=open", [false, false]),
+        ] {
+            let (inputs, roads, ground) = site(&[(&format!("{GALLERY} {tag}"), -60, 60, 0)], 0.);
+            let g = Galleries::new(&inputs, &roads, &ground);
+            assert_eq!(sides(&g, &roads.decks[0], 0., 0.), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_reversed_gallery_way_does_not_open_the_rest_of_its_bore() {
+        let middle = format!("{GALLERY} avalanche_protector:left=open");
+        let (inputs, roads, ground) = site(&[(TUNNEL, -60, -12, 0), (&middle, 12, -12, 0), (TUNNEL, 12, 60, 0)], 0.);
+        assert_eq!(roads.decks.len(), 1);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        for x in [-12.1, -11.9, 0., 11.9, 12.1] {
+            assert_eq!(sides(&g, &roads.decks[0], x, 0.), [false, x.abs() < 12.], "{x}");
+        }
+    }
+
+    #[test]
+    fn only_an_exposed_valley_side_opens() {
+        let (inputs, roads, mut ground) = site(&[(GALLERY, -80, 80, 0)], 0.35);
+        let deck = &roads.decks[0];
+        let check = |ground: &Ground| sides(&Galleries::new(&inputs, &roads, ground), deck, 0., 0.);
+        assert_eq!(check(&ground), [false, true]);
+        for z in &mut ground.heights { *z = 800. - *z; }
+        assert_eq!(check(&ground), [true, false]);
+        for z in &mut ground.heights { *z += 12.; }
+        assert_eq!(check(&ground), [false; 2]);
+        ground.heights.fill(400.);
+        assert_eq!(check(&ground), [false; 2]);
+    }
+
+    #[test]
+    fn a_neighbouring_bore_and_generic_tunnels_keep_their_walls() {
+        let (inputs, roads, ground) = site(&[(GALLERY, -60, 60, 0), (TUNNEL, 60, -60, -12)], 0.4);
+        assert_eq!(roads.decks.len(), 2);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        for d in &roads.decks {
+            assert_eq!(sides(&g, d, 0., d.line[0].y), [false; 2]);
+        }
+        let (inputs, roads, ground) = site(&[(TUNNEL, -60, 60, 0)], 0.4);
+        assert_eq!(sides(&Galleries::new(&inputs, &roads, &ground), &roads.decks[0], 0., 0.), [false; 2]);
+    }
+}
