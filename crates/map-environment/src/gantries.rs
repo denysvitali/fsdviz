@@ -1,6 +1,6 @@
 //! Free-flow toll readers. Each mapped point belongs to a carriageway.
 //! A pair across a median shares a span, with both feet on the outer verges.
-use crate::tags::{hidden, length, one_of, yes};
+use crate::tags::{hidden, length, metres, one_of, yes};
 use map_core::geom::{self, Rows};
 use map_core::{Environment, Evidence, Feature, Frame, Geometry, Ground, Id, Inputs, Kind, Material, Model, Polygon, Road, Roads, Shape, Structure, P};
 
@@ -76,8 +76,15 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
             || !matches!(road.class.as_str(), "motorway" | "trunk" | "motorway_link" | "trunk_link")
             || !(1..=6).contains(&road.lanes) || way.tag("lanes")?.trim().parse::<u32>().ok()? != road.lanes
             || road.carriageway() != [road.width / 2., -road.width / 2.]
-            || !(2.7..=4.5).contains(&(road.width / (f64::from(road.lanes) * m)))
             || roads.toll_tapers.contains_key(&index) { return None; }
+        // The same total width can conceal unequal lanes. Check the
+        // individual widths before placing evenly spaced readers.
+        let pitch = road.width / (f64::from(road.lanes) * m);
+        let matches = |v: &str| metres(v).is_some_and(|w| (w - pitch).abs() < 0.02);
+        let widths = ["width:lanes", "width:lanes:forward", "width:lanes:backward"];
+        if !(2.7..=4.5).contains(&pitch)
+            || way.tag("width:lanes").is_some_and(|list| list.split('|').count() != road.lanes as usize)
+            || widths.iter().filter_map(|key| way.tag(key)).any(|list| !list.split('|').all(matches)) { return None; }
         Some((index, road, s))
     };
     let mut incoming = part(ways.next()?)?;
@@ -316,7 +323,7 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         for k in 0..road.lanes {
             let by = road.width * (0.5 - (f64::from(k) + 0.5) / f64::from(road.lanes));
             let p = lane(r, by);
-            if !pavement.contains(p) { return None; }
+            if !pavement.contains(p) || roads.island.contains(p) || roads.sidewalk.contains(p) { return None; }
             readers.push(p);
         }
     }
@@ -327,6 +334,9 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
     };
     if [&roads.asphalt, &roads.sidewalk, &roads.island].into_iter().any(|shape| span.stands_on(shape)) { return None; }
     let beam = span.beam(0.);
+    // A booth approach can extend well beyond the barrier node. Its
+    // measured channels replace the ordinary lane centres.
+    if roads.toll_fans.iter().any(|f| beam.area(&f.apron)) || roads.toll_slabs.0.iter().any(|p| beam.area(p)) { return None; }
     if roads.decks.iter().any(|d| d.outline.0.iter().any(|p| beam.area(p)))
         || ground.cuts.iter().any(|c| c.shape.0.iter().any(|p| beam.area(p))) { return None; }
     for (i, road) in roads.roads.iter().enumerate() {
@@ -607,6 +617,34 @@ mod tests {
         roads.decks.push(map_core::Deck {
             structure: Structure::Bridge, layer: 1, line: vec![], heights: vec![], outline: strip,
             asphalt: Shape::default(), roads: vec![], bore: Default::default(),
+        });
+        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
+    }
+
+    #[test]
+    fn the_same_total_width_can_hide_unequal_lanes() {
+        let mut inputs = motorway(false);
+        for (list, count) in [("3.5|3.5", 1), ("3|4", 0), ("3.5|", 0), ("3.75", 0)] {
+            inputs.features[1].tags.insert("width:lanes".into(), list.into());
+            assert_eq!(place(&inputs).len(), count, "{list}");
+        }
+    }
+
+    #[test]
+    fn a_reader_needs_a_through_lane_clear_of_booth_approaches() {
+        let inputs = motorway(false);
+        let (mut roads, ground) = map_roads::build(&inputs);
+        let p = toll_gantries(&inputs, &roads, &ground)[0].readers[0];
+        let strip = Polygon::rectangle([p - 0.25, p + 0.25]);
+        for n in 0..3 {
+            let mut changed = roads.clone();
+            [&mut changed.sidewalk, &mut changed.island, &mut changed.toll_slabs][n].0.push(strip.clone());
+            assert!(toll_gantries(&inputs, &changed, &ground).is_empty());
+        }
+        roads.toll_fans.push(map_core::TollFan {
+            booth: Id::new(Kind::OsmNode, 40), centre: at(30., 0.), along: DIR,
+            channels: 3, pitch: 5., outer_islands: false, approach: [31.; 2], bars: vec![],
+            apron: Polygon::quad([at(-1., -7.5), at(61., -7.5), at(61., 7.5), at(-1., 7.5)]),
         });
         assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
     }
