@@ -1,7 +1,45 @@
-use super::{Arm, Decks, EDGE};
-use map_core::{Structure, P};
+use super::{Arm, Chain, Decks, EDGE};
+use map_core::{geom, Polygon, Road, Shape, Structure, P};
 
 impl Decks<'_> {
+    /// The outlines can touch all the way to the abutment even though
+    /// the ramp leaves the shared pavement and then bends back over it.
+    /// Only the first run rides on the through deck (see flush_all).
+    pub(super) fn ramp_tail(&self, ramp: &Chain, start: bool, main: &Chain, shared: &Shape) -> Option<Shape> {
+        // A second junction has a gore of its own.
+        let far = if start { ramp.to } else { ramp.from };
+        if !self.heads.contains(&far) { return None; }
+        let roads = &self.net.roads;
+        let last = ramp.line.len() - 1;
+        let link = &roads[ramp.road_at(if start { 0 } else { last - 1 })];
+        if link.structure != Structure::Bridge || !link.class.ends_with("_link")
+            || roads[main.roads[0].0].structure != Structure::Bridge { return None; }
+        let mut away = (1..last).map(|i| if start { i } else { last - i });
+        let first = away.find(|&i| !shared.contains(ramp.line[i]))?;
+        if !away.any(|i| shared.contains(ramp.line[i])) { return None; }
+
+        // Split the space between the nearest lane centres. Giving
+        // the ramp its full mapped width could take a through lane.
+        let outside = |r: &Road| r.width * (1. - 1. / f64::from(r.lanes.max(1))) / 2.;
+        let section = |i: usize| {
+            let p = ramp.line[i];
+            let (s, d) = geom::project(&main.line, p);
+            let (q, _) = geom::at(&main.line, s)?;
+            let a = &roads[ramp.road_at(i.min(last - 1))];
+            let b = &roads[main.road_at(main.sample(s).saturating_sub(1))];
+            if !matches!(b.class.as_str(), "motorway" | "trunk") || a.layer != b.layer || d <= outside(a) + outside(b) { return None; }
+            let n = (q - p) / d;
+            let half = a.width / 2.;
+            let edge = (d + outside(a) - outside(b)) / 2.;
+            Some([p - n * half, p + n * half.min(edge)])
+        };
+        let tail = if start { first..=last } else { 0..=first };
+        let sections = tail.map(section).collect::<Option<Vec<_>>>()?;
+        // A crossing, unlike a ramp running alongside, changes sides.
+        if sections.windows(2).any(|w| (w[0][1] - w[0][0]).dot(w[1][1] - w[1][0]) <= 0.) { return None; }
+        Some(Shape::union(sections.windows(2).map(|w| Polygon::quad([w[0][0], w[0][1], w[1][1], w[1][0]]))))
+    }
+
     /// Two square ends leave a wedge open to the valley outside a bend.
     /// Carry the narrower pavement around the corner on the bridge, then
     /// let the usual bevel cut it flush against the square tunnel mouth.
@@ -16,6 +54,57 @@ impl Decks<'_> {
         };
         let ((p, u, a), (q, v, b)) = (end(a), end(b));
         (p == q && u.dot(v) < 0. && u.perp_dot(v) != 0.).then_some(([p + u, p, p + v], a.min(b)))
+    }
+}
+
+#[test]
+fn a_ramp_that_bends_back_beside_the_bridge_keeps_its_own_asphalt() {
+    use super::tests::roads;
+
+    for reverse in [false, true] {
+        // The two outlines still touch at the widest separation.
+        let mut through = [[-80, 0], [0, 0], [210, 0]];
+        let mut exit = [[0, 0], [35, 4], [75, 7], [110, 7], [155, 4], [200, 4]];
+        let mut bank = [[200, 4], [270, 10]];
+        if reverse { through.reverse(); exit.reverse(); bank.reverse(); }
+        let inputs = roads(&[
+            ("highway=motorway bridge=yes layer=1 lanes=2 width=10", &through),
+            ("highway=motorway_link bridge=yes layer=1 lanes=1 width=4", &exit),
+            ("highway=motorway_link lanes=1 width=4", &bank),
+        ]);
+        let (network, _) = crate::build(&inputs);
+        let [main, ramp] = &network.decks[..] else { panic!("expected two decks") };
+        let paved = |p| {
+            let asphalt = [main, ramp].map(|d| d.asphalt.contains(p));
+            assert_eq!(asphalt, [main, ramp].map(|d| d.outline.contains(p)), "deck edge at {p}");
+            asphalt
+        };
+        // Keep the initial gore on the through deck in either direction.
+        assert_eq!(paved(P::new(18., 2.)), [true, false]);
+        assert_eq!(paved(P::new(90., 7.)), [false, true]);
+        for x in 160..200 {
+            let x = f64::from(x);
+            assert_eq!(paved(P::new(x, 4.)), [false, true], "ramp at {x}");
+            for y in [-2.5, 2.5] { assert_eq!(paved(P::new(x, y)), [true, false], "through at {x}"); }
+        }
+    }
+}
+
+#[test]
+fn a_ramp_rejoining_the_same_bridge_keeps_both_gores() {
+    use super::tests::roads;
+
+    let inputs = roads(&[
+        ("highway=motorway bridge=yes layer=1 lanes=2 width=10", &[[-80, 0], [0, 0], [200, 0], [280, 0]]),
+        ("highway=motorway_link bridge=yes layer=1 lanes=1 width=4", &[[0, 0], [50, 4], [100, 7], [150, 4], [200, 0]]),
+    ]);
+    let net = crate::graph::build(&inputs);
+    let (shapes, joins) = Decks::new(&net, &inputs).shapes();
+    assert_eq!(joins[1].len(), 2);
+    for x in [25., 175.] {
+        let p = P::new(x, 2.);
+        assert!(shapes[0].iter().all(|s| s.contains(p)));
+        assert!(shapes[1].iter().all(|s| !s.contains(p)));
     }
 }
 

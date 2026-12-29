@@ -1339,9 +1339,17 @@ impl<'a> Decks<'a> {
                         })
                     }).collect());
                     if !near.is_empty() {
-                        out[c] = [out[c][0].minus(&near), out[c][1].minus(&near)];
+                        // Split the overlap before cutting either ramp surface.
+                        // Keep the original gore for pinning the shared grade.
+                        let cut = self.ramp_tail(chain, start, other, &near).map(|tail| {
+                            let keep = near.and(&tail);
+                            for surface in &mut out[o] { *surface = surface.minus(&keep); }
+                            near.minus(&tail)
+                        });
+                        let mouth = cut.as_ref().unwrap_or(&near);
+                        for surface in &mut out[c] { *surface = surface.minus(mouth); }
                         // The mouth has no parapet.
-                        out[o][1] = out[o][1].or(&whole[c][1].and(&near));
+                        out[o][1] = out[o][1].or(&whole[c][1].and(mouth));
                         joins[c].push((start, o, near));
                     }
                 }
