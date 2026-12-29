@@ -2,7 +2,8 @@
 //! a portal. Keep short ridges out of both the profile and its terrain mesh.
 use super::{on_grid, Profile, Sunk};
 use crate::graph::{Arm, Network};
-use map_core::{geom, Cut, Ground, Shape, P};
+use crate::index::{cross, Index};
+use map_core::{geom, Cut, Ground, Shape, Structure, P};
 use std::collections::{BTreeSet, VecDeque};
 
 /// Maximum rise across a carriageway per metre.
@@ -65,6 +66,26 @@ impl Profile {
                 if std::mem::take(&mut missing[j]) {
                     self.samples[j].terrain = self.samples[i].terrain;
                     queue.push_back(j);
+                }
+            }
+        }
+    }
+
+    /// Mark only the two samples straddling a crossing. A street beside
+    /// the portal can be at another height without crossing the tunnel.
+    pub(super) fn mark_roofs(&mut self, net: &Network) {
+        let mut streets = None;
+        for bore in net.roads.iter().filter(|r| r.structure == Structure::Tunnel
+            && matches!(crate::tags::kind(&r.class), "motorway" | "trunk")) {
+            let index = streets.get_or_insert_with(|| Index::new(net.roads.iter().map(|r| {
+                if r.structure == Structure::Ground { &r.line[..] } else { &[] }
+            })));
+            for w in bore.line.windows(2) {
+                for (i, j) in index.segments(geom::bounds(w)) {
+                    let road = &net.roads[i];
+                    if [road.from, road.to].iter().any(|&n| n == bore.from || n == bore.to) { continue; }
+                    let Some((t, _)) = cross([w[0], w[1]], [road.line[j], road.line[j + 1]]) else { continue };
+                    for (k, _) in self.around(i, w[0].lerp(w[1], t)) { self.samples[k].on_roof = true; }
                 }
             }
         }
@@ -735,6 +756,44 @@ mod tests {
         profile.reserve_lanes(&mut ground, &sunk);
         assert!(!ground.cuts[0].contains(p + P::Y * 3.75));
         assert!(ground.cuts[0].contains(p + P::Y * (9. - 3.75)));
+    }
+
+    #[test]
+    fn a_local_street_above_a_skew_motorway_portal_keeps_its_level() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(409.);
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mouth = P::new(1.8, 0.3);
+        let along = P::new(0.8, -0.6);
+        let crossing = mouth + along * 10.;
+        let mut bore = way(1, "motorway", "8", vec![(1, mouth), (2, mouth + along * 100.)]);
+        bore.tags.insert("tunnel".into(), "yes".into());
+        let approach = way(2, "motorway", "8", vec![(3, mouth - along * 120.), (1, mouth)]);
+        for crosses in [false, true] {
+            // A street ending beside the mouth does not cross the roof.
+            let start = if crosses { -80. } else { 5. };
+            let street = way(3, "residential", "5", vec![
+                (4, crossing + along.perp() * start), (5, crossing + along.perp() * 80.),
+            ]);
+            inputs.features = vec![bore.clone(), approach.clone(), street];
+            let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+            // The motorway approaches on a lower terrace. No correction
+            // to its profile should be needed to keep the street above it.
+            for s in &mut profile.samples {
+                if s.highway { s.terrain = 400.; }
+            }
+            let portal = profile.node(1).unwrap();
+            assert_eq!(profile.sunk(&profile.levels()).0.apart[portal], crosses);
+            if !crosses { continue; }
+            let ground = profile.shape(&bare);
+            assert!((ground.floor(mouth) - 400.).abs() < 0.1);
+            for offset in [-1.5, 0., 1.5] {
+                for i in -5..=5 {
+                    let p = crossing + along * offset + along.perp() * f64::from(i);
+                    assert!((ground.floor(p) - 409.).abs() < 0.1);
+                }
+            }
+        }
     }
 
     #[test]

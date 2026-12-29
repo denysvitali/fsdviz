@@ -60,6 +60,8 @@ struct Sample {
     mainline: bool,
     /// This street passes underneath a motorway bridge.
     underneath: bool,
+    /// This street crosses the roof of a motorway tunnel.
+    on_roof: bool,
     /// Neighbours along the same or the continuing road.
     pair: Option<[(usize, f64); 2]>,
     /// A bridge or tunnel begins at a place, in a direction.
@@ -164,7 +166,7 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { lanes: road.lanes, bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, pair: None, head: None, portal: false });
+                    it.samples.push(Sample { lanes: road.lanes, bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, on_roof: false, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -211,6 +213,7 @@ impl Profile {
             }
         }
         it.extend_approaches();
+        it.mark_roofs(net);
         it.cuts = vec![0.; it.samples.len()];
         it
     }
@@ -426,7 +429,7 @@ impl Profile {
             if self.cuts[i] > DROP / 3. || (far - edge).abs() > SLOPE * BESIDE && (far - edge) * (far - levels[i]) > 0. { far - levels[i] } else { 0. }
         };
         let index = Nearby::new(self.samples.iter().map(|s| s.at));
-        // Parallel carriageways or a main road over a motorway portal
+        // Parallel carriageways or a street over a motorway portal
         // can need the same triangles at quite different elevations.
         // Keep the lower cut open even when the DEM misses the wall.
         let higher = |i: usize| {
@@ -434,7 +437,9 @@ impl Profile {
             (a.priority >= 1. || a.underneath) && index.within(a.at, 30. * a.metre).any(|j| {
                 let b = &self.samples[j];
                 let rise = levels[j] - levels[i];
-                if b.priority < 1. || !(a.highway || b.highway) || rise <= DROP { return false; }
+                if !(a.highway || b.highway) || rise <= DROP { return false; }
+                // Even a local street needs its own level over the mouth.
+                if b.priority < 1. && !(b.on_roof && a.head.is_some()) { return false; }
                 let gap = (a.at.distance(b.at) - a.half - b.half) / a.metre;
                 gap < SHOULDER + FADE + 2. * EDGE && rise > SLOPE * gap
             })
