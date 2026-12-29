@@ -1,6 +1,6 @@
 //! Bearings at a bridge landing. The lower cut already gives us the
 //! position of the retaining face, even when the two roads meet obliquely.
-use super::{ends_of, mesh, on_rim, stations, wall, Local, Meshes, Surface, SLAB};
+use super::{ends_of, mesh, on_rim, split, stations, wall, Builder, Local, Meshes, Surface, SLAB};
 use map_core::{geom, Deck, Environment, Feature, Geometry, Inputs, Material, Polygon, Road, Roads, Shape, Structure, P};
 
 pub struct Abutments {
@@ -23,7 +23,7 @@ fn approach(roads: &Roads, deck: &Deck, end: P, inward: P, surface: &Surface) ->
         else if r.line.last()?.distance(end) < 0.1 { Some(r.to) }
         else { None }
     };
-    let Some(joint) = deck.roads.iter().find_map(|&i| node(&roads.roads[i])) else { return false };
+    let Some(joint) = deck.roads.iter().find_map(|&i| node(roads.roads.get(i)?)) else { return false };
     let mut ground = roads.roads.iter().filter(|r| r.structure == Structure::Ground && node(r).is_some());
     let Some(r) = ground.next() else { return false };
     if ground.next().is_some() || r.unpaved || r.roundabout || node(r) != Some(joint) { return false; }
@@ -33,6 +33,51 @@ fn approach(roads: &Roads, deck: &Deck, end: P, inward: P, surface: &Surface) ->
     inward.dot(if forward { dir } else { -dir }) > 0.7
         && roads.asphalt.contains(p) && (surface.ground.floor(p) - deck.height(end)).abs() < 1.
         && !roads.decks.iter().any(|d| !std::ptr::eq(d, deck) && geom::project(&d.line, end).1 < 1.)
+}
+
+fn approaches<'a>(roads: &'a Roads, deck: &'a Deck, surface: &'a Surface) -> impl Iterator<Item = (P, P)> + 'a {
+    [0., geom::length(&deck.line)].into_iter().filter_map(move |s| {
+        let (p, dir) = geom::at(&deck.line, s)?;
+        let inward = if s == 0. { dir } else { -dir };
+        approach(roads, deck, p, inward, surface).then_some((p, inward))
+    })
+}
+
+/// A ledge can project beyond the end of the approach. Close the open
+/// edge between its kerb and the underside, leaving the road joint open.
+pub(super) fn fascia(out: &mut Builder, local: &Local, surface: &Surface, roads: &Roads, deck: &Deck, walk: &Shape, height: &dyn Fn(P) -> f64) {
+    if walk.is_empty() { return; }
+    let ends: Vec<_> = approaches(roads, deck, surface).collect();
+    if ends.is_empty() { return; }
+    for [a, b] in ends_of(deck) {
+        if !geom::overlaps(geom::bounds(&[a, b]), local.rim) { continue; }
+        let inward = (b - a).normalize_or_zero().perp();
+        if !ends.iter().any(|&(end, dir)| inward.dot(dir) > 0.99 && (a - end).dot(inward).abs() < 0.01) { continue; }
+        out.edge();
+        for panel in stations(surface, a, b).windows(2) {
+            let (a, b) = (panel[0], panel[1]);
+            let middle = a.midpoint(b);
+            let owner = if on_rim(local, a, b) { middle + inward * 0.01 } else { middle };
+            if !local.owns(owner) || a.distance_squared(b) < 1e-8 { continue; }
+            // The kerb has a vertex at the edge of the asphalt. The
+            // underside spans the whole panel, even on a crossfall.
+            let mut points = vec![a, b];
+            for &p in walk.0.iter().flat_map(|p| &p.rings).flatten() {
+                if geom::project(panel, p).1 < 0.001 { split(&mut points, a, p); }
+            }
+            let [lo, hi] = [a, b].map(|p| height(p) - SLAB);
+            let bottom = |p: P| lo + (hi - lo) * (p - a).dot(b - a) / a.distance_squared(b);
+            for pair in points.windows(2) {
+                let edge = [pair[0], pair[1]];
+                let mid = edge[0].midpoint(edge[1]);
+                let beyond = mid - inward * 0.03;
+                if !walk.contains(mid + inward * 0.03) || roads.asphalt.contains(beyond)
+                    || roads.decks.iter().any(|d| !std::ptr::eq(d, deck) && d.outline.contains(beyond)) { continue; }
+                if edge.iter().all(|&p| surface.ground.floor(p) >= height(p) - 0.02) { continue; }
+                wall(out, local, edge, edge.map(|p| bottom(p).min(height(p))), edge.map(height), 0);
+            }
+        }
+    }
 }
 
 /// Where available, use the surveyed end of the bridge. At a skew
@@ -75,10 +120,7 @@ fn seat(inputs: &Inputs, roads: &Roads, deck: &Deck, surface: &Surface) -> Shape
     let length = geom::length(&deck.line);
     let depth = surface.step().min(length / 3.);
     let mut seat = Shape::default();
-    for s in [0., length] {
-        let Some((p, dir)) = geom::at(&deck.line, s) else { continue };
-        let inward = if s == 0. { dir } else { -dir };
-        if !approach(roads, deck, p, inward, surface) { continue; }
+    for (p, inward) in approaches(roads, deck, surface) {
         seat = seat.or(&landing(inputs, p, inward, length, depth));
     }
     seat.and(&deck.outline)

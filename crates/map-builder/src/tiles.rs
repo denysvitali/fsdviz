@@ -1250,6 +1250,42 @@ mod tests {
     }
 
     #[test]
+    fn the_exposed_slab_ends_at_the_lane_and_keeps_its_thickness() {
+        let (town, mut roads, mut ground) = bridge_landing();
+        // The approach reaches the road but drops away under the walks.
+        // A separate piece left by clipping is only half a millimetre wide.
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = if ground.node(i).y.abs() < 0.1 { 400. } else { 397. };
+        }
+        let strip = |a, b| Polygon::rectangle([P::new(-6., a), P::new(34., b)]);
+        roads.decks[0].outline = Shape(vec![strip(-8., 8.), strip(10., 10.0005)]);
+        roads.decks[0].asphalt = strip(-3.75, 3.75).into();
+        let area = [P::new(-6.5, -11.), P::new(-5., 11.)];
+        for junction in [false, true] {
+            if junction {
+                let mut fork = roads.roads.iter().find(|r| r.structure == Structure::Ground).unwrap().clone();
+                fork.line[0].y = 20.;
+                roads.roads.push(fork);
+            }
+            let marks = Markings::default();
+            let mut env = Environment::default();
+            let world = World::new(&town, &roads, &ground, &marks, &mut env);
+            let triangles: Vec<_> = town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area))
+                .flat_map(|id| faces(&world, id)).filter(|t| t.0 == Material::Concrete).collect();
+            let crosses = |a, b| triangles.iter().any(|(_, t)| hit(a, b, *t));
+            let front = |y, z| crosses(DVec3::new(-6.5, y, z), DVec3::new(-5.5, y, z));
+            for y in [-7.7, -3.8, 3.8, 7.7] {
+                assert_eq!(front(y, 399.11), !junction);
+                assert_eq!(front(y, 399.99), !junction);
+                assert!(!front(y, 399.09) && !front(y, 400.01));
+            }
+            for y in [-3.7, -0.1, 0.1, 3.7] { assert!(!front(y, 399.5)); }
+            let side = |y| crosses(DVec3::new(-5.3, y - 0.1, 399.5), DVec3::new(-5.3, y + 0.1, 399.5));
+            assert!(side(8.) && !side(10.));
+        }
+    }
+
+    #[test]
     fn an_earth_bank_keeps_its_ground_cover_beside_an_abutment() {
         let (mut town, roads, mut ground) = bridge_landing();
         // A single-cell slope steeper than STEEP, continuing well

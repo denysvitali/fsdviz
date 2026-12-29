@@ -478,7 +478,9 @@ impl BridgeBed {
         // both sides of that line, including the thickness of a coping.
         // Even a centimetre between a cut and a skew joint can carry a
         // triangle from the high ground across the approach.
-        let split = rim(deck).any(|([a, b], _)| stations(surface, a, b).into_iter().any(|p| surface.at(p) > bank_limit(deck, p)));
+        let split = deck.outline.0.iter().flat_map(|p| &p.rings).any(|r| {
+            r.iter().zip(r.iter().cycle().skip(1)).any(|(&a, &b)| stations(surface, a, b).into_iter().any(|p| surface.at(p) > bank_limit(deck, p)))
+        });
         Self { clearance: deck.outline.buffer(THICK + 0.01), split }
     }
 }
@@ -663,7 +665,17 @@ fn quay(out: &mut Builder, local: &Local, edge: [P; 2], level: f64, high: [f64; 
 /// Edges of a deck's outline, and whether one closes an end of it.
 fn rim(deck: &Deck) -> impl Iterator<Item = ([P; 2], bool)> + '_ {
     let total = length(&deck.line);
-    deck.outline.0.iter().flat_map(|p| &p.rings).flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]])).map(move |[a, b]| {
+    // Dividing a surveyed bridge between roads can leave metre-long
+    // slivers on the neighbouring span. Extruding one by the full slab
+    // depth makes a second fascia at that span's height. Check whole
+    // rings before clipping, so a real edge can still cross a tile seam.
+    let rings = deck.outline.0.iter().flat_map(|p| &p.rings).filter(move |r| {
+        if deck.structure != Structure::Bridge { return true; }
+        if r.len() < 3 { return false; }
+        let perimeter = length(r) + r[0].distance(r[r.len() - 1]);
+        geom::ring_area(r).abs() > 0.001 * perimeter
+    });
+    rings.flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]])).map(move |[a, b]| {
         let (s, _) = geom::project(&deck.line, (a + b) / 2.);
         let along = geom::at(&deck.line, s).map_or(P::X, |a| a.1);
         // Adjoining spans can end at staggered stations. Where they
@@ -933,7 +945,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
         bore(meshes, local, surface, deck, open, roads, [&outline, &asphalt, &walk], gallery);
         return pavement;
     }
-    // The ends stay open for traffic.
+    // The carriageway stays open at the ends.
     let sides: Vec<[P; 2]> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
     let run = |emit: &mut dyn FnMut(P, P)| {
         for [a, b] in &sides {
@@ -953,6 +965,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
         near.iter().find(|o| (o.height(p) - deck.height(p)).abs() < 1.5 && o.outline.contains(p))
     };
     let edge = mesh(meshes, Material::Concrete);
+    abutments::fascia(edge, local, surface, roads, deck, &walk, &height);
     run(&mut |a, b| {
         edge.edge();
         if let Some(o) = beside(a, b) {
