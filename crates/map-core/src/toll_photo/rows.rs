@@ -2,7 +2,7 @@
 //! roof and the longitudinal paint classifier before filling in a pair
 //! of missing channel counts.
 use super::{dividers, Photo, P};
-use crate::{Feature, Polygon};
+use crate::{Feature, Polygon, TollEdges};
 
 /// Both links can describe the single lane that continues beyond the
 /// plaza. Preserve those lanes. Only the apron may fan out, and only on
@@ -74,10 +74,16 @@ pub struct Channels {
     pub pitch: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Pair {
+    pub banks: [Channels; 2],
+    pub edges: TollEdges,
+}
+
 /// Require the two painted approaches to agree at *every* boundary.
 /// A large roof may also span offices, shoulders or a bypass. Neither
 /// the eaves nor the distance between roads can supply a count alone.
-pub fn paired(photo: &Photo, roof: &Polygon, ways: [(P, P); 2]) -> Option<[Channels; 2]> {
+pub fn paired(photo: &Photo, roof: &Polygon, ways: [(P, P); 2]) -> Option<Pair> {
     let [(p, a), (q, b)] = ways;
     if !(p.is_finite() && q.is_finite() && a.is_normalized() && b.is_normalized()) || a.dot(b) > -0.98 { return None; }
     let ring = roof.rings.first()?;
@@ -89,6 +95,15 @@ pub fn paired(photo: &Photo, roof: &Polygon, ways: [(P, P); 2]) -> Option<[Chann
     if a.dot(along).min(-b.dot(along)) < 0.98 || !(12. ..=36.).contains(&gap)
         || (q - p).dot(along).abs() > 6. { return None; }
     let origin = (p + q) / 2.;
+    if let Some(banks) = enclosed(photo, roof, ways, origin, along, gap) {
+        return Some(Pair { banks, edges: TollEdges::Both });
+    }
+    let banks = super::curbs::divided(photo, roof, ways, origin, along, gap)?;
+    Some(Pair { banks, edges: TollEdges::Median })
+}
+
+fn enclosed(photo: &Photo, roof: &Polygon, [(p, _), (q, _)]: [(P, P); 2], origin: P, along: P, gap: f64) -> Option<[Channels; 2]> {
+    let left = along.perp();
     let reach = [gap * 1.45; 2];
     // At a compact plaza a short tip can start just twelve metres
     // from the roof midpoint. Require the opposite tip as well.

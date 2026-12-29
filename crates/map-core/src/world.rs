@@ -219,6 +219,15 @@ pub struct TollMerge {
     pub lanes: u32,
 }
 
+/// Raised islands on the edges of a measured bank, in addition to
+/// the islands separating its lanes. The median is on the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TollEdges {
+    InteriorOnly,
+    Median,
+    Both,
+}
+
 /// A measured payment plaza with additional channels beside the mapped
 /// through lanes. These channels describe the site, not traffic permissions.
 #[derive(Clone, Debug)]
@@ -233,8 +242,7 @@ pub struct TollFan {
     pub channels: u32,
     /// Centre-to-centre, including the island.
     pub pitch: f64,
-    /// The two end islands were visible in both approaches.
-    pub outer_islands: bool,
+    pub edges: TollEdges,
     /// Full-width pavement before and after the gate.
     pub approach: [f64; 2],
     /// Where the approach and departure rejoin the ordinary lane layout.

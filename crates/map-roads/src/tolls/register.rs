@@ -45,7 +45,7 @@ pub(super) fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Poly
         if !(road.lanes..=road.lanes + 2).contains(&count) { return None; }
         let centre = middle - along.perp() * (0.5 * (total - widths[k]));
         let row = Channels { centre, along, count, pitch };
-        let mut fan = apron::spread(inputs, net, &pieces(net, i, s), id, row, true)?;
+        let mut fan = apron::spread(inputs, net, &pieces(net, i, s), id, row, apron::Approach::Short)?;
         if tapers::obstructed(inputs, &fan.apron, &road.line, road.width) { return None; }
         fan.register = Some(record.id);
         Some((Bank::compact(inputs, net, gates[k], &fan)?, fan))

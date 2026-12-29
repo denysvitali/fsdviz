@@ -218,7 +218,7 @@ impl Passage {
             // island. Reserve the actual neighbouring lanes there,
             // leaving the kerb between the rows available exactly once.
             let shares = site.roads.toll_fans.iter().any(|fan| {
-                if !fan.outer_islands || fan.along.perp_dot(axis.unit).abs() > 0.01 { return false; }
+                if fan.edges == map_core::TollEdges::InteriorOnly || fan.along.perp_dot(axis.unit).abs() > 0.01 { return false; }
                 let expected = (width + fan.pitch * f64::from(fan.channels)) / 2.;
                 let delta = fan.centre - axis.centre;
                 delta.dot(axis.unit).abs() < 0.3 && (delta.length() - expected).abs() < 0.15
@@ -626,7 +626,8 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         let half = width / (2. * metre);
         let roof = Canopy::at(site, centre);
         let pitch = 2. * half / f64::from(channels);
-        let ends = fan.is_some_and(|fan| fan.outer_islands);
+        let edge = fan.map_or(map_core::TollEdges::InteriorOnly, |fan| fan.edges);
+        let ends = edge != map_core::TollEdges::InteriorOnly;
         let compact = roof.is_none() && channels == 1 && road.class == "service"
             && feature(site.inputs, road.id).is_some_and(|w| w.is("service", "parking_aisle"));
         let mut islands = vec![];
@@ -645,7 +646,8 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             // At a measured edge, put the island directly on its
             // boundary. The opposite bank shares the central island.
             let skip = u32::from(!ends);
-            for lane in skip..=channels - skip {
+            let last = channels - u32::from(edge != map_core::TollEdges::Both);
+            for lane in skip..=last {
                 let fraction = 0.5 - f64::from(lane) / f64::from(channels);
                 let divider = axis.offset(2. * half * fraction);
                 if !covered && !roof.is_some_and(|r| r.building.polygon.contains(divider.centre)) { continue; }
@@ -665,9 +667,9 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             if compact { island.terminal(&mut parts, centre); } else { island.build(&mut parts, support); }
         }
         let Some(roof) = roof else { continue };
-        if road.oneway && channels >= 3 && path.is_some() {
+        if road.oneway && (channels >= 3 || edge == map_core::TollEdges::Median) && path.is_some() {
             edges.push(median::Edge { roof: roof.index, axis: axis.offset(half), road: i,
-                reach: fan.filter(|f| f.outer_islands).map(|f| f.approach) });
+                reach: fan.filter(|_| ends).map(|f| f.approach) });
         }
         let mut parts = Parts { out: &mut out, id: roof.building.id };
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }

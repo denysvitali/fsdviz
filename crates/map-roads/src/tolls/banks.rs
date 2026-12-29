@@ -18,7 +18,7 @@ pub(super) struct Bank {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Fit { Full, Compact, Registered, Measured, Shared }
+enum Fit { Full, Compact, Registered, Measured, Shared, Divided }
 
 struct Part {
     index: usize,
@@ -52,20 +52,24 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
     if [a, b].iter().all(|r| r.lanes == 1 && r.width_evidence == Evidence::Inferred && r.speed <= 50) {
         let [first, second] = [a, b].map(|r| inputs.features.iter().find(|f| f.id == r.id));
         if !map_core::toll_photo::single_approaches([first?, second?]) { return None; }
-        let rows = map_core::toll_photo::paired(photo, roof, [(p, dir), (q, other)])?;
+        let pair = map_core::toll_photo::paired(photo, roof, [(p, dir), (q, other)])?;
         // Keep each through lane on an actual channel while the extra
         // pavement converges back to the original road at either end.
         let prepare = |k: usize, at: P| {
             let gate = gates[k];
             let road = &net.roads[gate.0];
-            let row = rows[k];
-            let fan = apron::fan(inputs, net, &pieces(net, gate.0, gate.1), gate.2,
-                (row.centre, row.along), row.count, row.pitch)?;
+            let row = pair.banks[k];
+            let divided = pair.edges == map_core::TollEdges::Median;
+            let approach = if divided { apron::Approach::Divided(gates[1 - k].2) } else { apron::Approach::Full };
+            let fan = apron::spread(inputs, net, &pieces(net, gate.0, gate.1), gate.2, row, approach)?;
             if tapers::obstructed(inputs, &fan.apron, &road.line, road.width) { return None; }
             let centre = fan.paths().map(|[a, _]| a + row.along * fan.approach[0])
                 .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))?;
-            if centre.distance(at) > row.pitch * 0.55 { return None; }
-            Some((Bank::new(inputs, net, gate, centre, row.along, road.width)?, fan))
+            let side = row.along.perp();
+            let shift = (centre - at).dot(side);
+            let (fit, limit) = if divided { (Fit::Divided, 0.75) } else { (Fit::Full, 0.55) };
+            if shift.abs() > row.pitch * limit { return None; }
+            Some((Bank::layout(inputs, net, gate, at + side * shift, row.along, road.width, fit)?, fan))
         };
         let (a, first) = prepare(0, p)?;
         let (b, second) = prepare(1, q)?;
@@ -204,15 +208,15 @@ impl Bank {
     fn layout(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64, fit: Fit) -> Option<Self> {
         let main = &net.roads[i];
         let shared = fit == Fit::Shared;
-        let short = matches!(fit, Fit::Compact | Fit::Registered | Fit::Shared);
+        let short = matches!(fit, Fit::Compact | Fit::Registered | Fit::Shared | Fit::Divided);
         let measured = shared || fit == Fit::Measured;
-        let displaced = measured && centre.distance(geom::at(&main.line, at)?.0) > 3.;
+        let displaced = (measured || fit == Fit::Divided) && centre.distance(geom::at(&main.line, at)?.0) > 3.;
         let registered = fit == Fit::Registered;
         if width < main.width - 0.01 || main.width_evidence == Evidence::Mapped && (width - main.width).abs() > 0.01 { return None; }
         let mut indices: Vec<_> = pieces(net, i, at).into_iter().map(|(j, _)| j).collect();
         let n = indices.len();
         let station = |p: P| (p - centre).dot(along);
-        let minimum = if displaced { 62. } else if measured || short { apron::SHORT } else if main.lanes == 1 { apron::COMPACT } else { 80. };
+        let minimum = if displaced { 62. } else if fit == Fit::Divided { apron::DIVIDED } else if measured || short { apron::SHORT } else if main.lanes == 1 { apron::COMPACT } else { 80. };
         // Carry the transition through one adjacent lane reduction if
         // necessary. Stop before a fork or a different traffic direction.
         let mut reach = [0_f64; 2];

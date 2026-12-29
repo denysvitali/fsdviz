@@ -97,8 +97,8 @@ pub(super) fn align(inputs: &Inputs, net: &mut Network, out: &mut Roads, gates: 
         let (p, _) = geom::at(&r.line, at)?;
         let mut parts = pieces(net, i, at);
         let drop = LaneDrop::plan(net, gate, &mut parts)?;
-        let mut fan = apron::spread(inputs, net, &parts, id, row, true)?;
-        fan.outer_islands = true;
+        let mut fan = apron::spread(inputs, net, &parts, id, row, apron::Approach::Short)?;
+        fan.edges = map_core::TollEdges::Both;
         let across = row.along.perp();
         let extra = f64::from(row.count - r.lanes) / 2.;
         let k = ((p - row.centre).dot(across) / row.pitch + extra).round().clamp(0., 2. * extra);

@@ -410,7 +410,7 @@ fn two_unmarked_links_share_a_measured_row_of_eight_payment_channels() {
         && p.bottom < ground.floor(p.polygon.centroid())).count();
     assert_eq!(islands, 9);
     for bank in &roads.toll_fans {
-        assert!(bank.outer_islands && bank.approach.iter().all(|&d| (50. ..51.).contains(&d)));
+        assert!(bank.edges == map_core::TollEdges::Both && bank.approach.iter().all(|&d| (50. ..51.).contains(&d)));
         assert!((bank.pitch - 5.).abs() < 0.08);
         assert!(env.platforms.iter().filter(|p| p.id == bank.booth && p.bottom < 410.).count() >= bank.channels as usize - 1);
         clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 2.96);
@@ -446,6 +446,62 @@ fn a_likely_roof_without_booth_or_lane_tags_needs_both_approaches_in_the_photo()
             channels.sort_unstable();
             assert_eq!(channels, [3, 5]);
         }
+    }
+}
+
+/// A three-lane entrance and five-lane exit. The outside is painted,
+/// with a raised median continuing beyond the seven island noses.
+fn divided(outer_lines: bool, median: bool, all_tips: bool) -> Inputs {
+    let mut inputs = compact(false, false);
+    for link in inputs.features.iter_mut().filter(|w| w.is("highway", "motorway_link")) {
+        link.tags.insert("lanes".into(), "1".into());
+    }
+    let pixels: Vec<_> = (0..1200 * 600).map(|i| {
+        let x = f64::from(i % 1200 - 600) / 10.;
+        let y = f64::from(300 - i / 1200) / 10.;
+        let d = x.abs();
+        let tip = (14. ..31.).contains(&d) && y.abs() < 17. && (all_tips || x > 0. || (y - 10.).abs() > 2.)
+            && (y - (y / 5.).round() * 5.).abs() < ((31. - d) * 0.11).min(0.9);
+        let edge = (outer_lines || x > 0.) && d > 9. && (y.abs() - 19.25).abs() < 0.13;
+        let rail = (median || x < 0.) && d > 28. && ((y + 5.).abs() - 0.8).abs() < 0.16;
+        if tip || edge || rail { [233, 236, 234] } else { [121, 123, 125] }
+    }).collect();
+    inputs.photo = Some(Photo::new(1200, &pixels, P::new(600., 300.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+    inputs
+}
+
+#[test]
+fn a_divided_row_ends_at_paint_and_places_one_shared_median_island() {
+    let mut inputs = divided(true, true, true);
+    inputs.features.retain(|w| !w.toll_stop());
+    map_ingest::recognize_plazas(&mut inputs);
+    assert_eq!(inputs.features.iter().filter(|w| w.toll_stop()).count(), 2);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert!(roads.roads.iter().all(|r| r.lanes == 1));
+    let mut channels = roads.toll_fans.iter().map(|f| f.channels).collect::<Vec<_>>();
+    channels.sort_unstable();
+    assert_eq!(channels, [3, 5]);
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    let islands = env.platforms.iter().filter(|p| roads.toll_fans.iter().any(|b| b.booth == p.id)
+        && p.bottom < ground.floor(p.polygon.centroid())).count();
+    assert_eq!(islands, 7);
+    for bank in &roads.toll_fans {
+        assert_eq!(bank.edges, map_core::TollEdges::Median);
+        assert!((bank.pitch - 5.).abs() < 0.15);
+        assert!(bank.centre.y * bank.along.x < 0.);
+        clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 3.);
+    }
+}
+
+#[test]
+fn a_divided_row_requires_edges_median_and_all_inside_islands_on_both_approaches() {
+    for mut inputs in [divided(false, true, true), divided(true, false, true), divided(true, true, false)] {
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_fans.is_empty());
+        inputs.features.retain(|w| !w.toll_stop());
+        map_ingest::recognize_plazas(&mut inputs);
+        assert!(!inputs.features.iter().any(Feature::toll_stop));
     }
 }
 

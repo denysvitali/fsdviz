@@ -21,7 +21,7 @@ fn clear(site: &Site, other: &Segments, roads: &[u32], p: P, m: f64, shared: Opt
         || site.walks.within(p, radius) || other.nearest(p, 1.5 * m).is_some()
         || (site.ground.floor(p) - site.ground.at(p)).abs() > 0.1 { return false; }
     if site.roads.toll_fans.iter().any(|f| {
-        let margin = if f.outer_islands { 1.51 * m } else { f.pitch / 2. };
+        let margin = if f.edges != map_core::TollEdges::InteriorOnly { 1.51 * m } else { f.pitch / 2. };
         f.paths().any(|path| geom::project(&path, p).1 < margin + radius)
     }) { return false; }
     for &i in roads {

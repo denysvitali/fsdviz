@@ -194,6 +194,16 @@ the roof. This can align a bank and measure its width. It cannot add
 lanes or replace an explicit width. The asphalt, terrain, divider lines
 and clearance checks follow the same taper on each approach.
 
+On a pair of slow one-way links a single through lane can feed several
+payment channels. Both links must agree on the through count or omit it.
+An explicit width, lane assignment or marking prohibition prevents this
+fit. Where there are no outside islands, the [divided plaza
+detector](../crates/map-core/src/toll_photo/curbs.rs) requires continuous
+edge paint, the complete row of inside islands and a raised median
+visible beyond both ends of the row. The median sets the directional
+split. The two banks share one island there and end at paint on the
+outside. The through lanes return to their mapped paths before the forks.
+
 A long canopy can span two main carriageways and both links. The
 [shared row detector](../crates/map-core/src/toll_photo/shared.rs) requires
 island tips on both sides of the canopy and a painted divider trace at

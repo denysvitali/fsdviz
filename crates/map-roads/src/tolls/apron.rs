@@ -5,7 +5,7 @@
 use super::{bands, banks::Bank, compact, spacing};
 use crate::graph::Network;
 use map_core::toll_photo::Channels;
-use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
+use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollEdges, TollFan, P};
 
 /// By here the extra channels have returned to the mapped through road.
 pub(super) const MERGE: f64 = 90.;
@@ -144,7 +144,7 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
             if !(2. ..=22.).contains(&near) { return None; }
             let (shift, count, pitch) = compact::row(photo, centre - normal * near, normal, reach, road.lanes)?;
             let row = Channels { centre: centre + normal.perp() * shift, along: normal, count, pitch };
-            let mut fan = spread(inputs, net, parts, id, row, true)?;
+            let mut fan = spread(inputs, net, parts, id, row, Approach::Short)?;
             let bank = Bank::compact(inputs, net, (i, station, id), &fan)?;
             bands::extend(inputs, net, road, &mut fan);
             return Some(Measurement::Fan(Box::new(fan), Some(bank)));
@@ -186,10 +186,24 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
 }
 
 pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, (mid, along): (P, P), channels: u32, pitch: f64) -> Option<TollFan> {
-    spread(inputs, net, parts, id, Channels { centre: mid, along, count: channels, pitch }, false)
+    spread(inputs, net, parts, id, Channels { centre: mid, along, count: channels, pitch }, Approach::Full)
 }
 
-pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: Channels, short: bool) -> Option<TollFan> {
+/// At a short divided plaza there can be a junction just outside
+/// either apron. Keep both junctions in place and reserve at least
+/// 15 m beyond the 20 m of straight lanes for the final taper.
+pub(super) const DIVIDED: f64 = 35.;
+
+#[derive(Clone, Copy)]
+pub(super) enum Approach {
+    Short,
+    Full,
+    /// Both stops are being realigned together. A mapped point can
+    /// fall on the wrong side of the photographed central island.
+    Divided(Id),
+}
+
+pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: Channels, approach: Approach) -> Option<TollFan> {
     let Channels { centre: mid, along, count: channels, pitch } = row;
     let (i, station) = parts[0];
     let road = &net.roads[i];
@@ -203,36 +217,41 @@ pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
             let (p, dir) = geom::at(line, s)?;
             Some((p, dir, (s - gate) * sign))
         }).max_by(|a, b| a.2.total_cmp(&b.2))?;
-        let minimum = if short { SHORT } else if road.lanes == 1 { COMPACT } else { 62. };
+        let minimum = match approach {
+            Approach::Divided(_) => DIVIDED,
+            Approach::Short => SHORT,
+            Approach::Full if road.lanes == 1 => COMPACT,
+            Approach::Full => 62.,
+        };
         if d < minimum || along.dot(dir) < 0.92 || (p - centre).dot(along.perp()).abs() > 12. { return None; }
         let half = dir.perp() * (0.5 * road.width);
         Some([p + half, p - half])
     };
     let [a, b] = endpoint(-1.)?;
     let [c, d] = endpoint(1.)?;
-    // Only the joint fit of both banks can fan a single lane out.
-    // It requires the two outer islands as well as all internal ones.
     // Carry the asphalt through the guides up to the final merge.
-    let outer_islands = road.lanes == 1;
+    let partner = match approach { Approach::Divided(id) => Some(id), _ => None };
+    let edges = if partner.is_some() { TollEdges::Median }
+        else if road.lanes == 1 { TollEdges::Both } else { TollEdges::InteriorOnly };
     let approach = [[a, b], [c, d]].map(|ends| {
         let [near, far] = ends.map(|p| (p - mid).dot(along).abs());
-        if short { (near.min(far) - 24.).clamp(20., TollFan::REACH) }
-        else if outer_islands { (near.min(far) - 10.).clamp(TollFan::REACH, 54.) }
+        if matches!(approach, Approach::Short | Approach::Divided(_)) { (near.min(far) - 24.).clamp(20., TollFan::REACH) }
+        else if edges == TollEdges::Both { (near.min(far) - 10.).clamp(TollFan::REACH, 54.) }
         else { TollFan::REACH }
     });
-    let side = along.perp() * (width * 0.5 + if outer_islands { 0.9 } else { 0. });
+    let side = along.perp() * (width * 0.5 + if edges == TollEdges::Both { 0.9 } else { 0. });
     let [before, after] = approach.map(|d| along * d);
     let apron = Polygon::new(vec![vec![
         a, b, mid - before - side, mid + after - side, d, c, mid + after + side, mid - before + side,
     ]]);
     for f in &inputs.features {
         match &f.geometry {
-            Geometry::Point(p) if f.id != id && f.is("barrier", "toll_booth") && apron.contains(*p) => return None,
+            Geometry::Point(p) if f.id != id && Some(f.id) != partner && f.is("barrier", "toll_booth") && apron.contains(*p) => return None,
             Geometry::Area(a) if f.tag("building").is_some_and(|v| v != "roof" && v != "no")
                 && geom::overlaps(a.bounds(), apron.bounds())
                 && !Shape::from(a.clone()).and(&apron.clone().into()).is_empty() => return None,
             _ => {}
         }
     }
-    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, outer_islands, approach, merges: [None; 2], bars: vec![], apron })
+    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, edges, approach, merges: [None; 2], bars: vec![], apron })
 }

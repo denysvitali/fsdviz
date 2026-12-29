@@ -117,7 +117,7 @@ fn paved(photo: &Photo, a: P, b: P, m: f64) -> bool {
 
 fn joins(photo: &Photo, roof: &Polygon, fans: &[TollFan], m: f64) -> Vec<Polygon> {
     let mut rows: Vec<_> = fans.iter().filter(|f| roof.contains(f.centre)).collect();
-    if rows.len() != 4 || rows.iter().any(|f| !f.outer_islands) { return vec![]; }
+    if rows.len() != 4 || rows.iter().any(|f| f.edges != map_core::TollEdges::Both) { return vec![]; }
     let along = rows[0].along;
     let across = along.perp();
     rows.sort_by(|a, b| across.dot(a.centre).total_cmp(&across.dot(b.centre)));

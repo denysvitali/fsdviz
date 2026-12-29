@@ -3,10 +3,11 @@
 //! classify its cross sections together. Never complete a set of lanes or
 //! extrapolate through a gap, a vehicle or a canopy.
 
+mod curbs;
 mod rows;
 mod shared;
 pub use shared::shared;
-pub use rows::{islands, paired, single_approaches, Channels};
+pub use rows::{islands, paired, single_approaches, Channels, Pair};
 
 use crate::{Photo, P};
 use glam::DVec3;
