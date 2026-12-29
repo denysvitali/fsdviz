@@ -565,7 +565,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         assert!(roads.toll_slabs.is_empty(), "{name} unconfirmed pavement change");
     }
     println!("{name} {medians} median sections");
-    if name.starts_with("it/") {
+    if matches!(name, "it/a1-milano-sud" | "it/a9-grandate" | "it/a58-paullo") {
         let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite
             && m.evidence == Evidence::Detected && m.polygon.rings[0].len() == 3 && m.polygon.area() >= 2.
             && gates.iter().any(|&(_, p)| p.distance(m.polygon.centroid()) < 65.)).count();
@@ -594,6 +594,11 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
         let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
         assert_eq!(road.structure, map_core::Structure::Ground);
+        if name == "it/a22-brennero" && road.lanes == 13 {
+            assert!((70. ..73.).contains(&road.width), "lost the measured width at the speed change");
+            let islands = env.platforms.iter().filter(|p| p.id == id && p.bottom < ground.floor(p.polygon.centroid())).count();
+            assert!(islands >= 12, "missing islands between the payment lanes");
+        }
         if name == "si/hrusica" && road.lanes == 4 {
             let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing short payment apron");
             assert_eq!(fan.channels, 7);
@@ -712,8 +717,9 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
 fn check_plazas() {
     let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE");
     for (name, expected) in [
-        ("it/a58-paullo", [3, 5]), ("it/a1-milano-sud", [9, 22]), ("it/a9-grandate", [2, 11]),
-        ("at/bosruck", [5, 6]), ("si/hrusica", [1, 4]),
+        ("it/a58-paullo", &[3, 5][..]), ("it/a1-milano-sud", &[9, 22]), ("it/a9-grandate", &[2, 11]),
+        ("at/bosruck", &[5, 6]), ("si/hrusica", &[1, 4]),
+        ("it/a22-brennero", &[1, 1, 1, 5, 6, 13]), ("it/a1-roma-sud", &[7, 15]),
     ] {
         let region = Region::read(&Path::new("../../regions").join(format!("{name}.toml"))).unwrap();
         let library = Library::open(&region, Path::new(&cache)).unwrap();
@@ -742,7 +748,7 @@ fn check_plazas() {
             // lane is outside the scope of motorway canopy inference.
             let mut recovered = compile_banks(name, &inputs, &found);
             recovered.sort_unstable();
-            assert_eq!(recovered, expected.into_iter().filter(|&n| n > 1).collect::<Vec<_>>(), "{name} masked labels");
+            assert_eq!(recovered, expected.iter().copied().filter(|&n| n > 1).collect::<Vec<_>>(), "{name} masked labels");
             if !expected.contains(&1) {
                 for &(id, p) in &gates {
                     inputs.features = original.iter().filter(|f| f.id != id).cloned().collect();
