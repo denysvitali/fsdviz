@@ -82,6 +82,25 @@ fn a_roofed_bridge_lands_on_its_own_aprons_above_the_cross_street() {
 }
 
 #[test]
+fn a_lower_cross_street_leaves_the_gallery_connected_at_the_bridgehead() {
+    let mut inputs = plan(&[
+        (OPEN, &[[-100, 0], [-8, 0]]),
+        ("bridge=yes layer=1 avalanche_protector:left=open", &[[-8, 0], [8, 0]]),
+        ("", &[[8, 0], [100, 0]]),
+        ("highway=tertiary width=6 sidewalk=both", &[[0, -100], [0, 100]]),
+    ]);
+    inputs.terrain.heights.fill(400.);
+    let (roads, ground) = crate::build(&inputs);
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [approach, bridge] = g.shelters() else { panic!("two linked roofs") };
+    let end = approach.sections.last().unwrap();
+    let start = bridge.sections.first().unwrap();
+    assert!((end.open.x - start.open.x).abs() < 0.1);
+    assert!((end.wall.x - start.wall.x).abs() < 0.1);
+    assert!(end.open_z - ground.floor(P::ZERO) > 4.);
+}
+
+#[test]
 fn a_reversed_open_span_does_not_roof_the_rest_of_a_bridge() {
     let bridge = "bridge=yes layer=1";
     let middle = format!("{bridge} {OPEN} oneway=-1 maxheight=5.6");

@@ -235,7 +235,8 @@ impl Site<'_> {
                 Structure::Bridge => walk + EDGE,
                 Structure::Tunnel => walk.max(Bore::WALK) + EDGE,
             };
-            let reach = facing.distance(p) + HALF + other.width / 2. + extra + 0.2;
+            let clearance = HALF + other.width / 2. + extra + 0.2;
+            let reach = facing.distance(p) + clearance;
             if near.distance > reach {
                 // On a narrow median both rows can clear the asphalt
                 // separately and still land on top of each other.
@@ -254,7 +255,14 @@ impl Site<'_> {
             if let Some(d) = self.scene.decks[near.line].filter(|d| d.structure == Structure::Tunnel) {
                 // Account for the lower roof, not just its lane height.
                 if d.ceiling(near.at, self.scene.ground.at(near.at)) + Bore::COVER <= z { continue; }
-            } else if self.outline.is_some() && self.scene.height(near.line, near.at) < z - 4. { continue; }
+            } else if self.scene.height(near.line, near.at) < z - 4. {
+                if self.outline.is_some() { continue; }
+                // At a bridgehead the lower street can be straight ahead.
+                // Measure the gap towards it, so the width of our roof
+                // doesn't count as an overhang in the direction of travel.
+                if other.structure == Structure::Ground
+                    && (near.at - facing).dot(delta) > clearance * near.distance { continue; }
+            }
             return true;
         }
         false
