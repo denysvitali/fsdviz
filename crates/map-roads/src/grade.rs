@@ -98,6 +98,13 @@ struct Sunk {
     ends: Vec<Vec<P>>,
 }
 
+/// Ground::corners clamps at the rim for height queries. Fitting a
+/// distant road to those same corners would move the rim itself.
+fn on_grid(ground: &Ground, p: P) -> bool {
+    let far = ground.origin + ground.step * (Ground::NODES - 1) as f64;
+    p.cmpge(ground.origin).all() && p.cmple(far).all()
+}
+
 impl Profile {
     /// The motorway centreline still carries its original width when
     /// only part of a long approach flares under a toll roof. Shape the
@@ -193,6 +200,7 @@ impl Profile {
                 it.head(net, id, &ground[..], arms.iter().find(|a| net.roads[a.road].structure != Structure::Ground).unwrap(), &height);
             }
         }
+        it.extend_approaches();
         it.cuts = vec![0.; it.samples.len()];
         it.portal_links();
         it
@@ -780,10 +788,12 @@ impl Profile {
         for (i, s) in self.samples.iter().enumerate() {
             if s.highway && mine(i) { points.push((s.at, levels[i], 4.)); }
         }
-        let corners: Vec<[(usize, f64); 3]> = points.iter().map(|p| ground.corners(p.0)).collect();
+        let triangles: Vec<_> = points.iter().enumerate().filter(|(_, p)| on_grid(ground, p.0))
+            .map(|(n, p)| (n, ground.corners(p.0))).collect();
         let mut sums = vec![(0., 0.); ground.heights.len()];
         for _ in 0..8 {
-            for (n, (&(_, level, priority), corners)) in points.iter().zip(&corners).enumerate() {
+            for &(n, corners) in &triangles {
+                let (_, level, priority) = points[n];
                 let error = level - corners.iter().map(|&(i, w)| ground.heights[i] * w).sum::<f64>();
                 // Banks are where they are. Only what a cut took away moves.
                 for &(i, w) in corners.iter().filter(|c| n >= banks.len() || holes[c.0]) {
@@ -796,7 +806,7 @@ impl Profile {
                 if weight > 0.002 { ground.heights[i] += sheet.held[&i] * sum / weight; }
             }
             // What a bank's triangle has beyond the nodes in work.
-            for c in corners.iter().flatten() { sums[c.0] = (0., 0.); }
+            for c in triangles.iter().flat_map(|t| &t.1) { sums[c.0] = (0., 0.); }
         }
     }
 }

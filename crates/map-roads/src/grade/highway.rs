@@ -1,9 +1,9 @@
 //! A terrain sample can be the top of a retaining wall or the ground over
 //! a portal. Keep short ridges out of both the profile and its terrain mesh.
-use super::{Profile, Sunk};
+use super::{on_grid, Profile, Sunk};
 use crate::graph::{Arm, Network};
 use map_core::{geom, Cut, Ground, Shape, P};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Maximum rise across a carriageway per metre.
 const CROSSFALL: f64 = 0.075;
@@ -38,6 +38,32 @@ pub(super) struct Run {
 }
 
 impl Profile {
+    /// Long ways can continue beyond the terrain grid. There Terrain::at
+    /// follows a row or column along the rim, which can drop into a valley
+    /// far from the road. Carry the last measured road height out along
+    /// each arm so a false drop can't lower the approach inside the tile.
+    pub(super) fn extend_approaches(&mut self) {
+        let t = &self.terrain;
+        let rows = t.heights.len().checked_div(t.columns).unwrap_or(0);
+        if t.columns < 2 || rows < 2 { return; }
+        let far = t.origin + P::new((t.columns - 1) as f64, (rows - 1) as f64) * t.step;
+        let mut missing: Vec<_> = self.samples.iter().map(|s| {
+            s.highway && (s.at.cmplt(t.origin).any() || s.at.cmpgt(far).any())
+        }).collect();
+        let mut queue = VecDeque::new();
+        for &Run { a, b, .. } in &self.runs {
+            if missing[a] != missing[b] { queue.push_back(if missing[a] { b } else { a }); }
+        }
+        while let Some(i) = queue.pop_front() {
+            for &(j, _) in &self.links[i] {
+                if std::mem::take(&mut missing[j]) {
+                    self.samples[j].terrain = self.samples[i].terrain;
+                    queue.push_back(j);
+                }
+            }
+        }
+    }
+
     fn hold_down(&self, i: usize) -> bool {
         self.cuts[i] > 0.4 || self.samples[i].portal
     }
@@ -239,6 +265,7 @@ impl Profile {
                 let mut last = None;
                 for t in probes(ground, line, n) {
                     let p = line[0].lerp(line[1], t);
+                    if !on_grid(ground, p) { continue; }
                     let triangle = ground.corners(p);
                     let corners = triangle.map(|(i, _)| i);
                     let (cut, repeated) = mesh.follow(ground, p, corners, &mut last);
@@ -280,6 +307,7 @@ impl Profile {
         // Preserve their relative rise while fitting the ground triangles
         // or the deck solver has to steepen the entire connected viaduct.
         for &Run { a, b, limit } in &self.spans {
+            if !on_grid(ground, self.samples[a].at) || !on_grid(ground, self.samples[b].at) { continue; }
             let [first, last] = [a, b].map(|i| {
                 let p = self.samples[i].at;
                 let triangle = ground.corners(p);
@@ -482,6 +510,49 @@ mod tests {
             tags: [("highway".into(), class.into()), ("width".into(), width.into()), ("oneway".into(), "yes".into())].into(),
             geometry: Geometry::Line(nodes),
         }
+    }
+
+    #[test]
+    fn a_bend_beyond_the_terrain_grid_cannot_lower_the_approach() {
+        let mut inputs = fixture::town();
+        let t = &mut inputs.terrain;
+        // A level motorway runs north, then bends east beyond the
+        // survey. The last surveyed row drops steeply to the east.
+        for (i, height) in t.heights.iter_mut().enumerate() {
+            let x = t.origin.x + (i % t.columns) as f64 * t.step;
+            *height = (405. - 0.5 * (x - 40.).clamp(0., 160.)) as f32;
+        }
+        let start = P::Y * (inputs.frame.side / 2. - 20.);
+        let bend = P::Y * (-t.origin.y + 120.);
+        let end = bend + P::X * 300.;
+        assert!(t.at(end).unwrap() < 330.);
+        let bare = Ground::new(&inputs.frame, t);
+        for reverse in [false, true] {
+            let mut road = vec![(1, start), (2, bend), (3, end)];
+            if reverse { road.reverse(); }
+            inputs.features = vec![way(1, "motorway", "7", road)];
+            let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+            let levels = profile.levels();
+            assert!((levels[profile.node(1).unwrap()] - 405.).abs() < 0.01);
+            assert!((profile.shape(&bare).floor(start) - 405.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn the_grade_beyond_the_mesh_does_not_pull_up_its_rim() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(405.);
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let rim = -ground.origin.y * P::Y;
+        let line = vec![(1, rim - 80. * P::Y), (2, rim + 80. * P::Y)];
+        inputs.features = vec![way(1, "motorway", "7", line)];
+        let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &ground);
+        // A continuous profile climbs at 6% after it leaves the mesh.
+        // All the anchors on that climb used to land on the same node.
+        let levels: Vec<_> = profile.samples.iter().map(|s| 405. + 0.06 * (s.at.y - rim.y).max(0.)).collect();
+        let (sunk, _) = profile.sunk(&levels);
+        profile.fit_grades(&mut ground, &levels, &sunk);
+        assert!((ground.floor(rim) - 405.).abs() < 0.001);
     }
 
     #[test]
