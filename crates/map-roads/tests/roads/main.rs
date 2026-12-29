@@ -1400,3 +1400,29 @@ fn a_sidewalk_in_a_deeper_cut_cannot_swallow_the_ramp_above_it() {
         }
     }
 }
+
+#[test]
+fn two_parallel_carriageways_on_a_bend_keep_their_own_grade() {
+    // Two directions on each terrace. The DEM spreads the wall halfway
+    // across the verge, so a slope probe at the kerb alone misses it.
+    let mut place = Place::new(|p| {
+        let along = P::from_angle(0.73);
+        let x = p.dot(along);
+        let y = p.dot(along.perp()) - 0.04 * x.abs();
+        400. + 0.04 * x + 7. * ((y - 8. + 3.4 + 0.024 * x) / 6.8).clamp(0., 1.)
+    });
+    let along = P::from_angle(0.73);
+    let at = |x: f64, y: f64| along * x + along.perp() * (y + 0.04 * x.abs());
+    for side in [0., -6., 16., 23.] {
+        let tags = if side < 8. { "highway=trunk lanes=1 oneway=yes width=3.5" } else { "highway=motorway lanes=2 oneway=yes width=7" };
+        place.way(tags, &[-130., 0., 130.].map(|x| at(x, side).to_array()));
+    }
+    let (_, ground) = place.build();
+    for x in (-80..80).map(f64::from) {
+        for (side, base) in [(0., 400.), (16., 407.)] {
+            let z = ground.floor(at(x, side));
+            let rise = ground.floor(at(x + 1., side)) - z;
+            assert!((z - base - 0.04 * x).abs() < 0.5 && rise.abs() < 0.10, "{x} {side} height {z}, rise {rise}");
+        }
+    }
+}

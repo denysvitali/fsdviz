@@ -304,8 +304,21 @@ impl Profile {
             // A slope can just go on, unless the road was dug into it.
             if self.cuts[i] > DROP / 3. || (far - edge).abs() > SLOPE * BESIDE && (far - edge) * (far - levels[i]) > 0. { far - levels[i] } else { 0. }
         };
-        let above: Vec<bool> = (0..n).map(|i| step(i, 1.).max(step(i, -1.)) > DROP).collect();
         let index = Nearby::new(self.samples.iter().map(|s| s.at));
+        // A terrain grid can miss the retaining wall between parallel
+        // carriageways. Don't close the lower cut while the higher road
+        // still needs the same triangles at a very different elevation.
+        let higher = |i: usize| {
+            let a = &self.samples[i];
+            a.highway && index.within(a.at, 30. * a.metre).any(|j| {
+                let b = &self.samples[j];
+                let rise = levels[j] - levels[i];
+                if !b.highway || rise <= DROP { return false; }
+                let gap = (a.at.distance(b.at) - a.half - b.half) / a.metre;
+                gap < SHOULDER + FADE + 2. * EDGE && rise > SLOPE * gap
+            })
+        };
+        let above: Vec<bool> = (0..n).map(|i| step(i, 1.).max(step(i, -1.)) > DROP || higher(i)).collect();
         // A lone step is noise. From the others on to where the road is as high
         // as its banks, or the shallow start of a ramp would still pull at the
         // ground.
@@ -447,6 +460,16 @@ impl Profile {
         // What is under other roads is theirs.
         for (i, s) in self.samples.iter().enumerate().filter(|s| !sunk.apart[s.0]) {
             if !self.links[i].is_empty() { ground.around(s.at, s.reach + SHOULDER / 2. * s.metre, |k, _| holes[k] = false); }
+        }
+        // The far corner of a diagonal triangle can be outside both
+        // samples' radii. Clamping it to a bank after the grade fit
+        // creates a spike between two otherwise level points.
+        for run in &self.runs {
+            if sunk.apart[run.a] || sunk.apart[run.b] { continue; }
+            let (a, b) = (self.samples[run.a].at, self.samples[run.b].at);
+            for t in [0., 0.25, 0.5, 0.75, 1.] {
+                for (k, _) in ground.corners(a.lerp(b, t)) { holes[k] = false; }
+            }
         }
         let mut near: HashMap<usize, [f64; 2]> = sheet.touched.iter().map(|&k| (k, [f64::INFINITY, f64::NEG_INFINITY])).collect();
         for b in &banks {
