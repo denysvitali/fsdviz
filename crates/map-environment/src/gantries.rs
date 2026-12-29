@@ -235,6 +235,18 @@ fn underside(ground: &Ground, left: P, right: P, along: P, m: f64) -> Option<f64
     (high.is_finite() && high - low <= 2.).then_some(high + 5.6)
 }
 
+/// The structure can be a separate way above the road. Accept exact
+/// membership, or two explicit toll nodes on the same straight beam.
+fn same_gantry(f: &Feature, a: Approach, b: Option<Approach>, m: f64) -> bool {
+    if !f.is("man_made", "gantry") || f.tag("traffic_sign").is_some() { return false; }
+    let Geometry::Line(nodes) = &f.geometry else { return false };
+    let attached = |r: Approach| nodes.iter().any(|n| n.0 == r.id.number());
+    if attached(a) && b.is_none_or(attached) { return true; }
+    let (Some(b), [first, .., last]) = (b, nodes.as_slice()) else { return false };
+    let axis = Zone([first.1, last.1], 0.15 * m);
+    axis.point(a.at) && axis.point(b.at) && nodes.iter().all(|n| axis.point(n.1))
+}
+
 fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Approach, b: Option<Approach>) -> Option<TollGantry> {
     let (centre, along) = b.map_or((a.at, a.along), |b| ((a.at + b.at) / 2., (a.along - b.along).normalize()));
     let m = inputs.frame.metre(centre);
@@ -277,10 +289,7 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         if road.line.windows(2).any(|w| span.beam(gap).edge(w[0], w[1])) { return None; }
     }
     for f in &inputs.features {
-        // Some countries also map the gantry itself as a transverse way.
-        if f.is("man_made", "gantry") && matches!(&f.geometry, Geometry::Line(line)
-            if line.iter().any(|n| n.0 == a.id.number()) && b.is_none_or(|b| line.iter().any(|n| n.0 == b.id.number()))) { continue; }
-        if span.blocked(f) { return None; }
+        if span.blocked(f) && !same_gantry(f, a, b, m) { return None; }
     }
     Some(span)
 }
@@ -393,6 +402,21 @@ mod tests {
         let mut inputs = motorway(false);
         inputs.features[0].id = Id::new(Kind::OsmNode, 8);
         assert!(place(&inputs).is_empty());
+    }
+
+    #[test]
+    fn a_separately_mapped_beam_has_to_match_both_toll_nodes() {
+        let mut inputs = motorway(true);
+        let (roads, ground) = map_roads::build(&inputs);
+        let span = toll_gantries(&inputs, &roads, &ground);
+        assert_eq!(span.len(), 1);
+        let way = |offset| Geometry::Line(vec![(70, at(-0.2, -7.)), (71, at(0.7 + offset, 24.))]);
+        inputs.features.push(feature(7, "man_made=gantry layer=1", way(0.)));
+        assert_eq!(toll_gantries(&inputs, &roads, &ground), span);
+        inputs.features[4].geometry = way(0.8);
+        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
+        inputs.features[4] = feature(7, "man_made=gantry traffic_sign=variable_message", way(0.));
+        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
     }
 
     #[test]
