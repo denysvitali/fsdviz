@@ -60,7 +60,8 @@ impl<'a> Profile<'a> {
         }
         let [lo, hi] = geom::bounds(&cuts);
         let axis = usize::from(hi.y - lo.y > hi.x - lo.x);
-        cuts.sort_unstable_by(|a, b| a[axis].total_cmp(&b[axis]));
+        cuts.sort_unstable_by(|a, b| a[axis].total_cmp(&b[axis]).then_with(|| a[1 - axis].total_cmp(&b[1 - axis])));
+        cuts.dedup();
         Some(Self { deck, length, kerbs: Rows::new(&deck.asphalt), joins, knee, cuts, axis, step: surface.step(), panels: vec![] })
     }
 
@@ -86,7 +87,9 @@ impl<'a> Profile<'a> {
     /// Fade to the square section at the mouths, at a fork and where the
     /// bore narrows or loses headroom. Always measured before tile clipping.
     fn scale(&self, p: P, kerb: P, clearance: f64) -> f64 {
-        let room = clearance - self.deck.bore.low.max(4.45);
+        // A nominally tall bore can duck under a shallow bank. Use only
+        // the last half metre of headroom and respect a higher signed limit.
+        let room = (1. - (Bore::STREET.inside - clearance) / 0.5).min((clearance - self.deck.bore.low) / DROP);
         if room <= 0. { return 0.; }
         // At least 3 m of asphalt on this side of the road axis.
         let (s, half) = geom::project(&self.deck.line, kerb);
@@ -94,7 +97,7 @@ impl<'a> Profile<'a> {
         for join in &self.joins {
             if let Some(q) = nearest(join, p, 18.) { away = away.min(q.distance(p)); }
         }
-        ((away - 10.) / 8.).min((half - 3.) / 0.5).min(room / DROP).clamp(0., 1.)
+        ((away - 10.) / 8.).min((half - 3.) / 0.5).min(room).clamp(0., 1.)
     }
 
     fn section(&self, surface: &Surface, p: P) -> Section {
@@ -263,6 +266,7 @@ mod tests {
             (Bore::SERVICE, 240., 7.4, 20.),
             (Bore { low: 3.9, inside: 4.5 }, 240., 7.4, 20.),
             (Bore::STREET, 240., 7.4, 4.),
+            (Bore::STREET, 240., 7.4, 5.1),
             (Bore::STREET, 240., 4.5, 20.),
         ] {
             let mut d = tunnel(vec![P::new(20., 80.), P::new(20. + length, 80.)], width);
@@ -273,6 +277,18 @@ mod tests {
             heights.sort_unstable();
             heights.dedup();
             assert_eq!(heights.len(), 3, "{bore:?} {length} {width}: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn a_higher_signed_clearance_limits_the_drop_even_over_the_walk() {
+        let (local, ground) = site(P::splat(80.));
+        let mut d = tunnel(vec![P::new(20., 80.), P::new(320., 80.)], 7.4);
+        d.bore.low = 4.8;
+        let mesh = render(&local, &ground, &[d]);
+        for y in [74.93, 85.07] {
+            let roof = hits(&mesh, &local, 147.5, y, true);
+            assert!(matches!(roof.last(), Some(h) if (4.8..4.9).contains(h)), "{roof:?}");
         }
     }
 
@@ -316,24 +332,26 @@ mod tests {
     #[test]
     fn the_ceiling_has_no_free_edge_between_the_walls_on_a_bend() {
         let (local, ground) = site(P::splat(80.));
-        let d = tunnel(vec![P::new(20., 80.), P::new(120., 80.), P::new(190., 92.), P::new(240., 109.), P::new(340., 117.)], 7.4);
-        let mesh = render(&local, &ground, std::slice::from_ref(&d));
-        let mut edges = std::collections::BTreeMap::new();
-        for f in mesh.indices.chunks_exact(3) {
-            let t = [f[0], f[1], f[2]].map(|i| mesh.vertices[i as usize].at);
-            if t.iter().any(|p| p[2] < 4000) { continue; }
-            for i in 0..3 {
-                let mut e = [t[i], t[(i + 1) % 3]];
-                e.sort_unstable();
-                *edges.entry(e).or_insert(0) += 1;
+        for width in [7.4, 10.5, 11.25] {
+            let d = tunnel(vec![P::new(20., 80.), P::new(120., 80.), P::new(190., 92.), P::new(240., 109.), P::new(340., 117.)], width);
+            let mesh = render(&local, &ground, std::slice::from_ref(&d));
+            let mut edges = std::collections::BTreeMap::new();
+            for f in mesh.indices.chunks_exact(3) {
+                let t = [f[0], f[1], f[2]].map(|i| mesh.vertices[i as usize].at);
+                if t.iter().any(|p| p[2] < 4000) { continue; }
+                for i in 0..3 {
+                    let mut e = [t[i], t[(i + 1) % 3]];
+                    e.sort_unstable();
+                    *edges.entry(e).or_insert(0) += 1;
+                }
             }
-        }
-        let walls = Rows::new(&d.outline);
-        let metre = (local.bounds[1].x - local.bounds[0].x) / RENDER_EXTENT;
-        for (edge, count) in edges {
-            if count == 2 { continue; }
-            let [a, b] = edge.map(|[x, y, _]| P::new(local.bounds[0].x + f64::from(x) * metre, local.bounds[1].y - f64::from(y) * metre));
-            assert!(count == 1 && nearest(&walls, a.lerp(b, 0.5), 0.01).is_some(), "{edge:?} used {count} times");
+            let walls = Rows::new(&d.outline);
+            let metre = (local.bounds[1].x - local.bounds[0].x) / RENDER_EXTENT;
+            for (edge, count) in edges {
+                if count == 2 { continue; }
+                let [a, b] = edge.map(|[x, y, _]| P::new(local.bounds[0].x + f64::from(x) * metre, local.bounds[1].y - f64::from(y) * metre));
+                assert!(count == 1 && nearest(&walls, a.lerp(b, 0.5), 0.01).is_some(), "{edge:?} used {count} times");
+            }
         }
     }
 
