@@ -792,6 +792,13 @@ mod motorway_rails {
             Geometry::Line(vec![(61, P::new(50., -65.)), (62, P::new(50., 65.))]));
         let (mut roads, mut ground) = map_roads::build(&inputs);
         let tunnel = &mut roads.decks[0];
+        // The ceiling fits here, but there is no depth for a post
+        // without shortening the bore below its intended clearance.
+        tunnel.heights = tunnel.line.iter().map(|&p| ground.floor(p) - tunnel.bore.depth() - 0.4).collect();
+        let shallow = build(&inputs, &roads, &mut ground.clone());
+        assert!(section(&shallow.barriers, 50.).is_empty());
+
+        let tunnel = &mut roads.decks[0];
         tunnel.heights = tunnel.line.iter().map(|&p| ground.at(p) - 10.).collect();
         let env = build(&inputs, &roads, &mut ground);
         assert_eq!(section(&env.barriers, 50.).len(), 4);

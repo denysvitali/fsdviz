@@ -496,10 +496,10 @@ impl RailGaps {
         let radius = (len / (2. * n)).hypot(0.06 * m) + 0.02 * m;
         (0..n as u32).all(|i| {
             let p = a.lerp(b, (f64::from(i) + 0.5) / n);
-            // A tunnel may pass under both carriageways. Only a buried
-            // crossing leaves room for posts, never a portal or exposed roof.
+            // Sink the post into the actual road surface. Even a buried
+            // roof can be flush with the road, or sit in a terrain cut.
             let blocks = |i: u32| site.roads.decks.get(i as usize).is_none_or(|deck| {
-                !deck.buried(p, site.ground.at(p) - 0.75)
+                site.ground.floor(p) - deck.height(p) < deck.bore.depth() + 0.75
             });
             self.blocked.nearest(p, 1.7 * m).is_none() && openings.fences.nearest(p, 1.7 * m).is_none()
                 && !site.asphalt.within(p, radius) && !site.walks.within(p, radius) && !site.wet.within(p, radius)
