@@ -146,6 +146,16 @@ impl Profile {
                 points.extend((0..n).map(|k| (w[0].lerp(w[1], k as f64 / n as f64), along)));
             }
             let end = road.line[road.line.len() - 1];
+            // Even a very short opening between two bores has a floor
+            // of its own. Sample the interior so sunk() can distinguish
+            // the continuous cut from a pair of isolated steps.
+            if !highway && points.len() == 1 && [road.from, road.to].into_iter().all(|node| {
+                let arms = &net.arms[&node];
+                arms.len() == 2 && arms.iter().any(|a| net.roads[a.road].structure == Structure::Tunnel)
+            }) {
+                let (start, along) = points[0];
+                points.push((start.lerp(end, 0.5), along));
+            }
             points.push((end, points[points.len() - 1].1));
             let last = points.len() - 1;
             for (k, &(at, along)) in points.iter().enumerate() {

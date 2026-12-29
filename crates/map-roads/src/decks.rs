@@ -1449,6 +1449,36 @@ mod tests {
     }
 
     #[test]
+    fn the_opening_between_underpasses_does_not_pull_down_either_carriageway() {
+        let street = "highway=service width=4";
+        let tunnel = "highway=service width=4 tunnel=yes layer=-1";
+        let motorway = "highway=motorway lanes=2 width=7.5";
+        let inputs = roads(&[
+            (street, &[[-140, 0], [-19, 0]]),
+            (tunnel, &[[-19, 0], [-1, 0]]),
+            (street, &[[-1, 0], [1, 0]]),
+            (tunnel, &[[1, 0], [19, 0]]),
+            (street, &[[19, 0], [140, 0]]),
+            (motorway, &[[-8, -140], [-8, 140]]),
+            (motorway, &[[8, 140], [8, -140]]),
+        ]);
+        let (network, ground) = crate::build(&inputs);
+        let opening = network.roads.iter().find(|r| r.id.number() == 3).unwrap();
+        assert_eq!(opening.structure, Structure::Ground);
+        assert_eq!(opening.line, [P::new(-1., 0.), P::new(1., 0.)]);
+        for x in [-8., 8.] {
+            let centre = P::new(x, 0.);
+            let deck = network.decks.iter().find(|d| d.asphalt.contains(centre)).unwrap();
+            let mouth = P::new(x.signum(), 0.);
+            assert!((deck.height(mouth) - ground.floor(mouth)).abs() < 1e-6);
+            for dx in [-3., 0., 3.] {
+                let p = centre + P::X * dx;
+                assert!(ground.floor(p) - deck.height(p) >= deck.bore.low + Bore::COVER, "exposed roof at {p}");
+            }
+        }
+    }
+
+    #[test]
     fn a_local_underpass_clears_the_last_lane_where_the_street_changes_class() {
         let motorway = "highway=motorway lanes=4 width=15";
         let inputs = roads(&[
