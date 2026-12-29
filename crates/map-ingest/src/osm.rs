@@ -1,7 +1,7 @@
 //! OpenStreetMap: from a country's extract to the few objects around a
 //! region's units, whole and with all their nodes.
 use crate::areas::Item;
-use crate::Error;
+use crate::{spans, Error};
 use osmpbf::{BlobDecode, BlobReader, ByteOffset, PrimitiveBlock, RelMemberType};
 use prost::Message;
 use rayon::prelude::*;
@@ -121,7 +121,8 @@ fn each_node(block: &PrimitiveBlock, mut f: impl FnMut(i64, i32, i32, &mut dyn F
 struct Ways {
     codes: Vec<(i64, u8)>,
     kept: Vec<Way>,
-    outside: Vec<Way>,
+    spans: Vec<Way>,
+    ground: Vec<Way>,
 }
 
 struct Relation {
@@ -130,46 +131,70 @@ struct Relation {
     members: Vec<(i64, bool)>,
 }
 
-fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
-    let mut out = Ways { codes: vec![], kept: vec![], outside: vec![] };
+fn ways(block: &PrimitiveBlock, nodes: &Codes, apron: &[i64]) -> Ways {
+    let mut out = Ways { codes: vec![], kept: vec![], spans: vec![], ground: vec![] };
     for way in block.groups().flat_map(|g| g.ways()) {
         let code = way.refs().filter_map(|n| nodes.get(n)).fold(NOWHERE, common);
         out.codes.push((way.id(), code));
         if code == 0 {
             let tags = tags(way.tags());
             if !tags.is_empty() { out.kept.push(((way.id(), tags), way.refs().collect())); }
-        } else if crate::spans::highway(way.tags()).is_some() {
-            out.outside.push(((way.id(), tags(way.tags())), way.refs().collect()));
+        } else if way.tags().any(|(k, v)| k == "highway" && spans::motorway(v)) {
+            let extra = if spans::highway(way.tags()).is_some() {
+                &mut out.spans
+            } else if way.refs().any(|n| apron.binary_search(&n).is_ok()) {
+                &mut out.ground
+            } else {
+                continue;
+            };
+            extra.push(((way.id(), tags(way.tags())), way.refs().collect()));
         }
     }
     out
 }
 
-/// Keep the rest of any motorway bore or viaduct, even when neither
-/// end lies in it. The point pass below then reads just those nodes.
-fn complete_spans(kept: &mut Vec<Way>, outside: Vec<Way>, apron: &[i64]) {
-    // A ramp can branch at an interior node of an unsplit mainline.
-    fn nodes(way: &Way) -> impl Iterator<Item = i64> + '_ { way.1.iter().copied() }
-    let mut by_node = HashMap::<i64, Vec<usize>>::new();
-    for (i, way) in outside.iter().enumerate() {
-        for node in nodes(way) { by_node.entry(node).or_default().push(i); }
-    }
-    let mut todo = Vec::new();
-    for way @ ((_, tags), _) in kept.iter() {
-        if !tags.iter().any(|(k, v)| k == "highway" && crate::spans::motorway(v)) { continue; }
-        // A retained ground approach can end at a portal or abutment
-        // just outside the margin. Keep the span for its reference grade.
-        let span = crate::spans::highway(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))).is_some();
-        todo.extend(nodes(way).filter(|n| span || apron.binary_search(n).is_ok()));
-    }
-    let mut seen = vec![false; outside.len()];
+/// Mark whole ways reachable from the given nodes, in input order.
+fn connected(ways: &[&Way], mut by_node: HashMap<i64, Vec<usize>>, mut todo: Vec<i64>) -> Vec<bool> {
+    let mut seen = vec![false; ways.len()];
     while let Some(n) = todo.pop() {
         for i in by_node.remove(&n).into_iter().flatten() {
             if std::mem::replace(&mut seen[i], true) { continue; }
-            todo.extend(nodes(&outside[i]));
+            todo.extend(&ways[i].1);
         }
     }
-    kept.extend(outside.into_iter().zip(seen).filter_map(|(w, keep)| keep.then_some(w)));
+    seen
+}
+
+/// Retain complete spans for their reference grades. On the ground only
+/// the terrain apron is useful. Keep the branches of forks there, including
+/// way splits that a larger extract might already have inside its bounds.
+fn complete_motorways(kept: &mut Vec<Way>, spans: Vec<Way>, ground: Vec<Way>, apron: &[i64]) {
+    let mut starts = Vec::new();
+    // Put the candidates first so the marks below line up with them.
+    let mut roads: Vec<_> = ground.iter().collect();
+    for way @ ((_, tags), line) in kept.iter() {
+        if !tags.iter().any(|(k, v)| k == "highway" && spans::motorway(v)) { continue; }
+        let span = spans::highway(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))).is_some();
+        starts.extend(line.iter().filter(|n| span || apron.binary_search(n).is_ok()));
+        if !span && !ground.is_empty() { roads.push(way); }
+    }
+    let mut by_node = HashMap::<i64, Vec<usize>>::new();
+    for (i, way) in spans.iter().enumerate() {
+        for &node in &way.1 { by_node.entry(node).or_default().push(i); }
+    }
+    let structures = connected(&spans.iter().collect::<Vec<_>>(), by_node, starts);
+    // Count incident legs, including two for an unsplit through way.
+    // A regular way split or an abutment alone doesn't qualify.
+    let mut by_node = HashMap::<i64, Vec<usize>>::new();
+    for (i, way) in roads.iter().enumerate() {
+        for edge in way.1.windows(2) {
+            for &node in edge { by_node.entry(node).or_default().push(i); }
+        }
+    }
+    let forks = by_node.iter().filter_map(|(&n, legs)| (legs.len() >= 3).then_some(n)).collect();
+    let branches = connected(&roads, by_node, forks);
+    kept.extend(spans.into_iter().zip(structures).filter_map(|(w, keep)| keep.then_some(w)));
+    kept.extend(ground.into_iter().zip(branches).filter_map(|(w, keep)| keep.then_some(w)));
 }
 
 fn relations(block: &PrimitiveBlock, ways: &Codes) -> Vec<Relation> {
@@ -209,7 +234,7 @@ pub fn extract(pbf: &Path, units: &[Bounds], terrain: &[Bounds]) -> Result<Extra
     pool.install(|| {
         let (mut node_codes, mut way_codes) = (Codes::default(), Codes::default());
         let (mut points, mut kept, mut multipolygons) = (vec![], vec![], vec![]);
-        let (mut outside, mut apron) = (vec![], vec![]);
+        let (mut spans, mut ground, mut apron) = (vec![], vec![], vec![]);
         for batch in batches(BlobReader::seekable_from_path(pbf).map_err(failed)?) {
             let batch = batch?;
             let nodes: Vec<_> = batch.par_iter().map(|(_, block)| {
@@ -233,15 +258,16 @@ pub fn extract(pbf: &Path, units: &[Bounds], terrain: &[Bounds]) -> Result<Extra
                 // Codes::push checks node order across and within blobs.
                 apron.extend(nearby);
             }
-            let found: Vec<_> = batch.par_iter().map(|(_, block)| ways(block, &node_codes)).collect();
+            let found: Vec<_> = batch.par_iter().map(|(_, block)| ways(block, &node_codes, &apron)).collect();
             for ((blob, _), found) in batch.iter().zip(found) {
                 way_codes.push(*blob, &found.codes)?;
                 kept.extend(found.kept);
-                outside.extend(found.outside);
+                spans.extend(found.spans);
+                ground.extend(found.ground);
             }
             multipolygons.par_extend(batch.par_iter().flat_map_iter(|(_, block)| relations(block, &way_codes)));
         }
-        complete_spans(&mut kept, outside, &apron);
+        complete_motorways(&mut kept, spans, ground, &apron);
         drop(apron);
         let mut reader = BlobReader::seekable_from_path(pbf).map_err(failed)?;
         let mut again = |offsets: Vec<ByteOffset>, f: &mut dyn FnMut(&PrimitiveBlock)| -> Result<(), Error> {
@@ -407,7 +433,7 @@ pub mod tests {
     fn a_tunnel_extract_follows_only_its_connected_pieces() {
         let bore = |id, a, b| ((id, tags([("highway", "motorway"), ("tunnel", "yes")].into_iter())), vec![a, b]);
         let mut kept = vec![bore(1, 10, 20), ((2, tags([("highway", "motorway")].into_iter())), vec![1, 2])];
-        complete_spans(&mut kept, vec![bore(3, 5, 10), bore(4, 30, 20), bore(5, 40, 30), bore(6, 2, 3)], &[]);
+        complete_motorways(&mut kept, vec![bore(3, 5, 10), bore(4, 30, 20), bore(5, 40, 30), bore(6, 2, 3)], vec![], &[]);
         assert_eq!(kept.iter().map(|((id, _), _)| *id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 
@@ -415,11 +441,11 @@ pub mod tests {
     fn a_ramp_can_join_the_middle_of_an_unsplit_bore() {
         let way = |id, class, nodes| ((id, tags([("highway", class), ("tunnel", "yes")].into_iter())), nodes);
         let mut kept = vec![way(1, "trunk_link", vec![10, 20])];
-        complete_spans(&mut kept, vec![
+        complete_motorways(&mut kept, vec![
             way(2, "trunk", vec![30, 20, 40]),
             way(3, "trunk_link", vec![5, 10]),
             way(4, "motorway", vec![60, 70]),
-        ], &[]);
+        ], vec![], &[]);
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[1].1, [30, 20, 40]);
     }
@@ -495,13 +521,17 @@ pub mod tests {
         ].concat()
     }
 
+    fn south_of(frame: map_core::Frame) -> impl Fn(i64, f64, f64) -> pbf::Node {
+        move |id, x, beyond| {
+            let (lat, lon) = frame.unproject(map_core::P::new(x, -frame.side / 2. - beyond));
+            pbf::Node { id, lat: (lat * DEGREE).round() as i64, lon: (lon * DEGREE).round() as i64, ..Default::default() }
+        }
+    }
+
     /// A motorway and a link reach a bridge and a tunnel just beyond
     /// the south margin. Several unrelated roads also lie in the apron.
     pub fn approaches(frame: map_core::Frame) -> Vec<u8> {
-        let node = |id, x, beyond: f64| {
-            let (lat, lon) = frame.unproject(map_core::P::new(x, -frame.side / 2. - beyond));
-            pbf::Node { id, lat: (lat * DEGREE).round() as i64, lon: (lon * DEGREE).round() as i64, ..Default::default() }
-        };
+        let node = south_of(frame);
         let nodes = vec![
             node(1, -150., -120.), node(2, -150., 280.), node(3, -150., 330.), node(4, -150., 650.),
             node(5, 0., -120.), node(6, 0., 270.), node(7, -40., 290.), node(8, 40., 290.),
@@ -517,6 +547,31 @@ pub mod tests {
             way(6, &[2, 15], &[1, 3]), // ground road sharing the abutment
             way(7, &[1, 2], &[1, 2]), way(8, &[5, 6], &[1, 3]),
             way(9, &[9, 10], &[1, 2]), way(10, &[12, 13], &[1, 4]),
+        ];
+        file(&words, nodes, ways, vec![])
+    }
+
+    pub fn forks(frame: map_core::Frame) -> Vec<u8> {
+        let node = south_of(frame);
+        let nodes = vec![
+            node(1, 0., -120.), node(2, 0., 270.), node(3, -50., 120.),
+            node(4, 0., 310.), node(5, 0., 390.), node(6, 0., 580.), node(7, 0., 640.),
+            node(8, 120., -120.), node(9, 180., 295.), node(10, 240., 180.), node(11, 180., 355.),
+            node(12, 320., -120.), node(13, 320., 270.), node(14, 320., 340.),
+            node(15, -120., 300.), node(16, -150., -120.), node(17, -160., 275.),
+            node(18, -200., 120.), node(19, -160., 310.), node(20, -180., 350.),
+        ];
+        let words = ["", "highway", "motorway", "motorway_link", "trunk", "trunk_link", "residential", "bridge", "yes"];
+        let ways = vec![
+            // The third arm continues through several way splits in either direction.
+            way(1, &[1, 2], &[1, 2]), way(2, &[3, 2], &[1, 3]),
+            way(3, &[4, 2], &[1, 2]), way(4, &[4, 5], &[1, 2]), way(5, &[6, 5], &[1, 2]),
+            way(6, &[6, 7], &[1, 2]), // the next split is beyond the available terrain
+            way(7, &[8, 9, 10], &[1, 4]), way(8, &[9, 11], &[1, 5]), // unsplit through way
+            way(9, &[12, 13], &[1, 2]), way(10, &[13, 14], &[1, 2]), // ordinary continuation
+            way(11, &[2, 15], &[1, 6]), // a side street at the fork
+            way(12, &[16, 17], &[1, 2]), way(13, &[18, 17], &[1, 3]),
+            way(14, &[17, 19], &[1, 2, 7, 8]), way(15, &[17, 20], &[1, 3]), // abutment
         ];
         file(&words, nodes, ways, vec![])
     }

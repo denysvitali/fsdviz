@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 18;
+const VERSION: u32 = 19;
 /// Raise it when an [`Extract`] holds something else than before.
-const EXTRACT: u32 = 7;
+const EXTRACT: u32 = 8;
 /// The coarsest tiles that viewers draw.
 const BACKDROP: u8 = 12;
 /// Downloads at a time.
@@ -312,6 +312,8 @@ pub struct Library {
     items: Vec<(u32, Evidence, Item)>,
     /// Motorway bridges and tunnels by shared OSM node, including ramp splits.
     spans: BTreeMap<u64, Vec<usize>>,
+    /// Ground motorway ways that meet at a node.
+    branches: BTreeMap<u64, Vec<usize>>,
     deck_heights: BTreeMap<(Structure, u64), f64>,
     photos: Vec<(u32, Provider)>,
     backdrop: Vec<TileId>,
@@ -361,12 +363,15 @@ impl Library {
         items.sort_by_key(|i| i.2.id);
         items.dedup_by_key(|i| i.2.id);
         let mut spans = BTreeMap::<u64, Vec<usize>>::new();
+        let mut branches = BTreeMap::<u64, Vec<usize>>::new();
         for (i, (source, _, item)) in items.iter().enumerate() {
             let areas::Shape::Line(line) = &item.shape else { continue };
-            if *source != 0 || spans::structure(&item.tags).is_none() { continue; }
-            for &(node, _) in line { spans.entry(node).or_default().push(i); }
+            if *source != 0 || !item.tags.get("highway").is_some_and(|v| spans::motorway(v)) { continue; }
+            let index = if spans::structure(&item.tags).is_some() { &mut spans } else { &mut branches };
+            for &(node, _) in line { index.entry(node).or_default().push(i); }
         }
-        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, spans, deck_heights, photos, backdrop: backdrop(region), distant: distant(region) })
+        branches.retain(|_, ways| ways.len() > 1);
+        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, spans, branches, deck_heights, photos, backdrop: backdrop(region), distant: distant(region) })
     }
 
     /// Those of the region's units that have streets.
@@ -392,32 +397,55 @@ impl Library {
         Ok((frame, features))
     }
 
-    /// A portal or abutment can set the grade of the whole approach
-    /// back across the edge. Follow the ground road one step onto its
-    /// span, only where the terrain still covers the shared node.
+    /// A portal, abutment or fork can set the grade of the whole approach
+    /// back across the edge. Only follow shared nodes covered by terrain.
     fn approaches(&self, frame: &Frame, features: &mut Vec<Feature>) {
-        if self.spans.is_empty() { return; }
+        if self.spans.is_empty() && self.branches.is_empty() { return; }
         let reach = frame.side / 2. + MARGIN;
-        let mut extra = BTreeSet::new();
+        let apron = |p: P| {
+            let offset = p.abs().max_element() - reach;
+            offset > 0. && offset <= dem::APRON
+        };
+        let mut extra = BTreeSet::<usize>::new();
+        let mut first_leg = BTreeSet::new();
+        let mut todo = Vec::new();
         for f in features.iter() {
             let Geometry::Line(line) = &f.geometry else { continue };
             if f.source != 0 || !f.tag("highway").is_some_and(spans::motorway) { continue; }
             if spans::structure(&f.tags).is_some() { continue; }
-            for &(node, p) in line {
-                let offset = p.abs().max_element() - reach;
-                if offset > 0. && offset <= dem::APRON {
-                    extra.extend(self.spans.get(&node).into_iter().flatten().copied());
+            // A third arm can attach to two ways or to the middle of one.
+            for &(node, p) in line.windows(2).flatten() {
+                if !apron(p) { continue; }
+                if let Some(spans) = self.spans.get(&node) {
+                    extra.extend(spans);
+                } else if self.branches.contains_key(&node) && !first_leg.insert(node) {
+                    todo.push(node);
                 }
             }
         }
-        let local = features.len();
-        for i in extra {
-            let (source, evidence, item) = &self.items[i];
-            if features[..local].binary_search_by_key(&item.id, |f| f.id).is_err() {
-                features.extend(item.with_margin(frame, *source, *evidence, MARGIN + dem::APRON));
+        let local = |i: usize| features.binary_search_by_key(&self.items[i].2.id, |f| f.id).is_ok();
+        let mut visited = BTreeSet::new();
+        while let Some(node) = todo.pop() {
+            if !visited.insert(node) { continue; }
+            // Follow only the missing ground arm through its way splits.
+            // Stop at a selected span, even when a larger extract happens
+            // to know about more spans further along the road.
+            if self.spans.get(&node).is_some_and(|ways| ways.iter().any(|&i| local(i) || extra.contains(&i))) { continue; }
+            for &i in self.branches.get(&node).into_iter().flatten() {
+                if local(i) || !extra.insert(i) { continue; }
+                let areas::Shape::Line(line) = &self.items[i].2.shape else { continue };
+                for &(n, [lat, lon]) in line {
+                    if self.branches.contains_key(&n) && apron(frame.project(lat, lon)) { todo.push(n); }
+                }
             }
         }
-        if features.len() > local { features.sort_by_key(|f| f.id); }
+        extra.retain(|&i| !local(i));
+        if extra.is_empty() { return; }
+        features.extend(extra.into_iter().filter_map(|i| {
+            let (source, evidence, item) = &self.items[i];
+            item.with_margin(frame, *source, *evidence, MARGIN + dem::APRON)
+        }));
+        features.sort_by_key(|f| f.id);
     }
 
     fn deck_heights(&self, features: &[Feature]) -> BTreeMap<(Structure, u64), f64> {
@@ -587,6 +615,25 @@ mod tests {
             // junction should reach back along the local approaches.
             assert_eq!(inputs.features.iter().map(|f| f.id.number()).collect::<Vec<_>>(), [1, 3, 7, 8, 9, 10]);
             assert_eq!(inputs.deck_heights, [2, 3].map(|n| ((Structure::Bridge, n), 420.)).into());
+            (inputs.features, lib.digest(north).unwrap())
+        });
+        assert_eq!(alone, together);
+    }
+
+    #[test]
+    fn ground_forks_keep_their_branches_through_way_splits() {
+        let temp = Temp::new("forks");
+        let frame = map_core::fixture::town().frame;
+        let north = frame.tile;
+        let south = TileId { y: north.y + 1, ..north };
+        let [alone, together] = [vec![north], vec![north, south]].map(|units| {
+            let region = stage_osm(&temp, osm::tests::forks(frame), Some(units));
+            let lib = Library::open(&region, &temp.0).unwrap();
+            let inputs = lib.inputs(north).unwrap();
+            // Keep the split and unsplit forks, stop at the terrain limit
+            // and the abutment. A simple continuation stays outside.
+            assert_eq!(inputs.features.iter().map(|f| f.id.number()).collect::<Vec<_>>(),
+                [1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 14]);
             (inputs.features, lib.digest(north).unwrap())
         });
         assert_eq!(alone, together);
