@@ -25,6 +25,7 @@ pub struct TollGantry {
 // the axis covers even the outside corners.
 const POST: f64 = 0.46;
 const BEAM: f64 = 0.9;
+const MAX_SPAN: f64 = 42.;
 /// A central reservation may be grass, with no mapped or raised island.
 const MEDIAN: f64 = 14.;
 
@@ -278,7 +279,7 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
     let l = b.unwrap_or(a);
     let left = post(pavement, lane(l, 0.), across, l.road.width / 2., m)?;
     let right = post(pavement, lane(a, 0.), -across, a.road.width / 2., m)?;
-    if left.distance(right) > 42. * m { return None; }
+    if left.distance(right) > MAX_SPAN * m { return None; }
     let mut readers = vec![];
     for r in [Some(a), b].into_iter().flatten() {
         for k in 0..r.road.lanes {
@@ -318,6 +319,8 @@ pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Tol
     if approaches.is_empty() { return vec![]; }
     approaches.sort_by_key(|a| a.id);
     let pavement = Rows::new(&roads.asphalt);
+    let unit = Polygon::rectangle(inputs.frame.bounds(inputs.frame.tile));
+    let mut neighbours = None;
     let mut out = vec![];
     for &a in &approaches {
         let m = inputs.frame.metre(a.at);
@@ -329,7 +332,18 @@ pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Tol
                 || approaches.iter().any(|&c| c.id != a.id && b.paired(c, &inputs.frame)) { continue; }
         }
         let Some(span) = fit(inputs, roads, ground, &pavement, a, b) else { continue };
+        if !span.beam(0.).area(&unit) { continue; }
         if out.iter().any(|other: &TollGantry| other.beam(2. * m).edge(span.left, span.right)) { continue; }
+        // Each unit owns only its own props. Near an edge, look far
+        // enough beyond it for the other post and any overhanging crown.
+        // Otherwise a tree in one unit could leave half a beam in the next.
+        let reach = 20. * m;
+        if span.left.abs().max(span.right.abs()).max_element() + reach >= inputs.frame.side / 2. {
+            let wider = neighbours.get_or_insert_with(|| {
+                crate::compile(inputs, roads, &mut ground.clone(), (MAX_SPAN + BEAM) * m + reach, &[], &[])
+            });
+            if !span.clear(wider) { continue; }
+        }
         out.push(span);
     }
     out
@@ -576,5 +590,44 @@ mod tests {
         env.land.clear();
         env.water.push((patch, 450.));
         assert!(!span.clear(&env));
+    }
+
+    #[test]
+    fn both_units_see_the_same_beam_and_any_tree_at_the_far_post() {
+        let south = fixture::town().frame;
+        let mut north = south.tile;
+        north.y -= 1;
+        let frames = [south, Frame::new(north)];
+        let build = |frame: Frame, woods| {
+            let mut inputs = fixture::town();
+            inputs.frame = frame;
+            let p = |x, y| {
+                let (lat, lon) = south.unproject(P::new(x, south.side / 2. + y));
+                frame.project(lat, lon)
+            };
+            let tags = "highway=motorway oneway=yes lanes=2";
+            inputs.features = vec![
+                feature(1, "highway=toll_gantry", Geometry::Point(p(0., -6.))),
+                feature(2, "highway=toll_gantry", Geometry::Point(p(0., 6.))),
+                feature(3, tags, Geometry::Line(vec![(10, p(-110., -6.)), (1, p(0., -6.)), (11, p(120., -6.))])),
+                feature(4, tags, Geometry::Line(vec![(12, p(120., 6.)), (2, p(0., 6.)), (13, p(-120., 6.))])),
+            ];
+            if woods {
+                let strip = Polygon::rectangle([p(-50., 11.), p(50., 60.)]);
+                inputs.features.push(feature(5, "landuse=forest", Geometry::Area(strip)));
+            }
+            let (roads, mut ground) = map_roads::build(&inputs);
+            ground.heights.fill(400.);
+            let env = crate::build(&inputs, &roads, &mut ground);
+            toll_gantries(&inputs, &roads, &ground).into_iter().filter(|s| s.clear(&env)).map(|s| {
+                let (lat, lon) = frame.unproject(s.left);
+                (s.id, south.project(lat, lon))
+            }).collect::<Vec<_>>()
+        };
+        let [a, b] = frames.map(|frame| build(frame, false));
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(a[0].0, b[0].0);
+        assert!(a[0].1.distance(b[0].1) < 0.01);
+        assert_eq!(frames.map(|frame| build(frame, true).len()), [0, 0]);
     }
 }
