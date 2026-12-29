@@ -67,7 +67,7 @@ GitHub Releases (`release-assets.githubusercontent.com`) supports HTTP byte rang
 npx wrangler deploy -c scripts/maps-proxy/wrangler.toml
 ```
 
-Then set repository variable `MAPS_URL` to `https://fsdviz-maps.<your-subdomain>.workers.dev/rolling.fsdmap` and re-run `site.yml`. The Worker only proxies valid map pack filenames, restricts CORS to `ALLOWED_ORIGINS` (plus `localhost`), caches signed GitHub redirects in memory for immutable packs, forwards byte ranges without content encoding, and enforces a soft per-isolate `DAILY_LIMIT` (default `10000`) inside Cloudflare Free's $0 hard daily cap.
+Then set repository variable `MAPS_URL` to `https://fsdviz.<your-subdomain>.workers.dev/rolling.fsdmap` and re-run `site.yml`. The Worker only proxies valid map pack filenames, restricts CORS to `ALLOWED_ORIGINS` (plus `localhost`), caches signed GitHub redirects in memory for immutable packs, forwards byte ranges without content encoding, and enforces a soft per-isolate `DAILY_LIMIT` (default `10000`) inside Cloudflare Free's $0 hard daily cap.
 
 ## Fill a car at home
 
