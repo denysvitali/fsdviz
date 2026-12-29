@@ -121,6 +121,13 @@ impl Canvas {
         shape
     }
 
+    /// A word or pictogram is only useful if every stroke fits.
+    pub fn legend(&mut self, ink: Ink, shape: Shape) -> bool {
+        if shape.is_empty() || shape.0.iter().any(|p| self.free(ink.deck, p).area() < 0.99 * p.area()) { return false; }
+        for p in shape.0 { self.put(ink, p, 0.); }
+        true
+    }
+
     /// Paints what fits, unless less than `least` of the polygon does. Says
     /// whether it did.
     pub fn put(&mut self, ink: Ink, polygon: Polygon, least: f64) -> bool {

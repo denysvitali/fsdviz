@@ -8,6 +8,7 @@ mod crossings;
 mod hatching;
 mod islands;
 mod junctions;
+mod legends;
 mod lines;
 mod motorway;
 mod parking;
@@ -122,6 +123,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
     stops::mapped(&scene, &mut canvas, &mut stops);
     stops::roundabouts(&scene, &mut canvas);
     islands::rims(&scene, &mut canvas);
+    legends::paint(&scene, &mut canvas);
     hatching::paint(&scene, &mut canvas);
     let sights: Vec<Option<lines::Sight>> = roads.roads.iter().enumerate().map(|(i, road)| {
         let track = scene.tracks[i].as_ref()?;

@@ -739,3 +739,67 @@ impl Nearby {
         (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| [x, y])).filter_map(|c| self.cells.get(&c)).flatten().copied().filter(move |&i| self.points[i].distance(p) < reach)
     }
 }
+
+/// A surveyed cycle path can run along the seam between an approach
+/// and its bank. A shallow step inside continuous asphalt is a grade
+/// mismatch, not a retaining wall. Match the bank to the road grid
+/// there, leaving the deck profile and actual drops alone.
+pub fn cycle_paths(inputs: &Inputs, asphalt: &Shape, ground: &mut Ground) {
+    if ground.cuts.is_empty() { return; }
+    let mut joins = BTreeMap::new();
+    let pavement = geom::Rows::new(asphalt);
+    for f in &inputs.features {
+        if !f.is("highway", "cycleway") || tags::structure(&f.tags) != Structure::Ground { continue; }
+        let map_core::Geometry::Line(nodes) = &f.geometry else { continue };
+        for segment in nodes.windows(2) {
+            let (a, b) = (segment[0].1, segment[1].1);
+            let reach = 1.5 * inputs.frame.metre(a);
+            let area = [a.min(b) - reach, a.max(b) + reach];
+            for cut in ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, area)) {
+                for edge in cut.rows.edges(area) {
+                    let [u, v] = edge;
+                    let across = (v - u).normalize_or_zero().perp() * 0.2;
+                    let n = u.distance(v).ceil().max(1.) as u32;
+                    for j in 0..n {
+                        let p = u.lerp(v, (f64::from(j) + 0.5) / f64::from(n));
+                        if geom::project(&[a, b], p).1 > reach || !pavement.contains(p + across) || !pavement.contains(p - across) { continue; }
+                        let corners = ground.corners(p);
+                        if corners.iter().any(|&(k, _)| cut.heights.get(&k).is_some_and(|h| (h - ground.heights[k]).abs() > DROP)) { continue; }
+                        for (k, _) in corners {
+                            if let Some(&h) = cut.heights.get(&k) {
+                                // A node shared with two different levels must stay independent.
+                                joins.entry(k).and_modify(|value| { if *value != Some(h) { *value = None; } }).or_insert(Some(h));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (k, h) in joins {
+        if let Some(h) = h { ground.heights[k] = h; }
+    }
+}
+
+#[test]
+fn a_paved_cycle_path_joins_a_shallow_bank_but_not_a_real_drop() {
+    use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind, Polygon};
+    let mut inputs = fixture::town();
+    inputs.features = vec![Feature {
+        id: Id::new(Kind::OsmWay, 1), source: 0, evidence: Evidence::Mapped,
+        tags: [("highway".into(), "cycleway".into())].into(),
+        geometry: Geometry::Line(vec![(1, P::new(0., -10.)), (2, P::new(0., 10.))]),
+    }];
+    let bank = Polygon::rectangle([P::new(-20., -20.), P::new(0., 20.)]);
+    let base = Ground::new(&inputs.frame, &inputs.terrain);
+    for (step, edge, joined) in [(0.65, 1.5, true), (3., 1.5, false), (0.65, 0., false)] {
+        let asphalt = Polygon::rectangle([P::new(-2., -15.), P::new(edge, 15.)]);
+        let mut ground = base.clone();
+        let heights = ground.heights.iter().enumerate().map(|(i, h)| (i, h - step)).collect();
+        ground.cuts.push(Cut::new(0, bank.clone().into(), heights));
+        cycle_paths(&inputs, &asphalt.into(), &mut ground);
+        let p = P::new(0., 0.6);
+        let difference = ground.at(p) - ground.cuts[0].at(&ground, p);
+        assert!((difference - if joined { 0. } else { step }).abs() < 0.001);
+    }
+}

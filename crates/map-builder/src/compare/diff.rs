@@ -132,7 +132,11 @@ pub(super) fn compare(photo: &[[u8; 3]], render: &[u8], n: usize) -> (Vec<Findin
                     }
                 }
             }
-            if group.len() < 30 || (right - left).max(bottom - top) < 12 {
+            // Bicycle stencils fit inside a metre. Require extent on both
+            // axes so short, thin fragments of a stripe still pass.
+            let (w, h) = (right - left, bottom - top);
+            let symbol = paint == YELLOW && group.len() >= 16 && w.min(h) >= 6 && w.max(h) < 12;
+            if !symbol && (group.len() < 30 || w.max(h) < 12) {
                 continue;
             }
             findings.push(Finding { kind, paint, bounds: [left, top, right, bottom], pixels: group.len() });
@@ -207,6 +211,25 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, "missing");
         assert_eq!(findings[0].paint, YELLOW);
+    }
+
+    #[test]
+    fn compact_yellow_symbols_trigger_but_short_stripe_fragments_do_not() {
+        for (width, height, expected) in [(9, 7, 1), (9, 2, 0)] {
+            let mut photo = vec![ROAD; N * N];
+            let mut render = vec![ASPHALT; N * N];
+            for y in 40..40 + height {
+                for x in 40..40 + width {
+                    if y == 40 || y == 39 + height || x == 40 || x == 39 + width {
+                        photo[y * N + x] = [216, 202, 119];
+                        render[y * N + x] = YELLOW;
+                    }
+                }
+            }
+            assert_eq!(compare(&photo, &vec![ASPHALT; N * N], N).0.len(), expected);
+            assert_eq!(compare(&vec![ROAD; N * N], &render, N).0.len(), expected);
+            assert!(compare(&photo, &render, N).0.is_empty());
+        }
     }
 
     #[test]

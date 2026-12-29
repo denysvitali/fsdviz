@@ -1049,3 +1049,56 @@ fn transverse_bars_need_paired_groups_across_adjacent_payment_lanes() {
         assert_eq!(actual, bars, "{lanes} lanes, paired {paired}, solid {solid}");
     }
 }
+
+#[test]
+fn westbound_bus_and_bicycle_legends_follow_the_photo() {
+    // Approximate blurred lettering and a cycle with two distinct wheels.
+    let image = strip(|x, y| {
+        let across = (y - 1.8).abs();
+        let word = (x - 12.).abs() < 0.65 && (across < 0.19 || (across - 0.5).abs() < 0.16);
+        let bike = match x {
+            13.2..13.5 => across < 0.17,
+            13.5..13.8 => across < 0.4,
+            13.8..14.1 => (across - 0.3).abs() < 0.15,
+            _ => false,
+        };
+        if word || bike { [230, 190, 60] } else { [90; 3] }
+    });
+    let mut street = road(&[[0., 0.], [24., 0.]]);
+    let detect = |street| {
+        let roads = town(vec![street], vec![]);
+        let scene = Scene::new(&image, &roads);
+        let mut canvas = Canvas::new(&roads, scene.within);
+        legends::paint(&scene, &mut canvas);
+        canvas.paint
+    };
+    assert!(detect(street.clone()).is_empty());
+    street.left.cycle = 1.4;
+    assert_eq!(detect(street.clone()).iter().filter(|p| p.kind == Marking::Bus).count(), 3);
+    street.left.cycle = 0.;
+    street.left.bus = true;
+    let paint = detect(street);
+    assert!(paint.iter().all(|p| p.material == Material::PaintYellow && p.evidence == Evidence::Detected));
+    let letters: Vec<_> = paint.iter().filter(|p| p.kind == Marking::Bus).collect();
+    assert_eq!(letters.len(), 3);
+    let b = letters.iter().find(|p| p.polygon.rings.len() == 3).unwrap();
+    assert!(b.polygon.centroid().distance(P::new(12., 1.28)) < 0.25);
+    let bikes: Vec<_> = paint.iter().filter(|p| p.kind == Marking::Cycle).collect();
+    assert_eq!(bikes.len(), 1);
+    assert!(bikes[0].polygon.centroid().distance(P::new(13.65, 1.8)) < 0.25);
+}
+
+#[test]
+fn yellow_lines_and_crossings_are_not_legends() {
+    let image = strip(|x, y| {
+        let zebra = (x - 12.).abs() < 1.6 && y.rem_euclid(1.) < 0.5;
+        if zebra || (y - 1.8).abs() < 0.09 { [230, 190, 60] } else { [90; 3] }
+    });
+    let mut street = road(&[[0., 0.], [24., 0.]]);
+    street.left.bus = true;
+    let roads = town(vec![street], vec![]);
+    let scene = Scene::new(&image, &roads);
+    let mut canvas = Canvas::new(&roads, scene.within);
+    legends::paint(&scene, &mut canvas);
+    assert!(canvas.paint.is_empty());
+}

@@ -24,6 +24,7 @@ pub fn build(inputs: &Inputs) -> (Roads, Ground) {
     let sites = sites::build(inputs, &net);
     surfaces::build(inputs, &net, &sites, &mut out);
     profile.widen(&mut ground, &out.asphalt);
+    grade::cycle_paths(inputs, &out.asphalt, &mut ground);
     for road in net.roads.iter_mut().filter(|r| r.structure == Structure::Ground) { road.heights = road.line.iter().map(|&p| ground.floor(p)).collect(); }
     out.sites = sites;
     out.roads = net.roads;
