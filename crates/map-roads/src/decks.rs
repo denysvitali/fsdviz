@@ -7,6 +7,7 @@ mod bores;
 mod grades;
 mod joints;
 mod terrain;
+mod viaducts;
 use crate::grade::{on_grid, Profile, EDGE};
 use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};

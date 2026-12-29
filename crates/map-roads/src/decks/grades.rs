@@ -165,14 +165,15 @@ fn shared_stations(decks: &Decks, a: usize, b: usize) -> Vec<(f64, f64)> {
     out
 }
 
-/// Stations on the two alignments that share one surface, by chain.
-type Floors = BTreeMap<usize, BTreeMap<usize, Vec<(f64, f64)>>>;
+/// Corresponding stations and maximum height difference in metres, by chain.
+pub(super) type Floors = BTreeMap<usize, BTreeMap<usize, Vec<(f64, f64, f64)>>>;
 
 /// A portal or a change of grade on one side can lie between two samples on the other.
 /// Insert the projected station there so the grade and crossfall bounds
 /// work in both directions, including back from a fixed approach.
 pub(super) fn align(decks: &mut Decks, shared: &[[usize; 2]]) -> Floors {
     let mut pairs = Floors::new();
+    super::viaducts::align(decks, &mut pairs);
     let mut neighbours = neighbouring_ramps(decks);
     if !shared.is_empty() {
         let mut chain = vec![None; decks.net.roads.len()];
@@ -187,13 +188,13 @@ pub(super) fn align(decks: &mut Decks, shared: &[[usize; 2]]) -> Floors {
     for (i, j) in neighbours {
         for (u, v) in [(i, j), (j, i)] {
             for (s, t) in shared_stations(decks, u, v) {
-                pairs.entry(u).or_default().entry(v).or_default().push((s, t));
-                pairs.entry(v).or_default().entry(u).or_default().push((t, s));
+                pairs.entry(u).or_default().entry(v).or_default().push((s, t, 0.01));
+                pairs.entry(v).or_default().entry(u).or_default().push((t, s, 0.01));
             }
         }
     }
     for (&i, others) in &pairs {
-        decks.chains[i].add_stations(others.values().flatten().map(|&(s, _)| s));
+        decks.chains[i].add_stations(others.values().flatten().map(|&(s, _, _)| s));
     }
     pairs
 }
@@ -251,11 +252,10 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile, pairs: &Floors
             let Some(others) = pairs.get(&a.index) else { continue };
             for (&pair, stations) in others {
                 let Some(j) = lines[..i].iter().position(|b| b.index == pair) else { continue };
-                // Allow a centimetre of crossfall across the common floor.
-                for &(s, t) in stations {
+                for &(s, t, rise) in stations {
                     let k = decks.chains[a.index].sample(s);
                     let m = decks.chains[pair].sample(t);
-                    ties.push(((i, k), (j, m), 0.01));
+                    ties.push(((i, k), (j, m), rise));
                 }
             }
         }
