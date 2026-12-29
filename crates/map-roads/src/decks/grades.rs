@@ -409,19 +409,21 @@ pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], p
             } else {
                 let road = &decks.net.roads[pass.line];
                 if !highway && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
-                // Revisit only a crossing with an independent upper
-                // surface. Digging a shared sheet again would pull the
-                // upper road down along with the portal.
-                if below && !ground.cuts.iter().any(|cut| cut.contains(pass.at)
-                    && !cut.contains(chain.line[0]) && !cut.contains(chain.line[chain.line.len() - 1])) { continue; }
+                // Deepening a cut that contains an abutment or portal
+                // can pull both roads down together.
+                let independent = || ground.cuts.iter().any(|cut| cut.contains(pass.at)
+                    && !cut.contains(chain.line[0]) && !cut.contains(chain.line[chain.line.len() - 1]));
+                if below && !independent() { continue; }
                 let surface = street(decks, ground, pass, sign);
                 let gap = limiting_height(chain, &levels[c], pass, sign) - surface;
                 if sign > 0. {
                     if gap >= CLEAR - 0.2 { continue; }
-                    // At a tunnel exit the fitted bridge may lie below the
-                    // street even after the initial cut. Include that overlap.
+                    // The grade fit can put a motorway deeper into a hill
+                    // than the cut requested here. Profile cuts are absolute
+                    // depths, so start at the floor already reached.
+                    let cutting = if independent() { ground.at(pass.at) - ground.floor(pass.at) } else { 0. };
                     for (index, _) in profile.around(pass.line, pass.at) {
-                        let depth = profile.depth(index) + (CLEAR - gap);
+                        let depth = profile.depth(index).max(cutting) + (CLEAR - gap);
                         let value = cuts.entry(index).or_insert(0f64);
                         *value = value.max(depth);
                     }
@@ -533,6 +535,36 @@ impl Group<'_> {
         for (c, k) in anchors.clone() { z[c][k] = height((c, k)); }
         self.spread(&mut z, scale);
         for (line, values) in self.lines.iter().zip(z) { levels[line.index] = values; }
+    }
+}
+
+#[test]
+fn a_bridge_cut_starts_at_the_fitted_floor_only_between_the_abutments() {
+    use map_core::{Cut, Polygon};
+    let inputs = super::tests::roads(&[
+        ("highway=residential", &[[-150, 0], [-20, 0]]),
+        ("highway=residential bridge=yes layer=1", &[[-20, 0], [20, 0]]),
+        ("highway=residential", &[[20, 0], [150, 0]]),
+        ("highway=motorway lanes=3", &[[0, -150], [0, 150]]),
+    ]);
+    let net = crate::graph::build(&inputs);
+    let decks = Decks::new(&net, &inputs);
+    let bare = Ground::new(&inputs.frame, &inputs.terrain);
+    let mut profile = Profile::new(&net, &inputs, &bare);
+    let crossing = &decks.passes[0][0];
+    profile.cut(&profile.around(crossing.line, crossing.at), 1., super::LANDING);
+    let levels = vec![vec![400.; decks.chains[0].stations.len()]];
+
+    // A one metre request, but the fitted lane is four metres below
+    // the bank. Only a cut clear of both ends can use that extra depth.
+    for (right, base) in [(7., 4.), (21., 1.)] {
+        let mut ground = bare.clone();
+        let strip = Polygon::rectangle([P::new(-7., -30.), P::new(right, 30.)]);
+        let heights = ground.heights.iter().enumerate().map(|(i, h)| (i, h - 4.)).collect();
+        ground.cuts.push(Cut::new(0, strip.into(), heights));
+        let cuts = corrections(&decks, &ground, &levels, &profile, false);
+        assert_eq!(cuts.len(), 2);
+        assert!(cuts.values().all(|z| (z - base - (CLEAR - 4.)).abs() < 1e-6));
     }
 }
 
