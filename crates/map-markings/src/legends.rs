@@ -48,6 +48,7 @@ fn score(photo: &Photo, spot: Spot, kind: Marking) -> f32 {
 #[derive(Clone, Copy)]
 struct Candidate {
     spot: Spot,
+    tangent: P,
     kind: Marking,
     deck: Option<usize>,
     strength: f32,
@@ -55,7 +56,18 @@ struct Candidate {
 
 enum Lane {
     Path,
-    Road { deck: Option<usize>, bus: bool },
+    Road { deck: Option<usize>, bus: bool, half: f64 },
+}
+
+// A split carriageway can curve sharply into a common junction node.
+// For paint beyond its normal width, use the approach if it agrees
+// better with the image. Keep the local tangent on actual bends.
+fn heading(track: &Track, s: f64, direction: f64, probe: P) -> P {
+    let local = track.along(s) * direction;
+    let inset = 18.;
+    if track.length() < 2. * inset { return local; }
+    let approach = track.along(s.clamp(inset, track.length() - inset)) * direction;
+    if approach.dot(probe) > local.dot(probe) && approach.dot(probe) > 0.98 { approach } else { local }
 }
 
 fn search(scene: &Scene, photo: &Photo, track: &Track, lane: Lane, [right, left]: [f64; 2], direction: f64, found: &mut Vec<Candidate>) {
@@ -87,22 +99,39 @@ fn search(scene: &Scene, photo: &Photo, track: &Track, lane: Lane, [right, left]
                     let spot = Spot { at, along: along.rotate(P::from_angle(angle)) };
                     let strength = score(photo, spot, kind);
                     if strength >= if kind == Marking::Bus { 0.51 } else { 0.72 } {
-                        local.push(Candidate { spot, kind, deck, strength: strength - angle.abs() as f32 * 0.15 });
+                        let tangent = match lane {
+                            Lane::Road { half, .. } if at.distance(p) > half => heading(track, s, direction, spot.along),
+                            _ => along,
+                        };
+                        local.push(Candidate { spot, tangent, kind, deck, strength: strength - angle.abs() as f32 * 0.15 });
                     }
                 }
             }
         }
     }
-    // Shared bus/bike lanes can be mapped as ordinary cycle lanes.
-    // Without a bus tag, require a matching bike just behind the word.
-    for c in &local {
-        if c.kind == Marking::Bus && matches!(lane, Lane::Road { bus: false, .. }) {
-            let behind = c.spot.point(-1.65, 0.);
-            if !local.iter().any(|bike| bike.kind == Marking::Cycle && bike.spot.at.distance(behind) < 0.6) {
-                continue;
-            }
-        }
-        found.push(*c);
+    orient(&mut local, matches!(lane, Lane::Road { bus: false, .. }), found);
+}
+
+// Rotating the sampling grid helps find blurred paint, but its coarse angle
+// is unreliable. Follow the lane, or the axis through both centres where a
+// shared bus/bike lane diverges from the mapped road near a junction.
+fn orient(local: &mut [Candidate], require_bike: bool, found: &mut Vec<Candidate>) {
+    local.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+    for mut c in local.iter().copied() {
+        let partner = local.iter().find(|other| {
+            if other.kind == c.kind || c.tangent.dot(other.tangent) < 0.9 { return false; }
+            let (bus, bike) = if c.kind == Marking::Bus { (&c, *other) } else { (*other, &c) };
+            bus.spot.point(-1.65, 0.).distance(bike.spot.at) < 0.6
+        });
+        c.spot.along = if let Some(other) = partner {
+            let axis = (c.spot.at - other.spot.at).normalize();
+            if c.kind == Marking::Bus { axis } else { -axis }
+        } else {
+            // On an ordinary cycle lane, BUS needs a companion bicycle.
+            if require_bike && c.kind == Marking::Bus { continue; }
+            c.tangent
+        };
+        found.push(c);
     }
 }
 
@@ -121,7 +150,7 @@ pub(super) fn paint(scene: &Scene, canvas: &mut Canvas) {
                 // Never borrow the opposing carriageway across a median.
                 let half = road.width / 2.;
                 let left = if road.oneway || side.inner_bus { half } else { 0. };
-                let lane = Lane::Road { deck: scene.decks[i], bus: side.bus || side.inner_bus };
+                let lane = Lane::Road { deck: scene.decks[i], bus: side.bus || side.inner_bus, half };
                 search(scene, photo, track, lane, [half + 3., left], direction, &mut found);
             }
         }
@@ -143,7 +172,7 @@ pub(super) fn paint(scene: &Scene, canvas: &mut Canvas) {
     }
     found.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     let mut painted: Vec<P> = vec![];
-    for Candidate { spot, kind, deck, strength } in found {
+    for Candidate { spot, kind, deck, strength, .. } in found {
         if painted.iter().any(|p| p.distance(spot.at) < 1.25) || !canvas.paved(deck, spot.at) {
             continue;
         }
@@ -208,4 +237,47 @@ fn a_word_with_one_letter_off_the_road_is_rejected_whole() {
     let spot = Spot { at: P::new(12., 2.8), along: P::X };
     assert!(!canvas.legend(ink, stencil(spot, ink.kind)));
     assert!(canvas.paint.is_empty());
+}
+
+#[test]
+fn rotated_samples_do_not_skew_opposing_bikes() {
+    let path = P::from_angle(1.69);
+    let mut local = [path, -path].map(|tangent| Candidate {
+        spot: Spot { at: tangent.perp(), along: tangent.rotate(P::from_angle(if tangent == path { 0.24 } else { 0. })) },
+        tangent, kind: Marking::Cycle, deck: None, strength: 0.9,
+    });
+    let mut found = vec![];
+    orient(&mut local, false, &mut found);
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].spot.along, path);
+    assert_eq!(found[1].spot.along, -path);
+}
+
+#[test]
+fn lettering_and_bike_share_the_lane_axis_on_a_flared_approach() {
+    let lane = P::from_angle(3.29);
+    let bike = Candidate {
+        spot: Spot { at: P::ZERO, along: P::from_angle(3.45) },
+        tangent: P::from_angle(3.45), kind: Marking::Cycle, deck: None, strength: 0.96,
+    };
+    let word = Candidate {
+        spot: Spot { at: lane * 1.45, along: P::from_angle(3.31) },
+        tangent: P::from_angle(3.55), kind: Marking::Bus, deck: None, strength: 0.75,
+    };
+    let mut found = vec![];
+    orient(&mut [word, bike], true, &mut found);
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|c| c.spot.along.distance(lane) < 1e-9));
+}
+
+#[test]
+fn an_outer_lane_can_stay_straight_as_the_way_joins_a_junction() {
+    let track = Track::new(&[P::ZERO, P::new(40., 0.), P::new(50., 4.)]).unwrap();
+    let s = track.length() - 4.;
+    for sign in [1., -1.] {
+        let probe = track.along(s).rotate(P::from_angle(-0.24)) * sign;
+        assert_eq!(heading(&track, s, sign, probe), P::X * sign);
+        let bend = track.along(s) * sign;
+        assert_eq!(heading(&track, s, sign, bend), bend);
+    }
 }
