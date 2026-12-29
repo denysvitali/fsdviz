@@ -475,7 +475,15 @@ impl<'a> Decks<'a> {
                     }).fold(f64::NEG_INFINITY, f64::max);
                     let short = cover - (above - ground.floor(ends[i].1));
                     if !short.is_finite() || short < 0.3 { continue; }
-                    let depth = short.min(RAMP * (self.ramp(ends[i].0) - LANDING).max(0.));
+                    let node = ends[i].0;
+                    // A service spur can split a continuous bore a few metres
+                    // from its mouth. Its length says nothing about how far
+                    // the motorway has had to descend before the portal.
+                    let depth = if self.inside_bore(node) {
+                        short
+                    } else {
+                        short.min(RAMP * (self.ramp(node) - LANDING).max(0.))
+                    };
                     *portal = (portal.0.max(depth.min(cover)), portal.1.max(short));
                 }
             }
@@ -484,6 +492,19 @@ impl<'a> Decks<'a> {
             }
         }
         wants
+    }
+
+    fn inside_bore(&self, node: u64) -> bool {
+        let mut bores = 0;
+        for arm in &self.net.arms[&node] {
+            let road = &self.net.roads[arm.road];
+            match road.structure {
+                Structure::Ground if road.class != "service" => return false,
+                Structure::Tunnel if matches!(road.class.as_str(), "motorway" | "trunk") => bores += 1,
+                _ => {}
+            }
+        }
+        bores >= 2
     }
 
     /// Metres of road before a tunnel that nothing else joins, as far as a ramp

@@ -1185,3 +1185,17 @@ fn the_shared_toll_forecourt_includes_the_bus_gate_but_keeps_the_office_clear() 
     let (roads, _) = place.build();
     assert!(!roads.asphalt.contains(P::new(0., -10.)));
 }
+
+#[test]
+fn a_service_spur_does_not_raise_the_last_piece_of_a_motorway_tunnel() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=3", &[[-180., 0.], [-6., 0.]])
+        .way("highway=motorway lanes=3 tunnel=yes layer=-1", &[[-6., 0.], [0., 0.]])
+        .way("highway=motorway lanes=3 tunnel=yes layer=-1", &[[0., 0.], [180., 0.]])
+        .way("highway=service", &[[0., 0.], [0., 16.]]);
+    let (roads, _) = place.build();
+    let throat = roads.roads.iter().find(|r| r.structure == Structure::Tunnel && geom::length(&r.line) < 10.).unwrap();
+    let rise = (throat.heights[0] - throat.heights.last().unwrap()).abs();
+    assert!(rise < 0.6, "six metre bore rises {rise:.3} m");
+    assert!(throat.heights[0] < 397.);
+}
