@@ -1178,7 +1178,10 @@ mod tests {
         let area = [P::new(-3.3, -5.), P::new(-1., 5.)];
         let mut edges = vec![];
         for id in town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area)) {
-            let triangles = faces(&world, id);
+            // The bearing is west of x = 0. The slab probes go as far as
+            // x = 3.7 and the clearance check reaches x = 8 in the next tile.
+            let mut triangles = faces(&world, id);
+            triangles.extend(faces(&world, TileId { x: id.x + 1, ..id }));
             let concrete = || triangles.iter().filter(|(m, _)| *m == Material::Concrete).map(|t| t.1);
             let crosses = |a, b| concrete().any(|t| hit(a, b, t));
             let y = if town.frame.bounds(id)[0].y < 0. { -1.6 } else { 1.5 };
@@ -1191,7 +1194,7 @@ mod tests {
             for x in [-1.1, 0., 3.7] {
                 let p = P::new(x, y);
                 assert!(!crosses(p.extend(394.2), p.extend(399.05)));
-                assert!(crosses(p.extend(399.05), p.extend(399.15)));
+                assert!(crosses(p.extend(399.05), p.extend(399.15)), "missing slab at {p:?}");
             }
             assert!(!crosses(DVec3::new(-8., y, 400.08), DVec3::new(8., y, 400.08)));
             // Matching vertical edges, no extra wall along the seam.
