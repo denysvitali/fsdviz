@@ -307,3 +307,25 @@ fn only_the_approach_with_repeated_chevrons_gets_a_coloured_frame() {
     assert!(frames[0].polygon.centroid().distance(at(-8., 5.625)) < 0.4);
     clear_lanes(&env, 4, 15.);
 }
+
+#[test]
+fn a_shared_paved_forecourt_keeps_the_service_gate_and_all_five_lanes_clear() {
+    let mut inputs = plaza();
+    let service = Id::new(Kind::OsmNode, 12);
+    inputs.features.push(feature(service, &[("barrier", "toll_booth"), ("bus", "yes")], Geometry::Point(at(0., -15.))));
+    inputs.features.push(feature(Id::new(Kind::OsmWay, 13),
+        &[("highway", "service"), ("oneway", "yes"), ("toll", "yes"), ("lanes", "1")],
+        Geometry::Line(vec![(11, at(-65., -15.)), (12, at(0., -15.)), (13, at(65., -15.))])));
+    roof(&mut inputs, &[("height", "8")], 24.);
+    inputs.features.sort_by_key(|f| f.id);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert!(roads.asphalt.contains(at(0., -11.)));
+    let env = crate::build(&inputs, &roads, &mut ground);
+    assert_eq!(islands(&env).len(), 5);
+    assert!(islands(&env).iter().any(|s| s.id == service));
+    let bus = stroke(&[at(-20., -15.), at(20., -15.)], 3., Cap::Butt);
+    for s in env.platforms.iter().filter(|s| s.bottom < 414.5) {
+        assert!(bus.and(&Shape::from(s.polygon.clone())).is_empty());
+    }
+    clear_lanes(&env, 4, 15.);
+}

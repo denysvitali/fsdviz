@@ -255,7 +255,7 @@ impl Island {
         })
     }
 
-    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64) -> Option<Self> {
+    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64, paved: Option<&Passage>) -> Option<Self> {
         // The kerb may flare on either approach. Stay within arm's reach
         // of the asphalt, even if a survey makes it narrower than the way.
         let edge = half + (3.02 - pitch).max(0.) / 2.;
@@ -264,8 +264,8 @@ impl Island {
                 for width in [1.36_f64, 1.08, 0.84] {
                     let by = edge + (width / 2.).hypot(0.2) + gap;
                     let a = axis.offset(side * by);
-                    if site.asphalt.nearest(a.centre, (width / 2. + 0.8) * axis.unit.length()).is_none() { continue; }
-                    if let Some(island) = Self::fit(site, a, width, None) { return Some(island); }
+                    if paved.is_none() && site.asphalt.nearest(a.centre, (width / 2. + 0.8) * axis.unit.length()).is_none() { continue; }
+                    if let Some(island) = Self::fit(site, a, width, paved) { return Some(island); }
                 }
             }
         }
@@ -499,10 +499,18 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> Vec<Platform> {
         let half = width / (2. * metre);
         let roof = Canopy::at(site, centre);
         let pitch = 2. * half / f64::from(channels);
-        let mut islands: Vec<_> = Island::verge(site, axis, half, pitch).into_iter().collect();
+        let mut islands: Vec<_> = Island::verge(site, axis, half, pitch, None).into_iter().collect();
         let regular = half <= HALF_ROAD && (2.8..=6.01).contains(&pitch) && bank(site.inputs, road);
-        let path = if regular && channels >= 2 && pitch >= 3.68 { Passage::new(site, i, station, axis, channels, width) } else { None };
+        let paved = regular && islands.is_empty() && roof.is_some();
+        let path = if regular && channels >= 2 && pitch >= 3.68 || paved { Passage::new(site, i, station, axis, channels, width) } else { None };
         if let Some(path) = &path {
+            // A shared forecourt has no grass verge between banks. Only
+            // place a cabin there under the roof and outside every path.
+            if let Some(roof) = roof.filter(|_| paved) {
+                if let Some(island) = Island::verge(site, axis, half, pitch, Some(path)) {
+                    if roof.covers(&island.outline) { islands.push(island); }
+                }
+            }
             let covered = f.is("covered", "yes") || path.covered;
             for lane in 1..channels {
                 let fraction = 0.5 - f64::from(lane) / f64::from(channels);

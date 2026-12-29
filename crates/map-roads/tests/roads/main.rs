@@ -1163,3 +1163,25 @@ fn a_wide_terrain_transition_does_not_grade_the_approach_like_the_hill() {
     }
     assert!(ground.floor(P::ZERO) < 404.);
 }
+
+#[test]
+fn the_shared_toll_forecourt_includes_the_bus_gate_but_keeps_the_office_clear() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=4 maxspeed=40 toll=yes", &[[-90., 0.], [0., 0.], [90., 0.]])
+        .way("highway=service oneway=yes toll=yes", &[[-90., -15.], [0., -15.], [90., -15.]])
+        .node("barrier=toll_booth", 0., 0.)
+        .node("barrier=toll_booth bus=yes", 0., -15.)
+        .area("building=roof", &[[-8., -24.], [8., -24.], [8., 26.], [-8., 26.]])
+        .area("building=yes", &[[-9., -29.], [9., -29.], [9., -20.], [-9., -20.]])
+        .area("area:highway=traffic_island", &[[11., 9.], [17., 9.], [17., 12.], [11., 12.]]);
+    let (roads, _) = place.build();
+    for (x, y) in [(0., -10.), (0., -18.), (0., 20.), (16., -10.)] {
+        assert!(roads.asphalt.contains(P::new(x, y)), "missing forecourt at {x}, {y}");
+    }
+    for (x, y) in [(0., -21.), (0., 29.), (14., 10.), (70., -10.)] {
+        assert!(!roads.asphalt.contains(P::new(x, y)), "unexpected forecourt at {x}, {y}");
+    }
+    place.features.retain(|f| !f.is("bus", "yes"));
+    let (roads, _) = place.build();
+    assert!(!roads.asphalt.contains(P::new(0., -10.)));
+}

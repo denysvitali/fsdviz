@@ -41,7 +41,7 @@ fn obstructed(inputs: &Inputs, apron: &Polygon, line: &[P], width: f64) -> bool 
 }
 
 pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Polygon> {
-    let mut aprons = vec![];
+    let mut aprons = super::paving::forecourts(inputs, net, out);
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("barrier", "toll_booth") || f.is("access", "no") || f.is("location", "underground") || f.is("indoor", "yes") { continue; }
