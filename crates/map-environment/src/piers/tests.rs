@@ -63,6 +63,20 @@ fn regular_bays_and_heads_meet_the_slab_on_a_grade() {
 }
 
 #[test]
+fn the_photo_sees_the_top_of_the_bridge() {
+    let (mut inputs, _, _) = span();
+    inputs.features.push(feature(2, "highway=secondary lanes=2", Geometry::Line(vec![
+        (3, P::new(-135., 25.)), (4, P::new(135., 25.)),
+    ])));
+    inputs.photo = Some(map_core::Photo::new(320, &vec![[145; 3]; 320 * 320], P::splat(160.), glam::DMat2::IDENTITY, 1., 0));
+    let (mut roads, mut ground) = map_roads::build(&inputs);
+    roads.decks[0].heights.fill(420.);
+    let env = crate::build(&inputs, &roads, &mut ground);
+    assert!(env.land.iter().any(|(m, s)| *m == Material::Paving && s.contains(P::ZERO)));
+    assert!(env.platforms.iter().any(|p| p.material == Material::Concrete && p.polygon.contains(P::ZERO) && p.top > 419.));
+}
+
+#[test]
 fn a_parallel_lower_street_keeps_its_walk_and_the_railway_keeps_its_verge() {
     let (mut inputs, mut roads, ground) = span();
     let path = |x, y| P::new(x, y + 0.35 * x);
@@ -93,6 +107,9 @@ fn no_piers_on_short_low_or_non_beam_spans_or_through_a_second_deck() {
     absent(&inputs, &roads, &ground);
     roads.roads[0].class = "trunk".into();
     assert!(!parts(&inputs, &roads, &ground).is_empty());
+    inputs.deck_heights.insert((Structure::Bridge, 1), 360.);
+    absent(&inputs, &roads, &ground);
+    inputs.deck_heights.clear();
     roads.decks.push(roads.decks[0].clone());
     absent(&inputs, &roads, &ground);
     roads.decks[1].structure = Structure::Tunnel;
@@ -100,6 +117,45 @@ fn no_piers_on_short_low_or_non_beam_spans_or_through_a_second_deck() {
     roads.decks.pop();
     roads.roads[0].line = vec![-P::X * 20., P::X * 20.];
     absent(&inputs, &roads, &ground);
+}
+
+#[test]
+fn a_mapped_low_beam_can_stand_along_a_sunken_street_beyond_the_walk() {
+    let (mut inputs, mut roads, mut ground) = span();
+    let line = vec![-P::X * 37., P::X * 37.];
+    roads.roads[0].line = line.clone();
+    let deck = &mut roads.decks[0];
+    deck.line = line;
+    deck.heights = vec![414.; 2];
+    deck.outline = band(deck.line[0], deck.line[1], 11.);
+    let beam = Polygon::rectangle([P::new(-38., -14.), P::new(38., 6.)]);
+    inputs.features.push(feature(2, "man_made=bridge bridge:structure=beam layer=1", Geometry::Area(beam)));
+    let mut street = roads.roads[0].clone();
+    street.structure = Structure::Ground;
+    street.class = "secondary".into();
+    street.line = vec![P::new(-90., -8.5), P::new(90., -8.5)];
+    street.width = 6.2;
+    street.oneway = false;
+    street.left.sidewalk = 2.;
+    roads.roads.push(street);
+    roads.asphalt = band(P::new(-90., -8.5), P::new(90., -8.5), 6.2);
+    roads.sidewalk = band(P::new(-90., -4.4), P::new(90., -4.4), 2.);
+    let cut = band(P::new(-90., -8.5), P::new(90., -8.5), 11.);
+    ground.cuts.push(Cut::new(0, cut.clone(), Default::default()));
+    let all = parts(&inputs, &roads, &ground);
+    assert_eq!(all.len(), 8);
+    for part in &all {
+        assert!(part.polygon.area() < 1.2);
+        let protected = Shape::from(part.polygon.clone()).buffer(1.);
+        for shape in [&roads.asphalt, &roads.sidewalk, &cut] { assert!(protected.and(shape).is_empty()); }
+    }
+    assert!(all.windows(3).all(|w| (w[0].polygon.centroid().distance(w[2].polygon.centroid()) - 8.).abs() < 0.01));
+    // One blocked inner station breaks the row. The one ordinary
+    // bearing still fits. The same holds without the mapped beam.
+    inputs.features.push(feature(3, "barrier=wall", Geometry::Point(P::X * 4.)));
+    assert_eq!(parts(&inputs, &roads, &ground).len(), 2);
+    inputs.features.truncate(1);
+    assert_eq!(parts(&inputs, &roads, &ground).len(), 2);
 }
 
 #[test]
@@ -151,6 +207,9 @@ fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
     assert!(!clear(&inputs, &roads, &ground, &env));
     env.platforms.clear();
     env.props.push(crate::prop(Model::Lamp, p, 0., [8., 1.], Evidence::Mapped));
+    assert!(!clear(&inputs, &roads, &ground, &env));
+    env.props.clear();
+    env.props.push(crate::prop(Model::TreeBroadleaf, P::Y * 9., 0., [0., 0.], Evidence::Mapped));
     assert!(!clear(&inputs, &roads, &ground, &env));
     env.props.clear();
     let line = vec![p - P::X * 12., p + P::X * 12.];

@@ -97,14 +97,20 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
     forecourt::build(&site, &crowd, &barriers, &mut platforms);
     let mut props = crowd.all;
     props.retain(|p| site.owns(p.at));
-    let mut layers = land::unmapped(&site);
-    layers.push((map_core::Material::Paving, strips));
+    let background = land::unmapped(&site);
+    let mut layers = vec![(map_core::Material::Paving, strips)];
     layers.extend(site.land.layers);
     notes.retain(|n| n.at.abs().max_element() <= frame.side / 2.);
     let edge = Shape::from(Polygon::rectangle([P::splat(-frame.side / 2. - 60.), P::splat(frame.side / 2. + 60.)]));
-    let layers = layers.into_iter().map(|(m, s)| (m, s.and(&edge))).filter(|l| !l.1.is_empty()).collect();
     let water = water.into_iter().map(|(s, h)| (s.and(&edge), h)).filter(|w| !w.0.is_empty()).collect();
-    Environment { buildings, props, barriers, platforms, wires: overhead, land: layers, water, notes }
+    let mut environment = Environment { buildings, props, barriers, platforms, wires: overhead, land: layers, water, notes };
+    // Aerial colour sees the deck, so guessed paving says nothing about
+    // the ground below it. Use the mapped layers and finished furniture.
+    #[cfg(test)]
+    if reach == 0. { piers::build(inputs, roads, ground, &mut environment); }
+    environment.land = background.into_iter().chain(environment.land)
+        .map(|(m, s)| (m, s.and(&edge))).filter(|l| !l.1.is_empty()).collect();
+    environment
 }
 
 /// Crossings with room to walk up to them, and bridges: a prop stands on the

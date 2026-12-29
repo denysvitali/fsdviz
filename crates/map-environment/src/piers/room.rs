@@ -35,7 +35,10 @@ impl Room {
     // structures don't get a ground surface in the compiled scene.
     fn mapped(&mut self, f: &Feature) {
         let width = |usual| length(f, "width").unwrap_or(usual).max(usual) / 2.;
-        let half = if yes(f, "railway") { width(6.) }
+        let half = if one_of(f, "natural", &["tree", "tree_row"]) {
+            // A trunk owned by the next tile can have a crown over this one.
+            length(f, "diameter_crown").unwrap_or(6.5).min(26.) * 1.5
+        } else if yes(f, "railway") { width(6.) }
         else if yes(f, "waterway") { width(if f.is("waterway", "river") { 8. } else { 3. }) }
         else if one_of(f, "highway", &["footway", "steps", "cycleway", "track", "path", "pedestrian", "bridleway", "platform", "corridor"]) { width(4.) }
         else if yes(f, "tunnel") || yes(f, "covered") || f.is("location", "underground") || f.is("man_made", "gantry") { width(6.) }
@@ -93,9 +96,14 @@ impl Room {
             for e in w.line.windows(2) { out.edge(e[0], e[1], 0.1, false); }
         }
         for p in &env.props {
+            let width = |usual| if p.width > 0. { p.width } else { usual };
             let half = match p.model {
-                Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub => p.width.max(1.7) * 1.25,
+                Model::TreeBroadleaf => width(6.5) * 1.1,
+                Model::TreeConifer => width(5.5),
+                Model::TreePalm => width(3.8),
+                Model::Shrub => width(1.7) * 1.25,
                 Model::Lamp | Model::LampWall => p.width.max(1.4) + 0.2,
+                Model::BusShelter | Model::Kiosk | Model::CafeSet => p.width.max(4.) * 0.75,
                 _ => p.width.max(1.) / 2.,
             };
             out.edge(p.at, p.at, half, false);

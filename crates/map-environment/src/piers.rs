@@ -32,14 +32,25 @@ fn eligible(inputs: &Inputs, roads: &Roads, deck: &Deck) -> bool {
         let Some(road) = roads.roads.get(i) else { return false };
         if !mainline(road) { continue; }
         let Ok(k) = inputs.features.binary_search_by_key(&road.id, |f| f.id) else { return false };
-        if !beam(&inputs.features[k]) { return false; }
+        let feature = &inputs.features[k];
+        if !beam(feature) { return false; }
+        // The far end of a long way can be outside the terrain apron.
+        // Local fitting may lift the surface for clearance. A difference
+        // of more than two road clearances from the common profile is ambiguous.
+        if let Geometry::Line(nodes) = &feature.geometry {
+            for &(node, p) in nodes {
+                if p.abs().max_element() > inputs.frame.side / 2. + MIN_SPACING { continue; }
+                let Some(&h) = inputs.deck_heights.get(&(Structure::Bridge, node)) else { continue };
+                if geom::project(&road.line, p).1 < 0.1 && (deck.height(p) - h).abs() > 12. { return false; }
+            }
+        }
         length += geom::length(&road.line);
     }
     length >= 55. * inputs.frame.metre(deck.line[0])
 }
 
-/// A location, not a licence to build there. Small closed outlines are
-/// sometimes imported as lines. Never turn an abutment into a pier.
+/// Even a mapped location must pass the fit checks. Small closed
+/// outlines are sometimes imported as lines.
 fn mapped(f: &Feature) -> Option<(Id, P)> {
     if !f.is("bridge:support", "pier") { return None; }
     let centre = |a: &Polygon| {
@@ -93,10 +104,17 @@ struct Span<'a> {
     ground: &'a Ground,
 }
 
+#[derive(Clone, Copy)]
+enum Support {
+    Mapped(Id),
+    Blade,
+    Column,
+}
+
 impl Span<'_> {
     /// The cap must fit as well as the shaft. Nothing can straddle the
     /// unit boundary, including two different placements on either side.
-    fn fit(&self, p: P, placed: &Points, id: Option<Id>) -> Option<[Platform; 2]> {
+    fn fit(&self, p: P, placed: &Points, support: Support) -> Option<[Platform; 2]> {
         let frame = &self.inputs.frame;
         let m = frame.metre(p);
         if p.abs().max_element() + MIN_SPACING * 0.5 * m >= frame.side / 2.
@@ -106,14 +124,18 @@ impl Span<'_> {
         let (centre, along) = geom::at(&self.deck.line, s)?;
         let road = self.deck.roads.iter().map(|&i| &self.roads.roads[i])
             .find(|r| mainline(r) && geom::project(&r.line, centre).1 < 0.1 * m)?;
-        if off > road.width * 0.25 { return None; }
+        let column = matches!(support, Support::Column);
+        if off > road.width * if column { 0.65 } else { 0.25 } { return None; }
         let height = self.deck.height(p) - SLAB - self.ground.at(p);
-        if !(3.5..=55.).contains(&height) { return None; }
+        if !(3.5..=55.).contains(&height) || column && height > 8. { return None; }
 
         // A chamfered blade across the carriageway. Increase its section
         // under wider or higher decks, leaving a short bearing cap.
-        let depth = (0.87 + 0.012 * height) * m;
-        let across = (road.width * 0.17).clamp(1.25 * m, 2.65 * m).max(depth + 0.2 * m);
+        let (depth, across) = if column { (0.54 * m, 0.54 * m) } else {
+            let depth = (0.87 + 0.012 * height) * m;
+            let across = (road.width * 0.17).clamp(1.25 * m, 2.65 * m).max(depth + 0.2 * m);
+            (depth, across)
+        };
         // With a bevel of half the depth, these are the farthest
         // corners. On a narrow two-lane deck the section is nearly round.
         if !self.room.clear(p, across.hypot(depth / 2.), self.index, m) { return None; }
@@ -143,10 +165,10 @@ impl Span<'_> {
         let top = highest + 0.12;
         if !low.is_finite() || high - low > 1.8 || lowest - high < 3. || top - lowest > 0.38 { return None; }
 
-        let id = id.unwrap_or_else(|| {
+        let id = if let Support::Mapped(id) = support { id } else {
             let (lat, lon) = frame.unproject(p);
             Id::derived("motorway pier", lat, lon)
-        });
+        };
         let part = |x: f64, y: f64, bottom, top| {
             let bevel = x / 2.;
             let ring = [(-x, -y + bevel), (-x + bevel, -y), (x - bevel, -y), (x, -y + bevel),
@@ -154,7 +176,47 @@ impl Span<'_> {
             let polygon = Polygon::new(vec![ring.map(|(x, y)| p + along * x + along.perp() * y).to_vec()]);
             Platform { id, material: Material::Concrete, rgb: 0, polygon, bottom, top, piles: None }
         };
-        Some([part(depth - 0.14 * m, across - 0.3 * m, low - 0.2, top - 0.58), part(depth, across, top - 0.6, top)])
+        let (x, y, bearing) = if column { (0.44 * m, 0.44 * m, 0.44) } else { (depth - 0.14 * m, across - 0.3 * m, 0.6) };
+        Some([part(x, y, low - 0.2, top - bearing + 0.02), part(depth, across, top - bearing, top)])
+    }
+
+    /// A low beam can run nearly along a street in a cutting. If there's
+    /// a continuous clear verge beyond its walk, line up slender columns
+    /// there. Restrict this to a single bay and a mapped beam footprint.
+    fn row(&self, p: P, placed: &Points, known: &[(Id, P)]) -> Option<Vec<(P, [Platform; 2])>> {
+        let m = self.inputs.frame.metre(p);
+        if geom::length(&self.deck.line) >= 2.5 * BAY * m || self.deck.height(p) - SLAB - self.ground.at(p) > 8.
+            || known.iter().any(|&(_, q)| p.distance(q) < (BAY + 12.) * m) { return None; }
+        let mut beams = self.inputs.features.iter().filter_map(|f| {
+            let Geometry::Area(a) = &f.geometry else { return None };
+            (f.is("man_made", "bridge") && f.is("bridge:structure", "beam")
+                && f.tag("layer")?.parse::<i32>().ok()? == self.deck.layer && a.contains(p)).then_some(a)
+        });
+        let beam = beams.next()?;
+        if beams.next().is_some() { return None; }
+        let (_, along) = geom::at(&self.deck.line, geom::project(&self.deck.line, p).0)?;
+        let mut streets = self.roads.roads.iter().filter_map(|r| {
+            if r.structure != Structure::Ground || r.oneway || r.unpaved || r.roundabout { return None; }
+            let (s, distance) = geom::project(&r.line, p);
+            let (q, dir) = geom::at(&r.line, s)?;
+            let offset = dir.perp().dot(p - q);
+            let walk = if offset > 0. { r.left.sidewalk } else { r.right.sidewalk };
+            (walk > 0. && distance <= r.width / 2. + walk + 4. * m && dir.dot(along).abs() > 0.9
+                && self.ground.cuts.iter().any(|c| c.contains(q)) && beam.contains(q)).then_some((r, s, offset))
+        });
+        let (road, s, offset) = streets.next()?;
+        if streets.next().is_some() { return None; }
+        let row: Vec<_> = [-12., -4., 4., 12.].into_iter().filter_map(|shift| {
+            let t = s + shift * m;
+            if !(0. ..=geom::length(&road.line)).contains(&t) { return None; }
+            let (q, dir) = geom::at(&road.line, t)?;
+            if !self.ground.cuts.iter().any(|c| c.contains(q)) { return None; }
+            let at = q + dir.perp() * offset;
+            let parts = self.fit(at, placed, Support::Column)?;
+            parts[1].polygon.rings[0].iter().all(|&v| beam.contains(v)).then_some((at, parts))
+        }).collect();
+        // Keep a single run. No gaps at obstructions or tight bends.
+        (row.len() >= 3 && row.windows(2).all(|w| (7.9..8.1).contains(&(w[0].0.distance(w[1].0) / m)))).then_some(row)
     }
 }
 
@@ -169,7 +231,7 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, env: &mut E
     for (i, deck) in spans {
         let span = Span { deck, index: i as u32, room: &room, inputs, roads, ground };
         for &(id, p) in &known {
-            if let Some(parts) = span.fit(p, &placed, Some(id)) {
+            if let Some(parts) = span.fit(p, &placed, Support::Mapped(id)) {
                 placed.push(p, span.index);
                 env.platforms.extend(parts);
             }
@@ -178,9 +240,11 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, env: &mut E
             // A mapped support keeps its place even when unsafe to draw.
             for q in candidates {
                 if known.iter().any(|&(_, at)| q.distance(at) < BAY * frame.metre(q)) { continue; }
-                if let Some(parts) = span.fit(q, &placed, None) {
-                    placed.push(q, span.index);
-                    env.platforms.extend(parts);
+                if let Some(parts) = span.fit(q, &placed, Support::Blade) {
+                    for (at, pair) in span.row(q, &placed, &known).unwrap_or_else(|| vec![(q, parts)]) {
+                        placed.push(at, span.index);
+                        env.platforms.extend(pair);
+                    }
                     break;
                 }
             }
