@@ -9,18 +9,25 @@ use map_core::{Bore, Deck, Feature, Ground, Inputs, Road, Roads, Structure, P};
 
 /// Half a support with room for rounding, within a 0.5 m bridge apron.
 const HALF: f64 = 0.21;
+/// Largest extra width for a shoulder when casting through the pavement.
+const SHOULDER: f64 = 3.5;
+
+fn candidate<'a>(inputs: &'a Inputs, road: &Road) -> Option<(&'a Feature, Opening)> {
+    if !matches!(road.structure, Structure::Ground | Structure::Bridge) || road.roundabout || road.unpaved { return None; }
+    let f = feature(inputs, road)?;
+    // A side tag alone also occurs on a surface road. An explicit
+    // denial or an unrelated kind of passage takes precedence.
+    if !matches!(f.tag("tunnel"), None | Some("avalanche_protector" | "yes" | "true" | "1"))
+        || f.is("covered", "no") || matches!(f.tag("avalanche_protector"), Some("no" | "closed"))
+        || f.tag("avalanche_protector:both").is_some() { return None; }
+    Some((f, side(inputs, f)?))
+}
 
 pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Shelter> {
     let mut out = vec![];
     let mut scene = None;
     for (i, road) in roads.roads.iter().enumerate() {
-        if !matches!(road.structure, Structure::Ground | Structure::Bridge) || road.roundabout || road.unpaved { continue; }
-        let Some(f) = feature(inputs, road) else { continue };
-        // A side tag alone also occurs on a surface road. An explicit
-        // denial or an unrelated kind of passage takes precedence.
-        if !matches!(f.tag("tunnel"), None | Some("avalanche_protector" | "yes" | "true" | "1"))
-            || f.is("covered", "no") || f.is("avalanche_protector", "no") || f.tag("avalanche_protector:both").is_some() { continue; }
-        let Some(opening) = side(inputs, f) else { continue };
+        let Some((f, opening)) = candidate(inputs, road) else { continue };
         // Long ways come in whole. Out beyond the apron the sampled
         // terrain is clamped to its rim and can suggest the wrong side.
         // Keep room for the widest shoulder and a full bay past the tile.
@@ -68,7 +75,7 @@ impl<'a> Scene<'a> {
             for &i in &d.roads { decks[i] = Some(d); }
         }
         let widest = roads.roads.iter().map(|r| r.width / 2. + r.left.sidewalk.max(r.right.sidewalk))
-            .fold(0., f64::max) + Bore::WALK + EDGE + HALF + 0.2;
+            .fold(0., f64::max) + SHOULDER + 0.25 + 2. * HALF;
         Self {
             roads, ground, decks, index: Index::roads(&roads.roads), widest,
             asphalt: Rows::new(&roads.asphalt), walks: Rows::new(&roads.sidewalk),
@@ -140,14 +147,14 @@ impl Site<'_> {
 
     /// Cast through the actual pavement. The first exit can be farther
     /// out than the nominal lane edge, particularly on a hard shoulder.
-    fn support(&self, p: P, dir: P, walk: f64) -> Option<P> {
-        let half = self.road.width / 2.;
+    fn support(&self, road: &Road, p: P, dir: P, walk: f64) -> Option<P> {
+        let half = road.width / 2.;
         let reach = half + walk + 5.;
         let ray = [p, p + dir * reach];
         let edge = |rows: &Rows| rows.edges(geom::bounds(&ray))
             .filter_map(|e| cross(ray, e).map(|a| a.0 * reach)).reduce(f64::min);
         let width = edge(self.asphalt)?;
-        if width < half - 0.25 || width > half + 3.5 { return None; }
+        if width < half - 0.25 || width > half + SHOULDER { return None; }
         let offset = if let Some(outline) = self.outline {
             let rim = edge(outline)?;
             if rim - width < 0.46 { return None; }
@@ -164,8 +171,8 @@ impl Site<'_> {
             Opening::Downhill => downhill(scene.ground, p, normal * inputs.frame.metre(p))?,
         };
         if !self.asphalt.contains(p) { return None; }
-        let left = self.support(p, normal, self.road.left.sidewalk)?;
-        let right = self.support(p, -normal, self.road.right.sidewalk)?;
+        let left = self.support(self.road, p, normal, self.road.left.sidewalk)?;
+        let right = self.support(self.road, p, -normal, self.road.right.sidewalk)?;
         let (open, wall) = if sign > 0. { (left, right) } else { (right, left) };
         inputs.terrain.at(open)?;
         inputs.terrain.at(wall)?;
@@ -177,28 +184,38 @@ impl Site<'_> {
         let floor = [-half, -half / 2., 0., half / 2., half].map(|d| h(p + normal * d));
         let ceiling = floor.into_iter().fold(z, f64::max) + self.headroom;
         if [2., 4.].iter().all(|d| scene.ground.floor(open + normal * (sign * d)) > ceiling - 1.5) { return None; }
-        if self.conflict(p, normal, open, wall, z) { return None; }
+        if self.conflict(inputs, p, normal, open, wall, z) { return None; }
         if scene.roads.sites.iter().any(|s| s.road == self.i && (s.station - station).abs() < 5.) { return None; }
         Some((sign > 0., ShelterSection { station, open, wall, open_z, wall_z, ceiling }))
     }
 
     /// Leave intersections open. A lower road can pass beneath a bridge.
     /// A parallel carriageway can pass beside the supports if it fits.
-    fn conflict(&self, p: P, normal: P, open: P, wall: P, z: f64) -> bool {
+    fn conflict(&self, inputs: &Inputs, p: P, normal: P, open: P, wall: P, z: f64) -> bool {
         let radius = open.distance(p).max(wall.distance(p));
         for near in self.scene.index.near(p, radius + self.scene.widest) {
             if near.line == self.i { continue; }
             let other = &self.scene.roads.roads[near.line];
             let delta = near.at - p;
             let facing = if delta.dot(open - p) > 0. { open } else { wall };
-            let walk = if near.along.perp_dot(-delta) > 0. { other.left } else { other.right }.sidewalk;
+            let left = near.along.perp_dot(-delta) > 0.;
+            let walk = if left { other.left } else { other.right }.sidewalk;
             let extra = match other.structure {
                 Structure::Ground => walk,
                 Structure::Bridge => walk + EDGE,
                 Structure::Tunnel => walk.max(Bore::WALK) + EDGE,
             };
             let reach = facing.distance(p) + HALF + other.width / 2. + extra + 0.2;
-            if near.distance > reach { continue; }
+            if near.distance > reach {
+                // On a narrow median both rows can clear the asphalt
+                // separately and still land on top of each other.
+                if self.outline.is_none() && other.structure == Structure::Ground
+                    && near.distance <= reach + SHOULDER + 0.3 && candidate(inputs, other).is_some() {
+                    let dir = if left { near.along.perp() } else { -near.along.perp() };
+                    if self.support(other, near.at, dir, walk).is_some_and(|q| facing.distance(q) <= 2. * HALF) { return true; }
+                }
+                continue;
+            }
             // An aligned continuation ends at the common node. A road
             // doubling back from that node still needs its own space.
             let ends = [(other.from, other.line[0]), (other.to, other.line[other.line.len() - 1])];
@@ -222,8 +239,8 @@ impl Site<'_> {
         for (p, q) in [(a.open, b.open), (a.wall, b.wall)] {
             let corners = [p + u, q + v, q - v, p - u];
             let bounds = geom::bounds(&corners);
-            let cuts = |rows: &Rows| rows.edges(bounds).any(|edge| (0..4).any(|k|
-                cross([corners[k], corners[(k + 1) % 4]], edge).is_some()));
+            let cuts = |rows: &Rows| rows.edges(bounds).any(|edge| geom::ring_contains(&corners, edge[0])
+                || (0..4).any(|k| cross([corners[k], corners[(k + 1) % 4]], edge).is_some()));
             let hits = |rows: &Rows| rows.contains(corners[0]) || cuts(rows);
             if hits(self.asphalt) { return false; }
             if let Some(outline) = self.outline {

@@ -42,6 +42,7 @@ fn only_positive_evidence_can_put_a_roof_on_a_surface_road() {
         ("tunnel=no avalanche_protector:left=open", 0., false),
         ("tunnel=yes avalanche_protector:left=open", 0., false),
         ("tunnel=avalanche_protector covered=no", 0.15, false),
+        ("tunnel=avalanche_protector avalanche_protector=closed", 0.15, false),
         ("tunnel=avalanche_protector avalanche_protector:both=open", 0.15, false),
         ("covered=yes name=Galerie", 0.15, false),
         ("bridge=yes layer=1", 0.15, false),
@@ -119,6 +120,16 @@ fn ground_supports_follow_each_triangle_and_stop_at_a_drop() {
 fn merged_asphalt_does_not_put_columns_in_the_next_carriageway() {
     let (inputs, roads, ground) = site(&[(OPEN, -60, 60, 0), ("", 60, -60, 8)], 0.);
     assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
+}
+
+#[test]
+fn a_median_must_fit_both_rows_of_supports_including_the_shoulders() {
+    for (width, shoulder, y, expected) in [(7.25, "no", 8, 0), (7.25, "both", 9, 0), (7., "both", 9, 2)] {
+        let tags = format!("{OPEN} width={width} shoulder={shoulder}");
+        let (inputs, roads, ground) = site(&[(&tags, -60, 60, 0), (&tags, 60, -60, y)], 0.);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        assert_eq!(g.shelters().len(), expected);
+    }
 }
 
 #[test]
