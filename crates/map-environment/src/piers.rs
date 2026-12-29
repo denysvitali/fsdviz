@@ -51,7 +51,7 @@ fn eligible(inputs: &Inputs, roads: &Roads, deck: &Deck) -> bool {
 
 /// Even a mapped location must pass the fit checks. Small closed
 /// outlines are sometimes imported as lines.
-fn mapped(f: &Feature) -> Option<(Id, P)> {
+fn mapped(f: &Feature) -> Option<(&Feature, P)> {
     if !f.is("bridge:support", "pier") { return None; }
     let centre = |a: &Polygon| {
         // The same narrow pier can have a much larger bounding box
@@ -68,7 +68,7 @@ fn mapped(f: &Feature) -> Option<(Id, P)> {
             centre(&Polygon::new(vec![n.iter().map(|n| n.1).collect()]))?,
         _ => return None,
     };
-    Some((f.id, p))
+    Some((f, p))
 }
 
 /// Split at the actual unit edges before counting spans. The first and
@@ -108,16 +108,29 @@ struct Span<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Support {
-    Mapped(Id),
+enum Support<'a> {
+    Mapped(&'a Feature),
     Blade,
     Column,
+}
+
+impl Support<'_> {
+    /// Measure a mapped blade across the deck, never along the map axes.
+    fn half_width(self, p: P, across: P) -> Option<f64> {
+        let Self::Mapped(f) = self else { return None };
+        let side = |q: P| (q - p).dot(across).abs();
+        match &f.geometry {
+            Geometry::Area(a) => a.rings.first()?.iter().copied().map(side).reduce(f64::max),
+            Geometry::Line(n) => n.iter().map(|&(_, q)| side(q)).reduce(f64::max),
+            Geometry::Point(_) => None,
+        }
+    }
 }
 
 impl Span<'_> {
     /// The cap must fit as well as the shaft. Nothing can straddle the
     /// unit boundary, including two different placements on either side.
-    fn fit(&self, p: P, placed: &Points, support: Support) -> Option<[Platform; 2]> {
+    fn fit(&self, p: P, placed: &Points, support: Support<'_>) -> Option<[Platform; 2]> {
         let frame = &self.inputs.frame;
         let m = frame.metre(p);
         if p.abs().max_element() + MIN_SPACING * 0.5 * m >= frame.side / 2.
@@ -136,7 +149,8 @@ impl Span<'_> {
         // under wider or higher decks, leaving a short bearing cap.
         let (depth, across) = if column { (0.54 * m, 0.54 * m) } else {
             let depth = (0.87 + 0.012 * height) * m;
-            let across = (road.width * 0.17).clamp(1.25 * m, 2.65 * m).max(depth + 0.2 * m);
+            let width = support.half_width(p, along.perp()).unwrap_or(road.width * 0.17);
+            let across = width.clamp(1.25 * m, 2.65 * m).max(depth + 0.2 * m);
             (depth, across)
         };
         // With a bevel of half the depth, these are the farthest
@@ -168,7 +182,7 @@ impl Span<'_> {
         let top = highest + 0.12;
         if !low.is_finite() || high - low > 1.8 || lowest - high < 3. || top - lowest > 0.38 { return None; }
 
-        let id = if let Support::Mapped(id) = support { id } else {
+        let id = if let Support::Mapped(f) = support { f.id } else {
             let (lat, lon) = frame.unproject(p);
             Id::derived("motorway pier", lat, lon)
         };
@@ -186,7 +200,7 @@ impl Span<'_> {
     /// A low beam can run nearly along a street in a cutting. If there's
     /// a continuous clear verge beyond its walk, line up slender columns
     /// there. Restrict this to a single bay and a mapped beam footprint.
-    fn row(&self, p: P, placed: &Points, known: &[(Id, P)]) -> Option<Vec<(P, [Platform; 2])>> {
+    fn row(&self, p: P, placed: &Points, known: &[(&Feature, P)]) -> Option<Vec<(P, [Platform; 2])>> {
         let m = self.inputs.frame.metre(p);
         if geom::length(&self.deck.line) >= 2.5 * BAY * m || self.deck.height(p) - SLAB - self.ground.at(p) > 8.
             || known.iter().any(|&(_, q)| p.distance(q) < (BAY + 12.) * m) { return None; }
@@ -233,8 +247,8 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, env: &mut E
     let mut placed = Points::default();
     for (i, deck) in spans {
         let span = Span { deck, index: i as u32, room: &room, inputs, roads, ground };
-        for &(id, p) in &known {
-            if let Some(parts) = span.fit(p, &placed, Support::Mapped(id)) {
+        for &(feature, p) in &known {
+            if let Some(parts) = span.fit(p, &placed, Support::Mapped(feature)) {
                 placed.push(p, span.index);
                 env.platforms.extend(parts);
             }

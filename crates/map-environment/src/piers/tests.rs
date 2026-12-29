@@ -175,7 +175,9 @@ fn mapped_positions_take_precedence_but_never_override_a_conflict() {
 
 #[test]
 fn the_same_pier_mapped_as_a_ring_and_an_area_only_stands_once() {
-    let (mut inputs, roads, ground) = span();
+    let (mut inputs, mut roads, ground) = span();
+    let deck = &mut roads.decks[0];
+    deck.outline = band(deck.line[0], *deck.line.last().unwrap(), 11.);
     let p = P::X * 8.;
     // Less than 10 m corner to corner, but over 12 m across the
     // axis-aligned bounds. Both encodings must give the same centre.
@@ -192,6 +194,11 @@ fn the_same_pier_mapped_as_a_ring_and_an_area_only_stands_once() {
     let here: Vec<_> = all.iter().filter(|part| part.polygon.centroid().distance(p) < BAY - 0.1).collect();
     assert_eq!(here.len(), 2);
     assert!(here.iter().all(|part| part.id == inputs.features[1].id && part.polygon.contains(p)));
+    let [lo, hi] = here[1].polygon.bounds();
+    assert!(hi.y - lo.y > 5.);
+    // Clear of a narrow post, within the margin of this wider cap.
+    inputs.features.insert(0, feature(8, "barrier=wall", Geometry::Point(p + P::Y * 3.9)));
+    assert!(parts(&inputs, &roads, &ground).iter().all(|part| part.polygon.centroid().distance(p) >= BAY - 0.1));
 }
 
 #[test]
