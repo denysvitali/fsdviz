@@ -47,7 +47,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
     let asphalt = Segments::of(frame, &roads.asphalt);
     let (buildings, mut notes) = buildings::build(inputs, roads, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
     let (water, shore) = land::water(inputs, ground);
-    edges::banks(inputs, &shore, ground);
+    edges::banks(inputs, &shore, &asphalt, ground);
     let land = land::land(inputs, roads);
     let mut solids = Segments::new(frame);
     for (i, b) in buildings.iter().enumerate() { solids.area(&b.polygon.rings, i as u32); }

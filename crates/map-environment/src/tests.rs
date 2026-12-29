@@ -276,6 +276,21 @@ fn a_lake_is_as_high_in_the_next_unit() {
 }
 
 #[test]
+fn raising_a_bank_preserves_the_grade_at_the_bridge() {
+    let mut inputs = fixture::town();
+    inputs.terrain.heights.fill(401.);
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    ground.heights.fill(400.);
+    let bank = Shape::from(Polygon::rectangle([P::new(1., -80.), P::new(60., 80.)]));
+    let road = Shape::from(Polygon::rectangle([P::new(-60., -4.), P::new(1., 4.)]));
+    edges::banks(&inputs, &bank, &Segments::of(&inputs.frame, &road), &mut ground);
+    for y in [-3., 0., 3.] {
+        assert!((ground.at(P::new(1., y)) - 400.).abs() < 1e-6);
+    }
+    assert!(ground.at(P::new(1., 40.)) > 400.9);
+}
+
+#[test]
 fn the_bank_of_a_sloping_river_ignores_internal_height_steps() {
     let mut inputs = fixture::town();
     inputs.features.clear();

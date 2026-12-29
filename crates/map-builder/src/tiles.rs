@@ -123,33 +123,6 @@ fn approach_overlap(asphalt: &Shape, decks: &[map_core::Deck], ground: &Ground) 
     Shape::union(overlaps)
 }
 
-/// Join the two levels across the width of the abutment. A bank can
-/// stand slightly above the deck on one side and below it on the other.
-fn join_bank(out: &mut Builder, local: &Local, surface: &Surface, deck: &map_core::Deck, part: &Shape, approach: &Rows, paint: bool) {
-    for ring in part.0.iter().flat_map(|p| &p.rings) {
-        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-            let middle = (a + b) / 2.;
-            let inside = (b - a).normalize_or_zero().perp();
-            // Only an actual transition from the deck to paved ground,
-            // never a tile cut or an edge along the side of the road.
-            if !approach.contains(middle - inside * 0.03) || deck.asphalt.contains(middle - inside * 0.03)
-                || !deck.asphalt.contains(middle + inside * 0.03) { continue; }
-            let station = map_core::geom::project(&deck.line, middle).0;
-            if station.min(map_core::geom::length(&deck.line) - station) > 0.3 { continue; }
-            if (surface.at(middle) - deck.height(middle)).abs() >= 1.5 { continue; }
-            for edge in crate::drape::stations(surface, a, b).windows(2) {
-                let span = [edge[0], edge[1]];
-                let bank = span.map(|p| surface.at(p));
-                let top = span.map(|p| deck.height(p));
-                // Offset paint towards the exposed face of the joint.
-                let shift = if paint { inside * (bank[0] + bank[1] - top[0] - top[1]).signum() * PAINT } else { P::ZERO };
-                let lift = if paint { PAINT } else { 0. };
-                solid::wall(out, local, span.map(|p| p + shift), bank.map(|h| h + lift), top.map(|h| h + lift), 0);
-            }
-        }
-    }
-}
-
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
         let pools = Pools::place(inputs, environment);
@@ -224,14 +197,10 @@ impl<'a> World<'a> {
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, |p| if walks.contains(p) { RAISED } else { 0. });
-        let approach = Rows::new(&cover.ground[1].2);
         let area = local.shape();
-        for (deck, open) in self.roads.decks.iter().zip(&self.hoods) {
-            solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks, &self.roads.asphalt);
-            if deck.structure == Structure::Bridge && map_core::geom::overlaps(deck.asphalt.bounds(), local.bounds) {
-                join_bank(mesh(&mut meshes, Material::Asphalt), &local, &surface, deck, &area.and(&deck.asphalt), &approach, false);
-            }
-        }
+        let pavement: Vec<_> = self.roads.decks.iter().zip(&self.hoods).map(|(deck, open)| {
+            solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks, &self.roads.asphalt)
+        }).collect();
         for paint in &self.markings.paint {
             if !map_core::geom::overlaps(paint.polygon.bounds(), local.bounds) { continue; }
             let part = area.and(&paint.polygon.clone().into());
@@ -239,11 +208,12 @@ impl<'a> World<'a> {
             let out = mesh(&mut meshes, paint.material);
             // Neighbouring pigments must not share vertices at a seam.
             if paint.rgb != 0 { out.edge(); }
-            self.lay(out, &local, &surface, deck, &part, paint.rgb);
-            if paint.rgb != 0 { out.edge(); }
-            if let Some(deck) = deck.filter(|d| d.structure == Structure::Bridge) {
-                join_bank(out, &local, &surface, deck, &part, &approach, true);
+            if let Some(i) = paint.deck.filter(|_| deck.is_some_and(|d| d.structure == Structure::Bridge)) {
+                pavement[i].paint(out, &local, &part, PAINT, paint.rgb);
+            } else {
+                self.lay(out, &local, &surface, deck, &part, paint.rgb);
             }
+            if paint.rgb != 0 { out.edge(); }
         }
         for tram in &self.trams {
             let out = mesh(&mut meshes, Material::Rail);
@@ -815,16 +785,22 @@ mod tests {
         let triangles = faces(&world, id);
         for i in 0..60 {
             let x = 59.05 + i as f64 * 0.1;
-            let z = if x < 60. { 0.035 } else { 0. };
             let ray = |h| DVec3::new(x, 30., h);
-            let visible = |kind| triangles.iter().any(|(m, f)| *m == kind && hit(ray(1.), ray(z + 0.005), *f));
-            assert!(visible(Material::PaintWhite) && !visible(Material::Asphalt), "shaft at {x}");
+            let top = |kind| triangles.iter().filter(|(m, f)| *m == kind && hit(ray(1.), ray(-1.), *f))
+                .map(|(_, [a, b, c])| {
+                    let n = (*b - *a).cross(*c - *a);
+                    n.dot(*a - ray(0.)) / n.z
+                }).reduce(f64::max).unwrap();
+            let gap = top(Material::PaintWhite) - top(Material::Asphalt);
+            assert!((gap - PAINT).abs() < 0.002, "shaft at {x}, gap {gap}");
         }
-        // From the deck the exposed lip must also be closed, including
-        // the face of the white stripe where it crosses the joint.
-        for (material, y) in [(Material::Asphalt, 31.), (Material::PaintWhite, 30.)] {
-            let ray = |x| DVec3::new(x, y, 0.023);
-            assert!(triangles.iter().any(|(m, f)| *m == material && hit(ray(60.1), ray(59.9), *f)));
+        // The joint must be level, without a vertical patch between
+        // disconnected paint surfaces.
+        for (material, z) in [(Material::Asphalt, 0.035), (Material::PaintWhite, 0.035 + PAINT)] {
+            let seam: Vec<_> = triangles.iter().filter(|(m, _)| *m == material).flat_map(|(_, face)| face)
+                .filter(|v| (v.x - 60.).abs() < 0.01).collect();
+            assert!(!seam.is_empty());
+            assert!(seam.iter().all(|v| (v.z - z).abs() < 0.001));
         }
         ground.heights.fill(-5.);
         assert!(approach_overlap(&roads.asphalt, &roads.decks, &ground).is_empty());

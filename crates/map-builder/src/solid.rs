@@ -609,25 +609,75 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
     }
 }
 
-pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, decks: &[Deck], approach: &Shape) {
+/// Keep the actual planes of the carriageway for markings. Re-evaluating
+/// a curved profile on an arrow's own vertices gives a different surface.
+#[derive(Default)]
+pub struct Pavement(Vec<([P; 3], [f64; 3])>);
+
+impl Pavement {
+    pub fn paint(&self, out: &mut Builder, local: &Local, shape: &Shape, lift: f64, rgb: u32) {
+        let area = shape.bounds();
+        for &(triangle, heights) in &self.0 {
+            if !geom::overlaps(area, bounds(&triangle)) { continue; }
+            let [a, b, c] = triangle;
+            let (u, v) = (b - a, c - a);
+            let det = u.perp_dot(v);
+            if det.abs() < 1e-9 { continue; }
+            let at = |p: P| {
+                let s = (p - a).perp_dot(v) / det;
+                let t = u.perp_dot(p - a) / det;
+                let [ha, hb, hc] = heights;
+                local.at(p, ha + s * (hb - ha) + t * (hc - ha) + lift)
+            };
+            for part in shape.and(&Polygon::new(vec![triangle.to_vec()]).into()).0 {
+                let (points, faces) = part.triangulate();
+                for f in faces { out.tinted_fan(true, &f.map(|i| points[i as usize]), at, rgb); }
+            }
+        }
+    }
+}
+
+pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, decks: &[Deck], approach: &Shape) -> Pavement {
+    let mut pavement = Pavement::default();
     let tile = local.shape();
     let outline = deck.outline.and(&tile);
-    if outline.is_empty() { return; }
+    if outline.is_empty() { return pavement; }
     let asphalt = deck.asphalt.and(&outline);
     let step = surface.step();
+    // Meet the bank at the very same vertices as its terrain grid. Only
+    // match ends with a paved continuation on this level.
+    let ends: Vec<_> = if deck.structure == Structure::Bridge {
+        [0., length(&deck.line)].into_iter().filter_map(|s| {
+            let (p, along) = geom::at(&deck.line, s)?;
+            let inward = if s == 0. { along } else { -along };
+            (approach.contains(p - inward * 0.25) && (surface.at(p) - deck.height(p)).abs() < 0.75).then_some((p, inward))
+        }).collect()
+    } else { vec![] };
+    let height = |p: P| {
+        let h = deck.height(p);
+        if ends.iter().any(|&(end, inward)| (p - end).dot(inward).abs() < 0.01)
+            && (surface.at(p) - h).abs() < 0.75 { surface.at(p) } else { h }
+    };
     let flat = |out: &mut Builder, shape: &Shape, raise: f64, up: bool| {
         out.edge();
         cells(shape, local.rim, step, &mut |piece| {
-            out.fan(up, piece, |p| local.at(p, deck.height(p) + raise));
+            out.fan(up, piece, |p| local.at(p, height(p) + raise));
         });
     };
     let walk = outline.minus(&asphalt);
-    flat(mesh(meshes, Material::Asphalt), &asphalt, 0., true);
+    let road = mesh(meshes, Material::Asphalt);
+    road.edge();
+    cells(&asphalt, local.rim, step, &mut |piece| {
+        let points = [piece[0], piece[1], piece[2]];
+        let levels = points.map(height);
+        road.fan(true, piece, |p| local.at(p, height(p)));
+        if deck.structure == Structure::Bridge { pavement.0.push((points, levels)); }
+    });
     flat(mesh(meshes, Material::Paving), &walk, KERB, true);
     // Tiny differences between the two end caps can leave a sliver
     // across the lanes. Only a real strip of sidewalk has a kerb.
     let sidewalk = |a: P, b: P| walk.contains((a + b) / 2. + (b - a).normalize_or_zero().perp() * 0.03);
-    curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [deck.height(p), deck.height(p) + KERB]);
+    curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [height(p), height(p) + KERB]);
     // The ends stay open for traffic.
     let sides: Vec<[P; 2]> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
     let run = |emit: &mut dyn FnMut(P, P)| {
@@ -639,7 +689,10 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
             }
         }
     };
-    if deck.structure == Structure::Tunnel { return bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], &sides); }
+    if deck.structure == Structure::Tunnel {
+        bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], &sides);
+        return pavement;
+    }
     flat(mesh(meshes, Material::Concrete), &outline, -SLAB, false);
     // One bridge has no edge where its decks meet.
     let bounds = deck.outline.bounds();
@@ -677,6 +730,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
             block(rail, local, [a, b], (b - a).normalize().perp() * 0.02, h.map(|h| h + 0.45), h.map(|h| h + 0.52));
         }
     });
+    pavement
 }
 
 #[cfg(test)]

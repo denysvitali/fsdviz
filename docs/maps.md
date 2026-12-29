@@ -242,6 +242,15 @@ mise exec -- cargo run --release -p map-explorer --bin map-shot -- --maps "$STOR
   --at 45.953695,8.957443,280.8,99,-12 --out /tmp/causeway.png
 ```
 
+At the Cassarate bridge, inspect the white straight arrow and lane divider where the approach meets the deck. Both should run straight through the joint from either direction. A height step here can hide part of the shaft even when the paint looks continuous from above.
+
+```sh
+mise exec -- cargo run --release -p map-explorer --bin map-shot -- --maps "$STORE" \
+  --at 46.005744,8.960661,292.5,57,-40 \
+  --at 46.0056508,8.9603757,312.3,56.7,-31.6 \
+  --at 46.005871,8.961031,290,262,-24 --out /tmp/cassarate.png
+```
+
 ### Controls
 
 | | Keys and mouse | Touch |

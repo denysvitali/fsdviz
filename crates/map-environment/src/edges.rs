@@ -17,7 +17,7 @@ const PLANKS: u32 = 0x8b7a67;
 
 /// Lifts the ground just off a shore to the height of its bank: the grid is
 /// coarser than a quay, which would become a slope.
-pub fn banks(inputs: &Inputs, footprint: &Shape, ground: &mut Ground) {
+pub fn banks(inputs: &Inputs, footprint: &Shape, asphalt: &Segments, ground: &mut Ground) {
     if footprint.is_empty() { return; }
     let shore = Segments::of(&inputs.frame, footprint);
     let reach = ground.step * 1.5;
@@ -26,6 +26,9 @@ pub fn banks(inputs: &Inputs, footprint: &Shape, ground: &mut Ground) {
         let Some((q, _, d)) = shore.nearest(p, reach) else { continue };
         let wet = shore.contains(p);
         if !wet && d > 2.5 { continue; }
+        // One grid node supports triangles up to a diagonal away. Lifting
+        // any of them after road grading can put a step across a bridge.
+        if asphalt.within(p, ground.step * std::f64::consts::SQRT_2) { continue; }
         let Some(land) = (if wet { q - p } else { p - q }).try_normalize() else { continue };
         let [near, far] = [2.5, 4.5].map(|s| inputs.terrain.at(q + land * s));
         let (Some(near), Some(far)) = (near, far) else { continue };
