@@ -115,6 +115,20 @@ fn the_wire_reaches_under_the_shoulder_without_following_a_false_terrain_step() 
 }
 
 #[test]
+fn fitting_one_bridge_does_not_resample_a_distant_clear_one_on_the_same_way() {
+    let (_, mut roads, ground) = crossing();
+    roads.decks[0].outline = strip(-110., -70.);
+    roads.decks[0].heights.fill(406.25);
+    let west = lines(&roads, &ground);
+    assert!(west.iter().any(|w| w.kind == WireKind::Contact && w.heights.iter().any(|&h| h < CONTACT)));
+    let mut far = roads.decks[0].clone();
+    far.outline = strip(50., 110.);
+    far.heights.fill(415.);
+    roads.decks.push(far);
+    assert_eq!(lines(&roads, &ground), west);
+}
+
+#[test]
 fn a_lowered_wire_meets_its_other_half_across_a_change_of_tile_scale() {
     let (inputs, roads, _) = crossing();
     let north = inputs.frame;

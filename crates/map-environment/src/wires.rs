@@ -182,7 +182,8 @@ impl<'a> Crossings<'a> {
             if length < 1e-6 { continue; }
             let dir = (b - a) / length;
             let mut spans = vec![];
-            for bridge in near.iter().filter(|b| overlaps(b.bounds, bounds(edge))) {
+            let area = bounds(edge);
+            for bridge in near.iter().filter(|b| overlaps(b.bounds, area)) {
                 for part in bridge.shadow().clip(edge, true) {
                     // The overlay grid can move an endpoint a fraction
                     // of a millimetre. Avoid tiny duplicate pieces.
@@ -213,32 +214,44 @@ impl<'a> Crossings<'a> {
             cuts.sort_unstable_by(f64::total_cmp);
             cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-5);
             let (start, end) = (floor(a), floor(b));
-            for s in cuts.windows(2) {
-                let mid = (s[0] + s[1]) / 2.;
-                let mut next = Knot::new(if s[1] == length { b } else { a + dir * s[1] });
-                let prev = path.last_mut().unwrap();
-                for &(_, _, bridge) in spans.iter().filter(|&&(l, r, _)| l <= mid && mid <= r) {
-                    let room = |t: f64| {
-                        let p = a + dir * t;
-                        let level = floor(p);
-                        // An elevated tram or rail line can be carried by
-                        // this very span, or pass over a lower road.
-                        if base != WireBase::Ground && bridge.deck.height(p) <= level + 1. { return (level, f64::INFINITY, false); }
-                        let ceiling = bridge.ceiling(self.ground, p);
-                        // The builder interpolates absolute wire heights,
-                        // even when the ground dips between two nodes.
-                        let chord = start + (end - start) * t / length;
-                        (level, ceiling - level, ceiling < chord + nominal)
-                    };
-                    let [(lo, left, hit_l), (hi, right, hit_r)] = [s[0], s[1]].map(room);
-                    changed |= hit_l || hit_r || left.min(right) < LOW;
-                    if left.min(right) < LOW { prev.stop = true; }
-                    else {
-                        prev.limit(lo, left);
-                        next.limit(hi, right);
+            let first = path.len() - 1;
+            let original = path[first];
+            path.extend(cuts[1..].iter().map(|&s| Knot::new(if s == length { b } else { a + dir * s })));
+            let mut affected = false;
+            for (l, r, bridge) in spans {
+                // Sample each station only once per slab. At an entry or
+                // exit a low ceiling applies only on the covered side.
+                let mut previous = None;
+                for (i, &s) in cuts.iter().enumerate() {
+                    if s < l - 1e-5 || s > r + 1e-5 { continue; }
+                    let p = path[first + i].p;
+                    let level = floor(p);
+                    // A tram or a railway can run on this very span, or
+                    // pass over a lower road.
+                    let ceiling = if base != WireBase::Ground && bridge.deck.height(p) <= level + 1. {
+                        f64::INFINITY
+                    } else { bridge.ceiling(self.ground, p) };
+                    let room = ceiling - level;
+                    // The mesh interpolates absolute wire altitudes, even
+                    // when the ground dips between the two original points.
+                    affected |= ceiling < start + (end - start) * s / length + nominal || room < LOW;
+                    if let Some((bed, left)) = previous {
+                        let j = first + i;
+                        if room.min(left) < LOW { path[j - 1].stop = true; }
+                        else {
+                            path[j - 1].limit(bed, left);
+                            path[j].limit(level, room);
+                        }
                     }
+                    previous = Some((level, room));
                 }
-                path.push(next);
+            }
+            // A low crossing far along this way may be known to only one
+            // of two units. Keep every already-clear chord exactly as it was.
+            if affected { changed = true; }
+            else {
+                path.truncate(first);
+                path.extend([original, Knot::new(b)]);
             }
         }
         changed.then_some(path)
