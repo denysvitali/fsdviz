@@ -121,12 +121,16 @@ impl Ramps {
     }
 }
 
+fn basement_level(level: &str) -> bool {
+    level.parse::<f64>().is_ok_and(|l| l.is_finite() && l < 0.)
+}
+
 /// Tube walls across a basement's aisles would block all its crossings.
 /// A negative layer may also be a street underpass. Require an actual
 /// floor number or the entire aisle inside an underground parking area.
 fn basement(f: &Feature, nodes: &[(u64, P)], areas: &[([P; 2], Shape)]) -> bool {
     if !f.is("service", "parking_aisle") || !f.is("tunnel", "yes") { return false; }
-    if f.tag("level").and_then(|s| s.parse::<f64>().ok()).is_some_and(|x| x.is_finite() && x < 0.) { return true; }
+    if f.tag("level").is_some_and(basement_level) { return true; }
     areas.iter().any(|([lo, hi], area)| {
         if !nodes.iter().all(|n| n.1.cmpge(*lo).all() && n.1.cmple(*hi).all()) { return false; }
         let line: Vec<_> = nodes.iter().map(|n| n.1).collect();
@@ -142,7 +146,10 @@ fn basement_circle(inputs: &Inputs, f: &Feature, nodes: &[(u64, P)]) -> bool {
     let Some(layer) = f.tag("layer").filter(|s| s.parse::<i32>().is_ok_and(|l| l < 0)) else { return false };
     let headroom = |g: &Feature| g.tag("maxheight").and_then(|h| tags::metres(h, 1.5, 2.6));
     let Some(height) = headroom(f) else { return false };
-    let same = |g: &Feature| g.is("layer", layer) && headroom(g) == Some(height);
+    // Layer orders overlapping roads. A mapped floor is separate evidence.
+    let level = f.tag("level");
+    if level.is_some_and(|l| !basement_level(l)) { return false; }
+    let same = |g: &Feature| g.is("layer", layer) && g.tag("level") == level && headroom(g) == Some(height);
     let aisle = |g: &Feature| g.is("service", "parking_aisle") && g.is("tunnel", "yes") && same(g);
     if !aisle(f) { return false; }
     let ring: Vec<_> = nodes.iter().map(|n| n.1).collect();
@@ -361,6 +368,24 @@ mod tests {
         }
         inputs.features.retain(|f| f.id != south);
         assert!(indoor(&inputs).is_empty());
+    }
+
+    #[test]
+    fn matching_layers_do_not_overrule_floor_numbers() {
+        for (floor, marker, arm, expected) in [
+            ("-1", "-1", "-1", true), ("-1", "-2", "-1", false),
+            ("-1", "-1", "-2", false), ("0", "0", "0", false),
+        ] {
+            let mut inputs = fixture::town();
+            inputs.features.clear();
+            let aisle = "highway=service service=parking_aisle tunnel=yes layer=-1 maxheight=2.2";
+            let circle = way(&mut inputs, &format!("{aisle} junction=roundabout level={floor}"),
+                &[[0., -6.], [6., 0.], [0., 6.], [-6., 0.], [0., -6.]]);
+            way(&mut inputs, &format!("{aisle} level={floor}"), &[[0., -50.], [0., -6.]]);
+            way(&mut inputs, &format!("{aisle} level={arm}"), &[[0., 6.], [0., 50.]]);
+            add(&mut inputs, &format!("amenity=parking parking=underground layer=-1 maxheight=2.2 level={marker}"), Geometry::Point(P::ZERO));
+            assert_eq!(indoor(&inputs).contains(&circle), expected, "{floor} {marker} {arm}");
+        }
     }
 
     #[test]
