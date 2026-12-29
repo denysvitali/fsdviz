@@ -1,4 +1,5 @@
 //! Ways cut into roads between shared nodes, with bends as they are driven.
+mod abutments;
 use crate::index::Index;
 use crate::tags;
 use map_core::{geom, Country, Evidence, Frame, Geometry, Inputs, Polygon, Road, Structure, P};
@@ -151,6 +152,7 @@ pub fn build(inputs: &Inputs) -> Network {
     survey(inputs, &mut net);
     room(inputs, &mut net);
     dual(&mut net, &assumed);
+    abutments::fit(&mut net);
     net
 }
 

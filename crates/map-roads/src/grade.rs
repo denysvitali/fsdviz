@@ -460,7 +460,10 @@ impl Profile {
             let more = beside.0.into_iter().filter(|p| p.area() > 0.05 * self.frame.metre(p.rings[0][0]).powi(2)).flat_map(|piece| {
                 let [lo, hi] = piece.bounds();
                 let near = |i: usize| self.samples[i].at.cmpge(lo - 20.).all() && self.samples[i].at.cmple(hi + 20.).all();
-                let others = self.bands(|i| near(i) && sunk.cut[i] != Some(id), 0.);
+                // A butt cap stops exactly on the abutment. Leave a
+                // little room beyond it or closing the outline can
+                // pull the bridge end down to the road below.
+                let others = self.bands(|i| near(i) && sunk.cut[i] != Some(id), 0.).buffer(0.2);
                 ground.cuts.iter().enumerate().filter(|c| c.0 != k).fold(Shape::from(piece).minus(&others), |s, c| s.minus(&c.1.shape)).0
             }).collect::<Vec<_>>();
             if more.is_empty() { continue; }
