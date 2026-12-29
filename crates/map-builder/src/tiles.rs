@@ -1028,15 +1028,17 @@ mod tests {
         };
         env.props = vec![lamp(Model::LampSuspended, 400.), lamp(Model::Lamp, 400.), lamp(Model::Lamp, 392.)];
         let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let check_lamps = |made: &RenderTile| {
+            let heights = |model| made.instances.iter().filter(|i| i.model == model as i32)
+                .flat_map(|i| i.decode().unwrap()).map(|p| p.height).collect::<Vec<_>>();
+            assert_eq!(heights(Model::LampSuspended), [5180]);
+            assert_eq!(heights(Model::Lamp), [7000]);
+        };
+        check_lamps(&world.overview());
         let mut triangles = vec![];
         for id in town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), [P::new(-2., 75.), P::new(35., 85.)])) {
             let made = world.detail(id);
-            if world.frame_of(id).owns(P::new(10., 80.)) {
-                let heights = |model| made.instances.iter().filter(|i| i.model == model as i32)
-                    .flat_map(|i| i.decode().unwrap()).map(|p| p.height).collect::<Vec<_>>();
-                assert_eq!(heights(Model::LampSuspended), [5180]);
-                assert_eq!(heights(Model::Lamp), [7000]);
-            }
+            if world.frame_of(id).owns(P::new(10., 80.)) { check_lamps(&made); }
             triangles.extend(decoded(&made, town.frame.bounds(id)));
         }
         let hits = |a, b| triangles.iter().filter_map(|(m, t)| hit(a, b, *t).then_some(*m)).collect::<Vec<_>>();
@@ -1106,6 +1108,40 @@ mod tests {
                 }
                 let post = hits(p.extend(401.5), (p - axis.perp() * 7.).extend(401.5));
                 assert_eq!(post, [Material::Concrete; 2], "post at {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_signed_gallery_on_a_bridge_keeps_the_rails_on_both_approaches() {
+        let bridge = "bridge=yes layer=1";
+        let middle = format!("{bridge} tunnel=avalanche_protector avalanche_protector:left=open oneway=-1 maxheight=5.6");
+        let town = gallery_town(&[
+            (bridge, [[-60, 80], [-20, 80]]), (&middle, [[20, 80], [-20, 80]]), (bridge, [[20, 80], [60, 80]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        assert_eq!(roads.decks.len(), 1);
+        roads.decks[0].heights.fill(400.);
+        ground.heights.fill(394.);
+        ground.cuts.clear();
+        let marks = Markings::default();
+        let mut env = Environment::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let area = [P::new(-36., 70.), P::new(36., 90.)];
+        let tiles = town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area));
+        let tris: Faces = tiles.flat_map(|id| faces(&world, id)).collect();
+        let hits = |a, b| tris.iter().filter_map(|(m, t)| hit(a, b, *t).then_some(*m)).collect::<Vec<_>>();
+        for x in [-35.2_f64, -20.13, -19.8, -10.7, 10.7, 19.8, 20.13, 35.2] {
+            let covered = x.abs() < 20.;
+            for side in [-1., 1.] {
+                let rail = hits(DVec3::new(x, 80., 400.94), DVec3::new(x, 80. + 9. * side, 400.94));
+                assert_eq!(rail.contains(&Material::Metal), !covered, "rail at {x} on side {side}");
+            }
+            for y in [76.35, 80.2, 83.65] {
+                let p = P::new(x, y);
+                assert!(hits(p.extend(400.1), p.extend(405.7)).is_empty(), "traffic at {p}");
+                assert_eq!(hits(p.extend(405.7), p.extend(405.9)).contains(&Material::TunnelLining), covered, "soffit at {p}");
+                assert_eq!(hits(p.extend(406.3), p.extend(406.5)).contains(&Material::Concrete), covered, "roof at {p}");
             }
         }
     }
