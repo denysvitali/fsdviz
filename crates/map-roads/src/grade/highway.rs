@@ -213,6 +213,7 @@ impl Profile {
         if self.runs.is_empty() { return; }
         self.reserve_lanes(ground, sunk);
         let mut mesh = Mesh::default();
+        let mut fitted = Vec::new();
         for &Run { a, b, .. } in &self.runs {
             let (start, end) = (&self.samples[a], &self.samples[b]);
             let Some(along) = (end.at - start.at).try_normalize() else { continue };
@@ -230,39 +231,29 @@ impl Profile {
                 (lanes - 1, 1. - 1. / f64::from(lanes))
             } else { (1, TRACK) };
             let radius = |s: &super::Sample| if bank { s.half } else { half };
-            // Two parallel cuts can each carry a lane without either
-            // track crossing the step between them. Join across as well.
-            if tracks > 1 && !ground.cuts.is_empty() {
-                for s in [start, end] {
-                    let side = along.perp() * radius(s) * reach;
-                    let line = [s.at - side, s.at + side];
-                    let n = (side.length() * 4. / start.metre).ceil().max(1.) as usize;
-                    let mut last = None;
-                    for t in probes(ground, line, n) {
-                        let p = line[0].lerp(line[1], t);
-                        mesh.follow(ground, p, ground.corners(p).map(|(i, _)| i), &mut last);
-                    }
-                }
-            }
-            let n = (start.at.distance(end.at) / (0.5 * start.metre)).ceil().max(1.) as usize;
-            for side in std::iter::once(0).chain((1..=tracks).flat_map(|i| [-i, i])) {
+            // Each triangle only needs one pair of directional bounds
+            // per run, however many lanes and cross sections visit it.
+            fitted.clear();
+            let mut trace = |line: [P; 2], centre: bool| {
+                let n = (line[0].distance(line[1]) / (0.5 * start.metre)).ceil().max(1.) as usize;
                 let mut last = None;
-                let across = along.perp() * (reach * f64::from(side) / f64::from(tracks));
-                let line = [start, end].map(|s| s.at + across * radius(s));
                 for t in probes(ground, line, n) {
                     let p = line[0].lerp(line[1], t);
                     let triangle = ground.corners(p);
                     let corners = triangle.map(|(i, _)| i);
                     let (cut, repeated) = mesh.follow(ground, p, corners, &mut last);
-                    if t != 1. && repeated { continue; }
+                    let anchor = centre && (t == 0. || t == 1.);
+                    let covered = repeated || fitted.contains(&(cut, corners));
+                    if covered && !anchor { continue; }
                     let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
-                    if side == 0 && (t == 0. || t == 1.) {
+                    if anchor {
                         let i = if t == 0. { a } else { b };
                         let anchor = Constraint::new(ids, triangle.map(|(_, w)| w), levels[i]);
                         if self.hold_down(i) { mesh.ceilings.push(mesh.anchors.len()); }
                         mesh.anchors.push(anchor);
                     }
-                    if repeated { continue; }
+                    if covered { continue; }
+                    fitted.push((cut, corners));
                     // The second and third corners are a grid step from
                     // the first along x and y, both positive or both
                     // negative. Only the absolute rise matters here.
@@ -272,6 +263,17 @@ impl Profile {
                         mesh.slopes.push(Constraint::new(ids, [-axis.x - axis.y, axis.x, axis.y], rise));
                     }
                 }
+            };
+            for side in std::iter::once(0).chain((1..=tracks).flat_map(|i| [-i, i])) {
+                let across = along.perp() * (reach * f64::from(side) / f64::from(tracks));
+                trace([start, end].map(|s| s.at + across * radius(s)), side == 0);
+            }
+            // At a skew bridge end a triangle can enter the lane
+            // between two tracks and touch neither. Fit across both
+            // ends too, joining any cuts that run parallel to the road.
+            for s in [start, end] {
+                let side = along.perp() * radius(s) * reach;
+                trace([s.at - side, s.at + side], false);
             }
         }
         // Side-by-side abutments may differ by only a few centimetres.
@@ -319,7 +321,6 @@ impl Mesh {
         }
         (cut, before == Some(face))
     }
-
 
     // Where two cut rims meet in a lane, either floor can become
     // the lower one during fitting. They must agree there even if
@@ -503,6 +504,31 @@ mod tests {
         assert!(slope(&ground) > 0.3);
         profile.fit_grades(&mut ground, &levels, &sunk);
         assert!(slope(&ground) < 0.1);
+    }
+
+    #[test]
+    fn a_skew_road_end_catches_a_bank_between_the_tracks() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        let along = P::new(0.8, -0.6);
+        let end = P::new(1.25, 0.25);
+        let mut ramp = way(1, "trunk_link", "7", vec![(1, end - 40. * along), (2, end)]);
+        ramp.tags.insert("lanes".into(), "2".into());
+        inputs.features = vec![ramp];
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &ground);
+        let levels = profile.levels();
+        let (sunk, _) = profile.sunk(&levels);
+        // Only the end of the right lane enters the cell southeast
+        // of the origin. Its far corner is on the bank below the road.
+        let lane = end - along.perp() * 1.75;
+        let far = ground.corners(lane)[1].0;
+        ground.heights[far] -= 4.;
+        let slope = |g: &Ground, axis| (g.floor(lane) - g.floor(lane - axis * 0.2)).abs() / 0.2;
+        assert!(slope(&ground, along) > 0.3);
+        profile.fit_grades(&mut ground, &levels, &sunk);
+        assert!(slope(&ground, along) < 0.10);
+        assert!(slope(&ground, along.perp()) < 0.08);
     }
 
     #[test]
