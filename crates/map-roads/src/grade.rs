@@ -152,6 +152,7 @@ impl Profile {
         for (node, arms) in &net.arms {
             let Some(&id) = it.nodes.get(node) else { continue };
             let ground: Vec<_> = arms.iter().filter(|a| net.roads[a.road].structure == Structure::Ground).collect();
+            it.shared_pavement(net, &ground);
             let known: Vec<_> = ground.iter().map(|a| (a.away, tags::rank(&net.roads[a.road].class))).collect();
             let next = |k: usize| {
                 let samples = &it.roads[ground[k].road];

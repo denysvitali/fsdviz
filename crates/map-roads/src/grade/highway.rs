@@ -1,7 +1,11 @@
 //! A terrain sample can be the top of a retaining wall or the ground over
 //! a portal. Keep short ridges out of both the profile and its terrain mesh.
 use super::Profile;
+use crate::graph::{Arm, Network};
 use map_core::{Ground, P};
+
+/// Maximum rise across a carriageway per metre.
+const CROSSFALL: f64 = 0.075;
 
 fn floor(ground: &Ground, p: P) -> Option<usize> {
     ground.cuts.iter().enumerate().filter(|(_, c)| c.contains(p))
@@ -16,6 +20,41 @@ pub(super) struct Run {
 }
 
 impl Profile {
+    /// A ramp may share a lane with the main road long before their
+    /// common node. Walk out along both arms until the pavements part.
+    /// Limit the rise between the two profiles before choosing which
+    /// roads need their own terrain. Never put a wall down a shared lane.
+    pub(super) fn shared_pavement(&mut self, net: &Network, arms: &[&Arm]) {
+        let highway = |arm: &Arm| matches!(crate::tags::kind(&net.roads[arm.road].class), "motorway" | "trunk");
+        let step = |arm: &Arm, k: usize| {
+            let line = &self.roads[arm.road];
+            let at = |j: usize| line[if arm.start { j } else { line.len() - 1 - j }];
+            let i = at(k);
+            (i, (self.samples[i].at - self.samples[at(k - 1)].at).normalize_or_zero())
+        };
+        for (k, &left) in arms.iter().enumerate() {
+            if !highway(left) { continue; }
+            for &right in &arms[..k] {
+                if !highway(right) || left.away.dot(right.away) <= 0. { continue; }
+                let width = (net.roads[left.road].width + net.roads[right.road].width) / 2.;
+                let (mut i, mut j) = (1, 1);
+                while i < self.roads[left.road].len() && j < self.roads[right.road].len() {
+                    let (a, u) = step(left, i);
+                    let (b, v) = step(right, j);
+                    if a == b || u.dot(v) <= 0. { break; }
+                    let along = (u + v).normalize();
+                    let delta = self.samples[a].at - self.samples[b].at;
+                    if delta.perp_dot(along).abs() > width { break; }
+                    self.spans.push(Run { a, b, limit: CROSSFALL * self.apart(a, b) });
+                    // Advance the arm that is behind, or both at a tie.
+                    let offset = delta.dot(along);
+                    if offset <= 0. { i += 1; }
+                    if offset >= 0. { j += 1; }
+                }
+            }
+        }
+    }
+
     /// Only the ends of a span touch the ground. Keep this constraint
     /// separate from the runs that also have to shape the terrain mesh.
     pub fn span(&mut self, from: u64, to: u64, limit: f64) {
@@ -89,7 +128,7 @@ impl Profile {
                     // the first along x and y, both positive or both
                     // negative. Only the absolute rise matters here.
                     let grade = if start.highway || end.highway { 0.09 } else { 0.15 };
-                    for (axis, slope) in [(along, grade), (along.perp(), 0.075)] {
+                    for (axis, slope) in [(along, grade), (along.perp(), CROSSFALL)] {
                         let rise = slope * ground.step / start.metre;
                         mesh.slopes.push(Constraint::new(ids, [-axis.x - axis.y, axis.x, axis.y], rise));
                     }
@@ -200,7 +239,36 @@ impl Constraint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use map_core::{fixture, Geometry};
+    use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind};
+
+    fn way(id: u64, class: &str, width: &str, nodes: Vec<(u64, P)>) -> Feature {
+        Feature {
+            id: Id::new(Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped,
+            tags: [("highway".into(), class.into()), ("width".into(), width.into()), ("oneway".into(), "yes".into())].into(),
+            geometry: Geometry::Line(nodes),
+        }
+    }
+
+    #[test]
+    fn a_ramp_climbs_to_the_shared_lane_before_the_junction() {
+        let mut inputs = fixture::town();
+        inputs.features = vec![
+            way(1, "motorway", "7", vec![(1, P::new(-160., 0.)), (2, P::ZERO)]),
+            way(2, "motorway_link", "3.5", vec![(3, P::new(-160., -14.)), (2, P::ZERO)]),
+        ];
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+        // Both arms on this hillside individually satisfy their grade.
+        // The ramp is still a metre lower where they share a lane.
+        let mut levels: Vec<_> = profile.samples.iter().map(|s| 400. + s.at.y / 2.).collect();
+        profile.limit_grades(&mut levels);
+        let near = |line: &[usize]| {
+            let distance = |i: usize| (profile.samples[i].at.x + 24.).abs();
+            levels[*line.iter().min_by(|&&a, &&b| distance(a).total_cmp(&distance(b))).unwrap()]
+        };
+        assert!((near(&profile.roads[0]) - near(&profile.roads[1])).abs() < 0.3);
+        assert!(levels[profile.node(1).unwrap()] - levels[profile.node(3).unwrap()] > 6.);
+    }
 
     #[test]
     fn a_deep_cut_spreads_its_rise_over_the_full_ramp() {
