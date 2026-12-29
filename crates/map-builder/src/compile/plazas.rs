@@ -163,7 +163,25 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                     }
                 }
             } else {
-                assert!(approach().filter(|p| p.kind == Marking::Arrow && p.material == Material::PaintYellow).count() >= 6);
+                // A row angled across the approach used to jump into the
+                // adjacent lane halfway through the way.
+                for y in [10., 15., 20.] {
+                    assert!(approach().filter(|p| p.kind == Marking::Arrow && p.material == Material::PaintYellow
+                        && ((p.polygon.centroid() - q).dot(dir.perp()) - y).abs() < 1.5).count() >= 3, "missing yellow row at {y} m");
+                }
+            }
+        }
+        if name == "it/a9-grandate" {
+            let fan = roads.toll_fans.iter().find(|f| f.booth == id);
+            let (centre, width) = fan.map_or((q, road.width), |f| (f.centre, f.pitch * f64::from(f.channels)));
+            for colour in [Material::PaintWhite, Material::PaintYellow] {
+                let n = paint.paint.iter().filter(|m| {
+                    let v = m.polygon.centroid() - centre;
+                    m.kind == Marking::Arrow && m.evidence == Evidence::Detected && m.material == colour
+                        && (colour == Material::PaintYellow || m.rgb == 0x248abc)
+                        && (-66. ..-22.).contains(&v.dot(dir)) && v.dot(dir.perp()).abs() < 0.5 * width
+                }).count();
+                assert!(n >= 3, "missing {colour:?} row at {id:?}");
             }
         }
         if name == "it/a9-grandate" && road.lanes == 2 {

@@ -89,7 +89,12 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
     let noses = scene.inputs.photo.as_ref().map_or_else(Vec::new, |photo| noses::paint(photo, canvas, track, road, gate, sign, [near, far]));
     let detections = scene.inputs.photo.as_ref().map(|photo| {
         let mut lines = measured::lines(photo, track, road, gate, sign, [near, far]);
-        let guides = chevrons::paint(photo, canvas, track, road, gate, sign, [near, far]);
+        // Where island tips are visible, keep the chevron detector on
+        // the open approach, clear of repeated yellow equipment.
+        let mut starts: Vec<_> = noses.iter().flatten().map(|n| n.start).collect();
+        starts.sort_by(f64::total_cmp);
+        let apron = if starts.len() >= 3 { near.max(starts[starts.len() / 2] - 1.) } else { near };
+        let guides = chevrons::paint(photo, canvas, track, road, gate, sign, [apron, far]);
         for (strokes, guide) in lines.iter_mut().zip(guides) {
             if let Some(g) = guide { measured::overlay(strokes, g); }
         }

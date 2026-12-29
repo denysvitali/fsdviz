@@ -916,3 +916,44 @@ fn thin_toll_guides_need_pigment_between_repeated_chevrons() {
     }
     assert!(!m.paint.iter().any(|p| p.kind == Marking::Lane && p.rgb != 0 && p.polygon.centroid().y < -5.));
 }
+
+#[test]
+fn faded_toll_rows_stay_in_their_lanes_across_a_skewed_approach() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[149, 149, 143]; 800 * 300];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let d = (700. - (i % 800) as f64) * 0.1;
+        let y = (150. - (i / 800) as f64) * 0.1;
+        // A blue shadow and two isolated yellow marks are not rows.
+        if y < -9. { *pixel = [144, 155, 151]; }
+        for (left, colour) in [(0., [173, 164, 145]), (-5., [144, 155, 151]), (5., [176, 170, 150])] {
+            for tip in [25., 31., 37., 43., 49., 55.] {
+                if left > 0. && tip > 31. || left < 0. && tip == 37. { continue; }
+                let offset = (tip - 24.) * 0.11;
+                let arm = (y - left - offset).abs();
+                if arm < 1.7 && (d - tip - 0.74 * arm).abs() < 0.32 { *pixel = colour; }
+            }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 5, forward: 5, speed: 40, width: 25., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 11);
+    for arrow in arrows {
+        let c = arrow.polygon.centroid();
+        assert_eq!(arrow.evidence, Evidence::Detected);
+        if arrow.material == Material::PaintYellow {
+            assert!(c.y.abs() < 0.5, "yellow drifted to {c:?}");
+        } else {
+            assert_eq!(arrow.rgb, 0x248abc);
+            assert!((c.y + 5.).abs() < 0.5 && (c.x + 37.).abs() > 2., "unobserved blue at {c:?}");
+        }
+    }
+}
