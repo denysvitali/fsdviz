@@ -14,6 +14,7 @@ const GUARD: u32 = 0x9ea5a7;
 struct Door {
     at: P,
     into: P,
+    step: P,
     floor: f64,
 }
 
@@ -30,19 +31,35 @@ impl Door {
                 let into = (at - next).normalize_or_zero();
                 let street = at - into * 2.;
                 if home.contains(street) || !home.contains(at + into * 3.) || !around.streets[0].contains(street) { continue; }
-                let floor = surface.ground.floor(at);
-                if floor + 0.3 >= bottom && floor + 2.5 < top { doors.push(Self { at, into, floor }); }
+                let road = surface.ground.floor(at);
+                let floor = road.max(bottom);
+                if road + 0.3 >= bottom && floor + 2.5 < top { doors.push(Self::fit(home, at, into, floor)); }
             }
         }
         doors
     }
 
+    /// An approach can meet the garage at a corner. Turn the whole
+    /// recess together so the jambs stay in the building and the
+    /// ceiling joins across all facets of the driveway end.
+    fn fit(home: &Shape, at: P, into: P, floor: f64) -> Self {
+        let straight = Self { at, into, step: into * 3., floor };
+        let edges: Vec<_> = home.0.iter().flat_map(|p| &p.rings).flat_map(|r| {
+            r.iter().enumerate().map(move |(i, &p)| [p, r[(i + 1) % r.len()]])
+        }).filter(|&ends| straight.faces(ends)).collect();
+        for degrees in [0_f64, -45., 45., -60., 60.] {
+            let step = P::from_angle(degrees.to_radians()).rotate(straight.step);
+            let door = Self { step, ..straight };
+            if edges.iter().all(|&ends| door.reveal(home, ends).is_some()) { return door; }
+        }
+        straight
+    }
+
     /// Recess the threshold along the direction of approach. A narrow
     /// strip in front of a well can only carry a flush shadow.
     fn reveal(&self, home: &Shape, [a, b]: [P; 2]) -> Option<[P; 4]> {
-        let step = self.into * 3.;
-        let corners = [a, b, b + step, a + step];
-        (self.faces([a, b]) && fits(home, corners)).then_some(corners)
+        let corners = [a, b, b + self.step, a + self.step];
+        (self.faces([a, b]) && (b - a).perp().dot(self.step) > 0. && fits(home, corners)).then_some(corners)
     }
 
     fn faces(&self, [a, b]: [P; 2]) -> bool {
@@ -56,6 +73,7 @@ impl Door {
 struct Front<'a> {
     out: &'a mut Builder,
     local: &'a Local,
+    ground: &'a map_core::Ground,
     bottom: f64,
     top: f64,
     colour: u32,
@@ -212,10 +230,15 @@ impl Front<'_> {
     fn entrance(&mut self, home: &Shape, ring: &[P], i: usize, door: &Door) -> f64 {
         let n = ring.len();
         let segment = |j| [ring[j % n], ring[(j + 1) % n]];
-        let (foot, head) = (door.floor.max(self.bottom), door.floor + 2.4);
-        self.face(segment(i), self.bottom, foot, self.colour);
+        let (foot, head) = (door.floor, door.floor + 2.4);
         if let Some(corners @ [a, b, c, d]) = door.reveal(home, segment(i)) {
-            self.ledge(&corners, foot, true);
+            // Follow the crossfall at the threshold without losing
+            // headroom or dropping down to the ground below a cut.
+            let ground = self.ground;
+            let grade = |p| (ground.floor(p) + 0.03).clamp(foot, head - 2.2);
+            self.band([a, b], [self.bottom; 2], [grade(a), grade(b)], self.colour);
+            self.out.edge();
+            self.out.tinted_fan(true, &corners, |p| self.local.at(p, grade(p)), 0x737577);
             self.ledge(&corners, head, false);
             self.face([d, c], foot, head, SHADOW);
             // A rounded driveway end has several facets. Only close
@@ -223,6 +246,7 @@ impl Front<'_> {
             if door.reveal(home, segment(i + n - 1)).is_none() { self.face([a, d], foot, head, SOFFIT); }
             if door.reveal(home, segment(i + 1)).is_none() { self.face([c, b], foot, head, SOFFIT); }
         } else {
+            self.face(segment(i), self.bottom, foot, self.colour);
             self.face(segment(i), foot, head, SHADOW);
         }
         head
@@ -271,7 +295,7 @@ impl Front<'_> {
 pub(super) fn walls(out: &mut Builder, local: &Local, surface: &Surface, around: &Around, building: &Building, [bottom, base, top]: [f64; 3]) {
     let home = Shape::from(building.polygon.clone());
     let levels = building.levels.min(((top - base) / 2.3) as u32).min(16);
-    let mut front = Front { out, local, bottom, top, colour: building.wall_rgb };
+    let mut front = Front { out, local, ground: surface.ground, bottom, top, colour: building.wall_rgb };
     let doors = Door::entrances(around, surface, &home, [bottom, top]);
     let ramps: Vec<_> = building.polygon.rings.iter().skip(1).filter(|_| levels >= 2)
         .filter_map(|hole| Ramp::mapped(around.inputs, &home, hole)).collect();
@@ -374,7 +398,7 @@ mod tests {
             tags: [("highway".into(), "service".into())].into(),
             geometry: Geometry::Line(vec![(46, line[0]), (47, line[1])]),
         }];
-        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
         let surface = Surface { ground: &ground, stride: 1 };
         let home = Shape::from(house(Roof::Flat).polygon);
         let street = geom::stroke(&line, 4., geom::Cap::Butt);
@@ -392,14 +416,33 @@ mod tests {
         assert!(doors(&empty).is_empty());
 
         // Two facets around a driveway tip share a single opening.
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 405. + (ground.node(i).x - 20.) * 0.12;
+        }
         let mut builder = Builder::default();
-        let mut front = Front { out: &mut builder, local: &local(&inputs), bottom: 399.7, top: 409.4, colour: 0xbcbab0 };
+        let mut front = Front { out: &mut builder, local: &local(&inputs), ground: &ground, bottom: 399.7, top: 409.4, colour: 0xbcbab0 };
         let ring = [mouth[0], P::new(20., 10.8), mouth[1], P::new(28., 12.)];
         for i in 0..2 { front.entrance(&home, &ring, i, &opening[0]); }
         let t = builder.finish();
         // Floor, soffit, back and footing per facet. Only two jambs.
         assert_eq!(t.indices.len() / 3, 20);
         assert!(t.vertices.iter().any(|v| v.at == [2000, 65536 - 1380, 7400]));
+        for (x, z) in [(1800, 5000), (2000, 5030), (2200, 5200)] {
+            assert!(t.vertices.iter().any(|v| v.at[0] == x && v.at[2] == z));
+        }
+    }
+
+    #[test]
+    fn a_door_beside_an_oblique_corner_turns_inside_as_one_piece() {
+        let [a, b, c] = [P::new(18., 10.), P::new(20., 10.2), P::new(22., 10.)];
+        let home = Shape::from(Polygon::new(vec![vec![a, b, c, P::new(32., 10.), P::new(32., 20.), P::new(24., 20.)]]));
+        let door = Door::fit(&home, P::new(20., 10.), P::Y, 405.);
+        assert!(!home.contains(a + P::Y * 3.));
+        assert!(door.step.x > 1.);
+        let left = door.reveal(&home, [a, b]).unwrap();
+        let right = door.reveal(&home, [b, c]).unwrap();
+        assert_eq!(left[2], right[3]);
+        assert!(home.contains(left[3]));
     }
 
     #[test]
