@@ -10,7 +10,7 @@ use crate::graph::{through, Network};
 use crate::tags;
 use map_core::{geom, Cut, Frame, Ground, Inputs, Shape, Structure, Terrain, P};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 mod highway;
 use highway::Run;
@@ -166,7 +166,35 @@ impl Profile {
             }
         }
         it.cuts = vec![0.; it.samples.len()];
+        it.portal_links();
         it
+    }
+
+    /// A driveway connecting a low portal to an upper ramp still has to
+    /// climb the full difference in level. Limit the grade along the
+    /// connecting path, keeping unrelated branches out of the solver.
+    fn portal_links(&mut self) {
+        let mut pairs = BTreeSet::new();
+        for (i, mouth) in self.samples.iter().enumerate().filter(|(_, s)| s.portal && !s.highway) {
+            let distance = self.spread_while(&[(i, 0.)], 2. * START, |j| !self.samples[j].highway);
+            for (&j, &far) in &distance {
+                if far < RUNOUT { continue; }
+                for &(h, _) in &self.links[j] {
+                    let end = &self.samples[h];
+                    if !end.highway || end.at.distance(mouth.at) > START * mouth.metre { continue; }
+                    pairs.insert((j.min(h), j.max(h)));
+                    // Walk back to the portal along the shortest path.
+                    let mut k = j;
+                    while let Some(&(prev, _)) = self.links[k].iter().find(|&&(n, d)| {
+                        distance.get(&n).is_some_and(|s| s + d <= distance[&k] + 1e-6)
+                    }) {
+                        if !pairs.insert((prev.min(k), prev.max(k))) { break; }
+                        k = prev;
+                    }
+                }
+            }
+        }
+        for (a, b) in pairs { self.runs.push(Run { a, b, limit: 0.14 * self.apart(a, b) }); }
     }
 
     /// Even a service road may need its own terrain triangles beneath
@@ -372,7 +400,6 @@ impl Profile {
         let below: Vec<bool> = (0..n).map(|i| !upper[i] && step(i, 1.).min(step(i, -1.)) < -DROP).collect();
         let start: Vec<(usize, f64)> = ramps.into_keys().chain(run(&below, &|i| !upper[i]).into_keys()).map(|i| (i, 0.)).collect();
         let reach = self.spread_while(&start, RUNOUT, |i| !upper[i]);
-        let mut last = vec![];
         let mut sunk = Sunk { cut: vec![None; n], apart: vec![false; n], ends: vec![] };
         for (&i, &d) in &reach { sunk.apart[i] = d < RUNOUT - SHARED - STEP; }
         for &first in reach.keys() {
@@ -383,11 +410,17 @@ impl Profile {
             while let Some(i) = queue.pop() {
                 if sunk.cut[i].replace(id).is_some() { continue; }
                 for &(j, _) in &self.links[i] {
-                    if !reach.contains_key(&j) {
-                        sunk.ends[id].push(self.samples[i].at);
-                        last.push((i, 0.));
-                    } else if sunk.cut[j].is_none() { queue.push(j); }
+                    if reach.contains_key(&j) && sunk.cut[j].is_none() { queue.push(j); }
                 }
+            }
+        }
+        self.separate_portals(&mut sunk, levels, &index);
+        let mut last = vec![];
+        for &i in reach.keys() {
+            let Some(id) = sunk.cut[i] else { continue };
+            if self.links[i].iter().any(|&(j, _)| sunk.cut[j] != Some(id)) {
+                sunk.ends[id].push(self.samples[i].at);
+                last.push((i, 0.));
             }
         }
         // A slip road can share the outer lane for a long way before the
@@ -445,6 +478,29 @@ impl Profile {
             }
         }
         (sunk, banks)
+    }
+
+    /// A service road can climb from the tunnel approach to a ramp that
+    /// crosses the same tunnel. The two levels are then in one connected
+    /// cut, asking one triangle for two heights. Split at half the rise
+    /// along the connecting road, where the two cuts can share a landing.
+    fn separate_portals(&self, sunk: &mut Sunk, levels: &[f64], index: &Nearby) {
+        let widest = self.samples.iter().map(|s| s.reach).fold(0., f64::max);
+        for (i, a) in self.samples.iter().enumerate().filter(|(_, s)| s.portal) {
+            let Some(id) = sunk.cut[i] else { continue };
+            let reach = a.reach + SHARED * a.metre;
+            let upper = index.within(a.at, reach + widest).filter(|&j| {
+                let b = &self.samples[j];
+                b.highway && sunk.cut[j] == Some(id) && a.at.distance(b.at) < reach + b.reach
+                    && levels[j] - levels[i] > 2. * DROP
+            }).map(|j| levels[j]).reduce(f64::min);
+            let Some(top) = upper else { continue };
+            let lower = self.spread_while(&[(i, 0.)], START, |j| {
+                sunk.cut[j] == Some(id) && levels[j] < (levels[i] + top) / 2.
+            });
+            for j in lower.into_keys() { sunk.cut[j] = Some(sunk.ends.len()); }
+            sunk.ends.push(vec![]);
+        }
     }
 
     /// Samples along the roads from some with their distances, up to `limit`.

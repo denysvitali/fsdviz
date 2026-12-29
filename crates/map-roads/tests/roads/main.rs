@@ -1461,6 +1461,34 @@ fn a_private_recess_at_a_motorway_fork_stays_below_the_surface() {
 }
 
 #[test]
+fn a_service_road_climbing_to_the_upper_ramp_keeps_the_tunnel_below_it() {
+    fn ridge(p: P) -> f64 { 400. + (4. - p.y.abs() * 0.24).max(0.) }
+    for (run, terrain) in [(28., flat as fn(P) -> f64), (45., ridge)] {
+        let mut place = Place::new(terrain);
+        place.way("highway=unclassified name=Approach width=6", &[[0., 160.], [0., 18.], [0., 5.]])
+            .way("highway=unclassified width=6 tunnel=yes name=Bore layer=-1", &[[0., 5.], [0., -20.]])
+            .way("highway=unclassified width=6", &[[0., -20.], [0., -180.]])
+            .way("highway=motorway_link name=Ramp width=4", &[[-130., 0.], [run, 0.], [150., 0.]])
+            .way("highway=motorway_link name=Return width=4", &[[-130., -10.], [150., -10.]])
+            .way("highway=service name=Link", &[[0., 18.], [run - 12., 18.], [run - 7., 10.], [run, 0.]]);
+        let (roads, ground) = place.build();
+        let bore = named(&roads, "Bore")[0];
+        for y in [0., -10.] {
+            let p = P::new(0., y);
+            let gap = ground.floor(p) - height(bore, p);
+            assert!(gap > 4.8, "only {gap} m over the underpass");
+        }
+        for r in &roads.roads {
+            let limit = if r.class == "motorway_link" { 0.10 } else { 0.16 };
+            for (p, h) in r.line.windows(2).zip(r.heights.windows(2)) {
+                let grade = (h[1] - h[0]).abs() / p[0].distance(p[1]);
+                assert!(grade < limit, "{} grades at {grade}", r.name);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_bend_in_the_open_cut_cannot_leave_a_hole_in_the_motorway() {
     for (back, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut place = Place::new(flat);
