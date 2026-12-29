@@ -174,6 +174,21 @@ fn mapped_positions_take_precedence_but_never_override_a_conflict() {
 }
 
 #[test]
+fn the_same_pier_mapped_as_a_ring_and_an_area_only_stands_once() {
+    let (mut inputs, roads, ground) = span();
+    let p = P::X * 8.;
+    let shape = Polygon::rectangle([p - 1., p + 1.]);
+    let ring = shape.rings[0].iter().copied().enumerate().map(|(k, q)| (k as u64, q));
+    let line = Geometry::Line(ring.chain([(0, shape.rings[0][0])]).collect());
+    inputs.features.push(feature(5, "bridge:support=pier", line));
+    inputs.features.push(feature(6, "bridge:support=pier", Geometry::Area(shape)));
+    let all = parts(&inputs, &roads, &ground);
+    let here: Vec<_> = all.iter().filter(|part| part.polygon.centroid().distance(p) < BAY - 0.1).collect();
+    assert_eq!(here.len(), 2);
+    assert!(here.iter().all(|part| part.id == inputs.features[1].id && part.polygon.contains(p)));
+}
+
+#[test]
 fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
     let (mut inputs, mut roads, mut ground) = span();
     let mut env = Environment::default();
@@ -181,7 +196,8 @@ fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
     assert!(clear(&inputs, &roads, &ground, &env));
     let p = P::Y * 2.5;
     let patch = Polygon::rectangle([p - 0.05, p + 0.05]);
-    for tags in ["building=yes", "natural=wetland", "area:highway=footway", "man_made=bridge bridge:structure=arch", "bridge:support=abutment"] {
+    for tags in ["building=yes", "natural=wetland", "area:highway=footway", "man_made=bridge bridge:structure=arch",
+        "bridge:support=abutment", "public_transport=platform surface=gravel", "place=square", "leisure=playground"] {
         inputs.features.push(feature(2, tags, Geometry::Area(patch.clone())));
         assert!(!clear(&inputs, &roads, &ground, &env), "{tags}");
         inputs.features.pop();
@@ -200,9 +216,11 @@ fn even_a_small_obstacle_under_a_cap_or_within_its_margin_rules_it_out() {
     env.water.push((patch.clone().into(), 408.));
     assert!(!clear(&inputs, &roads, &ground, &env));
     env.water.clear();
-    env.land.push((Material::Paving, patch.clone().into()));
-    assert!(!clear(&inputs, &roads, &ground, &env));
-    env.land.clear();
+    for m in [Material::Paving, Material::Gravel, Material::Pitch] {
+        env.land.push((m, patch.clone().into()));
+        assert!(!clear(&inputs, &roads, &ground, &env));
+        env.land.clear();
+    }
     env.platforms.push(Platform { id: Id(2), material: Material::Concrete, polygon: patch, rgb: 0, top: 410., bottom: 408., piles: None });
     assert!(!clear(&inputs, &roads, &ground, &env));
     env.platforms.clear();

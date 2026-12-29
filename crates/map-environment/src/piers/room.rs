@@ -40,14 +40,16 @@ impl Room {
             length(f, "diameter_crown").unwrap_or(6.5).min(26.) * 1.5
         } else if yes(f, "railway") { width(6.) }
         else if yes(f, "waterway") { width(if f.is("waterway", "river") { 8. } else { 3. }) }
-        else if one_of(f, "highway", &["footway", "steps", "cycleway", "track", "path", "pedestrian", "bridleway", "platform", "corridor"]) { width(4.) }
+        else if one_of(f, "highway", &["footway", "steps", "cycleway", "track", "path", "pedestrian", "bridleway", "platform", "corridor"])
+            || f.is("public_transport", "platform") || f.is("place", "square") { width(4.) }
         else if yes(f, "tunnel") || yes(f, "covered") || f.is("location", "underground") || f.is("man_made", "gantry") { width(6.) }
         else if one_of(f, "barrier", &["toll_booth", "border_control"]) || f.is("highway", "toll_gantry") { 20. }
         else if yes(f, "barrier") || yes(f, "building") || yes(f, "building:part") || yes(f, "area:highway")
             || yes(f, "water") || yes(f, "hazard") || yes(f, "power") || !beam(f)
             || (yes(f, "bridge:support") && super::mapped(f).is_none())
             || one_of(f, "natural", &["water", "wetland", "cliff", "mud", "sinkhole"])
-            || one_of(f, "amenity", &["parking", "parking_space", "parking_entrance"])
+            || one_of(f, "amenity", &["parking", "parking_space", "parking_entrance", "bus_station", "bicycle_parking", "motorcycle_parking"])
+            || one_of(f, "leisure", &["pitch", "track", "playground"])
             || one_of(f, "survey:surface", &["road", "walk", "rail", "island", "lake", "parking"])
             || one_of(f, "man_made", &["pier", "mast", "tower", "embankment"]) { width(1.) }
         else { return };
@@ -74,7 +76,8 @@ impl Room {
         }
         for shape in [&roads.asphalt, &roads.sidewalk, &roads.island, &roads.toll_slabs]
             .into_iter().chain(ground.cuts.iter().map(|c| &c.shape)).chain(env.water.iter().map(|w| &w.0))
-            .chain(env.land.iter().filter(|l| matches!(l.0, Material::Asphalt | Material::Paving | Material::Ballast | Material::Rail | Material::Water)).map(|l| &l.1)) {
+            .chain(env.land.iter().filter(|l| matches!(l.0, Material::Asphalt | Material::Paving | Material::Gravel
+                | Material::Pitch | Material::Ballast | Material::Rail | Material::Water)).map(|l| &l.1)) {
             for a in &shape.0 { out.area(a); }
         }
         for fan in &roads.toll_fans { out.area(&fan.apron); }
