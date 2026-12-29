@@ -40,6 +40,14 @@ impl Bridge<'_> {
     fn shadow(&self) -> &Shape {
         self.shadow.get_or_init(|| self.deck.outline.buffer(EDGE))
     }
+
+    /// The builder samples the road grade at triangle vertices. Inside
+    /// the outline these are the terrain grid, at the edge the polygon
+    /// supplies additional vertices. Allow for the lower of the two.
+    fn ceiling(&self, ground: &Ground, p: P) -> f64 {
+        let grid: f64 = ground.corners(p).iter().map(|&(i, w)| self.deck.height(ground.node(i)) * w).sum();
+        self.deck.height(p).min(grid) - SLAB - GAP
+    }
 }
 
 /// One vertex of a pair of conductors. Where the carrier comes down to
@@ -88,8 +96,8 @@ struct Crossings<'a> {
 
 impl<'a> Crossings<'a> {
     fn new(roads: &'a Roads, ground: &'a Ground) -> Self {
-        let bridges = roads.decks.iter().filter(|d| d.structure == Structure::Bridge && d.roads.iter().any(|&i| {
-            matches!(roads.roads[i].class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
+        let bridges = roads.decks.iter().filter(|d| d.structure == Structure::Bridge && d.roads.iter().filter_map(|&i| roads.roads.get(i)).any(|r| {
+            matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
         })).map(|deck| {
             let [lo, hi] = deck.outline.bounds();
             Bridge { deck, bounds: [lo - EDGE, hi + EDGE], shadow: OnceCell::new() }
@@ -99,8 +107,26 @@ impl<'a> Crossings<'a> {
 
     /// A pole outside the deck can still reach through it, particularly
     /// the second of a pair on a skew crossing.
-    fn clear(&self, arm: [P; 2]) -> bool {
-        self.bridges.iter().all(|b| !overlaps(b.bounds, bounds(&arm)) || b.shadow().clip(&arm, true).is_empty())
+    fn clear(&self, arm: [P; 2], top: impl Fn() -> f64) -> bool {
+        let area = bounds(&arm);
+        for bridge in self.bridges.iter().filter(|b| overlaps(b.bounds, area)) {
+            for part in bridge.shadow().clip(&arm, true) {
+                let z = top();
+                for e in part.windows(2) {
+                    let n = e[0].distance(e[1]).ceil().max(1.);
+                    if (0..=n as u32).any(|i| bridge.ceiling(self.ground, e[0].lerp(e[1], f64::from(i) / n)) < z) { return false; }
+                }
+            }
+        }
+        true
+    }
+
+    /// Look up the heights of the attachments only for supports that
+    /// actually pass under a slab.
+    fn clear_span(&self, points: &[(P, f64)]) -> bool {
+        self.clear([points[0].0, points[points.len() - 1].0], || {
+            points.iter().map(|&(p, h)| self.ground.floor(p) + h).fold(f64::NEG_INFINITY, f64::max)
+        })
     }
 
     fn heights(&self, at: P) -> Option<[f64; 2]> {
@@ -172,7 +198,7 @@ impl<'a> Crossings<'a> {
                         && [l, (l + r) / 2., r].map(|s| a + dir * s).iter().all(|&p| (bridge.deck.height(p) - floor(p)).abs() < 0.5) {
                         continue;
                     }
-                    if r > l { spans.push((l, r, bridge.deck)); }
+                    if r > l { spans.push((l, r, *bridge)); }
                 }
             }
             if spans.is_empty() {
@@ -191,16 +217,14 @@ impl<'a> Crossings<'a> {
                 let mid = (s[0] + s[1]) / 2.;
                 let mut next = Knot::new(if s[1] == length { b } else { a + dir * s[1] });
                 let prev = path.last_mut().unwrap();
-                for &(_, _, deck) in spans.iter().filter(|&&(l, r, _)| l <= mid && mid <= r) {
+                for &(_, _, bridge) in spans.iter().filter(|&&(l, r, _)| l <= mid && mid <= r) {
                     let room = |t: f64| {
                         let p = a + dir * t;
                         let level = floor(p);
-                        let h = deck.height(p);
                         // An elevated tram or rail line can be carried by
                         // this very span, or pass over a lower road.
-                        if base != WireBase::Ground && h <= level + 1. { return (level, f64::INFINITY, false); }
-                        let grid: f64 = self.ground.corners(p).iter().map(|&(i, w)| deck.height(self.ground.node(i)) * w).sum();
-                        let ceiling = h.min(grid) - SLAB - GAP;
+                        if base != WireBase::Ground && bridge.deck.height(p) <= level + 1. { return (level, f64::INFINITY, false); }
+                        let ceiling = bridge.ceiling(self.ground, p);
                         // The builder interpolates absolute wire heights,
                         // even when the ground dips between two nodes.
                         let chord = start + (end - start) * t / length;
@@ -390,7 +414,7 @@ fn cantilever(site: &Site, axes: &Segments, crossings: &Crossings, crowd: &mut C
                 && !matches!(site.land.at(p), Some(Material::Rail | Material::Ballast))
                 && (site.ground.floor(p) - level).abs() < 1.5
         }) else { return false };
-        if site.built(at.lerp(p, 0.5), 0.1, MAST) || !crossings.clear([p, at - d * 0.35]) { return false; }
+        if site.built(at.lerp(p, 0.5), 0.1, MAST) || !crossings.clear([p, at - d * 0.35], || level + carrier + 0.08) { return false; }
         let base = site.ground.floor(p);
         crowd.add(prop(Model::Mast, p, yaw(-d), [MAST + level - base, 0.32], Evidence::Procedural));
         let mut arm = |kind, a, ha, b, hb| out.push(Wire {
@@ -428,7 +452,6 @@ fn support(site: &Site, (axes, contacts): (&Segments, &Segments), crossings: &Cr
         let beyond = (0..16).map(|i| q + d * (f64::from(i) * 0.25)).filter(|&p| contacts.nearest(p, 0.2).is_some()).next_back().unwrap_or(q);
         (beyond + d * 0.3, CONTACT + 0.25, false)
     }, |e| e);
-    if !crossings.clear([first.0, last.0]) { return; }
     let length = first.0.distance(last.0);
     let mut points: Vec<(P, f64)> = vec![(first.0, first.1)];
     let mut held = f64::NEG_INFINITY;
@@ -442,6 +465,7 @@ fn support(site: &Site, (axes, contacts): (&Segments, &Segments), crossings: &Cr
         }
     }
     points.push((last.0, last.1));
+    if !crossings.clear_span(&points) { return; }
     for e in [Some(first), second].into_iter().flatten().filter(|e| e.2) {
         crowd.add(prop(Model::Mast, e.0, yaw((q - e.0).normalize_or(P::Y)), [MAST, 0.28], Evidence::Procedural));
     }
@@ -451,7 +475,11 @@ fn support(site: &Site, (axes, contacts): (&Segments, &Segments), crossings: &Cr
 
 /// Between the houses on both sides of `p`, if there are any near enough.
 pub fn between_walls(site: &Site, p: P, along: P, reach: f64) -> Option<[(P, f64); 2]> {
-    Some([wall(site, p, right(along), reach)?, wall(site, p, -right(along), reach)?])
+    let ends = [wall(site, p, right(along), reach)?, wall(site, p, -right(along), reach)?];
+    // The middle can be open sky between parallel ramps while both
+    // attachments would run through the concrete.
+    if site.keep.within(p, reach + EDGE) && !Crossings::new(site.roads, site.ground).clear_span(&ends) { return None; }
+    Some(ends)
 }
 
 /// The wire a lamp hangs from.

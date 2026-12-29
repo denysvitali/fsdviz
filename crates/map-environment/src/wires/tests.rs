@@ -184,4 +184,19 @@ fn a_clear_mast_foot_is_not_enough_when_the_arm_hits_a_corner() {
     assert!(!masts.is_empty() && masts.iter().all(|p| p.at.distance(foot) > 0.5));
     assert_eq!(after.wires.iter().filter(|w| w.kind == WireKind::Arm).count(), 2 * masts.len());
     clear(&roads, &ground, &after.wires);
+    roads.decks[0].heights.fill(412.);
+    let high = crate::build(&inputs, &roads, &mut ground);
+    assert!(high.props.iter().any(|p| p.model == Model::Mast && p.at.distance(foot) < 0.01));
+    clear(&roads, &ground, &high.wires);
+}
+
+#[test]
+fn a_support_between_two_walls_can_hit_a_ramp_on_either_side_of_the_open_middle() {
+    let (_, mut roads, ground) = crossing();
+    let ends = [(-P::X * 10., 8.2), (P::X * 10., 8.2)];
+    roads.decks[0].outline = strip(-9., -2.).or(&strip(2., 9.));
+    roads.decks[0].heights.fill(406.);
+    assert!(!Crossings::new(&roads, &ground).clear_span(&ends));
+    roads.decks[0].heights.fill(410.);
+    assert!(Crossings::new(&roads, &ground).clear_span(&ends));
 }
