@@ -376,6 +376,8 @@ message Paint {
   Evidence evidence = 4;
   // Of the measurement, 0 to 100. 0 without one.
   uint32 confidence = 5;
+  // Optional pigment, 0xRRGGBB. Zero uses the material's usual colour.
+  uint32 rgb = 6;
 }
 
 enum Marking {

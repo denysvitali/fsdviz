@@ -124,6 +124,10 @@ impl Canvas {
     /// Paints what fits, unless less than `least` of the polygon does. Says
     /// whether it did.
     pub fn put(&mut self, ink: Ink, polygon: Polygon, least: f64) -> bool {
+        self.tinted(ink, polygon, least, 0)
+    }
+
+    pub fn tinted(&mut self, ink: Ink, polygon: Polygon, least: f64, rgb: u32) -> bool {
         let shape = self.free(ink.deck, &polygon);
         if shape.is_empty() || shape.area() < least * polygon.area() { return false; }
         let mut any = false;
@@ -132,7 +136,7 @@ impl Canvas {
             if polygon.area() < 0.01 { continue; }
             self.occupy(ink.deck, polygon.clone());
             let Ink { material, kind, evidence, confidence, deck } = ink;
-            self.paint.push(Paint { material, kind, polygon, evidence, confidence, deck });
+            self.paint.push(Paint { material, rgb, kind, polygon, evidence, confidence, deck });
             any = true;
         }
         any

@@ -237,7 +237,10 @@ impl<'a> World<'a> {
             let part = area.and(&paint.polygon.clone().into());
             let deck = paint.deck.and_then(|d| self.roads.decks.get(d));
             let out = mesh(&mut meshes, paint.material);
-            self.lay(out, &local, &surface, deck, &part);
+            // Neighbouring pigments must not share vertices at a seam.
+            if paint.rgb != 0 { out.edge(); }
+            self.lay(out, &local, &surface, deck, &part, paint.rgb);
+            if paint.rgb != 0 { out.edge(); }
             if let Some(deck) = deck.filter(|d| d.structure == Structure::Bridge) {
                 join_bank(out, &local, &surface, deck, &part, &approach, true);
             }
@@ -250,7 +253,7 @@ impl<'a> World<'a> {
                 if tram.bridge && deck.is_none() { continue; }
                 for side in [-0.5, 0.5] {
                     let rail = stroke(&offset(&part, tram.gauge * side), 0.07, Cap::Butt).and(&area);
-                    self.lay(out, &local, &surface, deck, &rail);
+                    self.lay(out, &local, &surface, deck, &rail, 0);
                 }
             }
         }
@@ -276,8 +279,8 @@ impl<'a> World<'a> {
     }
 
     /// Paint and the like, just above a deck or whatever the ground is there.
-    fn lay(&self, out: &mut Builder, local: &Local, surface: &Surface, deck: Option<&map_core::Deck>, shape: &Shape) {
-        let mut drape = |part: &Shape, height: &dyn Fn(P) -> f64| cells(part, local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, height(p) + PAINT)));
+    fn lay(&self, out: &mut Builder, local: &Local, surface: &Surface, deck: Option<&map_core::Deck>, shape: &Shape, rgb: u32) {
+        let mut drape = |part: &Shape, height: &dyn Fn(P) -> f64| cells(part, local.bounds, surface.step(), &mut |piece| out.tinted_fan(true, piece, |p| local.at(p, height(p) + PAINT), rgb));
         if let Some(deck) = deck { return drape(shape, &|p| deck.height(p)); }
         let mut rest = shape.clone();
         for (i, layers) in self.covers.get(&local.tile).map_or(&[][..], |c| &c.cuts) {
@@ -530,7 +533,7 @@ impl<'a> World<'a> {
             for polygon in polygons(&area.and(&p.polygon.clone().into())) {
                 out.paint.push(proto::Paint {
                     material: p.material as i32, kind: p.kind as i32, polygon: Some(polygon), evidence: p.evidence as i32,
-                    confidence: percent(p.confidence),
+                    confidence: percent(p.confidence), rgb: p.rgb,
                 });
             }
         }
@@ -761,6 +764,28 @@ mod tests {
     }
 
     #[test]
+    fn lane_pigment_reaches_both_the_inspector_and_the_shared_mesh() {
+        let town = map_core::fixture::town();
+        let ground = Ground::new(&town.frame, &map_core::Terrain::default());
+        let patch = |x| Polygon::rectangle([P::new(x, 10.), P::new(x + 1., 12.)]);
+        let roads = Roads { asphalt: Shape::from(Polygon::rectangle([P::ZERO, P::splat(30.)])), ..Default::default() };
+        let mut markings = Markings::default();
+        for (x, rgb) in [(10., 0), (11., 0x248abc), (12., 0)] {
+            markings.paint.push(map_core::Paint {
+                deck: None, material: Material::PaintWhite, kind: Marking::Arrow, evidence: Evidence::Detected,
+                confidence: 0.9, rgb, polygon: patch(x),
+            });
+        }
+        let mut environment = Environment::default();
+        let world = World::new(&town, &roads, &ground, &markings, &mut environment);
+        let id = town.frame.tile.descendants(16).find(|&id| town.frame.bounds(id)[0] == P::ZERO).unwrap();
+        let tile = world.detail(id);
+        let paint = tile.meshes.iter().find(|m| m.kind() == Material::PaintWhite).unwrap();
+        assert_eq!(paint.runs.iter().map(|r| r.rgb).collect::<Vec<_>>(), [0, 0x248abc, 0]);
+        assert_eq!(world.semantic().paint.iter().map(|p| p.rgb).collect::<Vec<_>>(), [0, 0x248abc, 0]);
+    }
+
+    #[test]
     fn approach_asphalt_cannot_cover_an_arrow_on_the_deck() {
         let town = map_core::fixture::town();
         let mut ground = Ground::new(&town.frame, &map_core::Terrain::default());
@@ -778,7 +803,7 @@ mod tests {
         for (deck, a, b) in [(None, 59., 60.), (Some(0), 60., 65.)] {
             markings.paint.push(map_core::Paint {
                 deck, material: Material::PaintWhite, kind: Marking::Arrow, evidence: Evidence::Detected,
-                confidence: 1., polygon: strip(a, b, 0.09).0.remove(0),
+                confidence: 1., rgb: 0, polygon: strip(a, b, 0.09).0.remove(0),
             });
         }
         let mut environment = Environment::default();

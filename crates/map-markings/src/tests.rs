@@ -693,7 +693,7 @@ fn unresolved_paint_in_an_aerial_photo_keeps_motorway_stripes() {
 
 #[test]
 fn toll_channels_reach_every_gate_across_split_approaches() {
-    for (country, lanes) in [(Country::IT, 11), (Country::AT, 6), (Country::SI, 4)] {
+    for (country, lanes, link) in [(Country::IT, 11, false), (Country::AT, 6, false), (Country::SI, 4, false), (Country::IT, 5, true)] {
         let mut input = inputs(country);
         input.features.push(Feature {
             geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
@@ -701,7 +701,7 @@ fn toll_channels_reach_every_gate_across_split_approaches() {
         });
         let roads = town([-72., -7., 6., 72.].windows(2).map(|w| Road {
             lanes, forward: lanes, speed: 50, width: f64::from(lanes) * 3.75,
-            ..motorway(&[[w[0], 0.], [w[1], 0.]], false)
+            ..motorway(&[[w[0], 0.], [w[1], 0.]], link)
         }).collect(), vec![]);
         let m = build(&input, &roads);
         check(&m, &roads);
@@ -715,6 +715,62 @@ fn toll_channels_reach_every_gate_across_split_approaches() {
                 assert!(painted(side * 18., y) && painted(side * 32., y));
                 assert!(!painted(side * 1., y) && !painted(side * 30., y));
             }
+        }
+    }
+}
+
+#[test]
+fn coloured_toll_chevrons_need_repetition_in_the_photo() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[126, 126, 126]; 800 * 300];
+    for (i, c) in pixels.iter_mut().enumerate() {
+        let d = (700. - (i % 800) as f64) * 0.1;
+        let y = (150. - (i / 800) as f64) * 0.1;
+        for (left, colour) in [(5., [40, 154, 203]), (0., [225, 190, 66]), (-5., [223, 183, 75])] {
+            let lateral = (y - left).abs();
+            if lateral > 1.7 { continue; }
+            for tip in [27., 33., 39., 45.] {
+                if left < 0. && tip > 27. { continue; }
+                if (d - tip - 1.12 * lateral).abs() < 0.34 { *c = colour; }
+            }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 3, forward: 3, speed: 40, width: 15., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 8);
+    assert!(arrows.iter().all(|p| p.evidence == Evidence::Detected && p.confidence >= 0.75));
+    assert_eq!(arrows.iter().filter(|p| p.material == Material::PaintYellow).count(), 4);
+    assert_eq!(arrows.iter().filter(|p| p.rgb == 0x248abc).count(), 4);
+}
+
+#[test]
+fn two_way_toll_approaches_can_reverse_at_the_canopy() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let bank = |a, b, forward| Road {
+        lanes: 10, forward, speed: 30, width: 40., oneway: false,
+        ..motorway(&[[a, 0.], [b, 0.]], true)
+    };
+    let roads = town(vec![bank(72., 6., 6), bank(-72., -6., 4), bank(-6., 6., 4)], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    let lines = of(&m, Marking::Lane);
+    for side in [-1., 1.] {
+        for k in -4..=4 {
+            let y = f64::from(k) * 4.;
+            assert!(lines.iter().any(|p| p.polygon.contains(P::new(side * 18., y))));
+            assert!(!lines.iter().any(|p| p.polygon.contains(P::new(side * 30., y))));
         }
     }
 }

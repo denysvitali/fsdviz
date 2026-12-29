@@ -353,6 +353,7 @@ fn painted(in: TileOut, foot: f32) -> vec3f {
     var c = vec3f(0.62, 0.62, 0.58);
     if (in.kind.x == PAINT_YELLOW) { c = vec3f(0.68, 0.42, 0.075); }
     if (in.kind.x == PAINT_RED) { c = vec3f(0.36, 0.085, 0.060); }
+    c = tint(in, c);
     // Traffic wears it down to the stones of the asphalt below.
     let under = asphalt(in, foot);
     let detail = grain(p, 2.4);

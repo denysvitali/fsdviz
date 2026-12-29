@@ -256,7 +256,11 @@ pub fn pick(eye: DVec3, ray: DVec3, ground: &Ground, semantic: &[impl AsRef<Sema
                 pen.outline(&unit, &p.polygon, 0.08, [255; 4], 4.);
                 offer(1., &mut || Picked {
                     kind: "paint", evidence: p.evidence().as_str_name(), confidence: p.confidence, outline: pen.out.clone(),
-                    facts: facts(&[("kind", Marking::as_str_name(&p.kind()).to_lowercase()), ("material", p.material().as_str_name().to_lowercase())]), ..Default::default()
+                    facts: facts(&[
+                        ("kind", Marking::as_str_name(&p.kind()).to_lowercase()),
+                        ("material", p.material().as_str_name().to_lowercase()),
+                        ("colour", if p.rgb == 0 { String::new() } else { format!("#{:06x}", p.rgb) }),
+                    ]), ..Default::default()
                 });
             }
             for c in &tile.crossings {

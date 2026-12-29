@@ -222,6 +222,8 @@ pub struct Roads {
 pub struct Paint {
     /// One of the Paint materials.
     pub material: Material,
+    /// Optional pigment, 0xRRGGBB. Zero for the material's own colour.
+    pub rgb: u32,
     pub kind: Marking,
     pub polygon: Polygon,
     pub evidence: Evidence,
