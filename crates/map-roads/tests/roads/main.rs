@@ -1326,3 +1326,26 @@ fn an_oblique_underpass_keeps_its_open_cut_clear_of_the_ramp_above() {
         assert!(ground.floor(P::ZERO) - height(bore, P::ZERO) >= 4.7);
     }
 }
+
+#[test]
+fn an_exit_at_a_tile_edge_starts_at_the_bore_height_below_the_hillside() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let edge = west.side / 2.;
+    let mut place = Place::new(|p| 400. + (p.y + 45.).clamp(0., 23.));
+    place.way("highway=motorway tunnel=yes lanes=3 layer=-1", &[[edge - 480., 0.], [edge, 0.]])
+        .way("highway=motorway tunnel=yes lanes=2 layer=-1", &[[edge, 0.], [edge + 480., 0.]])
+        .way("highway=motorway tunnel=yes lanes=1 layer=-1 name=Exit", &[[edge, 0.], [edge + 48., -45.]])
+        .way("highway=motorway_link lanes=1", &[[edge + 48., -45.], [edge + 144., -135.]]);
+    for unit in [west, east] {
+        let mut inputs = place.inputs_for(unit);
+        inputs.deck_heights = [-480., 0., 480.].map(|x| ((Structure::Tunnel, id(edge + x, 0.)), 398.)).into();
+        let (roads, _) = map_roads::build(&inputs);
+        let exit = named(&roads, "Exit")[0];
+        assert!((exit.heights[0] - 398.).abs() < 0.1);
+        for (w, h) in exit.line.windows(2).zip(exit.heights.windows(2)) {
+            let grade = (h[1] - h[0]).abs() / w[0].distance(w[1]);
+            assert!(grade < 0.12, "slope {grade} near {:?}", w[0]);
+        }
+    }
+}

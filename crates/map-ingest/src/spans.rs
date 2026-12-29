@@ -41,24 +41,48 @@ type Graph = BTreeMap<Vertex, (Place, BTreeSet<u64>)>;
 pub fn runs(items: &[Item]) -> Vec<Run> {
     let mut main = Graph::new();
     let mut links = Graph::new();
+    let mut legs = BTreeMap::<Vertex, Vec<(u8, bool, u64)>>::new();
     for item in items {
         let Shape::Line(line) = &item.shape else { continue };
         let Some(kind) = highway(item.tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))) else { continue };
-        let graph = if item.tags["highway"].ends_with("_link") { &mut links } else { &mut main };
+        let link = item.tags["highway"].ends_with("_link");
+        let graph = if link { &mut links } else { &mut main };
+        let lanes = item.tags.get("lanes").and_then(|n| n.parse::<u8>().ok());
+        let reverse = match item.tags.get("oneway").map(String::as_str) {
+            Some("yes" | "1" | "true") => Some(false),
+            Some("-1") => Some(true),
+            _ => None,
+        };
         for w in line.windows(2) {
             if w[0].0 == w[1].0 { continue; }
             for i in [0, 1] {
-                graph.entry((kind, w[i].0)).or_insert_with(|| (w[i].1, BTreeSet::new())).1.insert(w[1 - i].0);
+                let (key, next) = ((kind, w[i].0), w[1 - i].0);
+                graph.entry(key).or_insert_with(|| (w[i].1, BTreeSet::new())).1.insert(next);
+                if !link {
+                    if let (Some(n), Some(back)) = (lanes, reverse) {
+                        legs.entry(key).or_default().push((n, (i == 1) ^ back, next));
+                    }
+                }
             }
         }
     }
+    // Some single-lane exits inside a bore carry the mainline class.
+    // Only follow the wider branch if the count balances exactly and
+    // both narrow legs enter (or leave) the same side of a one-way fork.
+    let spurs = legs.into_iter().filter_map(|(key, mut arms)| {
+        if main[&key].1.len() != 3 { return None; }
+        arms.sort_unstable();
+        let [(1, a, exit), (small, b, _), (large, c, _)] = arms[..] else { return None };
+        (small > 1 && large.checked_sub(small) == Some(1) && a == b && b != c).then_some((key, exit))
+    }).collect();
     let mut out = vec![];
-    follow(&main, None, &mut out);
-    follow(&links, Some(&main), &mut out);
+    follow(&main, None, &spurs, &mut out);
+    follow(&links, Some(&main), &BTreeMap::new(), &mut out);
+    out.sort_by_key(|run| run.ramp);
     out
 }
 
-fn follow(graph: &Graph, main: Option<&Graph>, out: &mut Vec<Run>) {
+fn follow(graph: &Graph, main: Option<&Graph>, spurs: &BTreeMap<Vertex, u64>, out: &mut Vec<Run>) {
     let attached = |v| main.is_some_and(|g| g.contains_key(&v));
     let mut used = BTreeSet::new();
     for (&(kind, start), (_, links)) in graph {
@@ -71,13 +95,14 @@ fn follow(graph: &Graph, main: Option<&Graph>, out: &mut Vec<Run>) {
                 if !used.insert((kind, here, previous)) { break; }
                 nodes.push(here);
                 let (_, neighbours) = &graph[&(kind, here)];
-                if neighbours.len() == 1 || attached((kind, here)) {
-                    if let Some(run) = Run::new(graph, kind, &nodes, main.is_some()) { out.push(run); }
+                let spur = spurs.get(&(kind, here)).copied();
+                if neighbours.len() == 1 || attached((kind, here)) || spur == Some(previous) {
+                    if let Some(run) = Run::new(graph, kind, &nodes, main.is_some() || spur.is_some()) { out.push(run); }
                     break;
                 }
                 // Unknown height at an ambiguous underground fork.
-                if neighbours.len() != 2 { break; }
-                (previous, here) = (here, *neighbours.iter().find(|&&n| n != previous).unwrap());
+                if neighbours.len() != 2 && spur.is_none() { break; }
+                (previous, here) = (here, *neighbours.iter().find(|&&n| n != previous && spur != Some(n)).unwrap());
             }
         }
     }
@@ -201,6 +226,32 @@ mod tests {
         assert!(runs(&[way(1, 2, "motorway"), way(4, 5, "trunk")]).is_empty());
         assert!(runs(&[way(1, 4, "trunk"), way(4, 7, "trunk"), way(4, 8, "trunk")]).is_empty());
         assert!(runs(&[way(1, 5, "service")]).is_empty());
+    }
+
+    #[test]
+    fn a_numbered_motorway_fork_can_have_an_unlabelled_single_lane_exit() {
+        let bore = |a, b, n: u8, direction: &str| {
+            let mut r = way(a, b, "motorway");
+            r.tags.insert("lanes".into(), n.to_string());
+            r.tags.insert("oneway".into(), direction.into());
+            r
+        };
+        // Put the exit first in both OSM and node order. The reference
+        // must be established on the through bore before solving the exit.
+        for (enter, leave) in [("yes", "-1"), ("-1", "yes")] {
+            let roads = [bore(6, 1, 1, enter), bore(10, 6, 2, leave), bore(3, 6, 3, enter)];
+            let profiles = runs(&roads);
+            let [through, exit] = profiles.as_slice() else { panic!("expected the bore and its exit") };
+            assert!(!through.ramp && exit.ramp);
+            assert_eq!(through.stations.iter().map(|p| p.0).collect::<Vec<_>>(), vec![3, 6, 10]);
+            let mut heights = BTreeMap::new();
+            through.heights(&[400., 407., 408., 410., 407., 415., 416., 419.], &mut heights);
+            exit.heights(&[398., 405., 406., 411., 765., 784., 786., 790.], &mut heights);
+            assert!((heights[&(Structure::Tunnel, 6)] - 403.).abs() < 0.001);
+        }
+        for other in [bore(6, 1, 1, "-1"), bore(6, 1, 2, "yes"), bore(6, 1, 1, "no")] {
+            assert!(runs(&[bore(3, 6, 3, "yes"), bore(6, 10, 2, "yes"), other]).is_empty());
+        }
     }
 
     #[test]

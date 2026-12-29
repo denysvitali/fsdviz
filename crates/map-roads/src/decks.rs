@@ -557,7 +557,13 @@ impl<'a> Decks<'a> {
         let sign = self.sign(c);
         let n = chain.stations[chain.stations.len() - 1];
         let terrain = |p: P| self.inputs.terrain.at(p).unwrap_or(0.);
-        let reference = self.reference(c);
+        // At a short underground exit the terrain at the fork can be
+        // tens of metres above the road. Both ends are within the common
+        // search radius, so interpolate the actual junction heights.
+        let reference = if n <= FOLLOW && [chain.from, chain.to].iter().any(|node| !self.heads.contains(node))
+            && chain.roads.iter().all(|&(i, _)| matches!(tags::kind(&self.net.roads[i].class), "motorway" | "trunk")) {
+            Some(ends)
+        } else { self.reference(c) };
         let at = reference.unwrap_or_else(|| [terrain(chain.line[0]), terrain(chain.line[chain.line.len() - 1])]);
         let off = [ends[0] - at[0], ends[1] - at[1]];
         // Blend local cuts into the grade between actual ends. At
