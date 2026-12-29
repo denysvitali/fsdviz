@@ -533,8 +533,14 @@ impl<'a> World<'a> {
                         .filter(|((_, hood), gallery)| on(hood) || surface.stride == 1 && on(&gallery.bank)).map(|((d, _), _)| d.height(p));
                     cuts.chain(decks).fold(self.surface_height(surface, p), f64::min)
                 };
-                let h = [0, 1].map(|k| below(w[k]).min(levels[k]) - 0.05);
-                solid::wall(out, local, [w[0], w[1]], h.map(|h| h - depth), h, 0);
+                let mut high = [0, 1].map(|k| below(w[k]).min(levels[k]) - 0.05);
+                let mut low = high.map(|h| h - depth);
+                if surface.stride == 1 {
+                    for (d, gallery) in self.roads.decks.iter().zip(&self.galleries) {
+                        gallery.skirt(d, surface, [w[0], w[1]], &mut low, &mut high);
+                    }
+                }
+                solid::wall(out, local, [w[0], w[1]], low, high, 0);
             }
         }
         // Under the hairline between two tiles lies more water.
@@ -875,6 +881,36 @@ mod tests {
             geometry: Geometry::Line(line.map(|[x, y]| (((x + 500) * 1000 + y + 500) as u64, P::new(f64::from(x), f64::from(y)))).into()),
         }).collect();
         town
+    }
+
+    #[test]
+    fn a_tile_skirt_stays_out_of_both_lanes_of_a_half_buried_gallery() {
+        // One terrain edge spans the covered lane and the other bore.
+        // First the higher bore cuts into it, then both roads have cover.
+        let town = gallery_town(&[
+            ("tunnel=avalanche_protector layer=-1 covered=yes avalanche_protector:right=open", [[-32, 0], [32, 0]]),
+            ("tunnel=yes layer=-1", [[32, 10], [-32, 10]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 405.2 + (ground.node(i).y + ground.step).clamp(-8., 0.);
+        }
+        let marks = Markings::default();
+        for (rise, seam) in [(0.6, 399.7), (0., 404.9)] {
+            for d in &mut roads.decks { d.heights.fill(if d.line[0].y < 5. { 400. } else { 400. + rise }); }
+            let mut env = Environment::default();
+            let world = World::new(&town, &roads, &ground, &marks, &mut env);
+            assert!(world.galleries.iter().any(|g| !g.bank.is_empty()));
+            for (y, z) in [(1.5, seam), (-1.5, 399.7)] {
+                let across = [P::new(-1., y), P::new(1., y)];
+                for id in town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), across)) {
+                    let tile = faces(&world, id);
+                    let skirt = |z| tile.iter().any(|(m, t)| *m == Material::Land && hit(across[0].extend(z), across[1].extend(z), *t));
+                    assert!(!skirt(400.3) && !skirt(404.1));
+                    assert!(skirt(z), "missing seam at {z} in {id}");
+                }
+            }
+        }
     }
 
     #[test]

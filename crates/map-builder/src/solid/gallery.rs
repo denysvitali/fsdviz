@@ -246,6 +246,25 @@ impl Gallery {
         curtain(rock, local, surface, part, |a, b| !deck.outline.contains(beyond(a, b)), |p| [floor(p), surface.at(p)]);
     }
 
+    /// Even the buried half of a gallery can share a terrain edge with
+    /// the cut for a higher bore. Keep the skirt above the lining where
+    /// there is cover, or below the floor if the cut has already lowered it.
+    pub fn skirt(&self, deck: &Deck, surface: &Surface, ends: [P; 2], low: &mut [f64; 2], high: &mut [f64; 2]) {
+        if self.panels.is_empty() { return; }
+        let [a, b] = ends;
+        if ![a, b, (a + b) / 2.].iter().any(|&p| deck.outline.contains(p)) { return; }
+        let ceiling = ends.map(|p| deck.ceiling(p, surface.at(p)) + 0.05);
+        if (0..2).all(|k| high[k] >= ceiling[k]) {
+            for k in 0..2 { low[k] = low[k].max(ceiling[k]); }
+        } else {
+            for k in 0..2 {
+                let drop = (high[k] - deck.height(ends[k]) + 0.05).max(0.);
+                high[k] -= drop;
+                low[k] -= drop;
+            }
+        }
+    }
+
     /// The fascia replaces the outer face of the hood on this side.
     pub(super) fn framed(&self, [a, b]: [P; 2]) -> bool {
         let p = (a + b) / 2.;
