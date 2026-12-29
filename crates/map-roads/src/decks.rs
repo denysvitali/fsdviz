@@ -3,6 +3,7 @@
 //! A long one can't be known to both units whose edge it crosses. So there are
 //! two profiles: `level` takes all there is, `common` only what every unit
 //! around a place has. On the edge itself the second one counts.
+mod grades;
 use crate::grade::{Profile, EDGE};
 use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};
@@ -75,6 +76,7 @@ struct Decks<'a> {
 
 pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
     let decks = Decks::new(net, inputs);
+    let groups = grades::groups(&decks, profile);
     let mut ground = profile.shape(bare);
     let wants = decks.wants(&ground);
     if !wants.is_empty() {
@@ -84,7 +86,7 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
         }
         ground = profile.shape(bare);
     }
-    let levels = decks.levels(&ground);
+    let levels = decks.levels(&ground, &groups);
     let wants = decks.wants(&ground);
     for want in wants.iter().filter(|w| w.short > 0.5) {
         notes.push(Note { at: want.at, stage: "roads", text: format!("{:.1} m short of clearance at a {}", want.short, want.what) });
@@ -297,10 +299,10 @@ impl<'a> Decks<'a> {
     }
 
     /// The height at each point of each chain.
-    fn levels(&self, ground: &Ground) -> Vec<Vec<f64>> {
+    fn levels(&self, ground: &Ground, groups: &[grades::Group<'_>]) -> Vec<Vec<f64>> {
         let mut alone = self.solve(|c, ends, _| self.common(c, ends, ground, None, &[]), ground);
         let offsets = self.separate(ground, &mut alone);
-        let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone), &offsets[c]), ground);
+        let mut common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone), &offsets[c]), ground);
         let mut levels = self.solve(|c, ends, levels| {
             if self.reference(c).is_none() { return self.level(c, ends, ground, levels, &common); }
             // A ramp can have a reference even when the motorway it
@@ -310,7 +312,12 @@ impl<'a> Decks<'a> {
             if ends == [h[0], h[h.len() - 1]] { return h.clone(); }
             self.common(c, ends, ground, Some(&alone), &offsets[c])
         }, ground);
-        for ((chain, levels), common) in self.chains.iter().zip(&mut levels).zip(common) {
+        grades::crossings(self, ground, &mut common, &mut levels);
+        // Limit the shared profile first so the shared stations themselves
+        // form a feasible set of heights on both sides of a tile edge.
+        for group in groups { group.fit(&mut common, &[]); }
+        let mut shared = vec![vec![]; self.chains.len()];
+        for (((chain, levels), common), fixed) in self.chains.iter().zip(&mut levels).zip(common).zip(&mut shared) {
             // Use one blend weight at a fork, even for a narrow exit off a
             // wide carriageway. Between nodes allow for the whole road width.
             let reach = |node: u64| self.net.arms[&node].iter().map(|arm| {
@@ -329,10 +336,12 @@ impl<'a> Decks<'a> {
                     let f = (chain.stations[k] - chain.stations[start]) / length;
                     let near = STEP + 2. + a + (b - a) * f;
                     let t = ((self.inputs.frame.side / 2. - chain.line[k].abs().max_element() - near) / BLEND).clamp(0., 1.);
+                    if t == 0. { fixed.push(k); }
                     levels[k] = common[k] + (levels[k] - common[k]) * t * t * (3. - 2. * t);
                 }
             }
         }
+        for group in groups { group.fit(&mut levels, &shared); }
         levels
     }
 

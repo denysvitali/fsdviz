@@ -1571,3 +1571,86 @@ fn a_shared_canopy_can_have_more_channels_than_through_lanes() {
     assert!(!roads.asphalt.contains(P::new(-152., -20.)));
     assert_eq!(roads.toll_tapers.values().filter(|t| t.bank.is_some()).count(), 1);
 }
+
+fn check_motorway_grades(roads: &Roads) {
+    for deck in &roads.decks {
+        for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+            let slope = (h[1] - h[0]).abs() / w[0].distance(w[1]);
+            assert!(slope < 0.101, "{:.1}% on {:?} at {:?}", 100. * slope, deck.structure, w[0]);
+        }
+    }
+}
+
+#[test]
+fn a_tunnel_exit_under_a_ridge_can_reach_the_valley_across_a_tile_edge() {
+    let west = frame();
+    let east = Frame::new(TileId { x: west.tile.x + 1, ..west.tile });
+    let edge = west.side / 2.;
+    let mut place = Place::new(|p| 400. + (90. - p.y).clamp(0., 35.));
+    place.way("highway=motorway lanes=3 tunnel=yes layer=-1", &[[edge - 520., 0.], [edge, 0.]])
+        .way("highway=motorway lanes=2 tunnel=yes layer=-1", &[[edge, 0.], [edge + 520., 0.]])
+        .way("highway=motorway_link lanes=1 tunnel=yes layer=-1 name=Exit", &[[edge, 0.], [edge + 120., 90.]])
+        .way("highway=motorway_link lanes=1", &[[edge + 120., 90.], [edge + 240., 180.]]);
+    let levels = [west, east].map(|unit| {
+        let mut inputs = place.inputs_for(unit);
+        inputs.deck_heights = [-520., 0., 520.].map(|x| ((Structure::Tunnel, id(edge + x, 0.)), 426.)).into();
+        let (roads, ground) = map_roads::build(&inputs);
+        check(&roads, &ground);
+        check_motorway_grades(&roads);
+        named(&roads, "Exit")[0].heights[0]
+    });
+    assert!((levels[0] - levels[1]).abs() < 0.01, "{levels:?}");
+    assert!(levels[0] < 416.);
+}
+
+#[test]
+fn a_viaduct_reaches_a_high_ramp_without_sagging_into_the_road_below() {
+    let mut place = Place::new(|p| 395. + (p.y - 40.).clamp(0., 35.));
+    place.way("highway=motorway bridge=yes layer=1", &[[-520., 0.], [0., 0.], [520., 0.]])
+        .way("highway=trunk_link lanes=1 bridge=yes layer=1", &[[120., 90.], [0., 0.]])
+        .way("highway=trunk_link lanes=1", &[[240., 180.], [120., 90.]])
+        .way("highway=secondary", &[[-20., 35.], [-20., -75.]]);
+    let mut inputs = place.inputs_for(place.frame);
+    inputs.deck_heights = [-520., 0., 520.].map(|x| ((Structure::Bridge, id(x, 0.)), 405.)).into();
+    let (roads, ground) = map_roads::build(&inputs);
+    check(&roads, &ground);
+    check_motorway_grades(&roads);
+    let p = P::new(-20., 0.);
+    let deck = roads.decks.iter().find(|d| d.asphalt.contains(p)).unwrap();
+    assert!(deck.height(p) - ground.floor(p) > 5.);
+}
+
+#[test]
+fn short_forked_viaducts_also_limit_the_height_difference_between_approaches() {
+    let mut place = Place::new(|p| 410. + (p.x * 0.3).clamp(-8., 8.));
+    for (p, q) in [([-40., 0.], [-160., 0.]), ([40., 0.], [160., 0.]), ([36., -20.], [144., -80.])] {
+        place.way("highway=motorway_link bridge=yes layer=1", &[[0., 0.], p])
+            .way("highway=motorway_link", &[p, q]);
+    }
+    let (roads, _) = place.build();
+    check_motorway_grades(&roads);
+}
+
+#[test]
+fn a_long_exit_clears_the_surface_street_across_its_entire_width() {
+    let mut place = Place::new(|p| {
+        // A high ridge above the main bore and a lower, nearly flat
+        // bench with a street above the middle of the ramp.
+        400. + (45. - p.y).clamp(0., 40.)
+    });
+    place.way("highway=motorway tunnel=yes layer=-2", &[[-520., 0.], [0., 0.], [520., 0.]])
+        .way("highway=motorway_link tunnel=yes lanes=1 layer=-2 name=Exit", &[[0., 0.], [240., 180.]])
+        .way("highway=motorway_link", &[[240., 180.], [320., 240.]])
+        .way("highway=primary width=12", &[[52., 84.], [200., 84.]]);
+    let mut inputs = place.inputs_for(place.frame);
+    inputs.deck_heights = [-520., 0., 520.].map(|x| ((Structure::Tunnel, id(x, 0.)), 430.)).into();
+    let (roads, ground) = map_roads::build(&inputs);
+    check(&roads, &ground);
+    check_motorway_grades(&roads);
+    let ramp = named(&roads, "Exit")[0];
+    for y in [78., 84., 90.] {
+        let p = P::new(y * 4. / 3., y);
+        let gap = ground.floor(p) - height(ramp, p);
+        assert!(gap >= Bore::STREET.depth(), "only {gap} m between road surfaces at {p}");
+    }
+}

@@ -11,6 +11,14 @@ pub(super) struct Run {
 }
 
 impl Profile {
+    /// Only the ends of a span touch the ground. Keep this constraint
+    /// separate from the runs that also have to shape the terrain mesh.
+    pub fn span(&mut self, from: u64, to: u64, limit: f64) {
+        if let (Some(a), Some(b)) = (self.node(from), self.node(to)) {
+            self.spans.push(Run { a, b, limit });
+        }
+    }
+
     /// Project onto a maximum slope along each piece. A junction is a
     /// shared sample, so the limit continues across changes of lane count,
     /// ramp splits and OSM way boundaries. Don't fill a clearance cut or
@@ -35,7 +43,8 @@ impl Profile {
                 heights[lo] += up * excess;
                 heights[hi] -= (1. - up) * excess;
             };
-            if turn % 2 == 0 { self.runs.iter().for_each(&mut adjust); } else { self.runs.iter().rev().for_each(&mut adjust); }
+            let pairs = self.runs.iter().chain(&self.spans);
+            if turn % 2 == 0 { pairs.for_each(&mut adjust); } else { pairs.rev().for_each(&mut adjust); }
             if worst < 1e-4 { break; }
         }
     }
