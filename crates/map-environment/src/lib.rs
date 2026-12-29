@@ -15,7 +15,6 @@ mod garages;
 mod index;
 mod lamps;
 mod land;
-#[cfg(test)]
 mod piers;
 mod plants;
 mod street;
@@ -106,7 +105,6 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
     // Aerial colour sees the deck, so guessed paving says nothing about
     // the ground below it. Keep nearby props until even the crowns of
     // trees across the edge have been checked against the piers.
-    #[cfg(test)]
     if reach == 0. { piers::build(inputs, roads, ground, &mut environment); }
     environment.props.retain(|p| p.at.cmpge(-half).all() && p.at.cmplt(half).all());
     environment.land = background.into_iter().chain(environment.land)
