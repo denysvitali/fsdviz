@@ -77,9 +77,49 @@ struct Decks<'a> {
     inputs: &'a Inputs,
 }
 
-pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
+/// Some urban tunnels have one two-way passage but use separate ways
+/// for the lanes in each direction. Require the same actual name (a
+/// route number alone is insufficient) and a sustained overlap of the
+/// two carriageways, with the opposing lanes on each other's left.
+pub(super) fn shared_bores(inputs: &Inputs, net: &Network) -> Vec<[usize; 2]> {
+    let mut candidates = vec![];
+    let mut pairs = vec![];
+    for (i, r) in net.roads.iter().enumerate() {
+        if !r.oneway || r.structure != Structure::Tunnel || !(30..=60).contains(&r.speed)
+            || !matches!(r.class.as_str(), "trunk" | "motorway") || r.lanes > 2 || r.name.is_empty()
+            || r.left.sidewalk + r.left.cycle > 0. { continue; }
+        let Some(f) = inputs.features.iter().find(|f| f.id == r.id) else { continue };
+        if f.tag("name").is_none() || f.is("divider", "barrier") || f.is("dual_carriageway", "yes") { continue; }
+        for &j in &candidates {
+            let other: &map_core::Road = &net.roads[j];
+            if r.id == other.id || r.name != other.name || r.class != other.class
+                || r.layer != other.layer || r.lanes + other.lanes < 3 { continue; }
+            let half = (r.width + other.width) / 2.;
+            let [lo, hi] = geom::bounds(&r.line);
+            if !geom::overlaps([lo - half, hi + half], geom::bounds(&other.line)) { continue; }
+            let mut run = 0;
+            for k in 0..=(geom::length(&other.line) / STEP) as usize {
+                let Some((p, dir)) = geom::at(&other.line, k as f64 * STEP) else { break };
+                let (s, distance) = geom::project(&r.line, p);
+                if distance < half - 0.45 && geom::at(&r.line, s).is_some_and(|(q, v)| {
+                    dir.dot(v) < -0.99 && dir.perp_dot(q - p) > half * 0.7
+                }) {
+                    run += 1;
+                    if run == 8 {
+                        pairs.push([j, i]);
+                        break;
+                    }
+                } else { run = 0; }
+            }
+        }
+        candidates.push(i);
+    }
+    pairs
+}
+
+pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, pairs: &[[usize; 2]], notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
     let decks = Decks::new(net, inputs);
-    let groups = grades::groups(&decks, profile);
+    let groups = grades::groups(&decks, profile, pairs);
     let mut ground = profile.shape(bare);
     let wants = decks.wants(&ground);
     if !wants.is_empty() {

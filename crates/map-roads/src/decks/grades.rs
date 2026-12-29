@@ -19,6 +19,7 @@ pub(super) struct Group<'a> {
     lines: Vec<Line<'a>>,
     junctions: Vec<Vec<Point>>,
     ties: Vec<(Point, Point, f64)>,
+    floor: Vec<(Point, Point, f64)>,
     ends: Vec<Point>,
     // Maximum change in height between each pair of ground connections.
     rises: Vec<(Point, Point, f64)>,
@@ -88,12 +89,25 @@ fn affects_highway(decks: &Decks, c: usize) -> bool {
 
 /// Stop at actual abutments and mouths. A short secondary road sharing a
 /// deck with a motorway exit has to move with the exit at the fork.
-pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'a>> {
+pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile, shared: &[[usize; 2]]) -> Vec<Group<'a>> {
     let net = decks.net;
     let mut at = BTreeMap::<u64, Vec<usize>>::new();
     for (i, c) in decks.chains.iter().enumerate() {
         for (node, _) in c.nodes(net) {
             if !decks.heads.contains(&node) { at.entry(node).or_default().push(i); }
+        }
+    }
+    let mut pairs = BTreeMap::<usize, Vec<usize>>::new();
+    if !shared.is_empty() {
+        let mut chain = vec![None; net.roads.len()];
+        for (i, c) in decks.chains.iter().enumerate() {
+            for &(r, _) in &c.roads { chain[r] = Some(i); }
+        }
+        for &[a, b] in shared {
+            let (Some(i), Some(j)) = (chain[a], chain[b]) else { continue };
+            if i == j || pairs.get(&i).is_some_and(|v| v.contains(&j)) { continue; }
+            pairs.entry(i).or_default().push(j);
+            pairs.entry(j).or_default().push(i);
         }
     }
     let mut out = vec![];
@@ -107,6 +121,7 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
         while let Some(index) = todo.pop() {
             if std::mem::replace(&mut seen[index], true) { continue; }
             let c = &decks.chains[index];
+            if let Some(other) = pairs.get(&index) { todo.extend(other.iter().copied()); }
             for (node, k) in c.nodes(net) {
                 let point = (lines.len(), k);
                 if let Some(others) = at.get(&node) {
@@ -130,9 +145,30 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
             let grade = if c.highway(net) { GRADE } else { 0.14 };
             lines.push(Line { index, at: &c.stations, grade: grade / net.frame.metre(c.line[0]), bridge });
         }
-        let ties = links.values().flat_map(|j| shared_pavement(decks, &lines, j)).collect();
+        let mut floor = vec![];
+        let ties: Vec<_> = links.values().flat_map(|j| shared_pavement(decks, &lines, j)).collect();
+        for (i, a) in lines.iter().enumerate() {
+            let first = &decks.chains[a.index];
+            for &pair in pairs.get(&a.index).into_iter().flatten() {
+                let Some(j) = lines[..i].iter().position(|b| b.index == pair) else { continue };
+                let second = &decks.chains[pair];
+                // Compare each station with the interpolated floor in the
+                // opposite direction. The two ways seldom have matching
+                // points, and using the nearest sample creates steps on grades.
+                for (u, v, source, target) in [(i, j, first, second), (j, i, second, first)] {
+                    let at = &target.stations;
+                    for (k, &p) in source.line.iter().enumerate() {
+                        let (s, d) = geom::project(&target.line, p);
+                        if d > 8. { continue; }
+                        let m = at.partition_point(|&x| x < s).clamp(1, at.len() - 1);
+                        let t = (s - at[m - 1]) / (at[m] - at[m - 1]);
+                        floor.push(((u, k), (v, m - 1), t.clamp(0., 1.)));
+                    }
+                }
+            }
+        }
         let mut group = Group {
-            ties, lines, junctions: links.into_values().collect(), ends: heads.iter().map(|h| h.1).collect(), rises: vec![],
+            floor, ties, lines, junctions: links.into_values().collect(), ends: heads.iter().map(|h| h.1).collect(), rises: vec![],
         };
         // Give short spans some room to meet their approaches, including
         // where the path between them passes through a fork. Never grade
@@ -283,7 +319,7 @@ impl Group<'_> {
     /// Lowest upper bound reachable at each station. Each sweep can cross
     /// one more junction or link between overlapping decks. Negate the heights for the highest lower bound.
     fn spread(&self, z: &mut [Vec<f64>], scale: f64) {
-        for _ in 0..=self.junctions.len() + self.ties.len() {
+        for _ in 0..=self.junctions.len() + self.ties.len() + self.floor.len() {
             for (line, values) in self.lines.iter().zip(z.iter_mut()) {
                 let rise = |k: usize| scale * line.grade * (line.at[k] - line.at[k - 1]);
                 for k in 1..values.len() {
@@ -304,6 +340,14 @@ impl Group<'_> {
                 let step = rise * scale;
                 if z[a][i] + step < z[b][j] { z[b][j] = z[a][i] + step; changed = true; }
                 else if z[b][j] + step < z[a][i] { z[a][i] = z[b][j] + step; changed = true; }
+            }
+            for &((a, i), (b, j), t) in &self.floor {
+                let (x, y) = (z[b][j], z[b][j + 1]);
+                if !x.is_finite() || !y.is_finite() { continue; }
+                // Allow a centimetre of crossfall. Stop once another
+                // sweep would change less than a tenth of a millimetre.
+                let upper = x + (y - x) * t + 0.01 * scale;
+                if z[a][i] > upper + 0.0001 { z[a][i] = upper; changed = true; }
             }
             if !changed { break; }
         }

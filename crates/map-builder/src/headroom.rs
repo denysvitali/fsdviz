@@ -513,6 +513,50 @@ mod tests {
     }
 
     #[test]
+    fn opposing_mainlines_can_cross_a_way_split_on_one_tunnel_floor() {
+        let main = "highway=trunk lanes=2 oneway=yes tunnel=yes layer=-1 name=Town maxspeed=60";
+        let inputs = place(|p| 405. + p.x * 0.03 + p.y * 0.07, &[
+            (main, &[[-185., 70.], [190., 70.]]),
+            (main, &[[190., 75.2], [40., 75.5]]),
+            (main, &[[40., 75.5], [-185., 75.2]]),
+        ]);
+        let flaws = built(&inputs, |_| {}, |roads, over| {
+            assert_eq!(roads.decks.len(), 2);
+            assert_eq!(roads.shared_bores.len(), 2);
+            for x in -155..165 {
+                let p = P::new(f64::from(x), 72.65);
+                let z = roads.decks[0].height(p);
+                let rise = (z - roads.decks[1].height(p)).abs();
+                assert!(rise < 0.05, "{rise:.3} m step at {p}");
+                assert!(over(p, z, &[Material::TunnelLining]).iter().any(|up| (4. ..6.5).contains(up)), "no roof at {p}");
+            }
+        });
+        assert!(flaws.is_empty(), "{flaws:?}");
+    }
+
+    #[test]
+    fn nearby_tubes_without_evidence_of_a_shared_floor_stay_separate() {
+        let main = "highway=trunk lanes=2 oneway=yes tunnel=yes layer=-1 name=Town maxspeed=60";
+        for (tags, x, y) in [
+            (main.replace("Town", "City"), -95., 75.2),
+            (main.replace("name", "ref"), -95., 75.2),
+            (main.replace("60", "80"), -95., 75.2),
+            (main.replace("-1", "-2"), -95., 75.2),
+            (main.to_string(), 80., 75.2),
+            (main.to_string(), -95., 77.3),
+            (main.to_string(), -95., 70.5),
+            (format!("{main} divider=barrier"), -95., 75.2),
+        ] {
+            let inputs = place(|_| 400., &[
+                (main, &[[-95., 70.], [95., 70.]]),
+                (&tags, &[[95., y], [x, y]]),
+            ]);
+            let (roads, _) = map_roads::build(&inputs);
+            assert!(roads.shared_bores.is_empty(), "wrong join at {x}, {y} for {tags}");
+        }
+    }
+
+    #[test]
     fn an_independent_motorway_exit_can_share_a_tunnel() {
         let inputs = place(|_| 400., &[
             ("highway=motorway lanes=2 oneway=yes tunnel=yes layer=-1", &[[10., 80.], [175., 80.]]),

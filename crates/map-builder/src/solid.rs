@@ -632,6 +632,9 @@ fn ends_of(deck: &Deck) -> impl Iterator<Item = [P; 2]> + '_ {
 /// themselves. Adjacent sidewalks and a crossing in plan aren't enough.
 fn shared_passage(a: &Deck, b: &Deck, roads: &Roads) -> bool {
     if a.layer != b.layer { return false; }
+    if roads.shared_bores.iter().any(|[i, j]| {
+        a.roads.contains(i) && b.roads.contains(j) || a.roads.contains(j) && b.roads.contains(i)
+    }) { return true; }
     let follows = |main: &map_core::Road, link: &map_core::Road| {
         if !main.oneway || !link.oneway || main.lanes < 2 || link.lanes != 1
             || !matches!((main.class.as_str(), link.class.as_str()), ("motorway", "motorway_link") | ("trunk", "trunk_link")) { return false; }

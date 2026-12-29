@@ -271,6 +271,9 @@ pub struct Roads {
     pub toll_tapers: std::collections::BTreeMap<usize, TollTaper>,
     pub sites: Vec<Site>,
     pub decks: Vec<Deck>,
+    /// Pairs of road indices on the same floor of a two-way tunnel.
+    /// The directed roads may have different nodes along the entire bore.
+    pub shared_bores: Vec<[usize; 2]>,
     pub asphalt: Shape,
     /// Raised by a kerb: sidewalks and squares beside the road.
     pub sidewalk: Shape,
