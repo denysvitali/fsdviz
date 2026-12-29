@@ -10,6 +10,13 @@ use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure
 use map_core::{geom, Divider, Feature, Road, Shape};
 
 const REACH: f64 = 66.;
+const FLARE: f64 = 86.;
+
+/// On a bank the same lane coordinate covers less asphalt as the
+/// approach narrows. A mitre at a bend alone must never widen the search.
+fn scale(track: &Track, station: f64) -> f64 {
+    track.at(station, 1.).distance(track.at(station, 0.)).clamp(0.25, 1.)
+}
 
 pub fn paint(scene: &Scene, canvas: &mut Canvas) {
     let roads = &scene.roads.roads;
@@ -84,6 +91,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
         let Some(first) = &scene.tracks[start] else { continue };
         for side in [-1., 1.] {
             let (mut i, mut gate, mut sign) = (start, at, side);
+            let mut tapers = vec![];
             let mut limit = REACH;
             let mut line = road.line.clone();
             if side < 0. { line.reverse(); }
@@ -94,12 +102,9 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let r = &roads[i];
                 let end = if sign > 0. { track.length() } else { 0. };
                 let distance = sign * (end - gate);
-                if let Some(t) = scene.roads.toll_tapers.get(&i) {
-                    let flat = t.flat_end(sign > 0.) * track.length();
-                    if (flat - end).abs() > 0.01 {
-                        limit = limit.min(sign * (flat - gate));
-                        break;
-                    }
+                if let Some(&t) = scene.roads.toll_tapers.get(&i).filter(|t| t.bank.is_some()) {
+                    tapers.push((r.width, track.length(), gate, sign, t));
+                    limit = FLARE;
                 }
                 if distance >= limit { break; }
                 let node = if sign > 0. { r.to } else { r.from };
@@ -124,10 +129,23 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 gate = join - sign * distance;
             }
             if side < 0. { line.reverse(); }
-            let Some(track) = Track::new(&line) else { continue };
+            let Some(mut track) = Track::new(&line) else { continue };
             let gate = if side < 0. { at + track.length() - first.length() } else { at };
             let reach = if side < 0. { gate } else { track.length() - gate };
-            if reach > 0. && limit > 0. { guides(scene, canvas, &track, road, gate, side, [0., reach.min(limit)]); }
+            if reach <= 0. { continue; }
+            if !tapers.is_empty() {
+                // Each way stores its own fraction in its own direction.
+                // Convert the joined track back to that fraction. Scale
+                // the paint mask and the dividers with the same pavement.
+                track.taper(|s| {
+                    let d = side * (s - gate);
+                    tapers.iter().find_map(|&(base, length, stop, direction, t)| {
+                        let f = (stop + d * direction) / length;
+                        (-0.001..=1.001).contains(&f).then(|| (base + 2. * t.extra(f)) / width)
+                    }).unwrap_or(1.)
+                });
+            }
+            guides(scene, canvas, &track, road, gate, side, [0., reach.min(limit)]);
         }
     }
 }
@@ -184,7 +202,7 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         while end - start >= 0.05 {
             let next = (start + crate::canvas::PIECE).min(end);
             let (u, v) = (station(start), station(next));
-            canvas.tinted(colour, track.ribbon(u.min(v), u.max(v), 0.16, offset), 0., rgb);
+            canvas.tinted(colour, track.ribbon(u.min(v), u.max(v), 0.16 / scale(track, (u + v) * 0.5), offset), 0., rgb);
             start = next;
         }
     };
@@ -217,7 +235,7 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         for s in strokes { stripe(s.start.max(after), s.end, s.ink, s.rgb, &|_| s.left); }
         // Retain the gaps beside measured dashes. Where the image gives
         // no usable evidence, keep the usual lane selection guides.
-        for d in (26..66).step_by(5).map(f64::from) {
+        for d in (26..far.ceil() as usize).step_by(5).map(|d| d as f64) {
             if d > after && !strokes.iter().any(|s| s.start < d + 2.5 + 3. && s.end > d - 3.) {
                 stripe(d, d + 2.5, ink, 0, &|_| left);
             }

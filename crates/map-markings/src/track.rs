@@ -27,6 +27,14 @@ impl Track {
         Some(Self { points, stations, mitres })
     }
 
+    /// Map the coordinates of a toll row to the actual paved width
+    /// along both approaches, retaining the mitre at each bend.
+    pub fn taper(&mut self, scale: impl Fn(f64) -> f64) {
+        for (off, &at) in self.mitres.iter_mut().zip(&self.stations) {
+            *off *= scale(at);
+        }
+    }
+
     /// Share the mitre an unsplit bend would have had.
     pub fn join(&mut self, next: &mut Self) -> bool {
         let end = self.points.len() - 1;

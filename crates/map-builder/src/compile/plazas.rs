@@ -140,11 +140,21 @@ fn a_bank_on_one_way_flares_and_recovers_on_both_sides_of_the_stop() {
     let width = |s| r.toll_width(s, Some(t));
     assert_eq!([width(0.), width(length)], [r.width; 2]);
     assert!((width(station) - 40.).abs() < 0.8);
+    let paint = map_markings::build(&inputs, &roads);
     for side in [-1., 1.] {
-        let start = t.flat_end(side > 0.) * length;
-        assert!((start - station - side * 22.).abs() < 0.1);
+        let start = station + side * 22.;
         assert!((width(start) - width(station)).abs() < 0.01);
         assert!(width(start + side * 15.) < width(station) - 1.);
+        // A 2.5 m dash starts at 41 m. Its outer divider has already
+        // moved inward with the pavement. Leave the gap before the next.
+        let divider = |d| {
+            let s = station + side * d;
+            let (p, dir) = geom::at(&r.line, s).unwrap();
+            let point = p + dir.perp() * (width(s) * 3. / 8.);
+            paint.paint.iter().any(|m| m.kind == Marking::Lane && m.polygon.contains(point))
+        };
+        assert!(divider(42.), "missing tapered dash on side {side}");
+        assert!(!divider(45.), "filled the dash gap on side {side}");
         for s in [station, start, start + side * 12.] {
             let (p, dir) = geom::at(&r.line, s).unwrap();
             let outer = p + dir.perp() * (width(s) * 7. / 16.);
@@ -713,6 +723,19 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let width = road.toll_width(station, roads.toll_tapers.get(&i));
         let (q, dir) = geom::at(&road.line, station).unwrap();
         assert_eq!(road.structure, map_core::Structure::Ground);
+        if name == "it/a1-roma-sud" && road.lanes == 15 {
+            let chevrons = || paint.paint.iter().filter(|m| {
+                let d = m.polygon.centroid() - q;
+                m.kind == Marking::Arrow && m.evidence == Evidence::Detected
+                    && (-86. ..-26.).contains(&d.dot(dir)) && d.dot(dir.perp()).abs() < width / 2.
+            });
+            assert!(chevrons().filter(|m| m.rgb == 0x248abc).count() >= 3);
+            for side in [-1., 1.] {
+                assert!(chevrons().filter(|m| m.material == Material::PaintYellow
+                    && (m.polygon.centroid() - q).dot(dir.perp()) * side > 20.).count() >= 5,
+                    "lost the outer yellow row on side {side}");
+            }
+        }
         let measured = match (name, road.lanes) {
             ("it/a22-brennero", 13) => Some(70. ..73.),
             ("it/a22-brennero", 6) => Some(31. ..35.),

@@ -109,7 +109,7 @@ fn pigment(at: &impl Fn(f64) -> Option<[f32; 3]>) -> Option<Colour> {
     (peak > 2.8 + (a + b) * 0.5 && peak > a.max(b) + 0.6).then_some(candidate)
 }
 
-fn detect(at: impl Fn(f64, f64) -> Option<Colour>, width: f64, pitch: f64, half: f64, [near, far]: [f64; 2]) -> Vec<Chevron> {
+fn detect(project: impl Fn(f64, f64) -> f64, at: impl Fn(f64, f64) -> Option<Colour>, width: f64, pitch: f64, half: f64, [near, far]: [f64; 2]) -> Vec<Chevron> {
     let mut candidates = vec![];
     let radius = ((width / 2. + pitch) / 0.2).ceil() as i32;
     let mut d = near.max(12.) + 0.5;
@@ -143,6 +143,9 @@ fn detect(at: impl Fn(f64, f64) -> Option<Colour>, width: f64, pitch: f64, half:
             peaks.push(v);
         }
     }
+    // Test the shape at its actual size. Only compare repetitions
+    // after expressing their positions as offsets across the full bank.
+    for v in &mut peaks { v.left = project(v.distance, v.left); }
     let aligned = |v: &Chevron, p: &Chevron| {
         let delta = (v.distance - p.distance).abs();
         v.colour == p.colour && (3.5..=12.5).contains(&delta) && (p.left - v.left).abs() <= 0.5 + delta * 0.12
@@ -211,7 +214,10 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [ga
     let origin = track.at(gate, 0.);
     let point = |d: f64, y: f64| origin + dir * (sign * d) + dir.perp() * y;
     let at = |d: f64, y| pigment(&|delta| photo.at(point(d + delta, y)));
-    let peaks = detect(at, road.width, pitch, half, [near, far]);
+    let scale = |d| super::scale(track, gate + sign * d);
+    let shift = |d| (track.at(gate + sign * d, 0.) - origin).dot(dir.perp());
+    let project = |d, y| (y - shift(d)) / scale(d);
+    let peaks = detect(project, at, road.width, pitch, half, [near, far]);
     if peaks.len() < 3 { return vec![]; }
     let offset = alignment(&peaks, pitch, road.lanes);
     let centre = |i: usize| road.width * 0.5 - (i as f64 + 0.5) * pitch;
@@ -256,6 +262,6 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [ga
     }
     rows.windows(2).enumerate().map(|(i, pair)| {
         let left = road.width * 0.5 - (i + 1) as f64 * pitch;
-        guide(&|d, y| photo.at(point(d, y + offset(d))), pair, left, rise, far)
+        guide(&|d, y| photo.at(point(d, (y + offset(d)) * scale(d) + shift(d))), pair, left, rise, far)
     }).collect()
 }

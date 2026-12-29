@@ -59,14 +59,16 @@ pub fn lines(photo: &Photo, track: &Track, road: &Road, gate: f64, sign: f64, [n
     let mut d = near.max(14.).ceil() + 0.5;
     while d < far && !hits.is_empty() {
         let s = gate + sign * d;
-        let stripes = map_core::toll_photo::dividers(photo, track.at(s, 0.), track.along(s), road.width);
+        let centre = track.at(s, 0.);
+        let scale = super::scale(track, s);
+        let stripes = map_core::toll_photo::dividers(photo, centre, track.along(s), road.width * scale);
         for (k, row) in hits.iter_mut().enumerate() {
             let centre = road.width * 0.5 - (k + 1) as f64 * pitch;
-            let mut candidates = stripes.iter().filter(|h| h.confidence >= 0.95 && (h.left - centre).abs() < pitch * 0.23);
+            let mut candidates = stripes.iter().filter(|h| h.confidence >= 0.95 && (h.left / scale - centre).abs() < pitch * 0.23);
             let Some(h) = candidates.next() else { continue };
             // Paired lines around an island have separate geometry.
             if candidates.next().is_some() { continue; }
-            row.push(Hit { d, left: h.left, yellow: h.yellow, score: h.confidence });
+            row.push(Hit { d, left: h.left / scale, yellow: h.yellow, score: h.confidence });
         }
         d += 1.;
     }

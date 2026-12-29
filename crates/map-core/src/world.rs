@@ -289,20 +289,6 @@ impl TollTaper {
         let value = at(self.offsets);
         self.opposite.map_or(value, |other| value.min(at(other))).clamp(0., self.bank.unwrap_or(f64::INFINITY))
     }
-
-    /// Fraction along the way up to which straight toll guides fit
-    /// when travelling toward the indicated end.
-    pub fn flat_end(&self, forward: bool) -> f64 {
-        let end = if forward { 1. } else { 0. };
-        let Some(limit) = self.bank else { return end };
-        for [a, b] in [Some(self.offsets), self.opposite].into_iter().flatten() {
-            let (near, far) = if forward { (a, b) } else { (b, a) };
-            if far < near && far < limit {
-                return ((limit - a) / (b - a)).clamp(0., 1.);
-            }
-        }
-        end
-    }
 }
 
 /// The road stage's result. The surfaces are at ground level, merged over all
