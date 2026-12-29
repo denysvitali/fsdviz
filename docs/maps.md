@@ -79,10 +79,29 @@ mise exec -- uv run scripts/maps-highways.py regions/ch/transit.toml \
   ~/.cache/fsdviz-maps/osm/switzerland-261226.osm.pbf A1 A2
 ```
 
-The audit counts OSM ways with matching `ref` values and follows links to
-their ends. A shared way counts once in the combined total. Unnumbered
-mainlines and roads outside the extract need separate review. The audit
-checks source coverage. Use `map validate` on the compiled store to see
+The source audit counts OSM ways with matching `ref` values and follows
+links to their ends. A shared way counts once in the combined total.
+Unnumbered mainlines and roads outside the extract need separate review.
+
+Run `map highways` on fetched regions to check the road geometry offline.
+It accepts the same region names and parts as `map build`. Pass adjacent
+parts together to check the joins between them.
+
+```sh
+map highways ch-transit@8/48 ch-transit@9/48 --jobs 2
+map highways it-a9-grandate it-a1-milano-sud at-bosruck si-hrusica
+```
+
+This compiles the roads without writing tiles. It checks every motorway,
+trunk and link in each unit against the source node IDs, including pieces
+between junctions. A missing piece, differing numbers of edge crossings or
+an edge disagreement over 5 cm fails the check. Local grades over 15% are
+listed with coordinates and way IDs for review. A steep reading can come
+from just one terrain triangle. Long bridges and tunnels use terrain at
+both banks or portals, even across extracts. Fetch again after changing
+the source version.
+
+Use `map validate` on the compiled store to see
 clipped pieces and carriageway kilometres per road class and structure.
 Both directions count. New builds sample the asphalt under each moving
 lane at intervals of at most two metres. A run of six metres without a

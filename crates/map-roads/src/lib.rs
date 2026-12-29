@@ -9,7 +9,7 @@ mod tags;
 mod tolls;
 
 use map_core::{Ground, Inputs, Roads, Structure};
-pub use tags::width_limit;
+pub use tags::{drivable, width_limit};
 
 pub fn build(inputs: &Inputs) -> (Roads, Ground) {
     let bare = Ground::new(&inputs.frame, &inputs.terrain);

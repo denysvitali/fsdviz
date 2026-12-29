@@ -19,6 +19,7 @@ use store::{Result, Store};
 const USAGE: &str = "\
 map-builder fetch REGION...              download and pin the sources
 map-builder build REGION...              compile cached sources, offline
+map-builder highways REGION...           check cached highway coverage, seams and grades
 map-builder fixture                      build the synthetic town
 map-builder validate                     check every object of a channel
 map-builder inspect [Z/X/Y]              list what a channel holds
@@ -117,6 +118,7 @@ fn run() -> Result<()> {
                 for s in map_ingest::fetch(&region, &o.cache)? { println!("{}: {} {}", region.id, s.id, s.version); }
             }
         }
+        "highways" => compile::highways::check(&regions(rest)?, &o.cache, o.jobs)?,
         "build" => {
             let job = compile::Job { store: &o.store, memory: o.cache.join("built"), threads: o.jobs };
             let mut sources = BTreeMap::new();
