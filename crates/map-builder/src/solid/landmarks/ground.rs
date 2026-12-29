@@ -1,9 +1,9 @@
 //! Cut the paint, paths and surrounds of a site into the existing
 //! terrain, so there are neither floating lines nor coplanar decals.
-use super::{axes, catalog, mesh, Feature, Local, Material, Meshes, Model, Surface, LIBRARY};
+use super::{axes, catalog, keep, mesh, Feature, Local, Material, Meshes, Model, Site, Surface, LIBRARY};
 use crate::drape::cells;
 use crate::solid::{Around, Shopfront};
-use map_core::{geom::overlaps, Geometry, Inputs, Polygon, Shape, P};
+use map_core::{geom::overlaps, Geometry, Inputs, Note, Polygon, Shape, P};
 use map_format::{mesh::Vertex, proto::Finish};
 
 /// Local changes to pavement and furniture attached to an existing
@@ -47,32 +47,41 @@ struct Setting {
     furniture: Vec<(map_core::Model, super::obj::Geometry)>,
 }
 
+impl Setting {
+    fn fit(inputs: &Inputs, site: &'static Site) -> Result<Self, String> {
+        let f = &inputs.features[site.find(inputs)?];
+        if f.is("indoor", "yes") || matches!(f.tag("location"), Some("roof" | "indoor" | "underground")) { return Err("not outdoors on the ground".into()); }
+        let centre = site.centre(&inputs.frame);
+        let near = |away: f64, limit: f64| if away <= limit { Ok(()) } else { Err(format!("{} is {away:.0} m away", f.id.describe())) };
+        let scope = match (&site.poi.feature, &f.geometry) {
+            (Some(Feature::Grounds(g)), Geometry::Area(area)) => {
+                let [a, b] = area.bounds();
+                if (area.area() / g.area - 1.).abs() > 0.12 { return Err(format!("the grounds cover {:.0} m², not {}", area.area(), g.area)); }
+                near(a.midpoint(b).distance(centre), 5.)?;
+                Scope::Area(area.clone())
+            }
+            (Some(Feature::Point(_)), Geometry::Point(at)) => {
+                near(at.distance(centre), 2.)?;
+                Scope::Node(*at)
+            }
+            (Some(Feature::Promenade(p)), Geometry::Line(nodes)) if nodes.len() >= 2 && f.tag("highway").is_some() => {
+                let line: Vec<_> = nodes.iter().map(|n| n.1).collect();
+                if ["bridge", "tunnel"].iter().any(|k| f.tag(k).is_some_and(|value| value != "no")) { return Err("the street is a bridge or tunnel".into()); }
+                near(map_core::geom::project(&line, centre).1, 8.)?;
+                let walks = site.layout().walk.iter().map(|w| w.path(centre)).collect();
+                Scope::Promenade(p, walks)
+            }
+            _ => return Err(format!("{} is another kind of object", f.id.describe())),
+        };
+        Ok(Self { site, scope, centre, furniture: site.furniture() })
+    }
+}
+
 impl Grounds {
-    pub fn place(inputs: &Inputs) -> Self {
-        Self(LIBRARY.sites.iter().filter_map(|site| {
-            if !matches!(site.poi.feature, Some(Feature::Point(_) | Feature::Grounds(_) | Feature::Promenade(_))) || !site.nearby(&inputs.frame) { return None; }
-            let i = inputs.features.binary_search_by_key(&site.parts[0], |f| f.id).ok()?;
-            let f = &inputs.features[i];
-            if f.is("indoor", "yes") || matches!(f.tag("location"), Some("roof" | "indoor" | "underground")) { return None; }
-            let centre = site.centre(&inputs.frame);
-            let scope = match (&site.poi.feature, &f.geometry) {
-                (Some(Feature::Grounds(g)), Geometry::Area(area)) => {
-                    let [a, b] = area.bounds();
-                    if (area.area() / g.area - 1.).abs() > 0.12 || a.midpoint(b).distance(centre) > 5. { return None; }
-                    Scope::Area(area.clone())
-                }
-                (Some(Feature::Point(_)), Geometry::Point(at)) if at.distance(centre) <= 2. => Scope::Node(*at),
-                (Some(Feature::Promenade(p)), Geometry::Line(nodes)) if nodes.len() >= 2 && f.tag("highway").is_some() => {
-                    let line: Vec<_> = nodes.iter().map(|n| n.1).collect();
-                    let separated = ["bridge", "tunnel"].iter().any(|k| f.tag(k).is_some_and(|value| value != "no"));
-                    if separated || map_core::geom::project(&line, centre).1 > 8. { return None; }
-                    let walks = site.layout().walk.iter().map(|w| w.path(centre)).collect();
-                    Scope::Promenade(p, walks)
-                }
-                _ => return None,
-            };
-            Some(Setting { site, scope, centre, furniture: site.furniture() })
-        }).collect())
+    pub fn place(inputs: &Inputs, notes: &mut Vec<Note>) -> Self {
+        Self(LIBRARY.sites.iter().filter(|site| site.nearby(&inputs.frame)
+            && matches!(site.poi.feature, Some(Feature::Point(_) | Feature::Grounds(_) | Feature::Promenade(_))))
+            .filter_map(|site| keep(&inputs.frame, site, Setting::fit(inputs, site), notes)).collect())
     }
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -293,7 +302,7 @@ fn fitted(pitch: &catalog::Pitch, ring: &[P]) -> Option<(P, P)> {
 }
 
 impl Pitches {
-    pub fn place(inputs: &Inputs) -> Self {
+    pub fn place(inputs: &Inputs, notes: &mut Vec<Note>) -> Self {
         let mut found = vec![];
         for site in LIBRARY.sites.iter().filter(|s| s.nearby(&inputs.frame)) {
             let Some(Feature::Pitch(pitch)) = &site.poi.feature else { continue };
@@ -306,7 +315,8 @@ impl Pitches {
                 let (centre, d) = fitted(pitch, &p.rings[0])?;
                 (centre.distance(site.centre(&inputs.frame)) <= 125.).then_some((centre, d))
             }).collect();
-            if axes.is_empty() { continue; }
+            let fitted = if axes.is_empty() { Err(format!("no {} pitch of its size at {}", pitch.sport, site.parts[0].describe())) } else { Ok(axes) };
+            let Some(axes) = keep(&inputs.frame, site, fitted, notes) else { continue };
             let shape = site.shape(&pitch.shape);
             let layers = layers(&shape, &axes);
             found.push(Group { name: &site.poi.name, axes, shape, layers });
@@ -345,15 +355,15 @@ mod tests {
             let c = site.centre(&inputs.frame);
             let at = c + P::X;
             inputs.features = vec![Feature { id: site.parts[0], source: 0, evidence: Evidence::Mapped, tags: Default::default(), geometry: Geometry::Point(at) }];
-            let grounds = Grounds::place(&inputs);
+            let grounds = Grounds::place(&inputs, &mut vec![]);
             assert!(grounds.replacement(point.model(), at).is_some());
             assert!(grounds.replacement(point.model(), c).is_none());
             assert!(grounds.replacement(map_core::Model::Lamp, at).is_none());
             inputs.features[0].geometry = Geometry::Point(c + 7. * P::X);
-            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            assert_eq!(Grounds::place(&inputs, &mut vec![]).names().count(), 0);
             inputs.features[0].geometry = Geometry::Point(c);
             inputs.features[0].id = map_core::Id::new(map_core::Kind::OsmWay, point.node);
-            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            assert_eq!(Grounds::place(&inputs, &mut vec![]).names().count(), 0);
         }
     }
 
@@ -369,7 +379,7 @@ mod tests {
             let area = |c: P| Geometry::Area(Polygon::quad([c - x - y, c + x - y, c + x + y, c - x + y]));
             inputs.features = vec![Feature { id: site.parts[0], geometry: area(c), source: 0,
                 evidence: Evidence::Mapped, tags: Default::default() }];
-            let grounds = Grounds::place(&inputs);
+            let grounds = Grounds::place(&inputs, &mut vec![]);
             let placed = &grounds.0[0];
             assert_eq!(placed.site.pieces().len(), site.groups().len());
             assert_eq!(placed.site.pieces().is_empty(), site.poi.plan.is_none());
@@ -380,7 +390,7 @@ mod tests {
             }
             assert!(grounds.replacement(map_core::Model::Lamp, c).is_none());
             inputs.features[0].geometry = area(c + 10. * P::X);
-            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            assert_eq!(Grounds::place(&inputs, &mut vec![]).names().count(), 0);
         }
     }
 
@@ -394,7 +404,7 @@ mod tests {
             let line = |p| Geometry::Line(vec![(1, p - P::X), (2, p + P::X)]);
             inputs.features = vec![Feature { id: site.parts[0], source: 0, geometry: line(c),
                 evidence: Evidence::Mapped, tags: [("highway".into(), "residential".into())].into() }];
-            let grounds = Grounds::place(&inputs);
+            let grounds = Grounds::place(&inputs, &mut vec![]);
             assert_eq!(grounds.names().collect::<Vec<_>>(), [site.poi.name.as_str()]);
             let w = &site.layout().walk[0];
             let p = c + P::from_slice(&w.xy[..2]).midpoint(P::from_slice(&w.xy[2..]));
@@ -418,12 +428,12 @@ mod tests {
             assert!(mesh.runs.iter().all(|r| r.finish() == street.finish() && r.rgb == street.rgb));
             assert!(mesh.vertices.iter().all(|v| v.uv.iter().all(|q| q.abs() <= 32767)));
             inputs.features[0].geometry = line(c + 12. * P::Y);
-            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            assert_eq!(Grounds::place(&inputs, &mut vec![]).names().count(), 0);
             inputs.features[0].geometry = line(c);
             inputs.features[0].tags.insert("bridge".into(), "viaduct".into());
-            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            assert_eq!(Grounds::place(&inputs, &mut vec![]).names().count(), 0);
             inputs.features[0].tags.clear();
-            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            assert_eq!(Grounds::place(&inputs, &mut vec![]).names().count(), 0);
         }
     }
 
@@ -532,16 +542,16 @@ mod tests {
             };
             inputs.features = vec![Feature { id: site.parts[0], geometry: area(1.), source: 0, evidence: Evidence::Mapped,
                 tags: [("leisure".into(), "pitch".into()), ("sport".into(), pitch.sport.clone())].into() }];
-            let pitches = Pitches::place(&inputs);
+            let pitches = Pitches::place(&inputs, &mut vec![]);
             assert_eq!(pitches.names().collect::<Vec<_>>(), [site.poi.name.as_str()]);
             let group = &pitches.0[0];
             assert!(group.axes[0].1.dot(u) > 0.999);
             assert!(group.layers.iter().all(|layer| layer.area.area() > 0.));
             inputs.features[0].geometry = area(2.);
-            assert!(Pitches::place(&inputs).0.is_empty());
+            assert!(Pitches::place(&inputs, &mut vec![]).0.is_empty());
             inputs.features[0].geometry = area(1.);
             inputs.features[0].tags.remove("sport");
-            assert!(Pitches::place(&inputs).0.is_empty());
+            assert!(Pitches::place(&inputs, &mut vec![]).0.is_empty());
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The water stays in the normal terrain pass, clipped at tile boundaries.
 //! Each basin's fittings travel together in the tile owning its centre.
-use super::{axes, catalog, ground::Layer, mesh, Feature, Local, Meshes, Model, Paint, Site, Surface, LIBRARY, V};
+use super::{axes, catalog, ground::Layer, keep, mesh, Feature, Local, Meshes, Model, Paint, Site, Surface, LIBRARY, V};
 use crate::drape::Builder;
 use map_format::{mesh::Vertex, proto::{Material, Run}};
 use map_core::{Environment, Geometry, Inputs, Polygon, Shape, P};
@@ -68,16 +68,17 @@ fn sites() -> impl Iterator<Item = (&'static Site, &'static catalog::Pool)> {
     })
 }
 
-fn matching(inputs: &Inputs, site: &Site, pool: &catalog::Pool) -> Option<usize> {
-    if !site.nearby(&inputs.frame) { return None; }
-    let i = inputs.features.binary_search_by_key(&site.parts[0], |f| f.id).ok()?;
+fn matching(inputs: &Inputs, site: &Site, pool: &catalog::Pool) -> Result<usize, String> {
+    let i = site.find(inputs)?;
     let f = &inputs.features[i];
-    let Geometry::Area(p) = &f.geometry else { return None };
+    let Geometry::Area(p) = &f.geometry else { return Err("the pool is not an area".into()) };
     if !f.is("leisure", "swimming_pool") || f.is("indoor", "yes") || f.is("access", "private")
-        || matches!(f.tag("location"), Some("roof" | "indoor" | "underground"))
-        || p.rings.len() != 1 || !(0.88..1.12).contains(&(p.area() / pool.area)) { return None; }
+        || matches!(f.tag("location"), Some("roof" | "indoor" | "underground")) { return Err("not tagged as a public outdoor pool".into()); }
+    if p.rings.len() != 1 { return Err("the pool has a hole".into()); }
+    if !(0.88..1.12).contains(&(p.area() / pool.area)) { return Err(format!("the pool covers {:.0} m², not {}", p.area(), pool.area)); }
     let [lo, hi] = p.bounds();
-    (lo.midpoint(hi).distance(site.centre(&inputs.frame)) < 5.).then_some(i)
+    let away = lo.midpoint(hi).distance(site.centre(&inputs.frame));
+    if away < 5. { Ok(i) } else { Err(format!("the pool is {away:.0} m away")) }
 }
 
 // The scan can mistake lamp heads or parasols for thin crowns. A
@@ -92,8 +93,8 @@ fn clear_apron(props: &mut Vec<map_core::Prop>, apron: &Polygon) {
 impl Pools {
     /// Apply the summer layout before the normal covered-water filter.
     pub fn summer(inputs: &mut Inputs) {
-        for (site, pool) in sites().filter(|(_, p)| p.seasonal_cover) {
-            if let Some(i) = matching(inputs, site, pool) {
+        for (site, pool) in sites().filter(|(s, p)| p.seasonal_cover && s.nearby(&inputs.frame)) {
+            if let Ok(i) = matching(inputs, site, pool) {
                 inputs.features[i].tags.remove("covered");
             }
         }
@@ -101,15 +102,16 @@ impl Pools {
 
     pub fn place(inputs: &Inputs, environment: &mut Environment) -> Self {
         let mut found = vec![];
-        for (site, pool) in sites() {
-            let Some(i) = matching(inputs, site, pool) else { continue };
+        for (site, pool) in sites().filter(|(s, _)| s.nearby(&inputs.frame)) {
+            let Some(i) = keep(&inputs.frame, site, matching(inputs, site, pool), &mut environment.notes) else { continue };
             let Geometry::Area(p) = &inputs.features[i].geometry else { continue };
             // Only fit a whole outline. A lake containing the pool, or a cut
             // at the unit margin, must never acquire the pool's colour.
             let original = Shape::from(p.clone());
-            let Some(index) = environment.water.iter().position(|(s, _)| {
+            let whole = environment.water.iter().position(|(s, _)| {
                 s.0.len() == 1 && (s.area() - p.area()).abs() < 1. && original.minus(s).area() < 1.
-            }) else { continue };
+            }).ok_or_else(|| "its water is covered, cut or part of a larger one".into());
+            let Some(index) = keep(&inputs.frame, site, whole, &mut environment.notes) else { continue };
             let (basin, foot) = &environment.water[index];
             let (centre, d, _) = axes(&basin.0[0].rings[0]);
             let mut deck = original.buffer(pool.deck);

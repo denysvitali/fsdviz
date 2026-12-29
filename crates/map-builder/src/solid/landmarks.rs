@@ -2,7 +2,7 @@
 //! once, before cutting tiles: several volumes can describe a single model.
 use super::{mesh, Local, Meshes, Surface};
 use glam::DVec3 as V;
-use map_core::{Building, Evidence, Frame, Id, Kind, Roof, Shape, P};
+use map_core::{Building, Evidence, Frame, Id, Kind, Note, Roof, Shape, P};
 use map_format::{proto::{self, Material}, TileId, UNIT};
 use catalog::{building::Anchor, poi::Feature, Site, LIBRARY};
 
@@ -13,6 +13,21 @@ mod pools;
 pub use catalog::digest;
 pub use ground::{Grounds, Pitches};
 pub use pools::Pools;
+
+/// Marks the notes on catalogue entries that were left out.
+pub const STAGE: &str = "landmark";
+
+/// Keeps what fits. An entry that doesn't leaves the ordinary map in place,
+/// which looks like any other street, so say which one it was and why. Only
+/// the unit with its anchor does: the neighbours may lack some of its parts.
+fn keep<T>(frame: &Frame, site: &Site, fitted: Result<T, String>, notes: &mut Vec<Note>) -> Option<T> {
+    fitted.map_err(|why| {
+        let at = site.centre(frame);
+        if frame.fraction(at).iter().all(|v| (0. ..1.).contains(v)) {
+            notes.push(Note { at, stage: STAGE, text: format!("{} not placed: {why}", site.poi.name) });
+        }
+    }).ok()
+}
 
 type Copies = std::collections::BTreeMap<i32, Vec<map_format::mesh::Copy>>;
 type Paint = (Material, u32, proto::Finish);
@@ -33,6 +48,60 @@ struct Placed {
 }
 
 impl Placed {
+    fn fit(frame: &Frame, volumes: &mut [Building], site: &'static Site, building: &'static catalog::Building) -> Result<Self, String> {
+        let centre = site.centre(frame);
+        if let Some(lost) = site.parts.iter().find(|p| !volumes.iter().any(|b| b.id == **p)) {
+            return Err(format!("no building stands at {}", lost.describe()));
+        }
+        let matches = |b: &Building| site.parts.contains(&b.id);
+        let first = volumes.iter().position(|b| b.id == site.parts[0]).unwrap();
+        let count = volumes.iter().filter(|b| matches(b)).count();
+        let geometry = obj::Geometry::read(site.data()).unwrap_or_else(|line| panic!("{}: invalid OBJ at line {line}", building.obj));
+        let bounds = map_core::geom::bounds(volumes.iter().filter(|b| matches(b)).flat_map(|b| &b.polygon.rings[0]));
+        geometry.fits(bounds.map(|p| p - centre))?;
+        // Both kinds below set the height of a single volume.
+        let single = || if count == 1 { Ok(()) } else { Err(format!("{} is in {count} volumes, cut by a road or mapped in parts", site.parts[0].describe())) };
+        if let Some(Anchor::Canopy(c)) = building.anchor {
+            single()?;
+            let b = &mut volumes[first];
+            let (area, corners) = (b.polygon.area(), b.polygon.rings[0].len());
+            if b.usage != "roof" { return Err(format!("a canopy needs building=roof, not {}", b.usage)); }
+            if b.polygon.rings.len() != 1 { return Err("the canopy has a hole".into()); }
+            if b.polygon.centroid().distance(centre) > 5. { return Err(format!("the canopy is {:.0} m away", b.polygon.centroid().distance(centre))); }
+            if !(c.min_area..c.max_area).contains(&area) { return Err(format!("the canopy covers {area:.0} m², not {} to {}", c.min_area, c.max_area)); }
+            if corners < c.min_vertices as usize { return Err(format!("the canopy has {corners} corners, fewer than {}", c.min_vertices)); }
+            (b.height, b.min_height, b.wall_rgb, b.roof_rgb) = (c.height, c.clearance, c.wall_rgb, c.roof_rgb);
+            b.height_evidence = Evidence::Measured;
+            b.roof = Roof::Flat;
+            b.roof_height = 0.;
+            b.levels = 0;
+        }
+        if let Some(Anchor::GroundHeight(height)) = building.anchor {
+            single()?;
+            let b = &mut volumes[first];
+            // A canopy stands on the ground too, but stays open below: as a
+            // solid block the streets through it would cut it up.
+            if b.min_height > 0. && b.usage != "roof" { return Err(format!("ground_height needs a building on the ground, but this one starts at {:.1} m", b.min_height)); }
+            b.min_height = b.min_height.min(height - 0.2).max(0.);
+            b.height = height;
+            b.height_evidence = Evidence::Procedural;
+            b.roof = Roof::Flat;
+            b.roof_height = 0.;
+            b.levels = 0;
+        }
+        let mut sidewalk = Shape::default();
+        let mut walks = vec![];
+        for walk in &site.layout().walk {
+            let (path, _) = walk.path(centre);
+            if let Some(rgb) = walk.rgb {
+                walks.push(ground::Layer::plain(path, rgb));
+            } else {
+                sidewalk = sidewalk.or(&path);
+            }
+        }
+        Ok(Self { site, building, centre, first, geometry, walks, sidewalk })
+    }
+
     fn foot(&self, surface: &Surface, buildings: &[Building]) -> f64 {
         match self.building.anchor.unwrap() {
             Anchor::Altitude(h) => h,
@@ -110,50 +179,9 @@ impl Landmarks {
         self.0.iter().map(|l| l.site.poi.name.as_str())
     }
 
-    pub fn place(frame: &Frame, volumes: &mut [Building]) -> Self {
-        let mut placed = vec![];
-        for (site, building) in buildings() {
-            if !site.nearby(frame) { continue; }
-            let centre = site.centre(frame);
-            let Some(first) = volumes.iter().position(|b| b.id == site.parts[0]) else { continue };
-            if !site.parts.iter().all(|p| volumes.iter().any(|b| b.id == *p)) { continue; }
-            let geometry = obj::Geometry::read(site.data()).unwrap_or_else(|line| panic!("{}: invalid OBJ at line {line}", building.obj));
-            let matches = |b: &Building| site.parts.contains(&b.id);
-            let bounds = map_core::geom::bounds(volumes.iter().filter(|b| matches(b)).flat_map(|b| &b.polygon.rings[0]));
-            if !geometry.fits(bounds.map(|p| p - centre)) { continue; }
-            if let Some(Anchor::Canopy(c)) = building.anchor {
-                if volumes.iter().filter(|b| matches(b)).count() != 1 { continue; }
-                let b = &mut volumes[first];
-                if b.usage != "roof" || b.polygon.rings.len() != 1 || b.polygon.centroid().distance(centre) > 5.
-                    || !(c.min_area..c.max_area).contains(&b.polygon.area()) || b.polygon.rings[0].len() < c.min_vertices as usize { continue; }
-                (b.height, b.min_height, b.wall_rgb, b.roof_rgb) = (c.height, c.clearance, c.wall_rgb, c.roof_rgb);
-                b.height_evidence = Evidence::Measured;
-                b.roof = Roof::Flat;
-                b.roof_height = 0.;
-                b.levels = 0;
-            }
-            if let Some(Anchor::GroundHeight(height)) = building.anchor {
-                if volumes.iter().filter(|b| matches(b)).count() != 1 || volumes[first].min_height > 0. { continue; }
-                let b = &mut volumes[first];
-                b.height = height;
-                b.height_evidence = Evidence::Procedural;
-                b.roof = Roof::Flat;
-                b.roof_height = 0.;
-                b.levels = 0;
-            }
-            let mut sidewalk = Shape::default();
-            let mut walks = vec![];
-            for walk in &site.layout().walk {
-                let (path, _) = walk.path(centre);
-                if let Some(rgb) = walk.rgb {
-                    walks.push(ground::Layer::plain(path, rgb));
-                } else {
-                    sidewalk = sidewalk.or(&path);
-                }
-            }
-            placed.push(Placed { site, building, centre, first, geometry, walks, sidewalk });
-        }
-        Self(placed)
+    pub fn place(frame: &Frame, volumes: &mut [Building], notes: &mut Vec<Note>) -> Self {
+        Self(buildings().filter(|(site, _)| site.nearby(frame))
+            .filter_map(|(site, building)| keep(frame, site, Placed::fit(frame, volumes, site, building), notes)).collect())
     }
 
     pub fn replaces(&self, b: &Building) -> bool {
@@ -413,7 +441,7 @@ mod tests {
             }
             let mut buildings = footprints(site, centre);
             for b in &buildings { assert!(ids.insert(b.id), "duplicate at {}", site.poi.name.as_str()); }
-            let placed = Landmarks::place(&frame, &mut buildings);
+            let placed = Landmarks::place(&frame, &mut buildings, &mut vec![]);
             assert_eq!(placed.names().collect::<Vec<_>>(), [site.poi.name.as_str()]);
             assert!(buildings.iter().all(|b| placed.replaces(b)));
             assert!(!placed.replaces(&house(Roof::Flat)));
@@ -459,17 +487,62 @@ mod tests {
             let (lat, lon) = (site.poi.lat, site.poi.lon);
             let frame = Frame::new(TileId::containing(lat.to_radians(), lon.to_radians(), UNIT));
             let centre = frame.project(lat, lon);
-            let mut wrong = footprints(site, centre + P::splat(50.));
-            assert!(Landmarks::place(&frame, &mut wrong).0.is_empty());
+            // Each says which one is left out, and why.
+            let refused = |mut volumes: Vec<Building>, why: &str| {
+                let mut notes = vec![];
+                assert!(Landmarks::place(&frame, &mut volumes, &mut notes).0.is_empty());
+                let text = &notes.iter().find(|n| n.text.starts_with(&site.poi.name)).unwrap_or_else(|| panic!("nothing on {}", site.poi.name)).text;
+                assert!(text.contains(why), "{text}");
+            };
+            refused(footprints(site, centre + P::splat(50.)), "the mapped outline in the");
             let mut missing = footprints(site, centre);
             missing.last_mut().unwrap().id = Id::new(Kind::Survey, site.parts[0].number());
-            assert!(Landmarks::place(&frame, &mut missing).0.is_empty());
+            refused(missing, &format!("no building stands at {}", site.parts.last().unwrap().describe()));
             if matches!(model.anchor, Some(Anchor::Canopy(_))) {
                 let mut shop = footprints(site, centre);
                 shop[0].usage = "retail".into();
-                assert!(Landmarks::place(&frame, &mut shop).0.is_empty());
+                refused(shop, "not retail");
+            }
+            if !matches!(model.anchor, Some(Anchor::Altitude(_))) {
+                let mut cut = footprints(site, centre);
+                cut.push(cut[0].clone());
+                refused(cut, "in 2 volumes");
             }
         }
+    }
+
+    #[test]
+    fn a_neighbouring_unit_leaves_the_report_to_the_owner() {
+        let (site, _) = buildings().next().unwrap();
+        let tile = TileId::containing(site.poi.lat.to_radians(), site.poi.lon.to_radians(), UNIT);
+        for (x, reports) in [(tile.x, 1), (tile.x + 1, 0)] {
+            let mut notes = vec![];
+            assert!(keep::<()>(&Frame::new(TileId { x, ..tile }), site, Err("gone".into()), &mut notes).is_none());
+            assert_eq!(notes.len(), reports);
+        }
+    }
+
+    #[test]
+    fn a_canopy_above_a_street_can_take_its_height_from_the_ground() {
+        let (site, height) = buildings().find_map(|(s, b)| match b.anchor {
+            Some(Anchor::GroundHeight(h)) if s.parts.len() == 1 => Some((s, h)),
+            _ => None,
+        }).unwrap();
+        let frame = Frame::new(TileId::containing(site.poi.lat.to_radians(), site.poi.lon.to_radians(), UNIT));
+        let volumes = |usage: &str, min_height| {
+            let mut v = footprints(site, site.centre(&frame));
+            (v[0].usage, v[0].min_height) = (usage.into(), min_height);
+            v
+        };
+        for (clear, left) in [(1.5, 1.5), (height + 3., height - 0.2)] {
+            let mut roof = volumes("roof", clear);
+            assert_eq!(Landmarks::place(&frame, &mut roof, &mut vec![]).names().next(), Some(site.poi.name.as_str()));
+            // The street below stays open on the semantic map.
+            assert_eq!((roof[0].height, roof[0].min_height), (height, left));
+        }
+        let mut notes = vec![];
+        assert!(!Landmarks::place(&frame, &mut volumes("office", 3.), &mut notes).names().any(|n| n == site.poi.name));
+        assert!(notes.iter().any(|n| n.text.contains("starts at 3.0 m")));
     }
 
     #[test]

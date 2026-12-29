@@ -133,10 +133,15 @@ impl Geometry {
 
     /// Allow for eaves. At large complexes OSM may also include
     /// adjoining open areas such as the ends of a station concourse.
-    pub fn fits(&self, bounds: [P; 2]) -> bool {
+    pub fn fits(&self, bounds: [P; 2]) -> Result<(), String> {
         let model = self.bounds();
         let tolerance = (0.12 * (model[1] - model[0]).max_element()).clamp(2., 20.);
-        model.into_iter().zip(bounds).all(|(a, b)| (a - b).abs().max_element() <= tolerance)
+        let [low, high] = [model[0] - bounds[0], model[1] - bounds[1]];
+        let sides = [("west", -low.x), ("south", -low.y), ("east", high.x), ("north", high.y)];
+        let (side, off) = sides.into_iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+        if off.abs() <= tolerance { return Ok(()); }
+        Err(format!("the model ends {:.1} m {} the mapped outline in the {side}, more than the {tolerance:.1} m allowed",
+            off.abs(), if off > 0. { "beyond" } else { "short of" }))
     }
 
     pub fn draw(&self, m: &mut Model<'_>) {

@@ -1,6 +1,7 @@
 //! Only the small index is shared across regions. Read each referenced file
 //! once on first use, including when computing the cache key for its unit.
 use super::{Frame, Id, Kind, P};
+use map_core::Inputs;
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage};
 use sha2::{Digest, Sha256};
@@ -219,6 +220,11 @@ impl Site {
 
     pub fn nearby(&self, frame: &Frame) -> bool {
         self.centre(frame).abs().max_element() <= frame.side / 2. + map_core::MARGIN
+    }
+
+    /// Its first part among a unit's features.
+    pub(super) fn find(&self, inputs: &Inputs) -> Result<usize, String> {
+        inputs.features.binary_search_by_key(&self.parts[0], |f| f.id).map_err(|_| format!("{} is not on the map", self.parts[0].describe()))
     }
 
     pub fn data(&self) -> &str {

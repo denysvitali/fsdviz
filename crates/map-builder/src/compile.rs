@@ -92,6 +92,9 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     for name in world.landmarks.names().chain(world.pools.names()).chain(world.pitches.names()).chain(world.grounds.names()) {
         eprintln!("{}: {name}", inputs.frame.tile);
     }
+    for n in world.environment.notes.iter().filter(|n| n.stage == crate::solid::landmarks::STAGE) {
+        eprintln!("{}: {}", inputs.frame.tile, n.text);
+    }
     let entry = |tile: RenderTile| -> Result<TileEntry> {
         let [min_cm, max_cm] = tiles::range(&tile);
         Ok(TileEntry { z: tile.z, x: tile.x, y: tile.y, render: Some(store.put(&tile)?), min_cm, max_cm, ..Default::default() })

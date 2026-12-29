@@ -206,9 +206,9 @@ fn approach_overlap(paving: &Shape, decks: &[map_core::Deck], ground: &Ground, c
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
         let pools = Pools::place(inputs, environment);
-        let pitches = Pitches::place(inputs);
-        let mut grounds = Grounds::place(inputs);
-        let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
+        let pitches = Pitches::place(inputs, &mut environment.notes);
+        let mut grounds = Grounds::place(inputs, &mut environment.notes);
+        let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings, &mut environment.notes);
         let surface = Surface { ground, stride: 1 };
         landmarks.plant(&surface, environment);
         let mut hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();

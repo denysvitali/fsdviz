@@ -101,6 +101,10 @@ fn joined_at(a: &Road, b: &Road, at: P) -> bool {
         .any(|&(node, p)| (node == b.from || node == b.to) && p.distance(at) < 1.)
 }
 
+/// Two decks closer in height than this can share one's asphalt. A lane
+/// farther from its own height counts as unpaved (`pavement` in map-builder).
+const FLUSH: f64 = 0.45;
+
 struct Decks<'a> {
     net: &'a Network,
     chains: Vec<Chain>,
@@ -1147,14 +1151,17 @@ impl<'a> Decks<'a> {
                 // retained asphalt leaves a second wall inside the lane.
                 let clean = |s: Shape, pavement: &Shape| if bores { s.buffer(OVERLAP).minus(pavement) } else { s };
                 let theirs = clean(level.minus(&mine), &kept).minus(&mine);
-                // Only drop a deck's own asphalt where the other deck's asphalt
-                // is actually flush with it; a vertically offset deck cannot
-                // serve as this lane's floor.
-                let flush = Shape(theirs.0.iter().filter(|s| {
-                    let p = s.centroid();
-                    (height(c, p) - height(o, p)).abs() < 0.45
-                }).cloned().collect());
-                shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&flush)];
+                let apart = |p: P| (height(c, p) - height(o, p)).abs();
+                if self.sign(c) > 0. && self.sign(o) > 0. {
+                    // Asphalt without its slab is cut off with the outline, so
+                    // where a lane keeps a level of its own both have to stay.
+                    let own = self.own_level(c, &theirs, apart).and(&shapes[c][1]);
+                    let lost = if own.is_empty() { theirs } else { theirs.minus(&own) };
+                    shapes[c] = [shapes[c][0].minus(&lost), shapes[c][1].minus(&lost)];
+                } else {
+                    let flush = Shape(theirs.0.iter().filter(|s| apart(s.centroid()) < FLUSH).cloned().collect());
+                    shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&flush)];
+                }
                 shapes[o][0] = shapes[o][0].minus(&clean(mine, &shapes[o][1]));
             }
         }

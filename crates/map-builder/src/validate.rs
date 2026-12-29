@@ -24,6 +24,8 @@ pub struct Report {
     pavement: Vec<String>,
     booths: usize,
     missing_booths: Vec<String>,
+    /// Catalogue entries that didn't fit the map, by name.
+    unplaced: Vec<String>,
 }
 
 /// Along a tile's edge: position to heights of the ground there, in mm above
@@ -165,6 +167,7 @@ fn tile(store: &Store, id: TileId, entry: &TileEntry, r: &mut Report, rims: &mut
                 "pavement" => &mut r.pavement,
                 crate::headroom::STAGE => &mut r.shut,
                 "toll" => &mut r.missing_booths,
+                crate::solid::landmarks::STAGE => &mut r.unplaced,
                 _ => continue,
             };
             let (lat, lon) = id.at(f64::from(n.x) / SEMANTIC_EXTENT, f64::from(n.y) / SEMANTIC_EXTENT);
@@ -247,13 +250,13 @@ impl Report {
         if self.booths > 0 {
             println!("   {} toll nodes, {} without a cabin", self.booths, self.missing_booths.len());
         }
-        for list in [&self.pavement, &self.flaws, &self.shut, &self.missing_booths] {
+        for list in [&self.pavement, &self.flaws, &self.shut, &self.missing_booths, &self.unplaced] {
             for f in list.iter().take(LISTED) { println!("△ {f}"); }
             if list.len() > LISTED { println!("△ … {} more", list.len() - LISTED); }
         }
         for p in self.problems.iter().take(LISTED) { println!("✗ {p}"); }
         if self.problems.len() > LISTED { println!("✗ … {} more", self.problems.len() - LISTED); }
-        match (self.problems.len(), self.flaws.len() + self.shut.len() + self.missing_booths.len()) {
+        match (self.problems.len(), self.flaws.len() + self.shut.len() + self.missing_booths.len() + self.unplaced.len()) {
             (0, 0) => println!("✓ valid"),
             (0, n) => println!("✓ usable, {n} flaws to fix"),
             _ => {}

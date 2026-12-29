@@ -1,4 +1,4 @@
-use super::{Arm, Chain, Decks, EDGE};
+use super::{Arm, Chain, Decks, EDGE, FLUSH};
 use map_core::{geom, Polygon, Road, Shape, Structure, P};
 
 impl Decks<'_> {
@@ -38,6 +38,22 @@ impl Decks<'_> {
         // A crossing, unlike a ramp running alongside, changes sides.
         if sections.windows(2).any(|w| (w[0][1] - w[0][0]).dot(w[1][1] - w[1][0]) <= 0.) { return None; }
         Some(Shape::union(sections.windows(2).map(|w| Polygon::quad([w[0][0], w[0][1], w[1][1], w[1][0]]))))
+    }
+
+    /// Where a deck runs higher or lower than the one it shares space with,
+    /// too much to use its asphalt. A ramp can share an abutment and much of
+    /// a deck and still drop away from it, so ask at each station along the
+    /// overlap: its middle says nothing about the ends.
+    pub(super) fn own_level(&self, c: usize, shared: &Shape, apart: impl Fn(P) -> f64) -> Shape {
+        if shared.is_empty() { return Shape::default(); }
+        let chain = &self.chains[c];
+        let half = chain.roads.iter().map(|&(r, _)| self.net.roads[r].width / 2.).fold(0., f64::max) + 6.;
+        let [lo, hi] = shared.bounds();
+        let away: Vec<bool> = chain.line.iter().map(|&p| apart(p) >= FLUSH).collect();
+        let bands: Vec<Polygon> = chain.line.windows(2).zip(away.windows(2))
+            .filter(|(w, away)| (away[0] || away[1]) && geom::overlaps(geom::bounds(*w), [lo - half, hi + half]))
+            .flat_map(|(w, _)| geom::stroke(w, 2. * half, geom::Cap::Butt).0).collect();
+        if bands.is_empty() { Shape::default() } else { Shape::union(bands).and(shared) }
     }
 
     /// Two square ends leave a wedge open to the valley outside a bend.
@@ -87,6 +103,50 @@ fn a_ramp_that_bends_back_beside_the_bridge_keeps_its_own_asphalt() {
             assert_eq!(paved(P::new(x, 4.)), [false, true], "ramp at {x}");
             for y in [-2.5, 2.5] { assert_eq!(paved(P::new(x, y)), [true, false], "through at {x}"); }
         }
+    }
+}
+
+#[test]
+fn a_ramp_that_drops_away_from_a_shared_abutment_stays_paved() {
+    use super::tests::{roads, terrain};
+
+    for reverse in [false, true] {
+        // Both bridges begin on one bank. The ramp comes down on a slope
+        // beside the wide deck before it has left its outer lane.
+        let mut main = [[0, -60], [0, 0], [0, 30], [0, 90]];
+        let mut exit = [[0, 0], [3, 14], [10, 27]];
+        let mut bank = [[10, 27], [24, 40], [60, 48]];
+        if reverse { main.reverse(); exit.reverse(); bank.reverse(); }
+        let [a, b, c, d] = main;
+        let mut inputs = roads(&[
+            ("highway=motorway oneway=yes lanes=4", &[a, b]),
+            ("highway=motorway oneway=yes lanes=4 bridge=yes layer=1", &[b, c]),
+            ("highway=motorway oneway=yes lanes=4", &[c, d]),
+            ("highway=motorway_link oneway=yes lanes=1 bridge=yes layer=1", &exit),
+            ("highway=motorway_link oneway=yes lanes=1", &bank),
+        ]);
+        terrain(&mut inputs, |x| 400. - ((x - 8.) / 3.).clamp(0., 5.));
+        let (network, _) = crate::build(&inputs);
+        let ramp = network.roads.iter().find(|r| r.class == "motorway_link" && r.structure == Structure::Bridge).unwrap();
+        let height = |line: &[P], heights: &[f64], p: P| {
+            let (s, _) = geom::project(line, p);
+            let mut at = 0.;
+            for (w, h) in line.windows(2).zip(heights.windows(2)) {
+                let l = w[0].distance(w[1]);
+                if s <= at + l { return h[0] + (h[1] - h[0]) * ((s - at) / l); }
+                at += l;
+            }
+            heights[heights.len() - 1]
+        };
+        let (mut low, length) = (0_f64, geom::length(&ramp.line));
+        for i in 1..(length * 2.) as usize {
+            let (p, _) = geom::at(&ramp.line, i as f64 / 2.).unwrap();
+            let own = height(&ramp.line, &ramp.heights, p);
+            let gaps: Vec<f64> = network.decks.iter().filter(|d| d.asphalt.contains(p) && d.outline.contains(p)).map(|d| (height(&d.line, &d.heights, p) - own).abs()).collect();
+            assert!(gaps.iter().any(|&g| g < 0.5), "no asphalt at {p}: {gaps:?}");
+            low = low.max(gaps.into_iter().fold(0., f64::max));
+        }
+        assert!(low > 0.6, "the decks never part: {low}");
     }
 }
 
