@@ -92,6 +92,39 @@ fn measured_island_ends_respect_side_roads_and_need_a_row_of_triangles() {
 }
 
 #[test]
+fn only_confirmed_rows_of_white_chevrons_extend_the_payment_islands() {
+    let mut inputs = plaza();
+    roof(&mut inputs, &[], 12.);
+    for w in &mut inputs.features[1..=2] { w.tags.insert("width".into(), "20".into()); }
+    let mut paint = vec![];
+    for y in [-5., 0., 5.] {
+        for x in [-27., -22., -24.5, 20., 22.5, 25.] {
+            paint.push(map_core::Paint {
+                polygon: Polygon::new(vec![vec![
+                    at(x - 0.3, y), at(x + 0.5, y + 1.), at(x + 1.1, y + 1.),
+                    at(x + 0.3, y), at(x + 1.1, y - 1.), at(x + 0.5, y - 1.),
+                ]]),
+                kind: map_core::Marking::Hatch, deck: None, rgb: 0, confidence: 0.85,
+                evidence: Evidence::Detected, material: Material::PaintWhite,
+            });
+        }
+    }
+    let measure = |paint: &[map_core::Paint]| {
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let env = crate::build_with_paint(&inputs, &roads, &mut ground, paint);
+        clear_lanes(&env, 4, 20.);
+        [-19., -20., 17., 18.].map(|x| islands(&env).iter().filter(|p|
+            [-5., 0., 5.].iter().any(|&y| p.polygon.contains(at(x, y)))).count())
+    };
+    assert_eq!(measure(&paint), [3, 0, 3, 0]);
+    // One tinted arrow on the entry, one missing V on the exit.
+    // Neither side has three confirmed dividers anymore.
+    paint[0].rgb = 0x248abc;
+    paint.pop();
+    assert_eq!(measure(&paint), [0; 4]);
+}
+
+#[test]
 fn one_mapped_roof_spans_the_split_link_and_all_four_lanes_stay_clear() {
     let mut inputs = plaza();
     roof(&mut inputs, &[], 12.);

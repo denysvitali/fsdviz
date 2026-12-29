@@ -772,6 +772,15 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     if name == "it/a1-napoli-nord" {
         let rows = &roads.toll_fans;
         assert_eq!(rows.len(), 4);
+        let main = rows.iter().find(|r| r.channels == 11).unwrap();
+        for sign in [-1., 1.] {
+            let count = (1..main.channels).filter(|&k| {
+                let y = (f64::from(main.channels) / 2. - f64::from(k)) * main.pitch;
+                let p = main.centre + main.along * (sign * 15.) + main.along.perp() * y;
+                env.platforms.iter().any(|v| v.id == main.booth && v.bottom < ground.floor(p) && v.polygon.contains(p))
+            }).count();
+            assert!(count >= 4, "lost the long islands on side {sign}");
+        }
         let left = rows[0].along.perp();
         let mut channels: Vec<_> = rows.iter().flat_map(|row| {
             assert!((5.55..5.95).contains(&row.pitch));

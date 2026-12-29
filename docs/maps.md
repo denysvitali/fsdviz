@@ -197,8 +197,11 @@ A long canopy can span two main carriageways and both links. The
 [shared row detector](../crates/map-core/src/toll_photo/shared.rs) requires
 island tips on both sides of the canopy and a painted divider trace at
 each group. A lane reduction at a gate can move to the first suitable
-road node beyond the islands. Signs, fees and live lane availability
-cannot be inferred from this layout.
+road node beyond the islands. The tapers share pavement where the photo
+shows continuous asphalt. At least three white Vs on each of three
+neighbouring dividers can locate the ends of longer islands. The full
+footprint must still clear traffic and side roads. Signs, fees and live
+lane availability cannot be inferred from this layout.
 
 Three narrowing transverse bars
 can establish the paved width of an approach without adding lanes. Inferred
