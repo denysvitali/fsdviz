@@ -3,6 +3,7 @@
 mod chevrons;
 mod measured;
 mod noses;
+mod rumble;
 
 use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure, Track};
 use map_core::{Divider, Road, Shape};
@@ -96,6 +97,7 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         let mut starts: Vec<_> = noses.iter().flatten().map(|n| n.start).collect();
         starts.sort_by(f64::total_cmp);
         let apron = if starts.len() >= 3 { near.max(starts[starts.len() / 2] - 1.) } else { near };
+        if sign < 0. { rumble::paint(photo, canvas, track, road, gate, [apron, far]); }
         let guides = chevrons::paint(photo, canvas, track, road, [gate, sign], [apron, far], &lines);
         for (strokes, guide) in lines.iter_mut().zip(guides) {
             if let Some(g) = guide { measured::overlay(strokes, g); }

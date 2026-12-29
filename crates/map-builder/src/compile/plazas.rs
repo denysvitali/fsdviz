@@ -153,6 +153,20 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                     && d.dot(dir.perp()).abs() < road.width * 0.5
             });
             if road.lanes == 22 {
+                // Five transverse bars twice in each of nine channels.
+                // The farther row straddles the change of lane count.
+                for i in 0..9 {
+                    let y = -2.5 - 5. * f64::from(i);
+                    for station in [36.5, 56.5] {
+                        let bars = approach().filter(|p| {
+                            let at = p.polygon.centroid() - q;
+                            p.kind == Marking::Hatch && p.material == Material::PaintWhite
+                                && p.polygon.rings[0].len() == 4 && (at.dot(dir.perp()) - y).abs() < 0.5
+                                && (at.dot(dir) + station).abs() < 2.5
+                        }).count();
+                        assert_eq!(bars, 5, "transverse bars at {y} m, {station} m before booths");
+                    }
+                }
                 // Check separate lane positions. Short fragments at a
                 // way split must not compensate for a missing stripe.
                 for (kind, offsets) in [(Material::PaintYellow, &[50., 45.][..]), (Material::PaintWhite, &[35., 30., 25., 20., 15., 10., 5.][..])] {

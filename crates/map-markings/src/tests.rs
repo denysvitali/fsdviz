@@ -987,3 +987,32 @@ fn faint_blue_toll_arrows_stay_inside_an_offset_divider() {
         assert!(of(&m, Marking::Lane).iter().any(|p| p.evidence == Evidence::Detected && p.polygon.contains(P::new(x, 1.5))));
     }
 }
+
+#[test]
+fn transverse_bars_need_paired_groups_across_adjacent_payment_lanes() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 33), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    // The outer group lies just beyond the way split.
+    let roads = town(vec![
+        Road { lanes: 4, forward: 4, speed: 40, width: 20., ..motorway(&[[-55., 0.], [10., 0.]], false) },
+        Road { lanes: 3, forward: 3, speed: 40, width: 16., ..motorway(&[[-80., 0.], [-55., 0.]], false) },
+    ], vec![]);
+    for (lanes, paired, solid, bars) in [(3, true, false, 30), (2, true, false, 0), (3, false, false, 0), (3, true, true, 0)] {
+        let mut pixels = vec![[125, 125, 125]; 800 * 300];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let d = (700. - (i % 800) as f64) * 0.1;
+            let y = (150. - (i / 800) as f64) * 0.1;
+            if !(0..lanes).any(|k| (y - (7.5 - f64::from(k) * 5.)).abs() < 1.7) { continue; }
+            let at = |s: f64| if solid { s.abs() < 1.6 } else { (-2..=2).any(|k| (s - f64::from(k) * 0.65).abs() < 0.16) };
+            if at(d - 36.) || paired && at(d - 56.) { *pixel = [236, 235, 233]; }
+        }
+        let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+        input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+        let marks = build(&input, &roads);
+        let actual = of(&marks, Marking::Hatch).into_iter().filter(|p| p.evidence == Evidence::Detected && p.polygon.rings[0].len() == 4).count();
+        assert_eq!(actual, bars, "{lanes} lanes, paired {paired}, solid {solid}");
+    }
+}
