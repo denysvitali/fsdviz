@@ -40,8 +40,9 @@ struct Approach<'a> {
 
 fn open(f: &Feature) -> bool {
     !hidden(f) && !one_of(f, "location", &["bridge", "tunnel"])
-        && !["bridge", "covered", "tunnel", "construction", "disused", "abandoned"].iter().any(|k| yes(f, k))
-        && !f.is("motor_vehicle", "no") && !f.is("access", "no")
+        && f.tag("layer").is_none_or(|v| v.trim() == "0")
+        && !["bridge", "covered", "tunnel", "construction", "proposed", "disused", "abandoned"].iter().any(|k| yes(f, k))
+        && !["motor_vehicle", "vehicle", "access"].iter().any(|k| f.is(k, "no"))
 }
 
 /// Match the source node to its own way before projecting it. A motorway
@@ -57,7 +58,7 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
             && nodes.iter().any(|&(id, q)| id == f.id.number() && p.distance(q) < 0.05 * m))
     });
     let part = |way: &Feature| {
-        if !open(way) { return None; }
+        if !open(way) || way.tag("lanes:both_ways").is_some_and(|v| v.trim() != "0") { return None; }
         let mut parts = roads.roads.iter().enumerate().filter(|(_, r)| r.id == way.id)
             .filter_map(|(i, r)| {
                 let (s, d) = geom::project(&r.line, p);
@@ -182,8 +183,8 @@ impl TollGantry {
     }
 
     fn blocked(&self, f: &Feature) -> bool {
+        if one_of(f, "barrier", &["toll_booth", "border_control"]) { return self.beam(20.).hits(f); }
         if f.is("highway", "toll_gantry") { return false; }
-        if f.is("barrier", "toll_booth") { return self.beam(20.).hits(f); }
         if one_of(f, "natural", &["tree", "tree_row"]) || f.is("scan", "yes") {
             return self.beam(length(f, "diameter_crown").unwrap_or(10.) / 2.).hits(f);
         }
@@ -243,6 +244,7 @@ fn underside(ground: &Ground, left: P, right: P, along: P, m: f64) -> Option<f64
         ground.cut(tri, |part| {
             for &p in part {
                 let z = ground.at(p);
+                if !z.is_finite() { high = f64::INFINITY; return; }
                 low = low.min(z);
                 high = high.max(z);
             }
@@ -409,6 +411,7 @@ mod tests {
         for tags in [
             "toll=yes", "barrier=toll_booth", "man_made=gantry toll=yes", "highway=toll_gantry barrier=toll_booth",
             "highway=toll_gantry tunnel=yes", "highway=toll_gantry covered=yes", "highway=toll_gantry disused=yes",
+            "highway=toll_gantry layer=-1", "highway=toll_gantry location=underground", "highway=toll_gantry vehicle=no",
         ] {
             let mut inputs = motorway(false);
             inputs.features[0] = feature(1, tags, Geometry::Point(at(0., 0.)));
@@ -416,6 +419,9 @@ mod tests {
         }
         let mut inputs = motorway(false);
         inputs.features[0].id = Id::new(Kind::OsmNode, 8);
+        assert!(place(&inputs).is_empty());
+        let mut inputs = motorway(false);
+        inputs.features[0].evidence = Evidence::Inferred;
         assert!(place(&inputs).is_empty());
     }
 
@@ -502,6 +508,45 @@ mod tests {
             copy.features.push(feature(7, tags, geometry));
             assert!(toll_gantries(&copy, &roads, &ground).is_empty(), "{tags}");
         }
+    }
+
+    #[test]
+    fn the_entire_support_needs_clear_ground_and_the_beam_no_cut() {
+        let inputs = motorway(true);
+        let (mut roads, mut ground) = map_roads::build(&inputs);
+        let span = toll_gantries(&inputs, &roads, &ground).remove(0);
+        let p = span.left + DIR * 0.35;
+        let edge = Polygon::rectangle([p - 0.02, p + 0.02]);
+        for n in 0..3 {
+            let mut changed = roads.clone();
+            [&mut changed.sidewalk, &mut changed.island, &mut changed.asphalt][n].0.push(edge.clone());
+            assert!(toll_gantries(&inputs, &changed, &ground).is_empty());
+        }
+        let p = span.left.lerp(span.right, 0.4) + DIR * 0.72;
+        let strip = Shape::from(Polygon::rectangle([p - 0.04, p + 0.04]));
+        ground.cuts.push(map_core::Cut::new(0, strip.clone(), Default::default()));
+        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
+        ground.cuts.clear();
+        roads.decks.push(map_core::Deck {
+            structure: Structure::Bridge, layer: 1, line: vec![], heights: vec![], outline: strip,
+            asphalt: Shape::default(), roads: vec![], bore: Default::default(),
+        });
+        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
+    }
+
+    #[test]
+    fn the_highest_ground_under_the_full_depth_sets_the_clearance() {
+        let (_, mut ground) = map_roads::build(&motorway(false));
+        let i = ground.heights.len() / 2;
+        let p = ground.node(i) + DIR * 0.7;
+        let height = |g: &Ground| underside(g, p + DIR.perp() * 9., p - DIR.perp() * 8., DIR, 1.);
+        ground.heights.fill(450.);
+        ground.heights[i] += 1.7;
+        assert!((height(&ground).unwrap() - 457.3).abs() < 1e-6);
+        ground.heights[i] += 0.6;
+        assert_eq!(height(&ground), None);
+        ground.heights[i] = f64::NAN;
+        assert_eq!(height(&ground), None);
     }
 
     #[test]
