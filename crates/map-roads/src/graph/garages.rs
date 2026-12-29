@@ -4,7 +4,6 @@
 use crate::tags;
 use map_core::{geom, Feature, Geometry, Id, Inputs, Polygon, Shape, P};
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::PI;
 
 fn garage(f: &Feature) -> Option<&Polygon> {
     let Geometry::Area(p) = &f.geometry else { return None };
@@ -29,6 +28,13 @@ fn candidate(f: &Feature) -> bool {
         && !f.is("indoor", "no") && !(f.is("bridge", "yes") && f.is("tunnel", "yes"))
 }
 
+/// Projection can put a half turn just above or below 180° in adjacent units.
+/// Round to whole degrees after adding all the small steps around a ramp.
+fn sweep(arcs: impl Iterator<Item = (P, P)>) -> f64 {
+    arcs.filter(|&(a, b)| a != P::ZERO && b != P::ZERO).map(|(a, b)| a.angle_to(b))
+        .sum::<f64>().abs().to_degrees().round()
+}
+
 /// A one-way ramp winds around the void at a stair or lift core. The way
 /// and the polygon arrive whole in every unit, even if the garage is longer
 /// than the input margin. A parking entrance node at the far end may not.
@@ -39,13 +45,13 @@ fn spiral(garage: &Polygon, line: &[P], metre: f64) -> bool {
         // Only count the tight turn around the core, not a circuit
         // around an entire courtyard.
         let near = |p: P| p.distance(centre) < 15. * metre;
-        geom::ring_contains(ring, centre) && line.windows(2).filter(|w| near(w[0]) && near(w[1]))
-            .map(|w| (w[0] - centre).angle_to(w[1] - centre)).sum::<f64>().abs() > PI
+        let arcs = line.windows(2).filter(|w| near(w[0]) && near(w[1])).map(|w| (w[0] - centre, w[1] - centre));
+        geom::ring_contains(ring, centre) && sweep(arcs) > 180.
     })
 }
 
 fn turn(line: &[P]) -> f64 {
-    line.windows(3).map(|w| (w[1] - w[0]).angle_to(w[2] - w[1])).sum::<f64>().abs()
+    sweep(line.windows(3).map(|w| (w[1] - w[0], w[2] - w[1])))
 }
 
 /// Allow a sub-metre difference between the tip of a short bore and the
@@ -160,7 +166,7 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
                 // Layer alone can mean an open road over a tunnel. Look
                 // for a parking aisle making nearly a full turn inside.
                 let raised = aisle && f.tag("layer").and_then(|l| l.parse::<i32>().ok()).is_some_and(|l| l > 0)
-                    && turn(&line) > 1.5 * PI;
+                    && turn(&line) > 270.;
                 if raised {
                     ramps.branches.extend(middle.iter().map(|n| n.0));
                     indoor.insert(f.id);
@@ -186,7 +192,7 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
                     }
                 }
                 // Check at most two such lengths, within the input margin.
-                if full && aisle && length <= super::WHOLE / 2. && turn(&line) > PI {
+                if full && aisle && length <= super::WHOLE / 2. && turn(&line) > 180. {
                     for n in pair { if usage[&n] == 2 { floors.bends.insert(n, f.id); } }
                 }
                 continue;
@@ -364,20 +370,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_far_end_of_a_long_indoor_ramp_needs_no_neighbouring_features() {
-        let mut inputs = tower();
-        let Geometry::Area(p) = &mut inputs.features[0].geometry else { panic!() };
-        p.rings[0] = Polygon::rectangle([P::splat(-30.), P::new(30., 340.)]).rings.remove(0);
-        let ramp = way(&mut inputs, SERVICE, &[[-8., 332.], [-8., 0.], [0., -8.], [8., 0.], [0., 8.]]);
+    fn across_edge(inputs: &Inputs) -> [Inputs; 2] {
         let origin = inputs.frame;
         let mut tile = origin.tile;
         tile.y -= 1;
-        for frame in [origin, Frame::new(tile)] {
+        [origin, Frame::new(tile)].map(|frame| {
             let mut seen = inputs.clone();
             seen.frame = frame;
             let there = |p: &mut P| {
-                let (lat, lon) = origin.unproject(*p + P::Y * (origin.side / 2. - 10.));
+                let (lat, lon) = origin.unproject(*p + P::new(-27., origin.side / 2. - 10.));
                 *p = frame.project(lat, lon);
             };
             for f in &mut seen.features {
@@ -387,7 +388,23 @@ mod tests {
                     Geometry::Point(_) => unreachable!(),
                 }
             }
-            assert_eq!(indoor(&seen), HashSet::from([ramp]));
-        }
+            seen
+        })
+    }
+
+    #[test]
+    fn a_half_turn_stays_a_half_turn_across_the_edge() {
+        let mut inputs = tower();
+        way(&mut inputs, SERVICE, &[[-8., 0.], [0., 8.], [8., 0.]]);
+        for seen in across_edge(&inputs) { assert!(indoor(&seen).is_empty()); }
+    }
+
+    #[test]
+    fn the_far_end_of_a_long_indoor_ramp_needs_no_neighbouring_features() {
+        let mut inputs = tower();
+        let Geometry::Area(p) = &mut inputs.features[0].geometry else { panic!() };
+        p.rings[0] = Polygon::rectangle([P::splat(-30.), P::new(30., 340.)]).rings.remove(0);
+        let ramp = way(&mut inputs, SERVICE, &[[-8., 332.], [-8., 0.], [0., -8.], [8., 0.], [0., 8.]]);
+        for seen in across_edge(&inputs) { assert_eq!(indoor(&seen), HashSet::from([ramp])); }
     }
 }
