@@ -179,10 +179,13 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         if nodes.len() < 2 { continue; }
         let middle = nodes[nodes.len() / 2].1;
         let Some(mut section) = tags::section(&f.tags, inputs.country_at(middle)) else { continue };
-        if section.road.structure == Structure::Tunnel && f.is("covered", "yes")
-            && !tags::set(&f.tags, "tunnel") && !tags::set(&f.tags, "bridge")
+        if section.road.layer < 0 && (f.is("covered", "yes") && !tags::set(&f.tags, "tunnel")
+            || f.is("tunnel", "building_passage")) && !tags::set(&f.tags, "bridge")
             && !f.is("location", "underground") && under_toll_roof(inputs, &nodes) {
             section.road.structure = Structure::Ground;
+            // This layer relates the road to its roof. Treat the bank
+            // and both open approaches as one level for lane continuity.
+            section.road.layer = 0;
         }
         // North and south of an edge a frame's metres differ by 0.03 %, which
         // shows where a kerb runs almost along it. The way's own place decides.

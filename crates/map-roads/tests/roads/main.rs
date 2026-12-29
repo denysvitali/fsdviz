@@ -35,6 +35,7 @@ fn height(road: &Road, p: P) -> f64 {
 fn a_toll_roof_is_not_an_underground_road() {
     for (roof, barrier, tags, expected) in [
         (true, "toll_booth", "", Structure::Ground),
+        (true, "toll_booth", "tunnel=building_passage", Structure::Ground),
         (true, "toll_gantry", "", Structure::Tunnel),
         (false, "toll_booth", "", Structure::Tunnel),
         (true, "toll_booth", "tunnel=yes", Structure::Tunnel),
@@ -47,6 +48,7 @@ fn a_toll_roof_is_not_an_underground_road() {
         let (roads, _) = place.build();
         let r = &roads.roads[0];
         assert_eq!(r.structure, expected, "roof={roof} barrier={barrier} {tags}");
+        assert_eq!(r.layer, if expected == Structure::Ground { 0 } else { -1 });
         assert_eq!(roads.decks.is_empty(), expected == Structure::Ground);
     }
 }
