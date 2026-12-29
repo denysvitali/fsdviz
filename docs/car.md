@@ -4,6 +4,8 @@ The car's controller runs a released build of this viewer. It compiles none of i
 
 ## Rolling builds
 
+Car builds run one at a time on `main`. Up to 100 pushes can wait in GitHub Actions. Rolling builds reuse cached tools and compiled Rust dependencies. Each release tag builds separately without those caches.
+
 Each push to `main` builds its tip commit. Download the `car` artifact from the corresponding [Car build run](https://github.com/denysvitali/fsdviz/actions/workflows/car.yml?query=branch%3Amain) within five days. It contains `fsdviz-car.tar.gz`. Rolling builds stay in GitHub Actions and never trigger a car update.
 
 ## Release
