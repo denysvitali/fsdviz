@@ -44,6 +44,16 @@ fn marker(k: &str, v: &str) -> bool {
     matches!((k, v), ("barrier", "toll_booth" | "border_control") | ("highway", "toll_gantry"))
 }
 
+/// The mapped stop can precede the eave. In the outer part of the
+/// recognition radius require a node on the very way under the canopy.
+/// A nearby booth on a parallel link cannot label this roof.
+pub(super) fn labels_site(site: &Site<'_>, label: &Feature) -> bool {
+    let Geometry::Point(p) = label.geometry else { return false };
+    site.near(p, 5.) || site.near(p, 12.) && site.banks.iter().any(|bank| {
+        matches!(&bank.way.geometry, Geometry::Line(line) if line.iter().any(|&(id, _)| id == label.id.number()))
+    })
+}
+
 /// Index all corners of each way's bounds and the tiles in between.
 /// Include neighbouring points so a label beyond a seam is still found.
 fn samples(items: &[Item], rows: &mut BTreeMap<Id, Example>) {
@@ -81,7 +91,7 @@ fn samples(items: &[Item], rows: &mut BTreeMap<Id, Example>) {
         features.sort_by_key(|f| f.id);
         let (labels, visible): (Vec<_>, _) = features.into_iter().partition(|f| f.is("barrier", "toll_booth"));
         for site in candidates(&frame, &visible) {
-            let actual = labels.iter().any(|f| matches!(f.geometry, Geometry::Point(p) if site.near(p, 5.)));
+            let actual = labels.iter().any(|f| labels_site(&site, f));
             let [lo, hi] = site.outline.bounds();
             let (lat, lon) = frame.unproject((lo + hi) / 2.);
             rows.entry(site.roof.id).or_insert(Example {
@@ -122,12 +132,12 @@ fn fit(data: &BTreeMap<Id, Example>, skip: i32) -> Features {
     weights.map(|w| (w * 1e6).round() / 1e6)
 }
 
-#[test]
-#[ignore = "requires pinned OSM extracts in FSDVIZ_MAP_CACHE"]
-fn train_plazas() {
+const TRAIN: [&str; 4] = ["it/a9-grandate", "at/bosruck", "si/hrusica", "ch/transit"];
+
+fn dataset(regions: &[&str]) -> BTreeMap<Id, Example> {
     let cache = std::env::var_os("FSDVIZ_MAP_CACHE").expect("set FSDVIZ_MAP_CACHE to the map cache directory");
     let mut rows = BTreeMap::new();
-    for region in ["it/a9-grandate", "at/bosruck", "si/hrusica", "ch/transit"] {
+    for region in regions {
         let r = Region::read(&Path::new("../../regions").join(format!("{region}.toml"))).unwrap();
         let start = rows.len();
         for osm in &r.osm {
@@ -137,21 +147,61 @@ fn train_plazas() {
         }
         println!("{region} added {} roofs", rows.len() - start);
     }
-    let mut raw = [0; 4];
-    let mut accepted = raw;
+    rows
+}
+
+#[derive(Default)]
+struct Evaluation {
+    raw: [usize; 4],
+    accepted: [usize; 4],
+}
+
+impl Evaluation {
+    fn measure(&mut self, e: &Example, weights: Features) {
+        let positive = predict(weights, e.x) >= THRESHOLD;
+        let class = |v| 2 * usize::from(e.actual) + usize::from(v);
+        self.raw[class(positive)] += 1;
+        self.accepted[class(positive && e.eligible)] += 1;
+    }
+
+    fn check(self, name: &str, recall: usize) {
+        let Self { raw, accepted } = self;
+        println!("{name} [TN, FP, FN, TP] classifier {raw:?}, after placement rules {accepted:?}");
+        assert!(accepted[0] > 0 && accepted[3] > 0, "missing positive or negative examples");
+        assert_eq!(accepted[1], 0, "placing booths at negative sites");
+        assert!(accepted[3] * 100 >= recall * (accepted[2] + accepted[3]), "lost too many mapped canopies");
+    }
+}
+
+#[test]
+#[ignore = "requires pinned OSM extracts in FSDVIZ_MAP_CACHE"]
+fn train_plazas() {
+    let rows = dataset(&TRAIN);
+    let mut results = Evaluation::default();
     for fold in 0..5 {
         let weights = fit(&rows, fold);
-        for e in rows.values().filter(|e| e.fold() == fold) {
-            let positive = predict(weights, e.x) >= THRESHOLD;
-            let class = |v| 2 * usize::from(e.actual) + usize::from(v);
-            raw[class(positive)] += 1;
-            accepted[class(positive && e.eligible)] += 1;
-        }
+        for e in rows.values().filter(|e| e.fold() == fold) { results.measure(e, weights); }
     }
     let weights = fit(&rows, -1);
-    println!("Geographic folds [TN, FP, FN, TP] classifier {raw:?}, after placement rules {accepted:?}");
     println!("weights {weights:?}");
+    results.check("Geographic folds", 55);
     assert_eq!(weights, WEIGHTS, "update the fitted model and review held-out rates");
-    assert_eq!(accepted[1], 0, "placing booths at negative sites");
-    assert!(accepted[3] * 100 >= 55 * (accepted[2] + accepted[3]), "lost too many mapped canopies");
+}
+
+#[test]
+#[ignore = "requires all seven pinned OSM extracts in FSDVIZ_MAP_CACHE"]
+fn evaluate_plazas() {
+    let trained = dataset(&TRAIN);
+    let test = dataset(&["it/transit-ne", "it/transit-centre", "it/transit-south"]);
+    let mut results = Evaluation::default();
+    // Geofabrik extracts can overlap. Keep the same roof and other
+    // parts of the same interchange out of the evaluation.
+    let tile = |e: &Example| TileId::containing(e.lat.to_radians(), e.lon.to_radians(), UNIT);
+    let seen: Vec<_> = trained.values().map(tile).collect();
+    for (id, e) in test {
+        let t = tile(&e);
+        if trained.contains_key(&id) || seen.iter().any(|p| t.x.abs_diff(p.x) <= 1 && t.y.abs_diff(p.y) <= 1) { continue; }
+        results.measure(&e, WEIGHTS);
+    }
+    results.check("Separate Italian extracts", 45);
 }

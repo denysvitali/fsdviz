@@ -325,6 +325,19 @@ mod tests {
     }
 
     #[test]
+    fn training_accepts_an_offset_stop_only_on_the_road_beneath_the_roof() {
+        for (x, node, expected) in [(-9., 42, true), (-14., 42, false), (-14., 7, true), (-19., 7, false)] {
+            let mut inputs = plaza("toll=yes");
+            let Geometry::Line(line) = &mut inputs.features[1].geometry else { unreachable!() };
+            line.insert(1, (7, P::new(x, 0.)));
+            let stop = feature(node, "barrier=toll_booth", Geometry::Point(P::new(x, if node == 7 { 0. } else { 8. })));
+            let sites = candidates(&inputs.frame, &inputs.features);
+            assert_eq!(sites.len(), 1);
+            assert_eq!(training::labels_site(&sites[0], &stop), expected);
+        }
+    }
+
+    #[test]
     fn a_ticket_window_on_a_footpath_is_not_a_motorway_gate() {
         let mut inputs = fixture::town();
         let point = feature(4, "barrier=toll_booth", Geometry::Point(P::ZERO));

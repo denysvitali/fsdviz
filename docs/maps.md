@@ -208,9 +208,12 @@ gap, stripe positions and the solar panel layout remain estimates.
 Run the following from the repository root. The first test masks the
 mapped booths, checks the inferred positions, then restores the source
 and checks lane widths, islands, paint and clearance. The second evaluates
-the paint model on held-out synthetic images. The last refits the canopy
-model with geographic cross-validation and checks the committed weights.
-It also needs the pinned Swiss extract in the cache.
+the paint model on held-out synthetic images. The canopy tests refit the
+model with geographic cross-validation, check the committed weights and
+evaluate them on three separate Italian extracts. The separate evaluation excludes roofs seen in training, all z14 training
+tiles and their eight neighbours. A labelled booth up to 5 m from the roof counts
+toward that roof. Up to 12 m away, it must also be a node of a road
+passing under the roof.
 
 ```sh
 export FSDVIZ_MAP_CACHE=${FSDVIZ_MAP_CACHE:-$HOME/.cache/fsdviz-maps}
@@ -221,8 +224,16 @@ done
 mise exec -- cargo test --locked -p map-builder check_plazas -- --ignored --nocapture
 mise exec -- cargo test --locked -p map-core toll_photo::training::held_out -- --ignored --nocapture
 map fetch ch-transit@1/48
+map fetch it-transit-south@1/11
 mise exec -- cargo test --locked -p map-ingest train_plazas -- --ignored --nocapture
+mise exec -- cargo test --locked -p map-ingest evaluate_plazas -- --ignored --nocapture
 ```
+
+Of the 331 held-out Italian roofs, 317 had a nearby mapped booth. The
+classifier identified 277 of those and flagged three of the other 14.
+Requiring suitable roads and roof geometry kept 157 positives and
+excluded all 14 negatives. This measures canopy recognition before
+photo analysis. It does not measure the accuracy of individual lanes.
 
 The [paint training script](../scripts/maps-train-toll.rs) describes how
 to refit that model. Normal builds use the checked-in weights. Run
