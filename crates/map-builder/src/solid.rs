@@ -6,9 +6,11 @@ use map_format::mesh::Vertex;
 use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
+mod gallery;
 pub mod landmarks;
 mod lining;
 mod screens;
+pub use gallery::Gallery;
 pub use screens::Barriers;
 
 pub type Meshes = BTreeMap<i32, Builder>;
@@ -535,10 +537,22 @@ fn ends_of(deck: &Deck) -> impl Iterator<Item = [P; 2]> + '_ {
     rim(deck).filter(|e| e.1).map(|e| e.0)
 }
 
+// Where another joins it there is no wall between them. Two bores side by
+// side have one.
+fn joining<'a>(deck: &Deck, decks: &'a [Deck]) -> Vec<&'a Deck> {
+    let bounds = deck.outline.bounds();
+    decks.iter().filter(|o| !std::ptr::eq(*o, deck) && o.structure == Structure::Tunnel && geom::overlaps(o.outline.bounds(), bounds) && meet(deck, o)).collect()
+}
+
+fn joined(deck: &Deck, near: &[&Deck], a: P, b: P) -> bool {
+    let p = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.15;
+    near.iter().any(|o| (o.height(p) - deck.height(p)).abs() < 1.5 && o.outline.contains(p))
+}
+
 /// Walls and ceiling of a tunnel, all the way, and from outside whatever of it
 /// the ground doesn't cover (`hood`).
 #[expect(clippy::too_many_arguments)]
-fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], [outline, asphalt, walk]: [&Shape; 3], sides: &[[P; 2]]) {
+fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], [outline, asphalt, walk]: [&Shape; 3], sides: &[[P; 2]], gallery: &Gallery) {
     let tile = local.shape();
     let ceiling = |p: P| deck.ceiling(p, surface.at(p));
     let top = |p: P| ceiling(p) + Bore::COVER;
@@ -549,34 +563,28 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
             }
         }
     };
-    // Where another joins it there is no wall between them. Two bores side by
-    // side have one.
-    let bounds = deck.outline.bounds();
-    let near: Vec<&Deck> = decks.iter().filter(|o| !std::ptr::eq(*o, deck) && o.structure == Structure::Tunnel && geom::overlaps(o.outline.bounds(), bounds) && meet(deck, o)).collect();
-    let joined = |a: P, b: P| {
-        let p = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.15;
-        near.iter().any(|o| (o.height(p) - deck.height(p)).abs() < 1.5 && o.outline.contains(p))
-    };
+    let near = joining(deck, decks);
     let mut profile = lining::Profile::new(deck, &near, local, surface);
     let lining = mesh(meshes, Material::TunnelLining);
-    run(sides, &mut |a, b| {
-        if joined(a, b) { return; }
+    let mut side = |a, b| {
+        if joined(deck, &near, a, b) { return; }
         if let Some(profile) = &mut profile { return profile.side(surface, a, b); }
         lining.edge();
-        // One two-sided wall down to the ground, even on the exposed
-        // side of a hillside gallery. Extend to the top of the slab so
-        // differently tessellated ceiling edges cannot expose a gap.
+        // One two-sided wall down to the ground. Extend to the slab
+        // top so differently tessellated ceiling edges leave no gap.
         let foot = |p| deck.height(p).min(surface.at(p) - 0.1);
         wall(lining, local, [b, a], [foot(b), foot(a)], [top(b), top(a)], 0);
-    });
+    };
+    if !gallery.walls(local, &mut side) { run(sides, &mut side); }
     lining.edge();
     if let Some(profile) = profile {
         profile.draw(lining, local, surface, asphalt, walk);
     } else {
         cells(outline, local.rim, surface.step(), &mut |piece| lining.fan(false, piece, |p| local.at(p, ceiling(p))));
     }
-    // The face above each mouth, from the ceiling up. Not where it goes on.
     let out = mesh(meshes, Material::Concrete);
+    gallery.draw(out, local, deck);
+    // The face above each mouth, from the ceiling up. Not where it goes on.
     let ends: Vec<[P; 2]> = ends_of(deck).collect();
     // Set the face just inside the cut wall before clipping. A face exactly
     // on a tile boundary would otherwise be discarded by both tiles.
@@ -585,7 +593,7 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
         [a + inward, b + inward]
     }).collect();
     run(&faces, &mut |a, b| {
-        if joined(a, b) { return; }
+        if joined(deck, &near, a, b) { return; }
         out.edge();
         wall(out, local, [a, b], [ceiling(a), ceiling(b)], [top(a).max(surface.at(a)), top(b).max(surface.at(b))], 0);
     });
@@ -599,16 +607,16 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
             // The mouths have their faces.
             let mouth = |p: P| ends.iter().any(|e| geom::project(e, p).1 < 0.05);
             if on_rim(local, a, b) || mouth((a + b) / 2.) { continue; }
-            for w in stations(surface, a, b).windows(2) {
+            for w in gallery.cuts(deck, surface, a, b).windows(2) {
                 // Leave the same opening in the outer shell as in the lining.
-                if joined(w[0], w[1]) { continue; }
+                if joined(deck, &near, w[0], w[1]) { continue; }
                 out.edge();
                 // Never overlap the lining with coplanar concrete, or
                 // its triangles flicker through the inside of the bore.
                 let ends = [w[0], w[1]];
                 let low = ends.map(top);
                 let high = ends.map(|p| top(p).max(surface.at(p)));
-                if high != low { wall(out, local, ends, low, high, 0); }
+                if high != low && !gallery.framed(ends) { wall(out, local, ends, low, high, 0); }
             }
         }
     }
@@ -642,7 +650,8 @@ impl Pavement {
     }
 }
 
-pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, decks: &[Deck], approach: &Shape) -> Pavement {
+pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, roads: &Roads, gallery: &Gallery) -> Pavement {
+    let (decks, approach) = (&roads.decks, &roads.asphalt);
     let mut pavement = Pavement::default();
     let tile = local.shape();
     let outline = deck.outline.and(&tile);
@@ -695,7 +704,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
         }
     };
     if deck.structure == Structure::Tunnel {
-        bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], &sides);
+        bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], &sides, gallery);
         return pavement;
     }
     flat(mesh(meshes, Material::Concrete), &outline, -SLAB, false);
@@ -827,11 +836,11 @@ mod tests {
         let line = vec![P::new(5., 32.), P::new(60., 32.)];
         let asphalt = geom::stroke(&line, 10., geom::Cap::Butt);
         let outline = geom::stroke(&line, 11., geom::Cap::Butt);
-        let pavement = Shape::from(Polygon::rectangle([P::new(0., 32.), P::splat(64.)]));
+        let roads = Roads { asphalt: Polygon::rectangle([P::new(0., 32.), P::splat(64.)]).into(), ..Default::default() };
         for height in [0., 6.] {
             let bridge = Deck { structure: Structure::Bridge, layer: 1, heights: vec![height; 2], asphalt: asphalt.clone(), outline: outline.clone(), line: line.clone(), roads: vec![], bore: Bore::STREET };
             let mut meshes = Meshes::new();
-            deck(&mut meshes, &local, &surface, &bridge, &Shape::default(), &[], &pavement);
+            deck(&mut meshes, &local, &surface, &bridge, &Shape::default(), &roads, &Gallery::default());
             let rail = meshes.remove(&(Material::Metal as i32)).unwrap().finish();
             assert!(rail.vertices.iter().any(|v| v.at[1] > 32768));
             assert_eq!(rail.vertices.iter().any(|v| v.at[1] < 32768), height > 0.);
@@ -876,9 +885,9 @@ mod tests {
         let lower = vec![P::new(64., 10.), P::new(64., 54.)];
         let outline = geom::stroke(&lower, 14., geom::Cap::Butt);
         let crossing = Deck { line: lower, heights: vec![-10.; 2], asphalt: outline.clone(), outline, ..tunnel.clone() };
-        let decks = [tunnel, crossing];
+        let roads = Roads { decks: vec![tunnel, crossing], ..Default::default() };
         let mut meshes = Meshes::new();
-        deck(&mut meshes, &local, &surface, &decks[0], &hood(&decks[0], &surface), &decks, &Shape::default());
+        deck(&mut meshes, &local, &surface, &roads.decks[0], &hood(&roads.decks[0], &surface), &roads, &Gallery::default());
         let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         for x in [0, 65536] {
             assert!(concrete.vertices.iter().any(|v| (v.at[0] - x).abs() < 40 && (v.at[1] - 32768).abs() < 6000 && v.at[2] == 4300), "no face at {x}");
@@ -925,7 +934,7 @@ mod tests {
             assert!(p.x < 40. || p.y < 32. || !open.contains(p), "{p}");
         }
         let mut meshes = Meshes::new();
-        deck(&mut meshes, &local, &surface, &tunnel, &open, std::slice::from_ref(&tunnel), &Shape::default());
+        deck(&mut meshes, &local, &surface, &tunnel, &open, &Roads::default(), &Gallery::default());
         let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         let scale = (local.bounds[1].x - local.bounds[0].x) / 65536.;
         for v in &concrete.vertices {

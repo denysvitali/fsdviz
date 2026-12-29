@@ -203,8 +203,9 @@ mod tests {
 
     fn render(local: &Local, ground: &Ground, decks: &[Deck]) -> Triangles {
         let mut meshes = Meshes::new();
-        for d in decks {
-            deck(&mut meshes, local, &Surface { ground, stride: 1 }, d, &Shape::default(), decks, &Shape::default());
+        let roads = map_core::Roads { decks: decks.to_vec(), ..Default::default() };
+        for d in &roads.decks {
+            deck(&mut meshes, local, &Surface { ground, stride: 1 }, d, &Shape::default(), &roads, &Default::default());
         }
         meshes.remove(&(Material::TunnelLining as i32)).unwrap().finish().encode(Material::TunnelLining).decode().unwrap()
     }
