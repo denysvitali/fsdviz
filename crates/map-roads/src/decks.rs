@@ -526,18 +526,16 @@ impl<'a> Decks<'a> {
                 if levels[o].is_empty() { continue; }
                 let other = &self.chains[o];
                 let other_h = |p: P| interpolate(&other.stations, &levels[o], geom::project(&other.line, p).0);
+                // A short ramp may share its whole deck. Its other end
+                // still has to meet the ground at its own abutment.
+                let far = if start { chain.to } else { chain.from };
+                let limit = len - usize::from(self.heads.contains(&far));
                 let mut count = 0;
-                while count < len {
+                while count < limit {
                     let k = if start { count } else { len - 1 - count };
                     if near.contains(chain.line[k]) { count += 1; } else { break; }
                 }
                 if count <= 1 { continue; }
-                if count == len {
-                    let pinned: Vec<f64> = (0..len).map(|k| other_h(chain.line[k])).collect();
-                    levels[c] = pinned;
-                    pinned_all[c].extend(0..len);
-                    continue;
-                }
                 let nose = if start { count - 1 } else { len - count };
                 let old_nose = levels[c][nose];
                 let range = if start { 0..nose + 1 } else { nose..len };
@@ -1473,6 +1471,32 @@ mod tests {
         for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
             let slope = (h[1] - h[0]).abs() / w[0].distance(w[1]);
             assert!(slope < GRADE + 0.001, "{slope}");
+        }
+    }
+
+    #[test]
+    fn a_ramp_sharing_its_entire_bridge_still_meets_its_own_bank() {
+        for reverse in [false, true] {
+            let mut ramp = [[-46, 2], [0, 0]];
+            let mut approach = [[-160, 32], [-46, 2]];
+            if reverse { ramp.reverse(); approach.reverse(); }
+            let mut inputs = roads(&[
+                ("highway=motorway lanes=3", &[[-180, 0], [-51, 0]]),
+                (BRIDGE, &[[-51, 0], [0, 0], [36, 0]]),
+                ("highway=motorway lanes=3", &[[36, 0], [180, 0]]),
+                ("highway=motorway_link lanes=1 width=4 bridge=yes layer=1", &ramp),
+                ("highway=motorway_link lanes=1 width=4", &approach),
+            ]);
+            terrain(&mut inputs, |x| 400. + 0.04 * x);
+            let (network, ground) = crate::build(&inputs);
+            let [main, link] = &network.decks[..] else { panic!("expected two decks") };
+            let bank = P::new(-46., 2.);
+            let step = link.height(bank) - ground.floor(bank);
+            assert!(step.abs() < 1e-6, "step at the ramp bank {step}");
+            assert!((link.height(P::ZERO) - main.height(P::ZERO)).abs() < 1e-6);
+            for (w, h) in link.line.windows(2).zip(link.heights.windows(2)) {
+                assert!((h[1] - h[0]).abs() <= (GRADE + 0.001) * w[0].distance(w[1]));
+            }
         }
     }
 
