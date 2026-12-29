@@ -245,8 +245,13 @@ struct Island {
 impl Island {
     /// Check the actual tapers against the lane paths. On the verge
     /// overlapping discs keep even the corners off the asphalt.
-    fn fit(site: &Site, axis: Axis, width: f64, passage: Option<&Passage>) -> Option<Self> {
-        [5.2, 3.2].into_iter().find_map(|n| Self::check(site, axis, width, passage, [n; 2]))
+    fn fit(site: &Site, axis: Axis, width: f64, passage: Option<&Passage>, cover: Option<Canopy>) -> Option<Self> {
+        // A stop can sit close to an eave. Check the whole footprint
+        // before accepting a length, so the shorter island can still fit.
+        [5.2, 3.2].into_iter().find_map(|n| {
+            Self::check(site, axis, width, passage, [n; 2])
+                .filter(|island| cover.is_none_or(|roof| roof.covers(&island.outline)))
+        })
     }
 
     fn check(site: &Site, axis: Axis, width: f64, passage: Option<&Passage>, lengths: [f64; 2]) -> Option<Self> {
@@ -275,7 +280,7 @@ impl Island {
         (high - low < 0.55).then_some(Self { axis, width, lengths, outline, bottom: low - 0.1, top: high + 0.17 })
     }
 
-    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64, paved: Option<&Passage>, compact: bool) -> Option<Self> {
+    fn verge(site: &Site, axis: Axis, half: f64, pitch: f64, paved: Option<(&Passage, Canopy)>, compact: bool) -> Option<Self> {
         // The kerb may flare on either approach. Stay within arm's reach
         // of the asphalt, even if a survey makes it narrower than the way.
         let edge = half + (3.02 - pitch).max(0.) / 2.;
@@ -286,7 +291,12 @@ impl Island {
                     let by = edge + (width / 2.).hypot(0.2) + gap;
                     let a = axis.offset(side * by);
                     if paved.is_none() && site.asphalt.nearest(a.centre, (width / 2. + 0.8) * axis.unit.length()).is_none() { continue; }
-                    let island = if compact { Self::check(site, a, width, paved, [1.7; 2]) } else { Self::fit(site, a, width, paved) };
+                    let island = if compact {
+                        Self::check(site, a, width, None, [1.7; 2])
+                    } else {
+                        let (passage, cover) = paved.unzip();
+                        Self::fit(site, a, width, passage, cover)
+                    };
                     if island.is_some() { return island; }
                 }
             }
@@ -296,7 +306,7 @@ impl Island {
 
     fn between(site: &Site, axis: Axis, passage: &Passage, pitch: f64) -> Option<Self> {
         let max = (pitch - 3.08).min(1.36);
-        [max, 0.84, 0.6].into_iter().filter(|&w| w <= max).find_map(|w| Self::fit(site, axis, w, Some(passage)))
+        [max, 0.84, 0.6].into_iter().filter(|&w| w <= max).find_map(|w| Self::fit(site, axis, w, Some(passage), None))
     }
 
     /// Stay out of unrelated buildings, even a raised building part.
@@ -599,9 +609,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
             // A shared forecourt has no grass verge between banks. Only
             // place a cabin there under the roof and outside every path.
             if let Some(roof) = roof.filter(|_| paved) {
-                if let Some(island) = Island::verge(site, axis, half, pitch, Some(path), false) {
-                    if roof.covers(&island.outline) { islands.push(island); }
-                }
+                islands.extend(Island::verge(site, axis, half, pitch, Some((path, roof)), false));
             }
             let covered = f.is("covered", "yes") || path.covered;
             let tips = tips::measure(axis, pitch, channels, paint);

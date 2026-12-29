@@ -409,6 +409,21 @@ fn a_shared_paved_forecourt_keeps_the_service_gate_and_all_five_lanes_clear() {
         assert!(bus.and(&Shape::from(s.polygon.clone())).is_empty());
     }
     clear_lanes(&env, 4, 15.);
+
+    // On the paved side of the service lane, the long island extends
+    // beyond the eave. The shorter one fits. Neither may protrude.
+    for (near, expected) in [(4., true), (2.5, false)] {
+        let roof = inputs.features.iter_mut().find(|f| f.is("building", "roof")).unwrap();
+        let outline = Polygon::quad([at(-near, -24.), at(9., -24.), at(9., 24.), at(-near, 24.)]);
+        roof.geometry = Geometry::Area(outline.clone());
+        let (_, env) = compile(&inputs);
+        let gate = islands(&env).into_iter().find(|p| p.id == service);
+        assert_eq!(gate.is_some(), expected);
+        if let Some(gate) = gate {
+            assert!(Shape::from(gate.polygon.clone()).minus(&Shape::from(outline)).is_empty());
+            assert!(bus.and(&Shape::from(gate.polygon.clone())).is_empty());
+        }
+    }
 }
 
 #[test]
