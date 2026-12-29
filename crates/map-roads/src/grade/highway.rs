@@ -216,29 +216,45 @@ impl Profile {
         for &Run { a, b, .. } in &self.runs {
             let (start, end) = (&self.samples[a], &self.samples[b]);
             let Some(along) = (end.at - start.at).try_normalize() else { continue };
-            // A 15-lane plaza can put an outside lane 40 m from the
-            // centre. Follow its changing width and bound the spacing
-            // across the apron so the intervening lanes stay level too.
+            // On a ten-lane carriageway the usual probes miss the
+            // outer lanes and any cut through them entirely.
+            // Check all lane centres and dividers there. On a flare
+            // the mapped through lanes can undercount the toll gates.
             let bank = start.bank && end.bank;
             let half = start.half.min(end.half);
-            let tracks = if bank { (start.half.max(end.half) / (4. * start.metre)).ceil() as i32 } else { 1 };
-            let reach = if bank { 0.96 } else { TRACK };
+            let lanes = start.lanes.min(end.lanes) as i32;
+            let (tracks, reach) = if bank {
+                let fill = (start.half.max(end.half) / (4. * start.metre)).ceil() as i32;
+                (fill.max(lanes - 1).max(1), 0.96)
+            } else if lanes >= 5 && start.highway && end.highway {
+                (lanes - 1, 1. - 1. / f64::from(lanes))
+            } else { (1, TRACK) };
+            let radius = |s: &super::Sample| if bank { s.half } else { half };
+            // Two parallel cuts can each carry a lane without either
+            // track crossing the step between them. Join across as well.
+            if tracks > 1 && !ground.cuts.is_empty() {
+                for s in [start, end] {
+                    let side = along.perp() * radius(s) * reach;
+                    let line = [s.at - side, s.at + side];
+                    let n = (side.length() * 4. / start.metre).ceil().max(1.) as usize;
+                    let mut last = None;
+                    for t in probes(ground, line, n) {
+                        let p = line[0].lerp(line[1], t);
+                        mesh.follow(ground, p, ground.corners(p).map(|(i, _)| i), &mut last);
+                    }
+                }
+            }
             let n = (start.at.distance(end.at) / (0.5 * start.metre)).ceil().max(1.) as usize;
             for side in std::iter::once(0).chain((1..=tracks).flat_map(|i| [-i, i])) {
                 let mut last = None;
                 let across = along.perp() * (reach * f64::from(side) / f64::from(tracks));
-                let line = [start, end].map(|s| s.at + across * if bank { s.half } else { half });
+                let line = [start, end].map(|s| s.at + across * radius(s));
                 for t in probes(ground, line, n) {
                     let p = line[0].lerp(line[1], t);
                     let triangle = ground.corners(p);
                     let corners = triangle.map(|(i, _)| i);
-                    let cut = mesh.surface(ground, p, corners);
-                    let key = (cut, corners);
-                    let before = last.replace(key);
-                    if let Some((other, corners)) = before.filter(|(layer, _)| *layer != cut) {
-                        mesh.join(ground, [other, cut], corners.into_iter().chain(key.1));
-                    }
-                    if t != 1. && before == Some(key) { continue; }
+                    let (cut, repeated) = mesh.follow(ground, p, corners, &mut last);
+                    if t != 1. && repeated { continue; }
                     let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
                     if side == 0 && (t == 0. || t == 1.) {
                         let i = if t == 0. { a } else { b };
@@ -246,7 +262,7 @@ impl Profile {
                         if self.hold_down(i) { mesh.ceilings.push(mesh.anchors.len()); }
                         mesh.anchors.push(anchor);
                     }
-                    if before == Some(key) { continue; }
+                    if repeated { continue; }
                     // The second and third corners are a grid step from
                     // the first along x and y, both positive or both
                     // negative. Only the absolute rise matters here.
@@ -288,7 +304,23 @@ struct Mesh {
     joins: BTreeSet<[usize; 2]>,
 }
 
+type Face = (Option<usize>, [usize; 3]);
+
 impl Mesh {
+    /// Tie the corners on both sides of a terrain cut as a probe
+    /// crosses it. Return the current layer and whether the probe
+    /// stayed on the same triangle.
+    fn follow(&mut self, ground: &Ground, p: P, corners: [usize; 3], last: &mut Option<Face>) -> (Option<usize>, bool) {
+        let cut = self.surface(ground, p, corners);
+        let face = (cut, corners);
+        let before = last.replace(face);
+        if let Some((other, ids)) = before.filter(|(layer, _)| *layer != cut) {
+            self.join(ground, [other, cut], ids.into_iter().chain(corners));
+        }
+        (cut, before == Some(face))
+    }
+
+
     // Where two cut rims meet in a lane, either floor can become
     // the lower one during fitting. They must agree there even if
     // the same floor was lower at every probe before fitting.

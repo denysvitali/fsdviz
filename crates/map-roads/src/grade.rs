@@ -51,6 +51,7 @@ struct Sample {
     half: f64,
     /// At a flared toll plaza the lane widths vary along a single way.
     bank: bool,
+    lanes: u32,
     /// Metres of road it stands for.
     weight: f64,
     /// Who keeps its level where the grid can't do justice to two roads.
@@ -146,12 +147,13 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, pair: None, head: None, portal: false });
+                    it.samples.push(Sample { lanes: road.lanes, bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
                 if let Some(n) = node { it.nodes.insert(n, id); }
                 it.samples[id].half = it.samples[id].half.max(half);
+                it.samples[id].lanes = it.samples[id].lanes.max(road.lanes);
                 it.samples[id].reach = it.samples[id].reach.max(reach);
                 it.samples[id].priority = it.samples[id].priority.max(priority);
                 it.samples[id].mainline |= mainline;

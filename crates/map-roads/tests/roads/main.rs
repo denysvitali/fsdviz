@@ -1358,6 +1358,22 @@ fn a_service_spur_does_not_raise_the_last_piece_of_a_motorway_tunnel() {
 }
 
 #[test]
+fn a_cut_cannot_step_across_or_along_the_outer_lane_of_a_wide_motorway() {
+    let mut place = Place::new(|p| 400. + (p.y * 0.1).clamp(0., 3.));
+    place.way("highway=motorway lanes=10 maxspeed=40", &[[-160., 0.], [160., 0.]])
+        .way("highway=motorway lanes=5 maxspeed=40", &[[160., 17.], [-160., 29.]]);
+    let (_, ground) = place.build();
+    let outside = 4.5 * 3.75;
+    for i in -550..=550 {
+        let p = P::new(f64::from(i) * 0.2, outside);
+        for step in [P::X, -P::Y] {
+            let drop = (ground.floor(p) - ground.floor(p + step * 0.2)).abs();
+            assert!(drop < 0.032, "{drop} m step from {p:?} towards {step:?}");
+        }
+    }
+}
+
+#[test]
 fn a_short_ridge_does_not_make_a_motorway_or_its_link_follow_the_dem() {
     for class in ["motorway", "motorway_link"] {
         let mut place = Place::new(|p| 400. + 8. * (1. - (p.x / 23.).abs()).max(0.));
