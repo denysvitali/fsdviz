@@ -89,8 +89,13 @@ fn four_roads(lines: bool) -> Inputs {
         inputs.features.push(way(id, Geometry::Line(nodes), &format!("highway={class} lanes={lanes} oneway=yes toll=yes maxspeed=30")));
     }
     let pixels: Vec<_> = (0..1300 * 900).map(|i| {
-        let x = (f64::from(i % 1300 - 650) / 10.).abs();
-        let y = (f64::from(i / 1300 - 450) / 10.).abs();
+        let x = f64::from(i % 1300 - 650) / 10.;
+        let y = f64::from(450 - i / 1300) / 10.;
+        // A grass splitter runs between the link and main road at
+        // just one corner. The stripe at the opposite link is paint.
+        if x > 43. && (y + 30.).abs() < 2.3 { return [85, 117, 69]; }
+        if x < -44. && (y - 25.).abs() < 0.9 { return [202, 188, 168]; }
+        let (x, y) = (x.abs(), y.abs());
         let dy = (y - 5. * (y / 5.).round()).abs();
         let nose = (20. ..32.).contains(&x) && dy < (32. - x) * 0.1;
         let line = lines && (35. ..55.).contains(&x) && dy < 0.11;
@@ -133,6 +138,12 @@ fn one_roof_can_serve_both_links_and_a_lane_drop_without_blocking_the_passages()
     assert_eq!((exit(31).lanes, exit(31).to, exit(32).lanes), (4, 32, 3));
     assert_eq!(exit(31).line.last(), exit(32).line.first());
     assert_eq!(exit(31).speed, exit(32).speed);
+    for x in [-58., 58.] {
+        for y in [-30., -10., 25.] {
+            let paved = roads.asphalt.contains(P::new(x, y));
+            assert_eq!(paved, x < 0. || y != -30., "wrong forecourt at {x}, {y}");
+        }
+    }
 }
 
 #[test]
@@ -768,6 +779,12 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         }).collect();
         channels.sort_by(|a, b| a.dot(left).total_cmp(&b.dot(left)));
         assert_eq!(channels.len(), 20);
+        for &p in &channels {
+            for s in [-45., 45.] {
+                let guide = p + rows[0].along * s;
+                assert!(roads.asphalt.contains(guide), "unpaved approach at {guide}");
+            }
+        }
         for pair in channels.windows(2) {
             let p = (pair[0] + pair[1]) / 2.;
             assert!((pair[0].distance(pair[1]) - rows[0].pitch).abs() < 0.2);

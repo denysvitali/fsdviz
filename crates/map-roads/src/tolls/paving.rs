@@ -1,7 +1,7 @@
 //! A canopy over multiple payment banks often spans a bus or service
 //! lane as well. Their shared apron is paved, without more traffic lanes.
 use crate::{graph::Network, tags};
-use map_core::{geom, Geometry, Inputs, Polygon, Roads, Shape, Structure, P};
+use map_core::{geom, Geometry, Inputs, Photo, Polygon, Roads, Shape, Structure, TollFan, P};
 
 struct Bank {
     centre: P,
@@ -77,6 +77,84 @@ fn light_slab(inputs: &Inputs, here: &[&Bank], m: f64) -> Option<Polygon> {
     Some(Polygon::quad([at(back, right), at(front, right), at(front, left), at(back, left)]))
 }
 
+/// Intersection of the edge facing the next bank with a cross section
+/// of the two tapers. Their merge points need not be at the same station.
+fn edge(apron: &Polygon, p: P, across: P) -> Option<f64> {
+    let ring = &apron.rings[0];
+    ring.iter().zip(ring.iter().cycle().skip(1)).filter_map(|(&a, &b)| {
+        let x = across.perp_dot(a - p);
+        let y = across.perp_dot(b - p);
+        if (x < 0.) == (y < 0.) { return None; }
+        Some(across.dot(a.lerp(b, x / (x - y)) - p))
+    }).max_by(f64::total_cmp)
+}
+
+/// A common row of islands can feed several independently mapped roads.
+/// Between them only fill the part of the taper that is visibly paved.
+/// Require neutral pavement over most of the gap, with no continuous
+/// two metres of grass. Allow isolated shadows and coloured lane paint.
+fn paved(photo: &Photo, a: P, b: P, m: f64) -> bool {
+    let n = (a.distance(b) / (0.5 * m)).ceil().max(3.) as u32;
+    let (mut neutral, mut yellow, mut run) = (0, 0, 0);
+    for i in 0..n {
+        let Some([r, g, b]) = photo.at(a.lerp(b, (f64::from(i) + 0.5) / f64::from(n))) else { return false };
+        let lo = r.min(g).min(b);
+        if lo > 53. && r.max(g).max(b) - lo < 27. && g < (r + b) * 0.5 + 7. {
+            neutral += 1;
+            run = 0;
+        } else if r > g && g > b && b > 102. && r - b < 46. && g < (r + b) * 0.5 + 8. {
+            // A yellow band can cover most of a narrow gap. It still
+            // needs a strip of pavement in the same cross section.
+            yellow += 1;
+            run = 0;
+        } else {
+            run += 1;
+            if run >= 4 { return false; }
+        }
+    }
+    neutral * 4 >= n && (neutral + yellow) * 3 >= 2 * n
+}
+
+fn joins(photo: &Photo, roof: &Polygon, fans: &[TollFan], m: f64) -> Vec<Polygon> {
+    let mut rows: Vec<_> = fans.iter().filter(|f| roof.contains(f.centre)).collect();
+    if rows.len() != 4 || rows.iter().any(|f| !f.outer_islands) { return vec![]; }
+    let along = rows[0].along;
+    let across = along.perp();
+    rows.sort_by(|a, b| across.dot(a.centre).total_cmp(&across.dot(b.centre)));
+    let mut out = vec![];
+    for pair in rows.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let end = |r: &TollFan, sign: f64| r.centre + across * (sign * 0.5 * r.pitch * f64::from(r.channels));
+        let (x, y) = (end(a, 1.), end(b, -1.));
+        if x.distance(y) > 0.3 * m || (a.pitch - b.pitch).abs() > 0.05 * m { continue; }
+        for sign in [-1., 1.] {
+            let mut sides = [vec![], vec![]];
+            let mut missed = false;
+            for d in 19..=super::apron::MERGE as u32 {
+                let p = (x + y) / 2. + along * (sign * f64::from(d) * m);
+                let Some(u) = edge(&a.apron, p, across) else { break };
+                let Some(v) = edge(&b.apron, p, -across) else { break };
+                if u + v >= 0.8 * m { continue; }
+                let lo = p + across * (u - 0.5 * m);
+                let hi = p - across * (v - 0.5 * m);
+                if !paved(photo, lo, hi, m) {
+                    if missed { break; }
+                    missed = true;
+                    continue;
+                }
+                missed = false;
+                sides[0].push(lo);
+                sides[1].push(hi);
+            }
+            if sides[0].len() < 3 { continue; }
+            let mut outline = geom::simplify(&sides[0], 0.02 * m);
+            outline.extend(geom::simplify(&sides[1], 0.02 * m).into_iter().rev());
+            out.push(Polygon::new(vec![outline]));
+        }
+    }
+    out
+}
+
 pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &mut Roads) -> Vec<Polygon> {
     let mut banks = vec![];
     for f in &inputs.features {
@@ -137,7 +215,8 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &mut Roads) -> V
                 point(start, lo), point(a.x, right), point(b.x, right), point(end, lo),
                 point(end, hi), point(b.x, left), point(a.x, left), point(start, hi),
             ]]);
-            Shape::union([plan].into_iter().chain(slab.iter().cloned()))
+            let joins = inputs.photo.iter().flat_map(|photo| joins(photo, roof, &roads.toll_fans, m));
+            Shape::union([plan].into_iter().chain(slab.iter().cloned()).chain(joins))
         };
         let bounds = apron.bounds();
         let mut keep = vec![];
