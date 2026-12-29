@@ -150,6 +150,22 @@ fn ground_supports_follow_each_triangle_and_stop_at_a_drop() {
 }
 
 #[test]
+fn the_rim_of_a_cut_is_not_a_footing() {
+    for (y, height) in [(2., 400.4), (-9., 399.)] {
+        let (inputs, roads, mut ground) = site(&[(OPEN, -60, 60, 0)], 0.);
+        // This cut ends at the road cap. The first ray is inside the
+        // entrance tolerance, but the actual sheet stops 3 cm short.
+        let bank = Polygon::rectangle([P::new(-64., y), P::new(-60., y + 7.)]);
+        let bed = (0..ground.heights.len()).map(|i| (i, height)).collect();
+        ground.cuts.push(map_core::Cut::new(0, bank.into(), bed));
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let [run] = g.shelters() else { panic!("keep the rest of the roof") };
+        assert!(run.sections[0].station > 0.05);
+        assert!(run.sections.iter().all(|s| (s.open_z - 400.).abs() < 1e-6 && (s.wall_z - 400.).abs() < 1e-6));
+    }
+}
+
+#[test]
 fn a_crest_between_stations_clears_the_sign_and_a_low_footing_breaks_the_wall() {
     let tags = format!("{OPEN} width=7.5 shoulder=both maxheight=5.6");
     // Odd number of spans. Neither end of the central one sees the crest.

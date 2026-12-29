@@ -9,6 +9,8 @@ use map_core::{Bore, Deck, Feature, Ground, Inputs, Road, Roads, Structure, P};
 
 /// Half a support with room for rounding, within a 0.5 m bridge apron.
 const HALF: f64 = 0.21;
+/// The feet can cover a step up to their embedment depth.
+const MAX_STEP: f64 = 0.08;
 /// Largest extra width for a shoulder when casting through the pavement.
 const SHOULDER: f64 = 3.5;
 
@@ -213,10 +215,21 @@ impl Site<'_> {
     /// The wall may stand on a high bank. The open side needs daylight
     /// and neither side may drop to a road below, even between stations.
     fn seated(&self, s: ShelterSection, z: f64) -> bool {
+        let ground = self.scene.ground;
+        if self.outline.is_none() && !ground.cuts.is_empty() {
+            // floor() includes a rim for traffic entering a cut. A foot
+            // resting on that rim can hang above the actual sheet.
+            let rests = |p: P, base: f64| {
+                let surface = ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, [p; 2]) && c.rows.contains(p))
+                    .map(|c| c.at(ground, p)).reduce(f64::min).unwrap_or_else(|| ground.at(p));
+                (surface - base).abs() <= MAX_STEP
+            };
+            if !rests(s.open, s.open_z) || !rests(s.wall, s.wall_z) { return false; }
+        }
         let outward = (s.open - s.wall).normalize_or_zero();
         (s.open_z - z).abs() <= 1.5 && s.wall_z >= z - 1.5 && s.wall_z <= z + self.headroom - 0.5
             && s.wall_z <= s.ceiling - 0.5
-            && [2., 4.].into_iter().any(|d| self.scene.ground.floor(s.open + outward * d) <= s.ceiling - 1.5)
+            && [2., 4.].into_iter().any(|d| ground.floor(s.open + outward * d) <= s.ceiling - 1.5)
     }
 
     /// Leave intersections open. A lower road can pass beneath a bridge.
@@ -289,7 +302,7 @@ impl Site<'_> {
                 // another sheet, even if both ends happen to be level.
                 let ground = self.scene.ground;
                 for cut in ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, bounds)) {
-                    let step = |p| (cut.at(ground, p) - ground.at(p)).abs() > 0.1;
+                    let step = |p| (cut.at(ground, p) - ground.at(p)).abs() > MAX_STEP;
                     if cut.rows.edges(bounds).any(|e| geom::ring_contains(&corners, e[0]) && step(e[0])
                         || (0..4).any(|k| cross([corners[k], corners[(k + 1) % 4]], e)
                             .is_some_and(|(_, t)| step(e[0].lerp(e[1], t))))) { return false; }
