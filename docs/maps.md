@@ -134,7 +134,7 @@ Use the following sites to check both approaches and the merge.
 | `it-a9-grandate` | 11 lanes opposite two through lanes that fan into nine payment channels |
 | `it-a58-paullo` | Two single-lane links, three and five payment channels, nine islands including one shared in the middle |
 | `at-bosruck` | Five and six lanes between the A9 bridges and tunnel portals |
-| `si-hrusica` | Four mapped through lanes and a separate service lane under the same roof, with GURS DOF 2023 imagery |
+| `si-hrusica` | Four through lanes fan into seven channels beside a separate service lane (GURS DOF 2023) |
 
 The [canopy classifier](../crates/map-ingest/src/plazas.rs) looks for missing
 booth nodes using roof and road geometry. A toll fee alone is insufficient.

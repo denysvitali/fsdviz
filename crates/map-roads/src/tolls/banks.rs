@@ -6,9 +6,9 @@ use super::{apron, pieces, tapers};
 use crate::graph::Network;
 use map_core::{geom, Evidence, Geometry, Id, Inputs, Note, Polygon, Roads, Shape, Structure, TollFan, TollTaper, P};
 
-type Gate = (usize, f64, Id);
+pub(super) type Gate = (usize, f64, Id);
 
-struct Bank {
+pub(super) struct Bank {
     id: Id,
     centre: P,
     width: f64,
@@ -174,13 +174,30 @@ fn split(peaks: &[f64], lanes: u32, [left, right]: [f64; 2]) -> Option<[Row; 2]>
 }
 
 impl Bank {
-    fn new(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64) -> Option<Self> {
+    fn new(inputs: &Inputs, net: &Network, gate: Gate, centre: P, along: P, width: f64) -> Option<Self> {
+        Self::layout(inputs, net, gate, centre, along, width, false)
+    }
+
+    /// The closest contiguous group of channels carries the mapped
+    /// through traffic. Never reserve a path through an island.
+    pub(super) fn compact(inputs: &Inputs, net: &Network, gate: Gate, row: &TollFan) -> Option<Self> {
+        let r = &net.roads[gate.0];
+        let (at, _) = geom::at(&r.line, gate.1)?;
+        let spare = f64::from(row.channels.checked_sub(r.lanes)?) / 2.;
+        let across = row.along.perp();
+        let start = (spare + (at - row.centre).dot(across) / row.pitch).round().clamp(0., 2. * spare);
+        let through = row.centre + across * ((start - spare) * row.pitch);
+        if through.distance(at) > row.pitch * 0.55 { return None; }
+        Self::layout(inputs, net, gate, through, row.along, row.pitch * f64::from(r.lanes), true)
+    }
+
+    fn layout(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64, short: bool) -> Option<Self> {
         let main = &net.roads[i];
         if width < main.width - 0.01 || main.width_evidence == Evidence::Mapped && (width - main.width).abs() > 0.01 { return None; }
         let mut indices: Vec<_> = pieces(net, i, at).into_iter().map(|(j, _)| j).collect();
         let n = indices.len();
         let station = |p: P| (p - centre).dot(along);
-        let minimum = if main.lanes == 1 { apron::COMPACT } else { 80. };
+        let minimum = if short { apron::SHORT } else if main.lanes == 1 { apron::COMPACT } else { 80. };
         // Carry the transition through one adjacent lane reduction if
         // necessary. Stop before a fork or a different traffic direction.
         let mut reach = [0_f64; 2];
@@ -208,7 +225,7 @@ impl Bank {
             if d.abs() >= limit { return p; }
             // A compact bank can be only 60 m from the split. Keep the
             // through road straight past the islands and leave room to turn.
-            let straight = if main.lanes == 1 { 28. } else { (limit - 52.).min(52.) };
+            let straight = if short { 18. } else if main.lanes == 1 { 28. } else { (limit - 52.).min(52.) };
             let t = ((d.abs() - straight) / (limit - straight)).max(0.);
             (centre + along * d).lerp(p, t * t * (3. - 2. * t))
         };
@@ -236,7 +253,11 @@ impl Bank {
             let near = ends[0].min(ends[1]);
             let far = ends[0].max(ends[1]);
             let extra = (width - road.width) / 2.;
-            let taper = if widen && index != i && near < 66. && far >= 120. && extra > 0. {
+            let taper = if short && widen && index != i && far > 30. && extra > 0. {
+                // Restore the original approach width at the fork.
+                let offsets = ends.map(|d| extra * (far - d) / (far - 18.));
+                Some(TollTaper { offsets, bank: Some(extra) })
+            } else if widen && index != i && near < 66. && far >= 120. && extra > 0. {
                 let end = (far - 10.).min(66. + (extra * 10.).max(44.));
                 let offsets = ends.map(|d| extra * (end - d) / (end - 66.));
                 Some(TollTaper { offsets, bank: Some(extra) })
@@ -254,7 +275,7 @@ impl Bank {
         Some(Self { id, centre, width, parts })
     }
 
-    fn apply(self, net: &mut Network, out: &mut Roads) {
+    pub(super) fn apply(self, net: &mut Network, out: &mut Roads) {
         for part in self.parts {
             let road = &mut net.roads[part.index];
             for ((_, old), s) in net.nodes[part.index].iter_mut().zip(part.stations) { *old = s; }

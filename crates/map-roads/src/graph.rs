@@ -27,6 +27,8 @@ pub struct Network {
     /// Per road the map's nodes on it and their stations.
     pub nodes: Vec<Vec<(u64, f64)>>,
     pub arms: BTreeMap<u64, Vec<Arm>>,
+    /// Stops on an OSM lane reference moved to the carriageway axis.
+    pub shifted_tolls: BTreeMap<map_core::Id, P>,
 }
 
 impl Network {
@@ -146,7 +148,7 @@ pub fn build(inputs: &Inputs) -> Network {
     let mut i = 0;
     cuts.retain(|_| { i += 1; keep.contains(&(i - 1)) });
 
-    let mut net = Network { frame: inputs.frame, roads: vec![], nodes: vec![], arms: BTreeMap::new() };
+    let mut net = Network { frame: inputs.frame, roads: vec![], nodes: vec![], arms: BTreeMap::new(), shifted_tolls: BTreeMap::new() };
     for (i, cut) in cuts.iter().enumerate() {
         let back: Vec<_> = cut.nodes.iter().rev().copied().collect();
         for (start, nodes) in [(true, &cut.nodes), (false, &back)] {

@@ -2,11 +2,16 @@
 //! more physical payment channels alongside. Look for repeated painted
 //! island noses on the open apron, then require independent longitudinal
 //! paint in the aerial image. Keep the through lanes in the road graph.
+use super::{banks::Bank, compact};
 use crate::graph::Network;
+use map_core::toll_photo::Channels;
 use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
 
 /// By here the extra channels have returned to the mapped through road.
 pub(super) const MERGE: f64 = 90.;
+
+/// Twenty metres for the near guides and at least 24 m to merge.
+pub(super) const SHORT: f64 = 44.;
 
 /// Minimum unbranched length of a compact single-lane connection.
 /// Includes 22 m to merge beyond the measured island paths.
@@ -110,7 +115,7 @@ fn confirmed(photo: &Photo, centre: P, along: P, grid: Grid, lanes: u32) -> bool
 
 pub(super) enum Measurement {
     Width(f64),
-    Fan(TollFan),
+    Fan(TollFan, Option<Bank>),
 }
 
 pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, reach: [f64; 2]) -> Option<Measurement> {
@@ -130,7 +135,16 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     let normal = edge.perp() * edge.perp().dot(along).signum();
     if normal.dot(along) < 0.98 { return None; }
     let peaks = noses(photo, centre, normal, reach);
-    let grid = fit(&peaks, reach, road.lanes)?;
+    let Some(grid) = fit(&peaks, reach, road.lanes) else {
+        if !(3..=5).contains(&road.lanes) { return None; }
+        let near = ring.iter().map(|p| (centre - p).dot(normal)).fold(0., f64::max);
+        if !(2. ..=22.).contains(&near) { return None; }
+        let (shift, count, pitch) = compact::row(photo, centre - normal * near, normal, reach, road.lanes)?;
+        let row = Channels { centre: centre + normal.perp() * shift, along: normal, count, pitch };
+        let fan = spread(inputs, net, parts, id, row, true)?;
+        let bank = Bank::compact(inputs, net, (i, station, id), &fan)?;
+        return Some(Measurement::Fan(fan, Some(bank)));
+    };
     if !confirmed(photo, centre, normal, grid, road.lanes) { return None; }
     let channels = grid.channels(road.lanes);
     let width = grid.pitch * f64::from(channels);
@@ -140,10 +154,15 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     // with an unbranched approach on each side. Never spread them across
     // individually mapped gates or an unrelated building.
     let mid = centre + along.perp() * (f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5);
-    fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(Measurement::Fan)
+    fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(|fan| Measurement::Fan(fan, None))
 }
 
 pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, (mid, along): (P, P), channels: u32, pitch: f64) -> Option<TollFan> {
+    spread(inputs, net, parts, id, Channels { centre: mid, along, count: channels, pitch }, false)
+}
+
+fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: Channels, short: bool) -> Option<TollFan> {
+    let Channels { centre: mid, along, count: channels, pitch } = row;
     let (i, station) = parts[0];
     let road = &net.roads[i];
     let (centre, direction) = geom::at(&road.line, station)?;
@@ -156,7 +175,7 @@ pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id
             let (p, dir) = geom::at(line, s)?;
             Some((p, dir, (s - gate) * sign))
         }).max_by(|a, b| a.2.total_cmp(&b.2))?;
-        let minimum = if road.lanes == 1 { COMPACT } else { 62. };
+        let minimum = if short { SHORT } else if road.lanes == 1 { COMPACT } else { 62. };
         if d < minimum || along.dot(dir) < 0.92 || (p - centre).dot(along.perp()).abs() > 12. { return None; }
         let half = dir.perp() * (0.5 * road.width);
         Some([p + half, p - half])
@@ -168,9 +187,10 @@ pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id
     // Carry the asphalt through the guides up to the final merge.
     let outer_islands = road.lanes == 1;
     let approach = [[a, b], [c, d]].map(|ends| {
-        if !outer_islands { return TollFan::REACH; }
         let [near, far] = ends.map(|p| (p - mid).dot(along).abs());
-        (near.min(far) - 10.).clamp(TollFan::REACH, 54.)
+        if short { (near.min(far) - 24.).clamp(20., TollFan::REACH) }
+        else if outer_islands { (near.min(far) - 10.).clamp(TollFan::REACH, 54.) }
+        else { TollFan::REACH }
     });
     let side = along.perp() * (width * 0.5 + if outer_islands { 0.9 } else { 0. });
     let [before, after] = approach.map(|d| along * d);

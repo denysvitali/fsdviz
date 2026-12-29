@@ -3,6 +3,7 @@
 //! the bank. A single line, or a vehicle, is insufficient.
 mod apron;
 mod banks;
+mod compact;
 mod paving;
 mod tapers;
 
@@ -204,6 +205,7 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
     for f in &inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.toll_stop() { continue; }
+        let p = net.shifted_tolls.get(&f.id).copied().unwrap_or(p);
         let Some((i, at, _)) = net.roads.iter().enumerate().filter(|(_, r)| valid(r)).filter_map(|(i, r)| {
             let (s, d) = geom::project(&r.line, p);
             (d < 0.6).then_some((i, s, d))
@@ -211,6 +213,13 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
         gates.push((i, at, f.id));
     }
     for &(i, at, _) in &gates { connect(inputs, net, i, at); }
+    measure_banks(inputs, net, out, gates);
+    for (id, p) in std::mem::take(&mut net.shifted_tolls) {
+        out.toll_centres.entry(id).or_insert(p);
+    }
+}
+
+fn measure_banks(inputs: &Inputs, net: &mut Network, out: &mut Roads, mut gates: Vec<banks::Gate>) {
     let Some(photo) = &inputs.photo else { return };
     // Resolve the widest bank first. It constrains the opposite apron.
     gates.sort_by_key(|&(i, _, id)| (std::cmp::Reverse(net.roads[i].lanes), id));
@@ -244,8 +253,9 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
             if sides[0].min(sides[1]) < r.width / 2. { continue; }
             if let Some(measured) = apron::detect(inputs, net, &parts, id, sides) {
                 match measured {
-                    apron::Measurement::Fan(fan) => {
+                    apron::Measurement::Fan(fan, bank) => {
                         let text = format!("{} payment channels around {} through lanes", fan.channels, r.lanes);
+                        if let Some(bank) = bank { bank.apply(net, out); }
                         out.toll_fans.push(fan);
                         out.notes.push(Note { stage: "toll-photo", at: p, text });
                         continue;

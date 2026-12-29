@@ -1,7 +1,7 @@
 //! A mapped motorway axis may run down one lane or along a divider. Put
 //! the carriageway around that reference before forming decks or cuts.
 use super::{surveyed_kerbs, Network};
-use map_core::{geom, Feature, Inputs, Road, Structure, P};
+use map_core::{geom, Feature, Geometry, Inputs, Road, Structure, P};
 use std::collections::HashMap;
 
 /// Displacement to the left in the direction of travel. The lane number
@@ -26,6 +26,10 @@ pub(super) fn apply(inputs: &Inputs, net: &mut Network) {
     if tags.is_empty() { return; }
     let shifts: Vec<_> = net.roads.iter().map(|r| tags.get(&r.id).and_then(|f| offset(f, r)).unwrap_or(0.)).collect();
     if shifts.iter().all(|d| *d == 0.) { return; }
+    let stops: Vec<_> = inputs.features.iter().filter_map(|f| match f.geometry {
+        Geometry::Point(p) if f.toll_stop() => Some((f.id, p)),
+        _ => None,
+    }).collect();
     let kerbs = surveyed_kerbs(inputs, "road");
     let surveyed = |r: &Road, p| r.structure == Structure::Ground
         && kerbs.iter().any(|(b, a)| geom::overlaps(*b, [p, p]) && a.contains(p));
@@ -63,7 +67,7 @@ pub(super) fn apply(inputs: &Inputs, net: &mut Network) {
         let length = *stations.last().unwrap();
         let ease = 24. * net.frame.metre(r.line[0]);
         let last = r.line.len() - 1;
-        let adjusted = r.line.iter().enumerate().map(|(j, &p)| {
+        let adjusted: Vec<_> = r.line.iter().enumerate().map(|(j, &p)| {
             let s = stations[j];
             if j == 0 { return p + a; }
             if j == last { return p + b; }
@@ -75,6 +79,20 @@ pub(super) fn apply(inputs: &Inputs, net: &mut Network) {
             let (start, t) = if s < length / 2. { (a, s) } else { (b, length - s) };
             p + start.lerp(target, (t / ease.min(length / 2.)).min(1.))
         }).collect();
+        // The short way under a canopy may inherit both offsets from
+        // its neighbours. Follow the same segment even for an inferred
+        // gate between nodes. Only match stops on the original axis.
+        if r.structure == Structure::Ground {
+            for &(id, p) in &stops {
+                let (s, distance) = geom::project(&r.line, p);
+                if distance >= 0.6 { continue; }
+                let j = stations.partition_point(|&x| x < s).clamp(1, last);
+                let span = stations[j] - stations[j - 1];
+                if span <= 1e-6 { continue; }
+                let t = (s - stations[j - 1]) / span;
+                net.shifted_tolls.insert(id, adjusted[j - 1].lerp(adjusted[j], t));
+            }
+        }
         net.realign(i, &stations, adjusted);
     }
 }

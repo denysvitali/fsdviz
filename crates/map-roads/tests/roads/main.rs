@@ -54,6 +54,26 @@ fn a_toll_roof_is_not_an_underground_road() {
 }
 
 #[test]
+fn toll_stops_follow_the_lane_reference_through_a_short_canopy() {
+    for lanes in [5, 6] {
+        let mut place = Place::new(flat);
+        let road = format!("highway=motorway toll=yes oneway=yes lanes={lanes} maxspeed=40");
+        let approach = format!("{road} placement=right_of:2");
+        place.way(&approach, &[[-80., 0.], [-6., 0.]])
+            .way(&road, &[[-6., 0.], [0., 0.], [6., 0.]])
+            .way(&approach, &[[6., 0.], [80., 0.]])
+            .area("building=roof", &[[-6., -20.], [6., -20.], [6., 20.], [-6., 20.]])
+            .node("barrier=toll_booth", 0., 0.)
+            .node("barrier=toll_booth", 3., 4.);
+        let (roads, _) = place.build();
+        let gate = roads.toll_point(Id::new(Kind::OsmNode, id(0., 0.)), P::ZERO);
+        assert!(gate.y < -1.8 && gate.x.abs() < 0.01);
+        assert!(geom::project(&roads.roads[1].line, gate).1 < 0.01);
+        assert_eq!(roads.toll_centres.len(), 1, "an unrelated stop moved with the road");
+    }
+}
+
+#[test]
 fn a_split_toll_canopy_keeps_the_matching_lanes_on_both_approaches() {
     let build = |other: u32, extra: &str, fork: bool| {
         let mut place = Place::new(flat);

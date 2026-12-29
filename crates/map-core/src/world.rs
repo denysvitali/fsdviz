@@ -221,7 +221,7 @@ pub struct TollFan {
 }
 
 impl TollFan {
-    /// Minimum length on each side before payment lanes converge.
+    /// Usual straight length on either side. Short aprons taper before a nearby fork.
     pub const REACH: f64 = 38.;
 
     pub fn paths(&self) -> impl Iterator<Item = [P; 2]> + '_ {

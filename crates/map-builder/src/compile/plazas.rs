@@ -187,6 +187,46 @@ fn missing_width_and_count_need_repeated_islands_and_independent_guides() {
     }
 }
 
+/// The exit has a short lead-in before traffic splits off. Only the
+/// last ten metres of each painted guide are visible near the roof.
+fn short_plaza(edges: bool, lines: bool, space: f64) -> Inputs {
+    let mut inputs = synthetic(false, false);
+    let road = &mut inputs.features[1];
+    road.tags.insert("lanes".into(), "4".into());
+    road.geometry = Geometry::Line(vec![(1, P::new(-space, 0.)), (2, P::ZERO), (3, P::new(space, 0.))]);
+    let pixels: Vec<_> = (0..640 * 500).map(|i| {
+        let x = f64::from(i % 640 - 320) / 10.;
+        let y = f64::from(i / 640 - 250) / 10.;
+        if edges && y > 18. { return [92, 131, 77]; }
+        let entry = (-21. ..-9.).contains(&x);
+        let stripe = lines && [-9., -4.5, 4.5, 13.5].iter().any(|d| (y - d).abs() < 0.16);
+        let edge = edges && (y + 13.5).abs() < 0.18;
+        if entry && (stripe || edge) { [222, 219, 216] } else { [166, 164, 162] }
+    }).collect();
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    inputs.photo = Some(Photo::new(640, &pixels, P::new(320., 250.), matrix, 0.1, 0));
+    inputs
+}
+
+#[test]
+fn short_guides_and_both_verges_are_needed_before_a_nearby_split() {
+    let inputs = short_plaza(true, true, 53.);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let [bank] = roads.toll_fans.as_slice() else { panic!("expected one measured fan") };
+    assert_eq!(bank.channels, 7);
+    assert!((bank.pitch - 4.5).abs() < 0.08);
+    assert!(bank.approach.iter().all(|&d| (28. ..30.).contains(&d)));
+    assert_eq!(roads.roads[0].lanes, 4);
+    let marks = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &marks.paint);
+    clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
+    for line in bank.paths() { clear_islands(&env, bank.booth, &line); }
+    for (edges, lines, space) in [(false, true, 53.), (true, false, 53.), (true, true, 37.)] {
+        let (roads, _) = map_roads::build(&short_plaza(edges, lines, space));
+        assert!(roads.toll_fans.is_empty());
+    }
+}
+
 fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let mut counts = vec![];
     let (roads, mut ground) = map_roads::build(inputs);
@@ -232,6 +272,14 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
         let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
         assert_eq!(road.structure, map_core::Structure::Ground);
+        if name == "si/hrusica" && road.lanes == 4 {
+            let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing short payment apron");
+            assert_eq!(fan.channels, 7);
+            assert!((4.4..4.7).contains(&fan.pitch));
+            assert!(fan.approach.iter().all(|&d| (20. ..36.).contains(&d)));
+            let islands = env.platforms.iter().filter(|p| p.id == id && p.bottom < ground.floor(p.polygon.centroid())).count();
+            assert!(islands >= 6, "missing islands between payment channels");
+        }
         if name == "it/a58-paullo" {
             assert_eq!(road.lanes, 1, "preserve the single through road on either side");
             let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing Paullo payment channels");
