@@ -451,8 +451,22 @@ mod tests {
         assert!(around.frontages.is_empty() && !paved.contains(door));
         shop.join(P::ZERO, &mut paths, &mut paved, &mut around);
         assert!(paved.contains(door) && paths[0].0.contains(door));
-        assert_eq!(around.wall(&buildings[0], P::new(10., 10.), P::new(30., 10.), 8.), 1);
-        assert_eq!(around.wall(&buildings[0], P::new(30., 20.), P::new(10., 20.), 8.), 0);
+
+        // A façade colour override must keep the shop on the front wall,
+        // with all the wall vertices in the run describing the building.
+        let bounds = [P::ZERO, P::splat(40.)];
+        let local = Local { tile: town.frame.tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let ground = map_core::Ground::new(&town.frame, &map_core::Terrain::default());
+        let surface = Surface { ground: &ground, stride: 1 };
+        let mut meshes = Meshes::new();
+        crate::solid::building(&mut meshes, &local, &surface, &around, &buildings[0], 0);
+        let facade = meshes.remove(&(Material::Facade as i32)).unwrap().finish();
+        let [run] = facade.runs.as_slice() else { panic!("split façade") };
+        assert_eq!(run.rgb, shop.wall_rgb);
+        assert_eq!(run.front, shop.upper);
+        assert_eq!(run.ground(), map_format::proto::GroundFloor::Shop);
+        assert_eq!(run.walls, [1, 0, 0, 0]);
+        assert_eq!(run.vertices, 16);
     }
 
     #[test]

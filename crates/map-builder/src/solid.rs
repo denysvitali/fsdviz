@@ -205,7 +205,9 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     // Centimetres.
     let grain = if part > 0 { 10. } else { 1. };
     let shop = around.frontages.get(&b.id);
-    let looks = Run { rgb: shop.map_or(b.wall_rgb, |s| s.wall_rgb), ..Default::default() };
+    // A colour change starts a new run, so the vertices must use the
+    // same colour as the storeys and window hints they belong to.
+    let wall_rgb = shop.map_or(b.wall_rgb, |s| s.wall_rgb);
     // Decks fill the wall to the eaves. Keep any mapped gables above.
     let decks = parking && part == 0;
     if decks {
@@ -213,6 +215,7 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     } else {
         let front = shop.map_or(b.front, |s| s.upper);
         let use_at_street = if shop.is_some() && b.ground_use.is_empty() { GroundFloor::Shop } else { ground(&b.ground_use) };
+        let looks = Run { rgb: wall_rgb, ..Default::default() };
         walls.begin(if facade { Run {
             front: front as i32, levels: b.levels, built: b.built[1], ground: use_at_street as i32, ..looks
         } } else { looks });
@@ -245,8 +248,8 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
                 };
                 let (p, q) = (a.lerp(c, w[0]), a.lerp(c, w[1]));
                 let quad = [corner(w[0], floor), corner(w[1], floor), corner(w[1], top(q)), corner(w[0], top(p))];
-                walls.textured([quad[0], quad[1], quad[2]], b.wall_rgb);
-                walls.textured([quad[0], quad[2], quad[3]], b.wall_rgb);
+                walls.textured([quad[0], quad[1], quad[2]], wall_rgb);
+                walls.textured([quad[0], quad[2], quad[3]], wall_rgb);
             }
             along += n;
         }
