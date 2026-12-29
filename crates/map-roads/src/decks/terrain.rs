@@ -1,25 +1,6 @@
 use super::{Chain, Decks, GRADE, RISE, ROUND, STEP};
+use crate::grade::{grid_crossings, on_grid};
 use map_core::{Frame, Ground, MARGIN, P};
-
-pub(super) fn on_grid(ground: &Ground, p: P) -> bool {
-    let far = ground.origin + ground.step * (Ground::NODES - 1) as f64;
-    p.cmpge(ground.origin).all() && p.cmple(far).all()
-}
-
-/// The ground is piecewise linear. A sharp peak between two deck
-/// stations can lie on any of the three families of triangle edges.
-fn triangle_edges(ground: &Ground, line: [P; 2], cuts: &mut Vec<f64>) {
-    let [a, b] = line.map(|v| (v - ground.origin) / ground.step);
-    cuts.clear();
-    for axis in [P::X, P::Y, P::ONE] {
-        let (u, v) = (a.dot(axis), b.dot(axis));
-        for i in u.min(v).floor() as i32 + 1..u.max(v).ceil() as i32 {
-            cuts.push((f64::from(i) - u) / (v - u));
-        }
-    }
-    cuts.sort_unstable_by(f64::total_cmp);
-    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-}
 
 impl Decks<'_> {
     /// Ways are whole, but the ground grid ends just beyond the unit.
@@ -51,7 +32,11 @@ impl Decks<'_> {
                 if let Some(ridges) = &mut ridges { ridges.add(at, point, height); }
             };
             if let Some((q, start)) = last {
-                triangle_edges(ground, [q, p], &mut cuts);
+                // A sharp peak between stations can be on any triangle edge.
+                cuts.clear();
+                grid_crossings(ground, [q, p], |t| cuts.push(t));
+                cuts.sort_unstable_by(f64::total_cmp);
+                cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
                 for &t in &cuts { observe(start + t * (s - start), q.lerp(p, t)); }
             }
             observe(s, p);

@@ -100,11 +100,25 @@ struct Sunk {
     ends: Vec<Vec<P>>,
 }
 
-/// Ground::corners clamps at the rim for height queries. Fitting a
-/// distant road to those same corners would move the rim itself.
-fn on_grid(ground: &Ground, p: P) -> bool {
+/// Ground::corners clamps at the rim. Neither a grade measured there
+/// nor a constraint on those corners belongs to a distant road.
+pub(super) fn on_grid(ground: &Ground, p: P) -> bool {
     let far = ground.origin + ground.step * (Ground::NODES - 1) as f64;
     p.cmpge(ground.origin).all() && p.cmple(far).all()
+}
+
+/// Fractions strictly inside a segment where the ground can change
+/// slope. The diagonal edges of its triangles have constant x + y.
+pub(super) fn grid_crossings(ground: &Ground, line: [P; 2], mut visit: impl FnMut(f64)) {
+    let [p, q] = line.map(|p| (p - ground.origin) / ground.step);
+    for axis in [P::X, P::Y, P::ONE] {
+        let (s, t) = (p.dot(axis), q.dot(axis));
+        if s == t { continue; }
+        for k in s.min(t).ceil() as i64..=s.max(t).floor() as i64 {
+            let f = (k as f64 - s) / (t - s);
+            if f > 0. && f < 1. { visit(f); }
+        }
+    }
 }
 
 impl Profile {

@@ -7,7 +7,7 @@ mod bores;
 mod grades;
 mod joints;
 mod terrain;
-use crate::grade::{Profile, EDGE};
+use crate::grade::{on_grid, Profile, EDGE};
 use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};
 use crate::surfaces::band;
@@ -129,7 +129,7 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
     // A street too can extend far beyond the shaped ground. Keep its
     // crossings where the street has a real floor, and all deck pairs.
     for passes in &mut decks.passes {
-        passes.retain(|p| p.line >= net.roads.len() || terrain::on_grid(bare, p.at));
+        passes.retain(|p| p.line >= net.roads.len() || on_grid(bare, p.at));
     }
     let floors = grades::align(&mut decks, pairs);
     let groups = grades::groups(&decks, profile, &floors);
@@ -687,7 +687,7 @@ impl<'a> Decks<'a> {
                 // Only a portal or abutment meets the ground. At a way
                 // split or beyond the grid use the span's known grade.
                 if self.heads.contains(&node) {
-                    if terrain::on_grid(ground, p) { return ground.floor(p); }
+                    if on_grid(ground, p) { return ground.floor(p); }
                 } else if let Some(&height) = on.get(&node) { return height; }
                 reference.map_or_else(|| ground.floor(p), |h| h[i])
             };

@@ -21,16 +21,8 @@ fn outside_track(lanes: u32) -> f64 {
 /// close to a grid corner. Split the sampling intervals at all three
 /// families of grid lines and visit the interior of every piece.
 fn probes(ground: &Ground, line: [P; 2], n: usize) -> impl Iterator<Item = f64> {
-    let [p, q] = line.map(|p| (p - ground.origin) / ground.step);
     let mut cuts: Vec<_> = (0..=n).map(|i| i as f64 / n as f64).collect();
-    for axis in [P::X, P::Y, P::ONE] {
-        let (s, t) = (p.dot(axis), q.dot(axis));
-        if s == t { continue; }
-        for k in s.min(t).ceil() as i64..=s.max(t).floor() as i64 {
-            let f = (k as f64 - s) / (t - s);
-            if f > 0. && f < 1. { cuts.push(f); }
-        }
-    }
+    super::grid_crossings(ground, line, |f| cuts.push(f));
     cuts.sort_unstable_by(f64::total_cmp);
     cuts.dedup();
     let inside = (1..cuts.len()).map(move |i| (cuts[i - 1] + cuts[i]) / 2.);
