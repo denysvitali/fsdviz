@@ -255,6 +255,17 @@ pub(super) fn crossings(
     }
 }
 
+/// The lowest point of a fitted bridge (highest floor of a tunnel)
+/// lies at an edge of the crossing or a change of grade inside it.
+fn limiting_height(chain: &Chain, levels: &[f64], pass: &Pass, sign: f64) -> f64 {
+    let (a, b) = (pass.station - pass.half, pass.station + pass.half);
+    let start = chain.stations.partition_point(|&s| s < a);
+    let end = chain.stations.partition_point(|&s| s <= b);
+    [a, b].into_iter().map(|s| interpolate(&chain.stations, levels, s))
+        .chain(levels[start..end].iter().copied())
+        .map(|z| sign * z).fold(f64::INFINITY, f64::min)
+}
+
 /// A short reach to a portal can put the grade limit in conflict
 /// with the clearance constraint. Use the solved heights to lower the
 /// surface road below a bridge or the approach to a lower tunnel.
@@ -262,40 +273,35 @@ pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], p
     let mut cuts = BTreeMap::new();
     for (c, chain) in decks.chains.iter().enumerate() {
         if !affects_highway(decks, c) { continue; }
-        if decks.sign(c) > 0. {
-            // A ramp out of a tunnel can already be climbing at the
-            // limit. Lower the road underneath when the solved exit
-            // still leaves too little headroom for its lanes.
-            for pass in &decks.passes[c] {
-                let Some(road) = decks.net.roads.get(pass.line) else { continue };
-                if !chain.highway(decks.net) && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
-                let top = interpolate(&chain.stations, &levels[c], pass.station);
-                let height = top - street(decks, ground, pass, 1.);
-                if height >= CLEAR - 0.2 { continue; }
-                let rise = (GRADE * pass.half / decks.net.frame.metre(pass.at)).min(1.2);
-                let short = (CLEAR + rise - height).min(6.);
-                for (index, _) in profile.around(pass.line, pass.at) {
-                    let depth = profile.depth(index) + short;
-                    let value = cuts.entry(index).or_insert(0f64);
-                    *value = value.max(depth);
-                }
-            }
-            continue;
-        }
+        let highway = chain.highway(decks.net);
+        let sign = decks.sign(c);
         for pass in &decks.passes[c] {
             let goal = if let Some(o) = pass.line.checked_sub(decks.net.roads.len()) {
+                if sign > 0. { continue; }
                 -stacked(decks, levels, c, pass, o) - 0.12
             } else {
+                let road = &decks.net.roads[pass.line];
+                if !highway && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
+                let surface = street(decks, ground, pass, sign);
+                let gap = limiting_height(chain, &levels[c], pass, sign) - surface;
+                if sign > 0. {
+                    if gap >= CLEAR - 0.2 { continue; }
+                    // At a tunnel exit the fitted bridge may lie below the
+                    // street even after the initial cut. Include that overlap.
+                    for (index, _) in profile.around(pass.line, pass.at) {
+                        let depth = profile.depth(index) + (CLEAR - gap);
+                        let value = cuts.entry(index).or_insert(0f64);
+                        *value = value.max(depth);
+                    }
+                    continue;
+                }
                 // The street over this tunnel may itself have been cut
                 // to pass under an adjacent bridge. Check its final floor.
-                if !chain.highway(decks.net) { continue; }
-                let h = -street(decks, ground, pass, -1.);
                 let bore = decks.bores[c];
-                let floor = interpolate(&chain.stations, &levels[c], pass.station);
-                if h - floor >= bore.low + Bore::COVER { continue; }
-                h - bore.depth() - 0.12
+                if gap >= bore.low + Bore::COVER { continue; }
+                -surface - bore.depth() - 0.12
             };
-            let grade = if chain.highway(decks.net) { GRADE } else { 0.14 };
+            let grade = if highway { GRADE } else { 0.14 };
             let m = decks.net.frame.metre(pass.at);
             for (node, k) in [(chain.from, 0), (chain.to, chain.stations.len() - 1)] {
                 let Some(index) = profile.node(node) else { continue };

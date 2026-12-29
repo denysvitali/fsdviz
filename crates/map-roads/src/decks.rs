@@ -56,9 +56,9 @@ struct Chain {
 /// Where another road passes above or below.
 struct Pass {
     station: f64,
-    /// Half its width, seen along the deck.
+    /// Distance to the far corner of the crossing along the deck.
     half: f64,
-    /// Half the deck width, seen along the road below.
+    /// The same distance along the crossing road.
     under: f64,
     line: usize,
     at: P,
@@ -331,8 +331,15 @@ impl<'a> Decks<'a> {
                     let width = other.width;
                     let ends = [chain.line[0], chain.line[chain.line.len() - 1]];
                     if ends.iter().any(|e| e.distance(at) < 1. && [points[0], points[points.len() - 1]].iter().any(|p| p.distance(*e) < 1.)) { continue; }
-                    let sin = (w[1] - w[0]).normalize_or_zero().perp_dot((segment[1] - segment[0]).normalize_or_zero()).abs().max(0.3);
-                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half: (width / 2. + 1.) / sin, under: deck_width / (2. * sin), line, at });
+                    let along = (w[1] - w[0]).normalize_or_zero();
+                    let across = (segment[1] - segment[0]).normalize_or_zero();
+                    let sin = along.perp_dot(across).abs().max(0.3);
+                    // At a skew crossing the outside of the deck is still
+                    // over a lane after its centreline has cleared the kerb.
+                    let cos = along.dot(across).abs();
+                    let half = (width / 2. + (deck_width / 2. * cos).max(self.net.frame.metre(at))) / sin;
+                    let under = (deck_width + width * cos) / (2. * sin);
+                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half, under, line, at });
                 }
             }
             out
@@ -1199,6 +1206,97 @@ mod tests {
     }
 
     const BRIDGE: &str = "highway=motorway lanes=3 bridge=yes layer=1";
+
+    fn terrain(inputs: &mut Inputs, height: impl Fn(f64) -> f64) {
+        let t = &mut inputs.terrain;
+        for (i, z) in t.heights.iter_mut().enumerate() {
+            let x = t.origin.x + (i % t.columns) as f64 * t.step;
+            *z = height(x) as f32;
+        }
+    }
+
+    #[test]
+    fn the_low_end_of_a_climbing_bridge_clears_the_outside_motorway_lane() {
+        let street = "highway=secondary width=7 lanes=2";
+        let mut inputs = roads(&[
+            (street, &[[-160, 0], [-9, 0]]),
+            ("highway=secondary width=7 lanes=2 bridge=yes layer=1", &[[-9, 0], [72, 0]]),
+            (street, &[[72, 0], [160, 0]]),
+            ("highway=motorway lanes=4 width=16", &[[0, -120], [0, 120]]),
+        ]);
+        terrain(&mut inputs, |x| 400. + 0.08 * x);
+        let (network, ground) = crate::build(&inputs);
+        let deck = &network.decks[0];
+        for x in [-6., -2., 2., 6.] {
+            for y in [-3., 0., 3.] {
+                let p = P::new(x, y);
+                let gap = deck.height(p) - ground.floor(p);
+                assert!(gap >= 4.7, "only {gap:.2} m at {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_bridge_out_of_a_bore_clears_a_street_on_the_hillside() {
+        let mut inputs = roads(&[
+            ("highway=motorway lanes=2 tunnel=yes layer=-1", &[[-160, 0], [-10, 0]]),
+            ("highway=motorway lanes=2 bridge=yes layer=1", &[[-10, 0], [8, 0]]),
+            ("highway=motorway lanes=2", &[[8, 0], [160, 0]]),
+            ("highway=unclassified", &[[0, -180], [0, 180]]),
+        ]);
+        // The measured hill is higher than the bridge can reach from the bank.
+        terrain(&mut inputs, |x| 400. + (8. - x).clamp(0., 8.));
+        let (network, ground) = crate::build(&inputs);
+        let bridge = network.decks.iter().find(|d| d.structure == Structure::Bridge).unwrap();
+        for x in [-2., 0., 2.] {
+            let p = P::new(x, 0.);
+            assert!(bridge.height(p) - ground.floor(p) >= 4.7, "low bridge at {p}");
+        }
+    }
+
+    #[test]
+    fn a_local_bore_keeps_its_cover_beneath_a_slip_road() {
+        let street = "highway=tertiary lanes=1 width=3.4 oneway=yes";
+        let slip = "highway=trunk_link lanes=1 width=4";
+        let mut inputs = roads(&[
+            (street, &[[-140, 0], [-8, 0]]),
+            ("highway=tertiary lanes=1 width=3.4 oneway=yes tunnel=yes layer=-1", &[[-8, 0], [13, 0]]),
+            (street, &[[13, 0], [34, 0]]),
+            (slip, &[[-55, -120], [55, 120]]),
+            (slip, &[[34, -100], [34, 0], [34, 100]]),
+        ]);
+        terrain(&mut inputs, |x| 400. - 6. * ((x - 3.) / 8.).clamp(0., 1.));
+        let (network, ground) = crate::build(&inputs);
+        let deck = &network.decks[0];
+        for x in [-1.5, 0., 1.5] {
+            let p = P::new(x, 0.);
+            assert!(ground.floor(p) - deck.height(p) >= deck.bore.low + Bore::COVER, "exposed roof at {p}");
+        }
+    }
+
+    #[test]
+    fn a_skew_crossing_needs_clearance_past_the_centreline_intersections() {
+        let highway = "highway=motorway width=12 lanes=3";
+        let (network, ground) = crate::build(&roads(&[
+            (highway, &[[-160, 0], [-56, 0]]),
+            ("highway=motorway width=12 lanes=3 bridge=yes layer=1", &[[-56, 0], [72, 0]]),
+            (highway, &[[72, 0], [160, 0]]),
+            ("highway=secondary width=7 lanes=2", &[[-200, -120], [200, 120]]),
+        ]));
+        let deck = &network.decks[0];
+        let along = P::new(5., 3.).normalize();
+        for i in -16..=16 {
+            for side in [-2.8, 0., 2.8] {
+                let p = along * f64::from(i) + along.perp() * side;
+                if !deck.asphalt.contains(p) { continue; }
+                let gap = deck.height(p) - ground.floor(p);
+                assert!(gap >= 4.7, "only {gap:.2} m at {p}");
+            }
+        }
+        for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+            assert!((h[1] - h[0]).abs() <= (GRADE + 0.001) * w[0].distance(w[1]));
+        }
+    }
 
     #[test]
     fn a_skew_service_bridge_keeps_a_square_tunnel_entrance() {
