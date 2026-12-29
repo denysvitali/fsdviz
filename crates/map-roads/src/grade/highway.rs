@@ -149,13 +149,27 @@ impl Profile {
         }
     }
 
+    /// A surface street can pass over a tunnel and continue beside
+    /// its mouth. Follow the street past the whole cut, including a
+    /// sample beyond its bounds so the wall cannot cross the lane.
+    fn streets_above(&self, cut: &Cut, sunk: &Sunk) -> Shape {
+        self.strips(|i| {
+            let s = &self.samples[i];
+            let reach = s.half + super::STEP * s.metre;
+            !s.highway && sunk.cut[i].is_none() && geom::overlaps(cut.bounds, [s.at - reach, s.at + reach])
+        }, |s| s.half)
+    }
+
     /// At a skew abutment the cut for the street below can take in the
     /// outside lane of the motorway. Return it to its own surface before
     /// fitting the grades, keeping the other road's travel paths intact.
     fn reserve_lanes(&self, ground: &mut Ground, sunk: &Sunk) {
         if ground.cuts.is_empty() { return; }
-        let layers: BTreeSet<_> = self.samples.iter().enumerate().filter(|(_, s)| s.highway)
+        let portals: BTreeSet<_> = self.samples.iter().enumerate()
+            .filter(|(i, s)| s.highway && s.portal && sunk.apart[*i]).filter_map(|(i, _)| sunk.cut[i]).collect();
+        let mut layers: BTreeSet<_> = self.samples.iter().enumerate().filter(|(_, s)| s.highway)
             .map(|(i, _)| sunk.cut[i]).collect();
+        if !portals.is_empty() { layers.insert(None); }
         let width = |s: &super::Sample| if s.bank { s.half } else { s.half * TRACK };
         let paths = vec![std::cell::OnceCell::new(); sunk.ends.len()];
         for layer in layers {
@@ -164,13 +178,16 @@ impl Profile {
             // Leave room for the 5 cm cut rim, also at the butt cap
             // where the motorway continues onto a bridge.
             let claim = self.strips(|i| self.samples[i].highway && sunk.cut[i] == layer, width).buffer(0.1);
-            if claim.is_empty() { continue; }
+            let surface = layer.is_none() && !portals.is_empty();
+            if claim.is_empty() && !surface { continue; }
             let bounds = claim.bounds();
             let mut add = vec![];
             for cut in &mut ground.cuts {
                 let id = cut.id;
-                if Some(id) == layer || !geom::overlaps(cut.bounds, bounds) { continue; }
+                let portal = surface && portals.contains(&id);
+                if Some(id) == layer || !portal && !geom::overlaps(cut.bounds, bounds) { continue; }
                 let nearby = Shape(claim.0.iter().filter(|p| geom::overlaps(p.bounds(), cut.bounds)).cloned().collect());
+                let nearby = if portal { nearby.or(&self.streets_above(cut, sunk)) } else { nearby };
                 if nearby.is_empty() { continue; }
                 let own = paths[id].get_or_init(|| self.strips(|i| sunk.cut[i] == Some(id), width));
                 let strip = nearby.minus(own);
@@ -496,6 +513,28 @@ mod tests {
             let x = f64::from(x);
             assert!(ground.floor(P::new(x, 3.3)) > 399.);
             assert!(ground.floor(P::new(x, 6.6)) < 395.);
+        }
+    }
+
+    #[test]
+    fn a_highway_portal_leaves_the_lane_of_the_upper_street_open() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        let mut bore = way(1, "motorway", "8", vec![(1, P::new(-120., 0.)), (2, P::ZERO)]);
+        bore.tags.insert("tunnel".into(), "yes".into());
+        inputs.features = vec![
+            bore,
+            way(2, "motorway", "8", vec![(2, P::ZERO), (3, P::new(150., 0.))]),
+            way(3, "primary", "3.4", vec![(4, P::new(-100., 5.3)), (5, P::new(150., 5.3))]),
+        ];
+        let bare = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut profile = Profile::new(&crate::graph::build(&inputs), &inputs, &bare);
+        profile.cut(&[(profile.node(2).unwrap(), 0.)], 6., 45.);
+        let ground = profile.shape(&bare);
+        for x in 1..=40 {
+            let x = f64::from(x);
+            assert!(ground.floor(P::new(x, 4.05)) > 399.);
+            assert!(ground.floor(P::new(x, 2.6)) < 395.);
         }
     }
 
