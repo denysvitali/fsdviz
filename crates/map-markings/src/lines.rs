@@ -67,7 +67,7 @@ pub fn expected(country: Country, road: &Road) -> Vec<Line> {
             lines.push(Line { material: rules::cycle_ink(country), kind: Marking::Cycle, evidence: Evidence::Mapped, width: 0.13, left, dash: Some([1., 1.]), ..white });
         }
     }
-    if road.roundabout || borders[0] - borders[1] < 2. { return lines; }
+    if road.roundabout || borders[0] - borders[1] < LANE { return lines; }
     if rules::fast(road) {
         for left in edges(road, &borders) {
             lines.push(Line { kind: Marking::Edge, left, dash: None, ..white });
@@ -109,7 +109,7 @@ pub fn runs(line: &Line, length: f64, solid: &[[f64; 2]]) -> Vec<Run> {
 const HOP: f64 = 12.;
 /// As many of them tell about one out of view.
 const FAR: usize = 5;
-/// Lanes are wider: no guessed line comes closer to a measured one.
+/// Minimum spacing between independent motor lane dividers in metres.
 const LANE: f64 = 2.2;
 /// How far off its expected place a measured line may be.
 const ALIKE: f64 = 1.1;
@@ -196,9 +196,51 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
         }
     }
     lines.retain(|l| l.pieces.iter().any(|p| p.to > 0. && p.from < length));
+    check_spacing(road, length, &mut lines);
     let (sites, lines) = lines.into_iter().partition(|l| l.temporary);
     let mainline = road.class == "motorway" && road.oneway && road.lanes >= 2 && (road.speed == 0 || road.speed >= 80);
     Some(Sight { strip, lines, sites, mainline })
+}
+
+/// In shade, repeated arrow shafts can pass the dash test even when the
+/// heads disappear. Resolve competing white lines before they can veto
+/// arrows or pull inferred paint into a lane. Require sustained conflict
+/// on the way itself, not a brief convergence at a taper.
+fn check_spacing(road: &Road, length: f64, lines: &mut Vec<ridges::Line>) {
+    if lines.len() < 2 || rules::fast(road) || road.lanes < 2 || road.divider == Divider::None { return; }
+    let borders = borders(road);
+    let inside = &borders[1..borders.len() - 1];
+    let error = |left: f64| inside.iter().map(|b| (left - b).abs()).fold(f64::INFINITY, f64::min);
+    let mut reject = vec![];
+    for (i, line) in lines.iter().enumerate() {
+        if line.yellow { continue; }
+        let mut seen = 0.;
+        let mut conflict = 0.;
+        for piece in line.pieces.iter().filter(|p| p.seen) {
+            let (a, b) = (piece.from.max(0.), piece.to.min(length));
+            if b <= a { continue; }
+            seen += b - a;
+            let steps = (b - a).ceil() as usize;
+            let step = (b - a) / steps as f64;
+            for k in 0..steps {
+                let s = a + (k as f64 + 0.5) * step;
+                let left = line.left(s);
+                // Leave edge stripes, cycle lanes and close double lines alone.
+                if left > borders[0] - 1.2 || left < borders[borders.len() - 1] + 1.2 { continue; }
+                // Prefer measured geometry unless the road layout clearly
+                // favours the neighbour. Both lines can drift on a bend.
+                let off = error(left);
+                if off < 0.8 { continue; }
+                if lines.iter().any(|other| {
+                    if other.yellow || !other.covers(s) { return false; }
+                    let beside = other.left(s);
+                    (0.8..LANE).contains(&(beside - left).abs()) && error(beside) + 0.5 < off
+                }) { conflict += step; }
+            }
+        }
+        if conflict >= 4. && conflict * 2. > seen { reject.push(i); }
+    }
+    for i in reject.into_iter().rev() { lines.remove(i); }
 }
 
 /// What the photo says about an expected line at one place.

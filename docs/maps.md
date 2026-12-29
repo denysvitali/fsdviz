@@ -231,6 +231,9 @@ look regions/ch/ticino-south.toml "$cache" /tmp/paint at \
   46.03154 8.92222 72  46.03240 8.92191 56  46.03186 8.92252 60 \
   46.03222 8.92271 58  46.03125 8.92280 46  46.03114 8.92176 50 \
   46.03278 8.92324 64  46.03196 8.92201 55
+# A shaded turn pocket. The straight arrows in the through lane must
+# leave no extra divider between the pocket and the eastern kerb.
+look regions/ch/ticino-south.toml "$cache" /tmp/pocket at 46.0044 8.95561 64
 # LAC roundabout, causeway ramps and bridge across the Cassarate.
 look regions/ch/ticino-south.toml "$cache" /tmp/bridges at \
   45.998775 8.948725 50  45.99856 8.94837 55  45.99887 8.94835 46 \

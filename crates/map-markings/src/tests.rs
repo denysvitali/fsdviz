@@ -74,6 +74,18 @@ fn a_refuge_stays_clear() {
 }
 
 #[test]
+fn cycle_space_does_not_count_toward_motor_lane_width() {
+    let mut street = road(&[[0., 0.], [70., 0.]]);
+    street.right.cycle = 1.5;
+    for (width, divider) in [(5.7, false), (6., true)] {
+        street.width = width;
+        let lines = lines::expected(Country::CH, &street);
+        assert!(lines.iter().any(|l| l.kind == Marking::Cycle));
+        assert_eq!(lines.iter().any(|l| l.kind == Marking::Lane), divider);
+    }
+}
+
+#[test]
 fn dashes_count_from_the_roads_start() {
     let roads = town(vec![road(&[[-60., 0.], [60., 0.]])], vec![]);
     let m = build(&inputs(Country::CH), &roads);
@@ -458,6 +470,29 @@ fn strip(colour: impl Fn(f64, f64) -> [u8; 3]) -> Inputs {
     let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
     let photo = map_core::Photo::new(700, &pixels, P::new(0., 350.), matrix, 0.1, 0);
     Inputs { photo: Some(photo), ..inputs(Country::CH) }
+}
+
+#[test]
+fn arrow_shafts_do_not_split_a_turn_pocket_or_the_through_lane() {
+    // Two dividers 2.5 m apart and repeated long white shafts in both
+    // forward lanes. In deep shade the heads can disappear entirely.
+    let image = strip(|x, y| {
+        let divider = (y.abs() - 1.25).abs() < 0.09 && (10. ..55.).contains(&x);
+        let shaft = (y.abs() < 0.11 || (y + 2.8).abs() < 0.11)
+            && ((17. ..24.).contains(&x) || (30. ..37.).contains(&x));
+        if shaft || divider { [225; 3] } else { [110; 3] }
+    });
+    let street = Road { lanes: 3, forward: 2, width: 9., ..road(&[[0., 0.], [70., 0.]]) };
+    let roads = town(vec![street], vec![]);
+    let marks = build(&image, &roads);
+    check(&marks, &roads);
+    let lanes = of(&marks, Marking::Lane);
+    for x in [20., 33.] {
+        for y in [-1.25, 1.25] {
+            assert!(lanes.iter().any(|p| p.polygon.contains(P::new(x, y))));
+        }
+        assert!(!lanes.iter().any(|p| p.polygon.contains(P::new(x, 0.)) || p.polygon.contains(P::new(x, -2.8))));
+    }
 }
 
 #[test]
