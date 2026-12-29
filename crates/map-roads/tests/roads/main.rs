@@ -970,3 +970,34 @@ fn photo_spacing_recovers_missing_lane_information_only_on_unambiguous_toll_bank
         assert!(!control.notes.iter().any(|n| n.stage == "toll-photo"));
     }
 }
+
+#[test]
+fn a_toll_approach_spreads_across_split_ways_and_stops_at_a_guardrail() {
+    let mut place = Place::new(flat);
+    place.node("barrier=toll_booth", 0., 0.);
+    for sign in [-1., 1.] {
+        let p = |x| [x * sign, 0.];
+        let run = |a, b| if sign > 0. { [p(a), p(b)] } else { [p(b), p(a)] };
+        place.way("highway=motorway lanes=12 width=60 maxspeed=30 toll=yes", &run(0., 30.))
+            .way("highway=motorway lanes=8 maxspeed=90 toll=yes", &run(30., 45.))
+            .way("highway=motorway lanes=8 maxspeed=90 toll=yes", &run(45., 95.))
+            .way("highway=motorway lanes=4 maxspeed=90 toll=yes", &run(95., 160.));
+    }
+    let (roads, _) = place.build();
+    for side in [-1., 1.] {
+        for sign in [-1., 1.] {
+            // At 30 m along a 65 m taper, the 30 m half-width
+            // has fallen to 23 m. The split at 15 m is immaterial.
+            assert!(roads.asphalt.contains(P::new(sign * 60., side * 22.)));
+            assert!(!roads.asphalt.contains(P::new(sign * 60., side * 24.)));
+            assert!(roads.asphalt.contains(P::new(sign * 125., side * 11.)));
+        }
+    }
+    place.way("barrier=guard_rail", &[[55., 17.], [55., 26.]]);
+    let (bounded, _) = place.build();
+    assert!(!bounded.asphalt.contains(P::new(60., 22.)));
+    assert!(bounded.asphalt.contains(P::new(-60., 22.)));
+    place.features.retain(|f| !f.is("barrier", "toll_booth"));
+    let (ordinary, _) = place.build();
+    assert!(!ordinary.asphalt.contains(P::new(-60., 22.)));
+}

@@ -2,6 +2,9 @@
 //! carriageway width is known. Require a row of repeated stripes across
 //! the bank. A single line, or a vehicle, is insufficient.
 mod apron;
+mod tapers;
+
+pub(crate) use tapers::build as tapers;
 
 use crate::{graph::Network, tags};
 use map_core::{geom, Divider, Evidence, Geometry, Inputs, Note, Road, Roads, Shape, Structure, P};

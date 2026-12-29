@@ -855,7 +855,8 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
         }
     }
     let mut circulating = circles.paving(&survey);
-    let aprons = out.toll_fans.iter().map(|f| f.apron.clone()).collect();
+    let mut aprons = crate::tolls::tapers(inputs, net, out);
+    aprons.extend(out.toll_fans.iter().map(|f| f.apron.clone()));
     let mut paved = Corner { asphalt: aprons, sidewalk: vec![] };
     let (kerbs, squares) = (Kerbs::new(&survey.road), Kerbs::new(&survey.walk));
     let (kerbs_index, squares_index) = (kerbs.index(), squares.index());

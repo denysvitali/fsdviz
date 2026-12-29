@@ -236,6 +236,9 @@ impl TollFan {
 pub struct Roads {
     pub roads: Vec<Road>,
     pub toll_fans: Vec<TollFan>,
+    /// Additional pavement on each side, by road index. Interpolate
+    /// between the ends, then clamp at zero where the taper runs out.
+    pub toll_tapers: std::collections::BTreeMap<usize, [f64; 2]>,
     pub sites: Vec<Site>,
     pub decks: Vec<Deck>,
     pub asphalt: Shape,

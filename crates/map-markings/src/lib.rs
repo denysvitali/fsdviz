@@ -145,7 +145,16 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);
             let path = sight.map_or(vec![], |s| s.like(&line));
-            let left = |s: f64| lines::between(&path, s).unwrap_or_else(|| scene.motorway.offset(i, &line, s));
+            let left = |s: f64| lines::between(&path, s).unwrap_or_else(|| {
+                let offset = scene.motorway.offset(i, &line, s);
+                if line.kind == Marking::Edge {
+                    if let Some(&[a, b]) = roads.toll_tapers.get(&i) {
+                        let extra = (a + (b - a) * s / track.length()).max(0.);
+                        return offset + line.left.signum() * extra;
+                    }
+                }
+                offset
+            });
             scene.motorway.trim(i, &line, &mut runs);
             if let Some(sight) = sight { runs = sight.open(&line, track.length(), runs, &left); }
             lines::paint(&mut canvas, &scene, i, track, &line, &runs, &left);
