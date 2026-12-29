@@ -180,7 +180,7 @@ impl Bank {
         let mut indices: Vec<_> = pieces(net, i, at).into_iter().map(|(j, _)| j).collect();
         let n = indices.len();
         let station = |p: P| (p - centre).dot(along);
-        let minimum = if main.lanes == 1 { 60. } else { 80. };
+        let minimum = if main.lanes == 1 { apron::COMPACT } else { 80. };
         // Carry the transition through one adjacent lane reduction if
         // necessary. Stop before a fork or a different traffic direction.
         let mut reach = [0_f64; 2];

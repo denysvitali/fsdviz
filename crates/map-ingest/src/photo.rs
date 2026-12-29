@@ -308,7 +308,8 @@ fn placed(provider: &Provider, frame: &Frame) -> Sheet {
 pub fn roads(frame: &Frame, features: &[Feature]) -> Vec<(P, f64)> {
     const APART: f64 = 8.;
     let reach = frame.side / 2. + BEYOND;
-    let mut out = vec![];
+    let mut out: Vec<_> = crate::plazas::photo_points(frame, features).into_iter()
+        .filter(|p| p.abs().max_element() <= reach + 66.).map(|p| (p, 96.)).collect();
     for f in features {
         // One point can stand for an entire bank. Include both approaches
         // even when the width/lanes are missing or change at the roof.

@@ -8,6 +8,10 @@ use crate::Polygon;
 /// are positive to the left. Supply the distance to the eave on each
 /// side and the directions to inspect along the road (−1 or 1).
 pub fn islands(photo: &Photo, centre: P, along: P, reach: [f64; 2], sides: &[f64]) -> Vec<f64> {
+    scan(photo, centre, along, reach, sides, 15)
+}
+
+fn scan(photo: &Photo, centre: P, along: P, reach: [f64; 2], sides: &[f64], near: i32) -> Vec<f64> {
     if !centre.is_finite() || !along.is_normalized() || sides.is_empty()
         || !reach.iter().all(|&r| (0. ..=crate::MARGIN).contains(&r)) { return vec![]; }
     let mut peaks = vec![];
@@ -18,7 +22,7 @@ pub fn islands(photo: &Photo, centre: P, along: P, reach: [f64; 2], sides: &[f64
     for k in -(reach[1] * 5.).floor() as i32..=(reach[0] * 5.).floor() as i32 {
         let y = f64::from(k) * 0.2;
         let mut score = 0;
-        for d in 15 * per_metre..=45 * per_metre {
+        for d in near * per_metre..=45 * per_metre {
             for &sign in sides {
                 let p = centre + left * y + along * (f64::from(d) / f64::from(per_metre) * sign);
                 let value = |x| photo.at(p + left * x).map(|[r, g, b]| r.min(g).min(b));
@@ -67,7 +71,9 @@ pub fn paired(photo: &Photo, roof: &Polygon, ways: [(P, P); 2]) -> Option<[Chann
         || (q - p).dot(along).abs() > 6. { return None; }
     let origin = (p + q) / 2.;
     let reach = [gap * 1.45; 2];
-    let [before, after] = [-1., 1.].map(|s| islands(photo, origin, along, reach, &[s]));
+    // At a compact plaza a short tip can start just twelve metres
+    // from the roof midpoint. Require the opposite tip as well.
+    let [before, after] = [-1., 1.].map(|s| scan(photo, origin, along, reach, &[s], 12));
     let peaks: Vec<_> = before.into_iter().filter_map(|y| {
         let z = after.iter().find(|&&z| (z - y).abs() < 1.25)?;
         Some((y + z) * 0.5)

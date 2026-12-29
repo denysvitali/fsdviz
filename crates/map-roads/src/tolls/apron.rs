@@ -8,6 +8,10 @@ use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
 /// By here the extra channels have returned to the mapped through road.
 pub(super) const MERGE: f64 = 90.;
 
+/// Minimum unbranched length of a compact single-lane connection.
+/// Includes 22 m to merge beyond the measured island paths.
+pub(super) const COMPACT: f64 = TollFan::REACH + 22.;
+
 /// A strip wider than a lane line and brighter than the asphalt on
 /// either side. Look both ways since part of a plaza can be in shadow.
 pub(super) fn noses(photo: &Photo, centre: P, along: P, reach: [f64; 2]) -> Vec<f64> {
@@ -152,7 +156,8 @@ pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id
             let (p, dir) = geom::at(line, s)?;
             Some((p, dir, (s - gate) * sign))
         }).max_by(|a, b| a.2.total_cmp(&b.2))?;
-        if d < 62. || along.dot(dir) < 0.92 || (p - centre).dot(along.perp()).abs() > 12. { return None; }
+        let minimum = if road.lanes == 1 { COMPACT } else { 62. };
+        if d < minimum || along.dot(dir) < 0.92 || (p - centre).dot(along.perp()).abs() > 12. { return None; }
         let half = dir.perp() * (0.5 * road.width);
         Some([p + half, p - half])
     };

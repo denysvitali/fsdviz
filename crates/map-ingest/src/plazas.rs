@@ -30,7 +30,12 @@ impl Bank<'_> {
         (2..=24).contains(&self.lanes) && self.speed <= 60
             && (w.is("toll", "yes") || w.tag("toll").is_none() && (self.small_exit()
                 || self.lanes >= 3 && (self.speed > 0 || self.lanes >= 5 && w.is("highway", "motorway_link"))))
-            && !matches!(w.tag("access"), Some("no" | "private"))
+            && self.usable()
+    }
+
+    fn usable(&self) -> bool {
+        let w = self.way;
+        !matches!(w.tag("access"), Some("no" | "private"))
             && !w.is("location", "underground") && !w.is("indoor", "yes")
             // Require additional evidence for building passages. A
             // through motorway at a border can have the same kind of roof.
@@ -100,18 +105,36 @@ impl Site<'_> {
         // six metres per lane and four metres at either eave.
         let compact = self.banks[0].lanes == 2 && self.banks.iter().all(|b| b.way.tag("highway").is_some_and(|h| h.ends_with("_link")))
             && span.x <= 8. + 6. * self.banks.iter().map(|b| f64::from(b.lanes)).sum::<f64>();
-        !self.other_use && (4. ..=35.).contains(&span.y) && span.x > span.y
+        self.canopy(span)
             && span.x >= 2.8 * f64::from(self.banks[0].lanes)
             && self.banks.iter().any(|b| (b.lanes >= 3 || compact && b.small_exit()) && b.plausible())
+    }
+
+    fn canopy(&self, span: P) -> bool {
+        !self.other_use && (4. ..=35.).contains(&span.y) && span.x > span.y
             && !self.roof.is("disused", "yes") && !self.roof.is("abandoned", "yes")
             && !self.roof.is("amenity", "fuel")
     }
 
+    /// These links have no tag supporting a particular number of lanes.
+    /// Use the site only to request imagery until both banks are measured.
+    fn uncounted(&self) -> Option<[(P, P); 2]> {
+        let [a, b] = self.banks.as_slice() else { return None };
+        if !self.canopy(self.span()) || a.along.dot(b.along) > -0.98 { return None; }
+        [a, b].iter().all(|r| {
+            let w = r.way;
+            matches!(w.tag("highway"), Some("motorway_link" | "trunk_link"))
+                && w.is("toll", "yes") && w.is("oneway", "yes") && (1..=50).contains(&r.speed)
+                && !w.tags.keys().any(|k| k.split(':').any(|s| s == "lanes" || s == "width"))
+                && !w.is("lane_markings", "no") && w.tag("est_width").is_none() && r.usable()
+        }).then_some([(a.at, a.along), (b.at, b.along)])
+    }
+
     /// One mapped stop can serve a whole plaza. Complete a pair only if
     /// the stop belongs to one of two distinct, opposing toll roads.
-    fn opposite(&self, point: P) -> Option<&Bank<'_>> {
+    fn opposite(&self, point: P, measured: bool) -> Option<&Bank<'_>> {
         let [a, b] = self.banks.as_slice() else { return None };
-        if !self.near(point, 1.) || ![a, b].iter().all(|r| r.plausible()
+        if !self.near(point, 1.) || ![a, b].iter().all(|r| (measured || r.plausible())
             && r.speed > 0 && r.way.is("toll", "yes") && r.way.is("oneway", "yes")) { return None; }
         let offset = (b.at - a.at) / self.metre;
         if a.along.dot(b.along) > -0.98 || offset.dot(a.along.perp()) < 8.
@@ -196,26 +219,49 @@ fn predict(weights: Features, x: Features) -> f64 {
     1. / (1. + (-score).exp())
 }
 
+/// Reserve the same photo margin for likely missing stops as for mapped
+/// ones. This runs before imagery is fetched, so it cannot rely on paint.
+pub(super) fn photo_points(frame: &Frame, features: &[Feature]) -> Vec<P> {
+    let mut points = vec![];
+    for site in candidates(frame, features) {
+        if predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
+        let uncounted = site.uncounted().is_some();
+        if !uncounted && !site.eligible() { continue; }
+        for bank in site.banks.iter().filter(|b| uncounted || b.plausible()) {
+            if !features.iter().any(|f| f.is("barrier", "toll_booth")
+                && matches!(f.geometry, Geometry::Point(p) if p.distance(bank.at) <= 6. * site.metre)) {
+                points.push(bank.at);
+            }
+        }
+    }
+    points
+}
+
 /// Infer missing toll nodes before roads, paint and scenery are built.
 /// Keep each mapped booth. A different carriageway under the same roof
 /// may legitimately be free.
 pub fn recognize_plazas(inputs: &mut Inputs) {
     let mut extra = vec![];
     for site in candidates(&inputs.frame, &inputs.features) {
-        if !site.eligible() || predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
+        if predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
         let mut existing = inputs.features.iter().filter_map(|f| match f.geometry {
             Geometry::Point(p) if f.is("barrier", "toll_booth") && site.near(p, 12.) => Some((p, f.evidence)),
             _ => None,
         });
-        let missing = match (existing.next(), existing.next()) {
-            (None, _) => site.banks.as_slice(),
-            (Some((p, Evidence::Mapped)), None) => {
-                let Some(other) = site.opposite(p) else { continue };
+        let known = existing.next();
+        if existing.next().is_some() { continue; }
+        let measured = site.uncounted().is_some_and(|ways| inputs.photo.as_ref()
+            .is_some_and(|photo| map_core::toll_photo::paired(photo, site.outline, ways).is_some()));
+        if !measured && !site.eligible() { continue; }
+        let missing = match known {
+            None => site.banks.as_slice(),
+            Some((p, Evidence::Mapped)) => {
+                let Some(other) = site.opposite(p, measured) else { continue };
                 std::slice::from_ref(other)
             }
             _ => continue,
         };
-        for bank in missing.iter().filter(|b| b.plausible()) {
+        for bank in missing.iter().filter(|b| measured || b.plausible()) {
             let (lat, lon) = inputs.frame.unproject(bank.at);
             extra.push(Feature {
                 id: Id::derived("toll_booth", lat, lon),
@@ -305,6 +351,24 @@ mod tests {
         inputs.features.remove(0);
         recognize_plazas(&mut inputs);
         assert_eq!(inputs.features.len(), 2);
+    }
+
+    #[test]
+    fn a_likely_uncounted_pair_requests_photos_but_alone_cannot_create_gates() {
+        let mut inputs = plaza("toll=yes");
+        inputs.features[0].geometry = Geometry::Area(Polygon::rectangle([P::new(-6., -18.), P::new(6., 35.)]));
+        for f in &mut inputs.features { f.tags.remove("lanes"); }
+        inputs.features.push(feature(9, "highway=motorway_link toll=yes maxspeed=40 oneway=yes",
+            Geometry::Line(vec![(15, P::new(90., 20.)), (16, P::new(-90., 20.))])));
+        let points = photo_points(&inputs.frame, &inputs.features);
+        assert_eq!(points.len(), 2);
+        assert!(points.iter().any(|p| p.length() < 0.01));
+        assert!(points.iter().any(|p| p.distance(P::new(0., 20.)) < 0.01));
+        inputs.photo = None;
+        recognize_plazas(&mut inputs);
+        assert_eq!(inputs.features.len(), 4);
+        inputs.features[3].tags.insert("toll".into(), "no".into());
+        assert!(photo_points(&inputs.frame, &inputs.features).is_empty());
     }
 
     #[test]

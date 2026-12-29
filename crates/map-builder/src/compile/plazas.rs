@@ -114,7 +114,7 @@ fn compact(noses: bool, stripes: bool) -> Inputs {
     road.tags.insert("highway".into(), "motorway_link".into());
     for (k, y, dir) in [(0, -12.5, 1.), (1, 7.5, -1.)] {
         let centre = P::Y * y;
-        let delta = P::X * dir * 71.;
+        let delta = P::X * dir * 60.7;
         first.id = Id::new(Kind::OsmNode, 10 + k);
         first.geometry = Geometry::Point(centre);
         road.id = Id::new(Kind::OsmWay, 20 + k);
@@ -141,6 +141,26 @@ fn two_unmarked_links_share_a_measured_row_of_eight_payment_channels() {
         for path in bank.paths() {
             assert!(roads.asphalt.contains(path[0]) && roads.asphalt.contains(path[1]));
             clear_islands(&env, bank.booth, &path);
+        }
+    }
+}
+
+#[test]
+fn a_likely_roof_without_booth_or_lane_tags_needs_both_approaches_in_the_photo() {
+    for (noses, stripes, mapped, expected) in [
+        (true, true, 0, 2), (true, true, 1, 2), (false, true, 0, 0), (true, false, 1, 1),
+    ] {
+        let mut inputs = compact(noses, stripes);
+        inputs.features.retain(|f| !f.is("barrier", "toll_booth") || (mapped == 1 && f.id.number() == 10));
+        map_ingest::recognize_plazas(&mut inputs);
+        map_ingest::recognize_plazas(&mut inputs);
+        assert_eq!(inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")).count(), expected);
+        assert_eq!(inputs.features.iter().filter(|f| f.evidence == Evidence::Inferred).count(), expected - mapped);
+        if expected == 2 {
+            let (roads, _) = map_roads::build(&inputs);
+            let mut channels = roads.toll_fans.iter().map(|f| f.channels).collect::<Vec<_>>();
+            channels.sort_unstable();
+            assert_eq!(channels, [3, 5]);
         }
     }
 }
