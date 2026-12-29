@@ -169,6 +169,77 @@ fn chevrons(patch: &Patch) -> (Vec<[P; 3]>, f64) {
     (best, crate::photo::grid::median(&mut widths).clamp(0.3, 1.))
 }
 
+/// A single white band around the middle of a 10 m cross section. Measure
+/// it at half contrast against the asphalt on both sides. In deep shade
+/// white paint can have the same blue cast as the road.
+fn band(row: &[[f32; 3]]) -> Option<[f64; 2]> {
+    let asphalt = |start: usize| {
+        let mut samples: [_; 14] = std::array::from_fn(|i| row[start + i]);
+        samples.select_nth_unstable_by(4, |a, b| a[1].total_cmp(&b[1]));
+        samples[4]
+    };
+    let (a, b) = (asphalt(0), asphalt(row.len() - 14));
+    if a.iter().chain(&b).any(|&c| c < 40.) { return None; }
+    let base = [0, 1, 2].map(|k| a[k].max(b[k]));
+    let contrast = |i: usize| {
+        let rgb = row[i];
+        let ratio = [0, 1, 2].map(|k| rgb[k] / base[k]);
+        let range = |v: [f32; 3]| (v[0].min(v[1]).min(v[2]), v[0].max(v[1]).max(v[2]));
+        let (low, high) = range(rgb);
+        let (dark, bright) = range(ratio);
+        if high - low > 16. && bright > 1.25 * dark { return 0.; }
+        range([0, 1, 2].map(|k| rgb[k] - base[k])).0
+    };
+    let middle = row.len() / 2;
+    let peak = (middle - 8..=middle + 8).max_by(|&i, &j| contrast(i).total_cmp(&contrast(j)))?;
+    let half = contrast(peak) / 2.;
+    if half < 12. { return None; }
+    let left = (0..peak).rev().take_while(|&c| contrast(c) > half).last().unwrap_or(peak);
+    let right = (peak..row.len()).take_while(|&c| contrast(c) > half).last()?;
+    let ends = [left, right].map(|c| metres(c, row.len()));
+    ((ends[0] + ends[1]).abs() <= 2.).then_some(ends)
+}
+
+/// A solid nose may precede the hatching. Require both edges to diverge
+/// steadily over 6–12 m, a gap, then another bar. Measure only the filled
+/// part, never extrapolating a tip into the traffic lanes.
+fn nose(patch: &Patch, widening: bool) -> Option<[P; 4]> {
+    let row = |i| {
+        let r = if widening { i } else { patch.rows - 1 - i };
+        (metres(r, patch.rows), &patch.rgb[r * patch.cols..(r + 1) * patch.cols])
+    };
+    let sections: Vec<_> = (0..patch.rows).step_by(5).map(|i| {
+        let (s, pixels) = row(i);
+        (s, band(pixels))
+    }).collect();
+    for end in 12..sections.len() - 6 {
+        let (b, Some(far)) = sections[end] else { continue };
+        if !(1.8..=4.4).contains(&(far[1] - far[0])) || sections[end + 1].1.is_some() || sections[end + 2].1.is_some()
+            || !sections[end + 3..=end + 6].iter().any(|&(_, band)| band.is_some_and(|[l, h]| h - l >= 0.9)) { continue; }
+        // Missing imagery is not the dark break before the first bar.
+        let col = (patch.cols as f64 / 2. + (far[0] + far[1]) / (2. * STEP)) as usize;
+        let light = |k| {
+            let [r, g, b] = row(k * 5).1[col];
+            r.min(g).min(b)
+        };
+        if [end + 1, end + 2].iter().any(|&k| light(k) < 40. || light(k) > light(end) - 16.) { continue; }
+        for start in end.saturating_sub(24)..=end - 12 {
+            let (a, Some(near)) = sections[start] else { continue };
+            if !(0.2..=0.9).contains(&(near[1] - near[0])) || far[1] - far[0] - (near[1] - near[0]) < 1.5
+                || near[0] - far[0] < 0.4 || far[1] - near[1] < 0.4 { continue; }
+            if sections[start..=end].iter().all(|&(s, edges)| edges.is_some_and(|measured| {
+                [0, 1].into_iter().all(|k| {
+                    let fit = near[k] + (far[k] - near[k]) * (s - a) / (b - a);
+                    (fit - measured[k]).abs() < 0.3
+                })
+            })) {
+                return Some([P::new(a, near[0]), P::new(b, far[0]), P::new(b, far[1]), P::new(a, near[1])]);
+            }
+        }
+    }
+    None
+}
+
 /// The split node can be well before the actual painted nose. Search the
 /// gap between co-directed ramps and carriageways locally, on ground only.
 fn gores(scene: &Scene, canvas: &mut Canvas, photo: &map_core::Photo) {
@@ -182,6 +253,14 @@ fn gores(scene: &Scene, canvas: &mut Canvas, photo: &map_core::Photo) {
     let main = arms("motorway", 5);
     if main.is_empty() { return; }
     let ink = Ink { deck: None, material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, confidence: 0.8 };
+    // The photo shows the upper deck even if the bridge only crosses
+    // the middle of a long marking. Check the whole measured footprint.
+    let put = |canvas: &mut Canvas, polygon: map_core::Polygon| {
+        let bounds = polygon.bounds();
+        if scene.roads.decks.iter().any(|d| d.structure == Structure::Bridge && geom::overlaps(bounds, d.outline.bounds())
+            && !d.outline.and(&polygon.clone().into()).is_empty()) { return false; }
+        canvas.put(ink, polygon, 0.85)
+    };
     let mut found = vec![];
     for (i, link, _, edges) in arms("motorway_link", 3) {
         let metre = scene.inputs.frame.metre(link.at(link.length() / 2., 0.));
@@ -200,20 +279,37 @@ fn gores(scene: &Scene, canvas: &mut Canvas, photo: &map_core::Photo) {
                 if !(0.5..=8.).contains(&gap) { continue; }
                 let mid = (track.at(at, outer[side]) + link.at(s, edges[1 - side])) / 2.;
                 let frame = Spot { at: mid, along: (link.along(s) + track.along(at)).normalize() };
+                if !canvas.paved(None, mid) { continue; }
+                let between = |p| (track.locate_extended(p).1 - outer[side]) * off >= 0.
+                    && (link.locate_extended(p).1 - edges[1 - side]) * off <= 0.;
                 // Pale asphalt can leave little contrast. Only search at
                 // this threshold where the gap and both wings corroborate it.
-                if !canvas.paved(None, mid) || !candidates(photo, frame, 18.) { continue; }
-                let (strokes, width) = chevrons(&Patch::of(photo, frame, [REACH, 5.]));
+                let repeated = candidates(photo, frame, 18.);
+                let spread = track.along(at).perp_dot(link.along(s)) * off.signum();
+                let tapered = gap <= 5. && spread.abs() >= 0.08;
+                if !repeated && !tapered { continue; }
+                let patch = Patch::of(photo, frame, [REACH, 5.]);
+                if tapered {
+                    if let Some(shape) = nose(&patch, spread > 0.) {
+                        let path = shape.map(|v| frame.point(v.x, v.y));
+                        // An outer corner can overhang the pavement mask.
+                        // Require the full axis and clip the sides to asphalt.
+                        let axis = [(path[0] + path[3]) / 2., (path[1] + path[2]) / 2.];
+                        if (0..=12).all(|k| {
+                            let p = axis[0].lerp(axis[1], f64::from(k) / 12.);
+                            between(p) && canvas.paved(None, p)
+                        }) {
+                            put(canvas, map_core::Polygon::new(vec![path.to_vec()]));
+                        }
+                    }
+                }
+                if !repeated { continue; }
+                let (strokes, width) = chevrons(&patch);
                 for stroke in strokes {
                     let path = stroke.map(|v| frame.point(v.x, v.y));
-                    let tip = path[1];
-                    if path.iter().any(|&v| !canvas.paved(None, v))
-                        || scene.roads.decks.iter().any(|d| d.structure == Structure::Bridge && path.iter().any(|&v| d.outline.contains(v))) { continue; }
                     // The gap narrows along the window. A tip must still
                     // sit between the two facing edges at its own station.
-                    if (track.locate_extended(tip).1 - outer[side]) * off < 0.
-                        || (link.locate_extended(tip).1 - edges[1 - side]) * off > 0. { continue; }
-                    found.push((path, width));
+                    if between(path[1]) && path.iter().all(|&v| canvas.paved(None, v)) { found.push((path, width)); }
                 }
             }
         }
@@ -227,7 +323,7 @@ fn gores(scene: &Scene, canvas: &mut Canvas, photo: &map_core::Photo) {
         let tip = path[1];
         if seen.iter().any(|&q| tip.distance(q) < 1.2) { continue; }
         for polygon in geom::stroke(&path, width, geom::Cap::Butt).0 {
-            if canvas.put(ink, polygon, 0.85) { seen.push(tip); }
+            if put(canvas, polygon) { seen.push(tip); }
         }
     }
 }
@@ -304,6 +400,86 @@ fn draw(canvas: &mut Canvas, medians: &mut Vec<map_core::Shape>, frame: Spot, li
 mod tests {
     use super::*;
 
+    fn hatches(inputs: &map_core::Inputs, roads: &map_core::Roads) -> Vec<map_core::Paint> {
+        let scene = Scene::new(inputs, roads);
+        let mut canvas = Canvas::new(roads, scene.within);
+        paint(&scene, &mut canvas);
+        canvas.paint
+    }
+
+    fn bridge(outline: map_core::Shape) -> map_core::Deck {
+        map_core::Deck {
+            structure: Structure::Bridge, layer: 1, line: vec![], heights: vec![], roads: vec![], bore: map_core::Bore::STREET,
+            asphalt: outline.clone(), outline,
+        }
+    }
+
+    #[test]
+    fn a_filled_nose_needs_a_continuous_taper_and_a_visible_break_before_a_bar() {
+        let white = [98., 126., 140.];
+        let sample = |sign: f64, width: fn(f64) -> f64, colour, bar, missing| {
+            Patch::sample([REACH, 5.], |s, y| {
+                let x = s * sign;
+                if missing && x > 4. && x < 5.5 { return None; }
+                let fill = (-4. ..=4.).contains(&x) && y.abs() < width(x);
+                let stripe = bar && (x - 6. - 0.7 * y.abs()).abs() < 0.45 && y.abs() < 1.6;
+                Some(if fill || stripe { colour } else { [54., 64., 77.] })
+            })
+        };
+        let triangle = |s| 0.8 + 0.14 * s;
+        for sign in [-1., 1.] {
+            let good = sample(sign, triangle, white, true, false);
+            let [a, b, c, d] = nose(&good, sign > 0.).unwrap();
+            assert!(a.x * sign <= -3.5 && b.x * sign == 4.);
+            assert!(d.y - a.y < 0.6 && c.y - b.y > 2.5);
+            assert!(nose(&good, sign < 0.).is_none());
+        }
+        for decoy in [
+            sample(1., triangle, white, false, false),
+            sample(1., triangle, white, true, true),
+            sample(1., triangle, [210., 185., 120.], true, false),
+            sample(1., |_| 1.4, white, true, false),
+            sample(1., |s| if s > 0. { 1.4 } else { 0.2 }, white, true, false),
+            sample(1., |s| if s.abs() < 0.5 { 0. } else { 0.8 + 0.14 * s }, white, true, false),
+        ] { assert!(nose(&decoy, true).is_none()); }
+    }
+
+    #[test]
+    fn the_filled_nose_stays_in_the_paved_gap_in_both_directions() {
+        use crate::tests::{road, town};
+        use map_core::{fixture, Country, Inputs, Photo, Polygon, Road};
+
+        for sign in [-1., 1.] {
+            let main = Road { class: "motorway".into(), width: 7.5, oneway: true, forward: 2,
+                ..road(&[[-20., -4.45 + 2.2 * sign], [20., -4.45 - 2.2 * sign]]) };
+            let link = Road { class: "motorway_link".into(), width: 4., lanes: 1, oneway: true,
+                ..road(&[[-20., 2.7 - 2.2 * sign], [20., 2.7 + 2.2 * sign]]) };
+            let mut roads = town(vec![main, link], vec![]);
+            let pixels: Vec<_> = (0..500 * 500).map(|i| {
+                let x = sign * (f64::from(i % 500) - 249.5) / 10.;
+                let y = (249.5 - f64::from(i / 500)) / 10.;
+                let solid = (-4. ..=4.).contains(&x) && y.abs() < 0.8 + 0.14 * x;
+                let bar = (x - 6. - 0.7 * y.abs()).abs() < 0.45 && y.abs() < 1.6;
+                if solid || bar { [225; 3] } else { [124; 3] }
+            }).collect();
+            let photo = Photo::new(500, &pixels, P::splat(250.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0);
+            let input = Inputs { country: Country::IT, photo: Some(photo), features: vec![], ..fixture::town() };
+            assert!(hatches(&input, &roads).is_empty());
+            roads.asphalt = Polygon::rectangle([P::splat(-20.), P::new(20., 0.95)]).into();
+            let m = hatches(&input, &roads);
+            assert_eq!(m.len(), 1);
+            let mark = &m[0];
+            assert_eq!((mark.kind, mark.evidence), (Marking::Hatch, Evidence::Detected));
+            assert!(mark.polygon.contains(P::new(3. * sign, 0.8)) && !mark.polygon.contains(P::new(-3. * sign, 0.8)));
+            assert!(mark.polygon.bounds()[1].y <= 0.951);
+            roads.decks.push(bridge(Polygon::rectangle([P::new(-1., -5.), P::new(1., 5.)]).into()));
+            assert!(hatches(&input, &roads).is_empty());
+            roads.decks.clear();
+            roads.roads[1].layer = 1;
+            assert!(hatches(&input, &roads).is_empty());
+        }
+    }
+
     #[test]
     fn a_tapered_row_needs_both_wings_and_a_regular_pitch() {
         let scan = |shape: fn(f64) -> f64, tips: &[f64]| {
@@ -338,7 +514,7 @@ mod tests {
     #[test]
     fn overlapping_windows_find_pale_chevrons_only_in_a_paved_ground_gap() {
         use crate::tests::{road, town};
-        use map_core::{fixture, Bore, Country, Deck, Inputs, Photo, Polygon, Road, Roads};
+        use map_core::{fixture, Country, Inputs, Photo, Polygon, Road};
 
         let main = Road { class: "motorway".into(), width: 7.5, oneway: true, forward: 2, ..road(&[[-18., -5.45], [18., -5.45]]) };
         let link = Road { class: "motorway_link".into(), width: 4., lanes: 1, oneway: true, ..road(&[[-18., 3.7], [18., 3.7]]) };
@@ -352,12 +528,6 @@ mod tests {
         }).collect();
         let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
         let mut input = Inputs { country: Country::CH, features: vec![], ..fixture::town() };
-        let hatches = |inputs: &Inputs, roads: &Roads| {
-            let scene = Scene::new(inputs, roads);
-            let mut canvas = Canvas::new(roads, scene.within);
-            paint(&scene, &mut canvas);
-            canvas.paint
-        };
         input.photo = Some(Photo::new(600, &pixels, P::splat(300.), matrix, 0.1, 0));
         assert!(hatches(&input, &roads).is_empty());
         roads.asphalt = Polygon::rectangle([P::new(-20., -10.), P::new(20., 6.)]).into();
@@ -376,10 +546,7 @@ mod tests {
         roads.roads[1].line.reverse();
         assert!(hatches(&input, &roads).is_empty());
         roads.roads[1].line.reverse();
-        roads.decks.push(Deck {
-            structure: Structure::Bridge, layer: 1, line: vec![], heights: vec![], roads: vec![], bore: Bore::STREET,
-            outline: roads.asphalt.clone(), asphalt: roads.asphalt.clone(),
-        });
+        roads.decks.push(bridge(roads.asphalt.clone()));
         assert!(hatches(&input, &roads).is_empty());
         roads.decks.clear();
         input.photo = None;
