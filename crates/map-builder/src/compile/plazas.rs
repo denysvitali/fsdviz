@@ -128,6 +128,13 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
         assert!(arrows().filter(|p| p.rgb != 0).count() >= 3, "missing blue chevrons");
         assert!(arrows().filter(|p| p.material == Material::PaintYellow).count() >= 3, "missing yellow chevrons");
+        // Count long stripes, not the small fragments where a stroke is
+        // clipped at a way split. A masked gate can shift the search window.
+        let guides = || paint.paint.iter().filter(|p| p.kind == Marking::Lane && p.evidence == Evidence::Detected && p.polygon.area() > 1.);
+        let blue = guides().filter(|p| p.rgb == 0x248abc).count();
+        let yellow = guides().filter(|p| p.material == Material::PaintYellow).count();
+        println!("{name} {blue} blue and {yellow} yellow lane guides");
+        assert!(blue >= 6 && yellow >= 1, "lost coloured payment lanes");
         for rgb in [0x248abc, 0xffc127] {
             assert!(env.platforms.iter().any(|p| p.material == Material::Metal && p.rgb == rgb), "missing trim {rgb:x}");
         }

@@ -3,11 +3,26 @@
 use crate::{Evidence, Ink, Marking, Material, Track};
 use map_core::{Photo, Road};
 
+#[derive(Clone, Copy)]
 pub struct Stroke {
     pub start: f64,
     pub end: f64,
     pub left: f64,
     pub ink: Ink,
+    pub rgb: u32,
+}
+
+/// Colour evidence takes precedence on the measured interval only.
+/// Preserve the monochrome strokes on either side, including their gaps.
+pub fn overlay(strokes: &mut Vec<Stroke>, guide: Stroke) {
+    let mut after = vec![];
+    for s in strokes.iter_mut() {
+        if s.end > guide.end { after.push(Stroke { start: s.start.max(guide.end), ..*s }); }
+        s.end = s.end.min(guide.start);
+    }
+    strokes.retain(|s| s.end > s.start);
+    strokes.push(guide);
+    strokes.extend(after);
 }
 
 struct Hit {
@@ -29,7 +44,7 @@ fn strokes(hits: &[Hit]) -> Vec<Stroke> {
         let material = if first.yellow { Material::PaintYellow } else { Material::PaintWhite };
         let confidence = group.iter().map(|p| p.score).fold(1., f64::min);
         runs.push(Stroke {
-            start: first.d - 0.5, end: last.d + 0.5, left,
+            start: first.d - 0.5, end: last.d + 0.5, left, rgb: 0,
             ink: Ink { kind: Marking::Lane, material, evidence: Evidence::Detected, confidence, deck: None },
         });
     }

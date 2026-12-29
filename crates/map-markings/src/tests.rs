@@ -873,3 +873,43 @@ fn painted_payment_islands_need_several_tapers_across_the_same_bank() {
         assert!(!nose.polygon.contains(P::new(-33., left + 0.7)));
     }
 }
+
+#[test]
+fn thin_toll_guides_need_pigment_between_repeated_chevrons() {
+    let mut input = inputs(Country::IT);
+    input.features.push(Feature {
+        geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+        tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+    });
+    let mut pixels = vec![[156, 154, 147]; 800 * 300];
+    for (i, c) in pixels.iter_mut().enumerate() {
+        let d = (700. - (i % 800) as f64) * 0.1;
+        let y = (150. - (i / 800) as f64) * 0.1;
+        for left in [10., 5., 0., -5., -10.] {
+            let lateral = (y - left).abs();
+            if lateral > 1.7 { continue; }
+            for tip in [27., 33., 39., 45.] {
+                if (d - tip - 1.12 * lateral).abs() < 0.34 {
+                    *c = if left > 0. { [225, 190, 66] } else { [40, 154, 203] };
+                }
+            }
+        }
+        if !(25. ..48.).contains(&d) { continue; }
+        if (y - 7.5).abs() < 0.15 { *c = [191, 177, 153]; }
+        if (y + 2.5).abs() < 0.15 { *c = [156, 172, 177]; }
+        // A brief blue patch and an unbroken shadow are not a line.
+        if (y + 7.5).abs() < 0.7 { *c = if (32. ..35.).contains(&d) { [23, 100, 140] } else { [90, 101, 111] }; }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    input.photo = Some(map_core::Photo::new(800, &pixels, P::new(700., 150.), matrix, 0.1, 0));
+    let roads = town(vec![Road { lanes: 5, forward: 5, speed: 40, width: 25., ..motorway(&[[-66., 0.], [10., 0.]], false) }], vec![]);
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    for (y, material, rgb) in [(7.5, Material::PaintYellow, 0), (-2.5, Material::PaintWhite, 0x248abc)] {
+        for d in [30., 38., 43.] {
+            assert!(m.paint.iter().any(|p| p.kind == Marking::Lane && p.evidence == Evidence::Detected
+                && p.material == material && p.rgb == rgb && p.polygon.contains(P::new(-d, y))), "missing guide at {d}, {y}");
+        }
+    }
+    assert!(!m.paint.iter().any(|p| p.kind == Marking::Lane && p.rgb != 0 && p.polygon.centroid().y < -5.));
+}

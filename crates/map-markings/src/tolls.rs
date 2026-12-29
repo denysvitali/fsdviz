@@ -77,19 +77,26 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
     let station = |d| gate + sign * d;
     let ink = Ink { material: Material::PaintWhite, kind: Marking::Lane, evidence: Evidence::Inferred, confidence: 0., deck: None };
     let noses = scene.inputs.photo.as_ref().map_or_else(Vec::new, |photo| noses::paint(photo, canvas, track, road, gate, sign, [near, far]));
-    let mut stripe = |a: f64, b: f64, colour: Ink, offset: &dyn Fn(f64) -> f64| {
+    let detections = scene.inputs.photo.as_ref().map(|photo| {
+        let mut lines = measured::lines(photo, track, road, gate, sign, [near, far]);
+        let guides = chevrons::paint(photo, canvas, track, road, gate, sign, [near, far]);
+        for (strokes, guide) in lines.iter_mut().zip(guides) {
+            if let Some(g) = guide { measured::overlay(strokes, g); }
+        }
+        lines
+    });
+    let mut stripe = |a: f64, b: f64, colour: Ink, rgb: u32, offset: &dyn Fn(f64) -> f64| {
         let (mut start, end) = (near.max(a), far.min(b));
         while end - start >= 0.05 {
             let next = (start + crate::canvas::PIECE).min(end);
             let (u, v) = (station(start), station(next));
-            canvas.put(colour, track.ribbon(u.min(v), u.max(v), 0.16, offset), 0.);
+            canvas.tinted(colour, track.ribbon(u.min(v), u.max(v), 0.16, offset), 0., rgb);
             start = next;
         }
     };
     for side in [-1., 1.] {
-        stripe(near, far, Ink { kind: Marking::Edge, ..ink }, &|_| side * (half - 0.22));
+        stripe(near, far, Ink { kind: Marking::Edge, ..ink }, 0, &|_| side * (half - 0.22));
     }
-    let detections = scene.inputs.photo.as_ref().map(|photo| measured::lines(photo, track, road, gate, sign, [near, far]));
     for k in 1..road.lanes {
         let left = half - f64::from(k) * pitch;
         let strokes = detections.as_ref().map_or(&[][..], |lines| &lines[k as usize - 1]);
@@ -102,28 +109,25 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         let nose = noses.get(k as usize - 1).copied().flatten();
         if let Some(nose) = nose {
             for side in [-1., 1.] {
-                stripe(0., nose.start, ink, &|_| left + side * (nose.half - 0.08));
+                stripe(0., nose.start, ink, 0, &|_| left + side * (nose.half - 0.08));
             }
         } else if spread > 0.1 && road.lanes >= 3 {
             for side in [-1., 1.] {
-                stripe(0., 14., ink, &|s| join + (left + side * spread - join) * taper(s));
+                stripe(0., 14., ink, 0, &|s| join + (left + side * spread - join) * taper(s));
             }
         } else {
-            stripe(0., 14., ink, &|s| join + (left - join) * taper(s));
+            stripe(0., 14., ink, 0, &|s| join + (left - join) * taper(s));
         }
-        if nose.is_none() { stripe(14., first.map_or(24., |s| s.start), ink, &|_| join); }
+        if nose.is_none() { stripe(14., first.map_or(24., |s| s.start), ink, 0, &|_| join); }
         let after = nose.map_or(0., |n| n.end);
-        for s in strokes { stripe(s.start.max(after), s.end, s.ink, &|_| s.left); }
+        for s in strokes { stripe(s.start.max(after), s.end, s.ink, s.rgb, &|_| s.left); }
         // Retain the gaps beside measured dashes. Where the image gives
         // no usable evidence, keep the usual lane selection guides.
         for d in (26..66).step_by(5).map(f64::from) {
             if d > after && !strokes.iter().any(|s| s.start < d + 2.5 + 3. && s.end > d - 3.) {
-                stripe(d, d + 2.5, ink, &|_| left);
+                stripe(d, d + 2.5, ink, 0, &|_| left);
             }
         }
-    }
-    if let Some(photo) = &scene.inputs.photo {
-        chevrons::paint(photo, canvas, track, road, gate, sign, [near, far]);
     }
     // Keep ordinary motorway dashes from crossing the island noses.
     let (a, b) = (station(near), station(far));
