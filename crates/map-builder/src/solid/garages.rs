@@ -8,6 +8,11 @@ const SHADOW: u32 = 0x455053;
 const SOFFIT: u32 = 0x827f79;
 const RAIL: u32 = 0x757c7e;
 const GUARD: u32 = 0x9ea5a7;
+const JOIN: f64 = 0.25;
+
+pub(super) fn parking(b: &Building) -> bool {
+    matches!(b.usage.as_str(), "parking" | "parking_garage")
+}
 
 /// A drive ending at the wall. Inside the setback made for its paved
 /// end, the opening starts at the road, even on an upper storey.
@@ -84,8 +89,64 @@ impl Door {
     fn join(&self, p: P, ground: &map_core::Ground, [road, walk]: [&Shape; 2]) -> Option<(P, f64)> {
         let q = p - self.into * 0.015;
         let z = ground.floor(q);
-        if z <= ground.at(q) + 0.05 || (z - self.floor).abs() > 0.25 { return None; }
+        if z <= ground.at(q) + 0.05 || (z - self.floor).abs() > JOIN { return None; }
         (road.contains(q) && !walk.contains(q)).then_some((q, z - 0.01))
+    }
+}
+
+/// Pavement continuing beyond the end of a raised cut. The driveway
+/// and the centre of the garage can belong to different detail tiles.
+pub struct Landing {
+    pub(super) cut: usize,
+    apron: Shape,
+    bounds: [P; 2],
+    floor: f64,
+    into: P,
+}
+
+impl Landing {
+    pub fn collect(around: &Around, surface: &Surface, include: impl Fn(&Building) -> bool) -> Vec<Self> {
+        let mut landings = vec![];
+        let cuts = &surface.ground.cuts;
+        if cuts.is_empty() { return landings; }
+        for b in around.buildings {
+            if !parking(b) || !include(b) || b.polygon.rings.first().is_none_or(|r| r.len() < 3) { continue; }
+            let [lo, hi] = b.polygon.bounds();
+            if !cuts.iter().any(|c| geom::overlaps(c.bounds, [lo - 3., hi + 3.])) { continue; }
+            let [bottom, _, top] = super::wall_heights(surface, b, &super::planes(b));
+            let home = Shape::from(b.polygon.clone());
+            let doors = Door::entrances(around, surface, &home, [bottom, top]);
+            let mut aprons = vec![vec![]; doors.len()];
+            for ring in &b.polygon.rings {
+                for (i, &a) in ring.iter().enumerate() {
+                    let ends = [a, ring[(i + 1) % ring.len()]];
+                    let Some((k, door)) = doors.iter().enumerate().find(|(_, d)| d.faces(ends)) else { continue; };
+                    if door.reveal(&home, ends).is_none() { continue; }
+                    aprons[k].extend(door.apron(ends, &home, around.streets).0);
+                }
+            }
+            for (door, pieces) in doors.iter().zip(aprons) {
+                if pieces.is_empty() { continue; }
+                let approach = door.at - door.into * 0.1;
+                let Some(cut) = cuts.iter().find(|c| c.rows.contains(approach)
+                    && (c.at(surface.ground, approach) - door.floor).abs() <= JOIN) else { continue; };
+                // All facets make one sill. Include the overlap under the
+                // asphalt made by join() so the cut edge lies inside it.
+                let apron = Shape::union(pieces).buffer(0.01);
+                if apron.is_empty() { continue; }
+                landings.push(Self { cut: cut.id, bounds: apron.bounds(), apron, floor: door.floor, into: door.into });
+            }
+        }
+        landings
+    }
+
+    pub(super) fn split(&self, panels: &mut Vec<P>, edge: [P; 2], out: P) {
+        if self.into.dot(out) <= 0.4 || !geom::overlaps(self.bounds, geom::bounds(&edge)) { return; }
+        for p in self.apron.clip(&edge, true).into_iter().flatten() { super::split(panels, edge[0], p); }
+    }
+
+    pub(super) fn joins(&self, p: P, out: P, height: f64) -> bool {
+        self.into.dot(out) > 0.4 && (height - self.floor).abs() <= JOIN && self.apron.contains(p)
     }
 }
 
@@ -495,6 +556,56 @@ mod tests {
             assert!(road.contains(q) && z < ground.floor(q) && ground.floor(q) - z < 0.02);
         }
         assert!(door.join(a, &ground, streets).is_none());
+    }
+
+    #[test]
+    fn a_raised_drive_keeps_its_abutment_and_only_opens_the_supported_width() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        let end = P::new(20., 10.);
+        let line = [P::new(20., 0.), end];
+        inputs.features = vec![Feature {
+            id: Id::new(Kind::OsmWay, 45), evidence: Evidence::Mapped, source: 0,
+            tags: [("highway".into(), "service".into())].into(),
+            geometry: Geometry::Line(vec![(46, line[0]), (47, end)]),
+        }];
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let mut heights = std::collections::HashMap::new();
+        ground.around(end, 18., |i, _| { heights.insert(i, 402.); });
+        ground.cuts.push(map_core::Cut::new(0, geom::stroke(&line, 10., geom::Cap::Butt), heights));
+        let surface = Surface { ground: &ground, stride: 1 };
+        let roads = map_core::Roads { asphalt: geom::stroke(&line, 4., geom::Cap::Butt), ..Default::default() };
+        let mut b = house(Roof::Flat);
+        b.usage = "parking".into();
+        b.polygon = Polygon::new(vec![vec![
+            P::new(10., 10.8), P::new(18., 10.8), P::new(20., 10.5), P::new(22., 10.8),
+            P::new(30., 10.8), P::new(30., 20.), P::new(10., 20.),
+        ]]);
+        let buildings = [b];
+        let around = Around::new(&inputs, &buildings, [&roads.asphalt, &roads.sidewalk]);
+        assert!(Landing::collect(&around, &surface, |_| false).is_empty());
+        let landings = Landing::collect(&around, &surface, |_| true);
+        assert!(landings.iter().all(|l| !l.joins(end, -P::Y, 402.) && !l.joins(end, P::Y, 401.)));
+        let mut local = local(&inputs);
+        // The garage belongs to the adjacent tile.
+        local.bounds[0].y = 11. - 655.36;
+        local.bounds[1].y = 11.;
+        local.rim = local.bounds;
+        assert!(!local.owns(buildings[0].polygon.centroid()));
+        let [x, y, z] = local.at(end, 402.);
+        let mut meshes = Meshes::new();
+        crate::solid::retain(&mut meshes, &local, &surface, &roads, &[], &landings, |_| 0.);
+        let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap();
+        let coping = |x| concrete.height_at(&local, P::new(x, 9.9));
+        for x in [17.8, 22.2] { assert!(coping(x).unwrap() > 402.8); }
+        for x in [18.1, 19., 20., 21., 21.9] { assert_eq!(coping(x), None); }
+        let wall = concrete.finish();
+        assert!(wall.indices.chunks_exact(3).any(|f| {
+            let v = [f[0], f[1], f[2]].map(|i| wall.vertices[i as usize].at);
+            v.iter().all(|p| p[1] == y && p[2] <= z)
+                && v.iter().any(|p| p[0] < x) && v.iter().any(|p| p[0] > x)
+                && v.iter().any(|p| p[2] == z) && v.iter().any(|p| p[2] < 0)
+        }));
     }
 
     #[test]

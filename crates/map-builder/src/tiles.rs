@@ -73,6 +73,7 @@ pub struct World<'a> {
     planted: Shape,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
+    landings: Vec<solid::Landing>,
     barriers: solid::Barriers<'a>,
     pub landmarks: Landmarks,
     pub pools: Pools,
@@ -263,7 +264,9 @@ impl<'a> World<'a> {
         gantries.retain(|span| span.clear(environment));
         solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
         let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
-        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        let around = solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]);
+        let landings = solid::Landing::collect(&around, &surface, |b| !landmarks.replaces(b));
+        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -280,7 +283,7 @@ impl<'a> World<'a> {
         self.cover(&mut meshes, &local, &surface, &self.covers[&tile], true);
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
-        solid::retain(&mut meshes, &local, &surface, self.roads, &self.galleries, |p| if walks.contains(p) { RAISED } else { 0. });
+        solid::retain(&mut meshes, &local, &surface, self.roads, &self.galleries, &self.landings, |p| if walks.contains(p) { RAISED } else { 0. });
         let area = local.shape();
         let pavement: Vec<_> = self.roads.decks.iter().zip(&self.hoods).zip(&self.galleries).map(|((deck, open), gallery)| {
             solid::deck(&mut meshes, &local, &surface, deck, (open, gallery), self.roads, (&cover.ground[1].2, &self.barriers.approaches))

@@ -13,6 +13,7 @@ pub mod landmarks;
 mod lining;
 mod screens;
 pub use gallery::{Gallery, Shelters};
+pub use garages::Landing;
 pub use screens::Barriers;
 
 pub type Meshes = BTreeMap<i32, Builder>;
@@ -161,19 +162,24 @@ fn ground(usage: &str) -> GroundFloor {
     }
 }
 
+fn wall_heights(surface: &Surface, b: &Building, planes: &[Plane]) -> [f64; 3] {
+    let foot = b.polygon.rings[0].iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
+    let rise = if planes.len() > 1 { b.roof_height } else { 0. };
+    let eaves = foot + (b.height - rise).max(b.min_height + 0.2);
+    let floor = if b.min_height > 0. { foot + b.min_height } else { foot - 0.3 };
+    [floor, foot, eaves]
+}
+
 /// `part` is [`Local::part`] of its middle. Where there is one it is only seen
 /// from afar: walls between neighbours aren't.
 pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &Around, b: &Building, part: u32) {
-    let Some(ring) = b.polygon.rings.first().filter(|r| r.len() > 2) else { return };
-    let foot = ring.iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
+    if b.polygon.rings.first().is_none_or(|r| r.len() < 3) { return; }
     let planes = planes(b);
-    let rise = if planes.len() > 1 { b.roof_height } else { 0. };
-    let eaves = foot + (b.height - rise).max(b.min_height + 0.2);
+    let [floor, foot, eaves] = wall_heights(surface, b, &planes);
     let top = |p: P| eaves + above_eaves(&planes, p);
-    let floor = if b.min_height > 0. { foot + b.min_height } else { foot - 0.3 };
 
     // Canopies and sheds have no windows.
-    let parking = matches!(b.usage.as_str(), "parking" | "parking_garage");
+    let parking = garages::parking(b);
     let material = if parking || b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
     let walls = mesh(meshes, material);
     let facade = material == Material::Facade;
@@ -438,7 +444,7 @@ fn split(cuts: &mut Vec<P>, start: P, p: P) {
 
 /// What a wall keeps back: beyond it, the ground or another cut. `raised` says
 /// how high the paving at a place is above either.
-pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads, galleries: &[Gallery], raised: impl Fn(P) -> f64) {
+pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads, galleries: &[Gallery], landings: &[Landing], raised: impl Fn(P) -> f64) {
     let ground = surface.ground;
     let area = [local.rim[0] - 1., local.rim[1] + 1.];
     let decks: Vec<&Deck> = roads.decks.iter().filter(|d| geom::overlaps(d.outline.bounds(), area)).collect();
@@ -449,6 +455,7 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     let covered: Vec<_> = roads.decks.iter().zip(galleries).filter(|(_, g)| !g.covered.is_empty())
         .map(|(d, g)| (d, &g.covered, g.covered.bounds())).filter(|(_, _, b)| geom::overlaps(*b, area)).collect();
     for cut in &cuts {
+        let landings: Vec<_> = landings.iter().filter(|l| l.cut == cut.id).collect();
         for ring in cut.shape.and(&local.shape()).0.iter().flat_map(|p| &p.rings) {
             for i in 0..ring.len() {
                 let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
@@ -456,6 +463,9 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                 let out = -(b - a).normalize_or_zero().perp();
                 mesh(meshes, Material::Concrete).edge();
                 let mut panels = stations(surface, a, b);
+                for landing in &landings {
+                    landing.split(&mut panels, [a, b], out);
+                }
                 for (_, shape, bounds) in &covered {
                     if geom::overlaps(*bounds, geom::bounds(&[a, b])) {
                         for p in shape.clip(&[a, b], true).into_iter().flatten() { split(&mut panels, a, p); }
@@ -511,7 +521,8 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                             floor[k] < road - SLAB && high[k] > road - 1.
                         })
                     });
-                    let landing = shelter.is_some() || bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d));
+                    let landing = shelter.is_some() || bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d))
+                        || step < 0. && other.is_none() && landings.iter().any(|l| l.joins(middle, out, cut.at(ground, middle)));
                     let lip = if landing { [0.; 2] } else {
                         [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET)
                     };
@@ -1176,7 +1187,7 @@ mod tests {
         let surface = Surface { ground: &ground, stride: 1 };
         for inside in [false, true] {
             let mut meshes = Meshes::new();
-            retain(&mut meshes, &local, &surface, &Roads::default(), &[], |p| if (p.x > 60.) == inside { map_core::RAISED } else { 0. });
+            retain(&mut meshes, &local, &surface, &Roads::default(), &[], &[], |p| if (p.x > 60.) == inside { map_core::RAISED } else { 0. });
             let kerb = meshes.remove(&(Material::Kerb as i32)).unwrap().finish();
             let mut length = 0;
             for t in kerb.indices.chunks_exact(3) {
@@ -1201,7 +1212,7 @@ mod tests {
         let deck = Deck { structure: Structure::Bridge, layer: 1, heights: vec![2.; 2], asphalt: outline.clone(), outline, line, roads: vec![], bore: Bore::STREET };
         let roads = Roads { decks: vec![deck], ..Default::default() };
         let mut meshes = Meshes::new();
-        retain(&mut meshes, &local, &surface, &roads, &[], |_| 0.);
+        retain(&mut meshes, &local, &surface, &roads, &[], &[], |_| 0.);
         let wall = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         // Across the road there is only the supporting wall. The side
         // parapets still rise above the approach.
