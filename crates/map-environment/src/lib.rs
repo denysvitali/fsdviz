@@ -15,6 +15,8 @@ mod garages;
 mod index;
 mod lamps;
 mod land;
+#[cfg(test)]
+mod piers;
 mod plants;
 mod street;
 mod tags;
