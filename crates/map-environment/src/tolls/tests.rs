@@ -109,6 +109,10 @@ fn one_mapped_roof_spans_the_split_link_and_all_four_lanes_stay_clear() {
         assert!(parts().any(|p| p.material == Material::Metal && p.top - p.bottom > 3.));
         assert!(parts().any(|p| (p.top - foot - canopy.min_height).abs() < 0.001));
     }
+    separate_parts(&env);
+}
+
+fn separate_parts(env: &Environment) {
     // Touching is intentional. Two volumes occupying the same space is not.
     for (i, a) in env.platforms.iter().enumerate() {
         assert!(a.top > a.bottom && a.polygon.area() > 0.);
@@ -342,7 +346,24 @@ fn only_the_approach_with_repeated_chevrons_gets_a_coloured_frame() {
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].rgb, 0x248abc);
     assert!(frames[0].polygon.centroid().distance(at(-8., 5.625)) < 0.4);
+    let tall = |env: &Environment| {
+        let canopy = &env.buildings[0];
+        env.platforms.iter().filter(|p| p.id == canopy.id && p.top > 410. + canopy.height + 0.001)
+            .filter(|p| p.material == Material::Wall).map(|p| &p.polygon)
+            .filter(|face| face.contains(at(-8.35, 5.625))).count()
+    };
+    assert_eq!(tall(&env), 1, "missing upper display over the detected lane");
+    separate_parts(&env);
     clear_lanes(&env, 4, 15.);
+    // A mapped height takes precedence even with the same paint evidence.
+    inputs.features[3].tags.insert("height".into(), "6.8".into());
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let low = crate::build_with_paint(&inputs, &roads, &mut ground, &paint);
+    assert_eq!(tall(&low), 0);
+    let canopy = &low.buildings[0];
+    assert!(low.platforms.iter().filter(|p| p.id == canopy.id).all(|p| p.top <= 416.801));
+    assert!(low.platforms.iter().any(|p| p.rgb == 0x248abc));
+    separate_parts(&low);
 }
 
 #[test]

@@ -473,18 +473,42 @@ impl<'a> Canopy<'a> {
                 && site.solids.nearest_of(a.centre, (w / 2.).hypot(0.5) * metre, |i| i != self.index).is_none()
                 && [-0.5, 0., 0.5].iter().all(|y| self.bottom >= site.ground.floor(a.point(0., y * w)) + map_core::Bore::STREET.low)
         }) else { return };
-        let mut case = Shape::from(a.rect(-0.1, 0., 0.32, width)).minus(&roof).0;
-        if case.len() != 1 { return; }
+        // The bracket sits between the two folded lips. Its upright
+        // supports hold the box clear of the upper lip even on a thin
+        // canopy. Nothing hangs below the underside or enters the roof.
+        let mut bracket = Shape::from(a.rect(-0.07, 0., 0.26, width)).minus(&roof).0;
+        if bracket.len() != 1 { return; }
         seen.push(a.centre, 0);
-        let z = self.bottom + self.depth / 2.;
-        let h = (self.depth / 2. - self.lip() - 0.01).min(0.8);
         let trim = lane.trim(arrows);
-        parts.add(case.remove(0), z - h, z + h, Material::Metal, trim);
-        // Keep the display dark. Where the approach has a consistent
-        // colour the rest of the panel carries that colour.
-        let display = if trim == GRAPHITE { width - 0.2 } else { (1.6 * h).min(width - 0.2) };
-        parts.add(a.rect(-0.3, (width - 0.2 - display) / 2., 0.08, display), z - h + 0.1, z + h - 0.1, Material::Wall, 0x17242a);
-        parts.add(a.rect(-0.37, 0., 0.22, width), z + h - 0.06, z + h, Material::Metal, STEEL);
+        let bottom = self.bottom + self.lip() + 0.02;
+        let face = (width * 0.36).clamp(0.82, 1.28);
+        let room = self.bottom + self.depth - bottom - 0.08;
+        let raised = trim != GRAPHITE && self.building.height_evidence == Evidence::Inferred && self.depth >= 1.2;
+        let face = if raised { face } else { face.min(room) };
+        let top = bottom + face + if raised { 0.64 } else { 0. };
+        parts.add(bracket.remove(0), bottom, bottom + 0.26, Material::Metal, STEEL);
+        for side in [-1., 1.] {
+            let post = a.rect(-0.15, side * width * 0.32, 0.1, 0.12);
+            parts.add(post, bottom + 0.26, top, Material::Metal, ALLOY);
+        }
+        // Extruded bezel, recessed face and overhanging visor. Repeated
+        // coloured approach arrows warrant a taller identification panel
+        // with its own blank display. No live symbols, fees or brands.
+        parts.add(a.rect(-0.26, 0., 0.12, width), bottom, top, Material::Metal, GRAPHITE);
+        parts.add(a.rect(-0.29, 0., 0.38, width), top, top + 0.08, Material::Metal, ALLOY);
+        parts.add(a.rect(-0.37, 0., 0.1, width), bottom, bottom + 0.08, Material::Metal, STEEL);
+        let screen = |w, y| a.rect(-0.35, y, 0.06, w);
+        let inner = width - 0.16;
+        let dark = 0x17242a;
+        if trim == GRAPHITE {
+            parts.add(screen(inner, 0.), bottom + 0.1, top - 0.08, Material::Wall, dark);
+        } else {
+            let size = (face - 0.18).min(inner * 0.36);
+            parts.add(screen(inner, 0.), bottom + 0.1, bottom + face - 0.08, Material::Metal, trim);
+            let indicator = a.rect(-0.41, (inner - size) / 2., 0.06, size);
+            parts.add(indicator, bottom + 0.1, bottom + face - 0.08, Material::Wall, dark);
+            if raised { parts.add(screen(inner, 0.), bottom + face, top - 0.08, Material::Wall, dark); }
+        }
     }
 }
 
