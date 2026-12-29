@@ -158,7 +158,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         if !geom::overlaps(geom::bounds(&road.line), scene.within) { continue; }
         let sight = sights[i].as_ref();
         if let Some(sight) = sight { lines::paint_seen(&mut canvas, &scene, i, track, sight, arrow_rows[i].clone(), false); }
-        for line in lines::expected(scene.countries[i], road) {
+        for line in lines::expected(scene.countries[i], road, bores::double(&scene, i)) {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);
             let path = sight.map_or(vec![], |s| s.like(&line));

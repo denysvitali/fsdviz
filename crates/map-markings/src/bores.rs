@@ -3,6 +3,18 @@
 //! relative to both axes, independently of which deck owns that asphalt.
 use crate::{lines::Line, Marking, Scene};
 
+/// ASTRA 24 000, Tunnel / Geotechnik (2026, pp. 91 and 177).
+/// The paired safety line separates opposing traffic even when OSM
+/// represents both directions with a single road in the bore.
+pub fn double(scene: &Scene, i: usize) -> bool {
+    let road = &scene.roads.roads[i];
+    scene.countries[i] == map_core::Country::CH && road.structure == map_core::Structure::Tunnel
+        && crate::rules::fast(road) && !road.oneway && scene.feature(road.id).is_some_and(|f| {
+            f.is("tunnel", "yes") && !["overtaking", "overtaking:forward", "overtaking:backward"].iter()
+                .any(|k| f.tag(k).is_some_and(|v| v != "no"))
+        })
+}
+
 pub fn inner(line: &Line) -> bool {
     line.kind == Marking::Edge && line.left > 0.
 }
@@ -44,6 +56,42 @@ pub fn offset(scene: &Scene, i: usize, s: f64, line: &Line, ordinary: f64) -> f6
 #[cfg(test)]
 mod tests {
     use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind, Marking, Shape, P};
+
+    #[test]
+    fn a_two_way_swiss_highway_bore_has_a_continuous_pair_on_one_deck() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(405.);
+        inputs.photo = None;
+        let way = |id, line| Feature {
+            id: Id::new(Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped, geometry: Geometry::Line(line),
+            tags: [("highway", "trunk"), ("oneway", "no"), ("lanes", "2"), ("tunnel", "yes"), ("layer", "-1")]
+                .map(|(k, v)| (k.into(), v.into())).into(),
+        };
+        inputs.features = vec![
+            way(1, vec![(1, P::new(-120., 0.)), (2, P::ZERO)]),
+            way(2, vec![(2, P::ZERO), (3, P::new(120., 0.))]),
+        ];
+        let markings = |inputs: &map_core::Inputs| {
+            let (roads, _) = map_roads::build(inputs);
+            let paint = crate::build(inputs, &roads);
+            Shape::union(paint.paint.iter().filter(|p| p.kind == Marking::Lane && p.deck.is_some()).map(|p| p.polygon.clone()))
+        };
+        let pair = markings(&inputs);
+        for x in -108..108 {
+            let at = |y| P::new(f64::from(x) + 0.25, y);
+            assert!(pair.contains(at(-0.16)) && pair.contains(at(0.16)), "broken pair at {x}");
+            assert!(!pair.contains(at(0.)), "no gap at {x}");
+        }
+        for f in &mut inputs.features { f.tags.insert("lane_markings".into(), "no".into()); }
+        assert!(markings(&inputs).is_empty());
+        for f in &mut inputs.features {
+            f.tags.remove("lane_markings");
+            f.tags.insert("oneway".into(), "yes".into());
+        }
+        let dashes = markings(&inputs);
+        assert!(!dashes.is_empty());
+        assert!(dashes.clip(&[P::new(-105., 0.), P::new(105., 0.)], true).len() > 4);
+    }
 
     #[test]
     fn a_double_centre_line_survives_an_uneven_partition_and_a_way_split() {

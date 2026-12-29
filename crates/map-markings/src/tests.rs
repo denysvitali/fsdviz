@@ -79,7 +79,7 @@ fn cycle_space_does_not_count_toward_motor_lane_width() {
     street.right.cycle = 1.5;
     for (width, divider) in [(5.7, false), (6., true)] {
         street.width = width;
-        let lines = lines::expected(Country::CH, &street);
+        let lines = lines::expected(Country::CH, &street, false);
         assert!(lines.iter().any(|l| l.kind == Marking::Cycle));
         assert_eq!(lines.iter().any(|l| l.kind == Marking::Lane), divider);
     }

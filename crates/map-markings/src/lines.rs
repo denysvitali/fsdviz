@@ -53,7 +53,7 @@ pub fn middle(road: &Road) -> Option<u32> {
 }
 
 /// What a road's tags and local rules ask for.
-pub fn expected(country: Country, road: &Road) -> Vec<Line> {
+pub fn expected(country: Country, road: &Road, double: bool) -> Vec<Line> {
     let mut lines = vec![];
     if road.unpaved { return lines; }
     let borders = borders(road);
@@ -79,6 +79,10 @@ pub fn expected(country: Country, road: &Road) -> Vec<Line> {
         if i == 1 && road.left.bus || i == road.lanes - 1 && road.right.bus {
             let dash = (country == Country::FR).then_some([3., 1.33]);
             lines.push(Line { material: rules::bus_ink(country), kind: Marking::Bus, evidence: Evidence::Mapped, width: if dash.is_some() { 0.25 } else { 0.16 }, left, dash, divider });
+        } else if divider && road.divider != Divider::None && double {
+            for delta in [-0.16, 0.16] {
+                lines.push(Line { left: left + delta, dash: None, divider: true, ..white });
+            }
         } else if road.divider != Divider::None {
             let solid = divider && road.divider == Divider::Solid;
             lines.push(Line { left, dash: white.dash.filter(|_| !solid), divider, ..white });
