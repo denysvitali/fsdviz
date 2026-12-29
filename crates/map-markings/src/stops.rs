@@ -1,4 +1,8 @@
 //! Where one stops or gives way, and the arrows before it.
+mod rings;
+
+pub use rings::roundabouts;
+
 use crate::photo::{arrow, stop, Patch};
 use crate::{canvas::Canvas, canvas::Ink, rules, symbols, track::Spot, Scene};
 use map_core::{Country, Evidence, Feature, Geometry, Marking, Material, Structure};
@@ -90,23 +94,12 @@ fn give_way(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, station:
         offset.dot(spot.along).abs() < 5. && offset.perp_dot(spot.along).abs() < half
     });
     if existing.take(2).count() == 2 || crate::islands::give_way(scene, canvas, road, centre, half) { return; }
-    for t in symbols::give_way(scene.countries[road], spot, [a * sign, b * sign]) {
-        canvas.put(ink(scene, road, Marking::GiveWay, evidence), t, 0.7);
-    }
+    give_way_row(scene, canvas, road, spot, [a * sign, b * sign], evidence);
 }
 
-/// Every approach of a roundabout gives way.
-pub fn roundabouts(scene: &Scene, canvas: &mut Canvas) {
-    for arms in scene.junctions.arms.values() {
-        if !arms.iter().any(|a| scene.roads.roads[a.0].roundabout) { continue; }
-        for &(i, start) in arms {
-            let road = &scene.roads.roads[i];
-            let Some(track) = &scene.tracks[i] else { continue };
-            if road.roundabout || rules::access(road) { continue; }
-            let cut = scene.junctions.cuts[i][usize::from(!start)];
-            let (sign, station) = if start { (-1., cut + 0.3) } else { (1., track.length() - cut - 0.3) };
-            if cut > 0. && scene.near(track.at(station, 0.)) { give_way(scene, canvas, i, sign, station, Evidence::Inferred); }
-        }
+fn give_way_row(scene: &Scene, canvas: &mut Canvas, road: usize, spot: Spot, span: [f64; 2], evidence: Evidence) {
+    for t in symbols::give_way(scene.countries[road], spot, span) {
+        canvas.put(ink(scene, road, Marking::GiveWay, evidence), t, 0.7);
     }
 }
 
