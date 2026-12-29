@@ -118,8 +118,9 @@ pub(super) fn shared_bores(inputs: &Inputs, net: &Network) -> Vec<[usize; 2]> {
 }
 
 pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, pairs: &[[usize; 2]], notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
-    let decks = Decks::new(net, inputs);
-    let groups = grades::groups(&decks, profile, pairs);
+    let mut decks = Decks::new(net, inputs);
+    let floors = grades::align_bores(&mut decks, pairs);
+    let groups = grades::groups(&decks, profile, &floors);
     let mut ground = profile.shape(bare);
     let wants = decks.wants(&ground);
     if !wants.is_empty() {
@@ -1168,6 +1169,28 @@ impl<'a> Decks<'a> {
 }
 
 impl Chain {
+    fn sample(&self, s: f64) -> usize {
+        self.stations.partition_point(|&x| x < s - 1e-6)
+    }
+
+    /// Refine the profile without moving any original road vertex.
+    fn add_stations(&mut self, extra: impl Iterator<Item = f64>) {
+        let mut points: Vec<_> = self.stations.iter().copied().zip(self.line.iter().copied()).collect();
+        for s in extra {
+            let k = self.sample(s);
+            if k == 0 || k == self.stations.len() || self.stations[k] <= s + 1e-6 { continue; }
+            let a = self.stations[k - 1];
+            let t = (s - a) / (self.stations[k] - a);
+            points.push((s, self.line[k - 1].lerp(self.line[k], t)));
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        points.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
+        let old = std::mem::take(&mut self.stations);
+        (self.stations, self.line) = points.into_iter().unzip();
+        let remap: Vec<_> = old.into_iter().map(|s| self.sample(s)).collect();
+        for k in self.marks.iter_mut().flatten() { *k = remap[*k]; }
+    }
+
     /// Road carrying the segment between two consecutive samples.
     fn road_at(&self, segment: usize) -> usize {
         let i = self.marks.partition_point(|m| m[0].max(m[m.len() - 1]) <= segment);
@@ -1307,6 +1330,42 @@ mod tests {
         for x in [-1.5, 0., 1.5] {
             let p = P::new(x, 0.);
             assert!(ground.floor(p) - deck.height(p) >= deck.bore.low + Bore::COVER, "exposed roof at {p}");
+        }
+    }
+
+    #[test]
+    fn a_shared_bore_meets_all_four_approaches_at_staggered_portals() {
+        let ramp = "highway=trunk lanes=2 oneway=yes maxspeed=60";
+        let tunnel = "highway=trunk lanes=2 oneway=yes maxspeed=60 tunnel=yes layer=-1 name=Town";
+        for shift in [-3, 1] {
+            let (left, right) = (-167 + shift, 172 + shift);
+            let mut inputs = roads(&[
+                (ramp, &[[-300, 0], [-167, 0]]),
+                (tunnel, &[[-167, 0], [-61, 0], [172, 0]]),
+                (ramp, &[[172, 0], [300, 0]]),
+                (ramp, &[[300, 6], [right, 6]]),
+                (tunnel, &[[right, 6], [43, 6]]),
+                (tunnel, &[[43, 6], [left, 6]]),
+                (ramp, &[[left, 6], [-300, 6]]),
+            ]);
+            terrain(&mut inputs, |x| 400. + 0.04 * x);
+            let (network, ground) = crate::build(&inputs);
+            assert_eq!(network.shared_bores.len(), 2);
+            let [a, b] = &network.decks[..] else { panic!("expected two directions") };
+            for deck in [a, b] {
+                for k in [0, deck.line.len() - 1] {
+                    let p = deck.line[k];
+                    let step = deck.heights[k] - ground.floor(p);
+                    assert!(step.abs() < 1e-6, "step of {step} m at {p}");
+                }
+                for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+                    assert!((h[1] - h[0]).abs() <= (GRADE + 0.001) * w[0].distance(w[1]));
+                }
+            }
+            for x in left.max(-167)..=right.min(172) {
+                let p = P::new(f64::from(x), 3.);
+                assert!((a.height(p) - b.height(p)).abs() < 0.05, "split floor at {p}");
+            }
         }
     }
 
