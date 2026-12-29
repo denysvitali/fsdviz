@@ -1296,6 +1296,31 @@ fn complete_paid_lane_rows_can_separate_two_overlapping_motorway_banks() {
 }
 
 #[test]
+fn a_closed_crossover_between_viaducts_belongs_on_their_deck() {
+    for (access, other, layer, expected) in [
+        ("access=no", "bridge=yes", 2, Structure::Bridge),
+        ("access=private", "bridge=yes", 2, Structure::Bridge),
+        ("access=no bridge=no", "bridge=yes", 2, Structure::Ground),
+        ("access=no layer=1", "bridge=yes", 2, Structure::Ground),
+        ("access=no", "bridge=yes", 1, Structure::Ground),
+        ("access=no", "", 0, Structure::Ground),
+        ("", "bridge=yes", 2, Structure::Ground),
+    ] {
+        let mut place = Place::new(|p| if p.x.abs() < 60. { 385. } else { 400. });
+        place.way("highway=trunk_link bridge=yes layer=2", &[[-100., 0.], [0., 0.], [100., 0.]])
+            .way(&format!("highway=motorway_link {other} layer={layer}"), &[[100., 12.], [0., 12.], [-100., 12.]])
+            .way(&format!("highway=service name=Cross {access}"), &[[0., 12.], [0., 0.]]);
+        let (roads, _) = place.build();
+        let cross = named(&roads, "Cross")[0];
+        assert_eq!(cross.structure, expected, "{access} {other} layer={layer}");
+        if expected == Structure::Bridge {
+            assert_eq!(cross.layer, 2);
+            assert!(cross.heights.iter().all(|&z| z > 399.));
+        }
+    }
+}
+
+#[test]
 fn a_private_recess_at_a_motorway_fork_stays_below_the_surface() {
     for (tags, end, expected) in [
         ("access=private layer=-2", false, Structure::Tunnel),

@@ -152,6 +152,7 @@ pub fn build(inputs: &Inputs) -> Network {
         net.refresh_arms(net.roads.len() - 1);
         assumed.push(!cut.walks_known);
     }
+    crossovers(inputs, &mut net);
     recesses(inputs, &mut net);
     bores(&mut net, &known);
     bridge_crossings(inputs, &mut net);
@@ -259,6 +260,39 @@ fn bridge_crossings(inputs: &Inputs, net: &mut Network) {
             road.lanes += 1;
             road.forward = forward;
         }
+    }
+}
+
+/// A closed maintenance link between two viaducts sometimes has
+/// no bridge tags. Giving it a ground surface creates four false
+/// abutments, drawing both carriageways into the valley.
+fn crossovers(inputs: &Inputs, net: &mut Network) {
+    let mut changes = vec![];
+    for (i, road) in net.roads.iter().enumerate() {
+        if road.structure != Structure::Ground || road.class != "service"
+            || geom::length(&road.line) > 40. * inputs.frame.metre(road.line[0]) { continue; }
+        let deck = |node| {
+            let arms = &net.arms[&node];
+            if arms.len() != 3 { return None; }
+            let mut others = arms.iter().filter(|a| a.road != i);
+            let (a, b) = (others.next()?, others.next()?);
+            let [left, right] = [a, b].map(|arm| &net.roads[arm.road]);
+            if a.away.dot(b.away) > -0.85 || left.layer != right.layer
+                || ![left, right].iter().all(|r| r.structure == Structure::Bridge
+                    && matches!(tags::kind(&r.class), "motorway" | "trunk")) { return None; }
+            Some((left.layer, a.away))
+        };
+        let (Some((layer, a)), Some((other, b))) = (deck(road.from), deck(road.to)) else { continue };
+        if layer != other || a.dot(b).abs() < 0.85 { continue; }
+        let Some(f) = inputs.features.iter().find(|f| f.id == road.id) else { continue };
+        if !matches!(f.tag("access"), Some("no" | "private"))
+            || ["bridge", "location", "tunnel"].iter().any(|k| f.tag(k).is_some())
+            || f.tag("layer").is_some() && road.layer != layer { continue; }
+        changes.push((i, layer));
+    }
+    for (i, layer) in changes {
+        net.roads[i].structure = Structure::Bridge;
+        net.roads[i].layer = layer;
     }
 }
 
