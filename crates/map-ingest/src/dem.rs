@@ -15,7 +15,7 @@ const SIDE: usize = 512;
 const FINE: u8 = 16;
 pub const COARSE: u8 = 12;
 /// Terrain beyond the margin, for the slope at its end.
-const APRON: f64 = 300.;
+pub const APRON: f64 = 300.;
 /// Samples along a unit's edge, under 2.4 m apart. They lie on the same places
 /// of the globe in every unit, or walls would differ between neighbours.
 const SAMPLES: usize = 1024;

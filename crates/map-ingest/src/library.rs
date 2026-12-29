@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 17;
+const VERSION: u32 = 18;
 /// Raise it when an [`Extract`] holds something else than before.
-const EXTRACT: u32 = 6;
+const EXTRACT: u32 = 7;
 /// The coarsest tiles that viewers draw.
 const BACKDROP: u8 = 12;
 /// Downloads at a time.
@@ -232,13 +232,14 @@ fn fetch_osm(region: &Region, store: &Store) -> Result<Extract, Error> {
         store.made(&path)?;
         return Ok(extract);
     }
-    let bounds: Vec<_> = region.units.iter().map(|unit| {
+    let bounds = |margin| region.units.iter().map(|unit| {
         let frame = Frame::new(*unit);
         // A metre more, for rounding.
-        let reach = P::splat(frame.side / 2. + MARGIN + 1.);
+        let reach = P::splat(frame.side / 2. + margin + 1.);
         let ((s, w), (n, e)) = (frame.unproject(-reach), frame.unproject(reach));
         [w, s, e, n]
-    }).collect();
+    }).collect::<Vec<_>>();
+    let (local, terrain) = (bounds(MARGIN), bounds(MARGIN + dem::APRON));
     let mut extracts = Vec::with_capacity(region.osm.len());
     for source in &region.osm {
         let url = &source.url;
@@ -252,7 +253,7 @@ fn fetch_osm(region: &Region, store: &Store) -> Result<Extract, Error> {
             Some(md5) => return Err(Error(format!("{url}: MD5 is {md5} instead of {}", source.md5))),
             None => return Err(Error(format!("{url}: not found. Old extracts are deleted: pin a newer one"))),
         }
-        extracts.push(osm::extract(&pbf, &bounds)?);
+        extracts.push(osm::extract(&pbf, &local, &terrain)?);
     }
     let extract = Extract::merge(extracts);
     extract.write(&full)?;
@@ -300,6 +301,8 @@ pub struct Library {
     lock: Lock,
     /// By source, sorted by id, each id once.
     items: Vec<(u32, Evidence, Item)>,
+    /// Motorway bridges and tunnels by shared OSM node, including ramp splits.
+    spans: BTreeMap<u64, Vec<usize>>,
     deck_heights: BTreeMap<(Structure, u64), f64>,
     photos: Vec<(u32, Provider)>,
     backdrop: Vec<TileId>,
@@ -338,6 +341,12 @@ impl Library {
         }
         items.sort_by_key(|i| i.2.id);
         items.dedup_by_key(|i| i.2.id);
+        let mut spans = BTreeMap::<u64, Vec<usize>>::new();
+        for (i, (source, _, item)) in items.iter().enumerate() {
+            let areas::Shape::Line(line) = &item.shape else { continue };
+            if *source != 0 || spans::structure(&item.tags).is_none() { continue; }
+            for &(node, _) in line { spans.entry(node).or_default().push(i); }
+        }
         let mut photos = vec![];
         for (i, photo) in region.photo.iter().enumerate() {
             let id = match photo { crate::PhotoSource::Named(id) => id.clone(), crate::PhotoSource::File(f) => f.id()? };
@@ -347,7 +356,7 @@ impl Library {
             };
             photos.push((source, Provider::read(cache, photo)?));
         }
-        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, deck_heights, photos, backdrop: backdrop(region), distant: distant(region) })
+        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, spans, deck_heights, photos, backdrop: backdrop(region), distant: distant(region) })
     }
 
     /// Those of the region's units that have streets.
@@ -368,8 +377,37 @@ impl Library {
     fn features(&self, unit: TileId) -> Result<(Frame, Vec<Feature>), Error> {
         if !self.region.units.contains(&unit) { return Err(Error(format!("{unit} isn't in {}", self.region.id))); }
         let frame = Frame::new(unit);
-        let features = self.items.par_iter().filter_map(|(source, evidence, item)| item.feature(&frame, *source, *evidence)).collect();
+        let mut features: Vec<_> = self.items.par_iter().filter_map(|(source, evidence, item)| item.feature(&frame, *source, *evidence)).collect();
+        self.approaches(&frame, &mut features);
         Ok((frame, features))
+    }
+
+    /// A portal or abutment can set the grade of the whole approach
+    /// back across the edge. Follow the ground road one step onto its
+    /// span, only where the terrain still covers the shared node.
+    fn approaches(&self, frame: &Frame, features: &mut Vec<Feature>) {
+        if self.spans.is_empty() { return; }
+        let reach = frame.side / 2. + MARGIN;
+        let mut extra = BTreeSet::new();
+        for f in features.iter() {
+            let Geometry::Line(line) = &f.geometry else { continue };
+            if f.source != 0 || !f.tag("highway").is_some_and(spans::motorway) { continue; }
+            if spans::structure(&f.tags).is_some() { continue; }
+            for &(node, p) in line {
+                let offset = p.abs().max_element() - reach;
+                if offset > 0. && offset <= dem::APRON {
+                    extra.extend(self.spans.get(&node).into_iter().flatten().copied());
+                }
+            }
+        }
+        let local = features.len();
+        for i in extra {
+            let (source, evidence, item) = &self.items[i];
+            if features[..local].binary_search_by_key(&item.id, |f| f.id).is_err() {
+                features.extend(item.with_margin(frame, *source, *evidence, MARGIN + dem::APRON));
+            }
+        }
+        if features.len() > local { features.sort_by_key(|f| f.id); }
     }
 
     fn deck_heights(&self, features: &[Feature]) -> BTreeMap<(Structure, u64), f64> {
@@ -377,7 +415,7 @@ impl Library {
         features.iter().filter_map(|f| {
             let Geometry::Line(nodes) = &f.geometry else { return None };
             if f.tag("tunnel").is_none() && f.tag("bridge").is_none() { return None; }
-            let kind = spans::highway(f.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
+            let kind = spans::structure(&f.tags)?;
             Some(nodes.iter().map(move |&(node, _)| (kind, node)))
         }).flatten().filter_map(|key| Some((key, *self.deck_heights.get(&key)?))).collect()
     }
@@ -475,12 +513,16 @@ mod tests {
 
     /// A cache as `fetch` leaves it, from a made-up extract and no terrain.
     fn stage(temp: &Temp) -> Region {
-        let pbf = osm::tests::sample();
+        stage_osm(temp, osm::tests::sample(), None)
+    }
+
+    fn stage_osm(temp: &Temp, pbf: Vec<u8>, units: Option<Vec<TileId>>) -> Region {
         let md5 = hex(&Md5::digest(&pbf));
         write(&temp.0.join("osm/x.osm.pbf"), &pbf).unwrap();
         let text = crate::tests::REGION.replace("md5 = \"00\"", &format!("md5 = \"{md5}\"")).replace("47.377, 8.54,", "47.37, 8.54,")
             .replace("[8.53, 47.375, 8.54, 47.378]", "[8.5385, 47.3695, 8.5405, 47.3705]");
         let mut region = Region::parse(&text, Path::new("")).unwrap();
+        if let Some(units) = units { region.units = units; }
         region.photo.clear();
         region.survey.clear();
         let store = Store::new(&temp.0);
@@ -488,6 +530,31 @@ mod tests {
         let sources = vec![SourceInfo { id: "osm".into(), version: String::new(), credit: String::new(), license: String::new(), url: String::new() }];
         Lock { config: config(&region), sources, files: store.files(), ..Default::default() }.write(&Lock::path(&temp.0, "town")).unwrap();
         region
+    }
+
+    #[test]
+    fn motorway_approaches_keep_the_same_spans_without_the_next_unit() {
+        let temp = Temp::new("approaches");
+        let frame = map_core::fixture::town().frame;
+        let north = frame.tile;
+        let south = TileId { y: north.y + 1, ..north };
+        let [alone, together] = [vec![north], vec![north, south]].map(|units| {
+            let region = stage_osm(&temp, osm::tests::approaches(frame), Some(units));
+            let mut lib = Library::open(&region, &temp.0).unwrap();
+            if region.units.len() == 1 {
+                // Keep the complete bridge to estimate its grade, but
+                // don't fetch a distant bore or the other ground roads.
+                assert_eq!(lib.items.iter().map(|i| i.2.id.number()).collect::<Vec<_>>(), [1, 2, 3, 7, 8, 9, 10]);
+            }
+            lib.deck_heights = [2, 3, 4].map(|n| ((Structure::Bridge, n), 420.)).into();
+            let inputs = lib.inputs(north).unwrap();
+            // Only the first bridge piece and the bore at the link
+            // junction should reach back along the local approaches.
+            assert_eq!(inputs.features.iter().map(|f| f.id.number()).collect::<Vec<_>>(), [1, 3, 7, 8, 9, 10]);
+            assert_eq!(inputs.deck_heights, [2, 3].map(|n| ((Structure::Bridge, n), 420.)).into());
+            (inputs.features, lib.digest(north).unwrap())
+        });
+        assert_eq!(alone, together);
     }
 
     #[test]

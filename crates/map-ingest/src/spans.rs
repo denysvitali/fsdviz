@@ -4,17 +4,25 @@
 use crate::areas::{Item, Place, Shape};
 use crate::cache::Lock;
 use crate::{dem, Error};
-use map_core::{geom, Bore, Frame, Structure};
+use map_core::{geom, Bore, Frame, Structure, Tags};
 use map_format::{TileId, UNIT};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+pub fn motorway(class: &str) -> bool {
+    matches!(class, "motorway" | "trunk" | "motorway_link" | "trunk_link")
+}
+
+pub fn structure(tags: &Tags) -> Option<Structure> {
+    highway(tags.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
 
 pub fn highway<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Structure> {
     let (mut road, mut tunnel, mut bridge) = (false, false, false);
     let (mut gallery, mut covered, mut below, mut underground) = (false, false, false, false);
     for tag in tags {
         match tag {
-            ("highway", "motorway" | "trunk" | "motorway_link" | "trunk_link") => road = true,
+            ("highway", class) if motorway(class) => road = true,
             ("tunnel", "yes" | "true" | "1") => tunnel = true,
             ("tunnel", "avalanche_protector") => gallery = true,
             ("covered", "yes") => covered = true,
@@ -55,7 +63,7 @@ pub fn runs(items: &[Item]) -> Vec<Run> {
     let mut two_way = BTreeSet::new();
     for item in items {
         let Shape::Line(line) = &item.shape else { continue };
-        let Some(kind) = highway(item.tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))) else { continue };
+        let Some(kind) = structure(&item.tags) else { continue };
         let link = item.tags["highway"].ends_with("_link");
         let graph = if link { &mut links } else { &mut main };
         let lanes = item.tags.get("lanes").and_then(|n| n.parse::<u8>().ok());

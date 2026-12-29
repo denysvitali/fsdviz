@@ -98,7 +98,11 @@ impl Item {
 
     /// On the unit's plane, if any of it lies within the margin.
     pub fn feature(&self, frame: &Frame, source: u32, evidence: Evidence) -> Option<Feature> {
-        let reach = frame.side / 2. + MARGIN;
+        self.with_margin(frame, source, evidence, MARGIN)
+    }
+
+    pub fn with_margin(&self, frame: &Frame, source: u32, evidence: Evidence, margin: f64) -> Option<Feature> {
+        let reach = frame.side / 2. + margin;
         let area = [P::splat(-reach), P::splat(reach)];
         let project = |p: &Place| frame.project(p[0], p[1]);
         let corners = [project(&self.bounds[0]), project(&self.bounds[1])];
