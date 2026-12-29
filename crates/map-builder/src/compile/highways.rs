@@ -11,6 +11,7 @@ struct Unit {
     pieces: BTreeMap<Structure, (usize, f64)>,
     ways: BTreeSet<Id>,
     edges: BTreeMap<(TileId, Id), Vec<(f64, f64)>>,
+    junctions: usize,
     steep: Vec<(f64, String)>,
     errors: Vec<String>,
 }
@@ -66,9 +67,28 @@ impl Unit {
         let mut unit = Self::default();
         let frame = inputs.frame;
         let mut ends: BTreeMap<Id, Vec<_>> = BTreeMap::new();
+        let mut nodes: BTreeMap<u64, Vec<_>> = BTreeMap::new();
         for r in roads.roads.iter().filter(|r| highway(&r.class)) {
             ends.entry(r.id).or_default().push((r.from, r.to));
+            for (node, i) in [(r.from, 0), (r.to, r.line.len() - 1)] {
+                let p = r.line[i];
+                if p.abs().max_element() <= frame.side / 2. {
+                    nodes.entry(node).or_default().push((r.heights[i], r.id, p));
+                }
+            }
             unit.road(frame, r, ground);
+        }
+        // Check only shared graph nodes. Two stacked roads can cross
+        // on the map without joining, even within a single tunnel.
+        for (node, mut arms) in nodes {
+            if arms.len() < 2 { continue; }
+            unit.junctions += 1;
+            arms.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (lo, a, p) = arms[0];
+            let (hi, b, _) = arms[arms.len() - 1];
+            if hi - lo > 0.05 {
+                unit.errors.push(format!("node {node} between ways {} and {} steps {:.3} m at {}", a.number(), b.number(), hi - lo, place(frame, p)));
+            }
         }
         for f in &inputs.features {
             if !f.tag("highway").is_some_and(highway) || !map_roads::drivable(&f.tags) { continue; }
@@ -175,7 +195,9 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
     let mut ways = BTreeSet::new();
     let mut pieces = BTreeMap::<_, (usize, f64)>::new();
     let mut steep = vec![];
+    let mut junctions = 0;
     for (tile, unit) in units {
+        junctions += unit.junctions;
         errors.extend(unit.errors.iter().map(|e| format!("{tile} {e}")));
         steep.extend(unit.steep);
         ways.extend(unit.ways);
@@ -185,7 +207,7 @@ pub fn check(regions: &[Region], cache: &Path, threads: usize) -> Result<()> {
             total.1 += length;
         }
     }
-    println!("{} highway ways, {checked} edge crossings", ways.len());
+    println!("{} highway ways, {checked} edge crossings, {junctions} shared nodes", ways.len());
     for (structure, (count, metres)) in pieces { println!("   {structure:?}  {count} pieces, {:.2} km", metres / 1000.); }
     // The terrain is an estimate. Report high gradients for inspection
     // separately from hard failures in coverage or continuity.
@@ -209,6 +231,32 @@ mod tests {
         assert_eq!(missing(&line, &[(3, 2)], 10.), None);
         assert_eq!(missing(&line, &[(4, 1)], 10.), None);
         assert_eq!(missing(&line, &[], 4.), None);
+    }
+
+    #[test]
+    fn a_motorway_exit_must_meet_the_deck_even_away_from_a_tile_edge() {
+        let mut inputs = map_core::fixture::town();
+        inputs.features.truncate(2);
+        let middle = (2, P::ZERO);
+        for (feature, (class, nodes)) in inputs.features.iter_mut().zip([
+            ("motorway", [(1, P::new(-60., 0.)), middle, (3, P::new(60., 0.))]),
+            ("motorway_link", [middle, (4, P::new(25., 8.)), (5, P::new(60., 35.))]),
+        ]) {
+            feature.id = Id::new(map_core::Kind::OsmWay, nodes[0].0);
+            feature.tags = [("highway".into(), class.into()), ("bridge".into(), "yes".into())].into();
+            feature.geometry = Geometry::Line(nodes.to_vec());
+        }
+        let (mut roads, ground) = map_roads::build(&inputs);
+        let before = Unit::inspect(&inputs, &roads, &ground);
+        assert_eq!(before.junctions, 1);
+        assert!(before.errors.is_empty());
+        let exit = roads.roads.iter().position(|r| r.class == "motorway_link").unwrap();
+        roads.roads[exit].heights[0] += 1.5;
+        let report = Unit::inspect(&inputs, &roads, &ground);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("1.500 m"));
+        roads.roads[exit].heights[0] -= 1.5;
+        assert!(Unit::inspect(&inputs, &roads, &ground).errors.is_empty());
     }
 
     #[test]

@@ -143,7 +143,7 @@ fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
         if code == 0 {
             let tags = tags(way.tags());
             if !tags.is_empty() { out.kept.push(((way.id(), tags), way.refs().collect())); }
-        } else if crate::spans::mainline(way.tags()).is_some() {
+        } else if crate::spans::highway(way.tags()).is_some() {
             out.outside.push(((way.id(), tags(way.tags())), way.refs().collect()));
         }
     }
@@ -153,18 +153,19 @@ fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
 /// Keep the rest of any motorway bore or viaduct, even when neither
 /// end lies in it. The point pass below then reads just those nodes.
 fn complete_spans(kept: &mut Vec<Way>, outside: Vec<Way>) {
-    let ends = |w: &Way| w.1.first().copied().into_iter().chain(w.1.last().copied());
+    // A ramp can branch at an interior node of an unsplit mainline.
+    fn nodes(way: &Way) -> impl Iterator<Item = i64> + '_ { way.1.iter().copied() }
     let mut by_node = HashMap::<i64, Vec<usize>>::new();
     for (i, way) in outside.iter().enumerate() {
-        for node in ends(way) { by_node.entry(node).or_default().push(i); }
+        for node in nodes(way) { by_node.entry(node).or_default().push(i); }
     }
-    let mut todo: Vec<_> = kept.iter().filter(|((_, tags), _)| crate::spans::mainline(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))).is_some())
-        .flat_map(ends).collect();
+    let mut todo: Vec<_> = kept.iter().filter(|((_, tags), _)| crate::spans::highway(tags.iter().map(|(k, v)| (k.as_str(), v.as_str()))).is_some())
+        .flat_map(nodes).collect();
     let mut seen = vec![false; outside.len()];
     while let Some(n) = todo.pop() {
         for i in by_node.remove(&n).into_iter().flatten() {
             if std::mem::replace(&mut seen[i], true) { continue; }
-            todo.extend(ends(&outside[i]));
+            todo.extend(nodes(&outside[i]));
         }
     }
     kept.extend(outside.into_iter().zip(seen).filter_map(|(w, keep)| keep.then_some(w)));
@@ -350,6 +351,19 @@ pub mod tests {
         let mut kept = vec![bore(1, 10, 20), ((2, tags([("highway", "motorway")].into_iter())), vec![1, 2])];
         complete_spans(&mut kept, vec![bore(3, 5, 10), bore(4, 30, 20), bore(5, 40, 30), bore(6, 2, 3)]);
         assert_eq!(kept.iter().map(|((id, _), _)| *id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_ramp_can_join_the_middle_of_an_unsplit_bore() {
+        let way = |id, class, nodes| ((id, tags([("highway", class), ("tunnel", "yes")].into_iter())), nodes);
+        let mut kept = vec![way(1, "trunk_link", vec![10, 20])];
+        complete_spans(&mut kept, vec![
+            way(2, "trunk", vec![30, 20, 40]),
+            way(3, "trunk_link", vec![5, 10]),
+            way(4, "motorway", vec![60, 70]),
+        ]);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[1].1, [30, 20, 40]);
     }
 
     /// The file format's fields that matter, written by hand: a header blob

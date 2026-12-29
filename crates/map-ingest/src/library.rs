@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 /// Raise it when an [`Extract`] holds something else than before.
-const EXTRACT: u32 = 3;
+const EXTRACT: u32 = 4;
 /// The coarsest tiles that viewers draw.
 const BACKDROP: u8 = 12;
 /// Downloads at a time.
@@ -330,7 +330,7 @@ impl Library {
         features.iter().filter_map(|f| {
             let Geometry::Line(nodes) = &f.geometry else { return None };
             if f.tag("tunnel").is_none() && f.tag("bridge").is_none() { return None; }
-            let kind = spans::mainline(f.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
+            let kind = spans::highway(f.tags.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
             Some(nodes.iter().map(move |&(node, _)| (kind, node)))
         }).flatten().filter_map(|key| Some((key, *self.deck_heights.get(&key)?))).collect()
     }

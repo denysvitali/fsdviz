@@ -157,7 +157,9 @@ impl<'a> Decks<'a> {
                 // spur. Do not let that spur (or one arm of a fork)
                 // replace an end of the shared mainline profile.
                 if same.len() >= 2 && inputs.deck_heights.contains_key(&(kind, node)) {
-                    same.retain(|a| matches!(net.roads[a.road].class.as_str(), "motorway" | "trunk"));
+                    same.retain(|a| matches!(tags::kind(&net.roads[a.road].class), "motorway" | "trunk"));
+                    let main = |a: &Arm| !net.roads[a.road].class.ends_with("_link");
+                    if same.iter().any(main) { same.retain(main); }
                 }
                 let known: Vec<_> = same.iter().map(|a| (a.away, tags::rank(&net.roads[a.road].class))).collect();
                 if let Some((i, j)) = through(&known).filter(|&(i, j)| same[i].road != same[j].road) {
@@ -207,29 +209,25 @@ impl<'a> Decks<'a> {
         it
     }
 
-    /// What each deck crosses: ground roads, and decks before it, numbered on
-    /// from the roads.
+    /// What each deck crosses. A continuous bore can change layer
+    /// between crossings. The first way may even be in another unit.
     fn passes(&self) -> Vec<Vec<Pass>> {
         let roads = &self.net.roads;
         let lines = roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] });
         let index = Index::new(lines.chain(self.chains.iter().map(|c| &c.line[..])));
         self.chains.iter().enumerate().map(|(i, chain)| {
-            let me = &roads[chain.roads[0].0];
             let mut out = vec![];
-            let mut piece = 0;
             for (k, w) in chain.line.windows(2).enumerate() {
-                while piece + 1 < chain.roads.len() {
-                    let marks = &chain.marks[piece];
-                    if k < marks[0].max(marks[marks.len() - 1]) { break; }
-                    piece += 1;
-                }
-                let deck_width = roads[chain.roads[piece].0].width;
+                let me = &roads[chain.road_at(k)];
+                let deck_width = me.width;
                 for (line, j) in index.segments(geom::bounds(w)) {
                     let (points, width) = match line.checked_sub(roads.len()) {
                         None => (&roads[line].line, roads[line].width),
                         Some(c) => {
-                            let other = &roads[self.chains[c].roads[0].0];
-                            if c >= i || other.structure != me.structure || other.layer == me.layer { continue; }
+                            if c == i { continue; }
+                            let other = &roads[self.chains[c].road_at(j)];
+                            let above = if me.structure == Structure::Bridge { me.layer > other.layer } else { me.layer < other.layer };
+                            if other.structure != me.structure || !above { continue; }
                             (&self.chains[c].line, other.width)
                         }
                     };
@@ -247,12 +245,70 @@ impl<'a> Decks<'a> {
         }).collect()
     }
 
+    /// A stacked tunnel needs its full lining and some room for the
+    /// change in height across the width of the road above.
+    fn clearance(&self, c: usize) -> f64 {
+        if self.sign(c) < 0. { CLEAR.max(self.bores[c].depth() + 0.5) } else { CLEAR }
+    }
+
+    /// Two long bores may cross deep below the terrain. A straight
+    /// grade between the portals can put them in the wrong order.
+    /// Let the upper one use the available cover and ease the remainder
+    /// into the lower one, leaving both portals fixed.
+    fn separate(&self, ground: &Ground, levels: &mut [Vec<f64>]) -> Vec<Vec<f64>> {
+        let mut offsets = vec![vec![]; self.chains.len()];
+        for (c, passes) in self.passes.iter().enumerate() {
+            if self.sign(c) > 0. || self.reference(c).is_none() { continue; }
+            let lower = &self.chains[c];
+            for pass in passes {
+                let Some(o) = pass.line.checked_sub(self.net.roads.len()) else { continue };
+                if self.reference(o).is_none() { continue; }
+                let upper = &self.chains[o];
+                let station = geom::project(&upper.line, pass.at).0;
+                let gap = self.clearance(c) + interpolate(&lower.stations, &levels[c], pass.station)
+                    - interpolate(&upper.stations, &levels[o], station);
+                if gap < GRADE * RISE { continue; }
+                // A crossing can affect only stations whose units all
+                // include both the crossing and its immediate approaches.
+                let reach = map_core::MARGIN - RISE - 2. * ROUND;
+                let cover = self.bores[o].depth();
+                let room = upper.line.iter().zip(&upper.stations).zip(&levels[o])
+                    .filter(|((_, s), _)| (**s - station).abs() <= reach)
+                    .map(|((&p, _), &h)| ground.floor(p) - cover - h).fold(gap / 2., f64::min).max(0.);
+                for (i, at, half, dz) in [(o, station, pass.under, room), (c, pass.station, pass.half, room - gap)] {
+                    let line = &self.chains[i];
+                    let span = reach.min(at).min(line.stations.last().unwrap() - at);
+                    let flat = (half + ROUND).min(span * 0.5);
+                    if span <= 0. { continue; }
+                    let limit = (span - flat) * GRADE;
+                    offsets[i].resize(line.stations.len(), 0.);
+                    for (&s, z) in line.stations.iter().zip(&mut offsets[i]) {
+                        let factor = ((span - (s - at).abs()) / (span - flat)).clamp(0., 1.);
+                        let step = factor * dz.clamp(-limit, limit);
+                        if step.abs() > f64::abs(*z) { *z = step; }
+                    }
+                }
+            }
+        }
+        for (line, offset) in levels.iter_mut().zip(&offsets) {
+            for (z, dz) in line.iter_mut().zip(offset) { *z += dz; }
+        }
+        offsets
+    }
+
     /// The height at each point of each chain.
     fn levels(&self, ground: &Ground) -> Vec<Vec<f64>> {
-        let alone = self.solve(|c, ends, _| self.common(c, ends, ground, None), ground);
-        let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone)), ground);
+        let mut alone = self.solve(|c, ends, _| self.common(c, ends, ground, None, &[]), ground);
+        let offsets = self.separate(ground, &mut alone);
+        let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone), &offsets[c]), ground);
         let mut levels = self.solve(|c, ends, levels| {
-            if self.reference(c).is_some() { common[c].clone() } else { self.level(c, ends, ground, levels) }
+            if self.reference(c).is_none() { return self.level(c, ends, ground, levels, &common); }
+            // A ramp can have a reference even when the motorway it
+            // meets has a local clearance adjustment. Match that height
+            // at the junction before blending both decks at the edge.
+            let h = &common[c];
+            if ends == [h[0], h[h.len() - 1]] { return h.clone(); }
+            self.common(c, ends, ground, Some(&alone), &offsets[c])
         }, ground);
         for ((chain, levels), common) in self.chains.iter().zip(&mut levels).zip(common) {
             // Use one blend weight at a fork, even for a narrow exit off a
@@ -288,7 +344,10 @@ impl<'a> Decks<'a> {
         let mut left: Vec<usize> = (0..self.chains.len()).collect();
         // A branch shares the mainline height at its junction, even
         // when the branch was mapped first and has the lower way id.
-        left.sort_by_key(|&c| self.reference(c).is_none());
+        left.sort_by_key(|&c| match self.reference(c) {
+            Some(_) => u8::from(self.net.roads[self.chains[c].roads[0].0].class.ends_with("_link")),
+            None => 2,
+        });
         while !left.is_empty() {
             let inner = |c: usize, node: u64| {
                 let chain = &self.chains[c];
@@ -335,7 +394,7 @@ impl<'a> Decks<'a> {
         if h.is_empty() { return None; }
         let kind = self.net.roads[chain.roads[0].0].structure;
         let ends = [*h.get(&(kind, chain.from))?, *h.get(&(kind, chain.to))?];
-        chain.roads.iter().all(|&(i, _)| matches!(self.net.roads[i].class.as_str(), "motorway" | "trunk")).then_some(ends)
+        chain.roads.iter().all(|&(i, _)| matches!(tags::kind(&self.net.roads[i].class), "motorway" | "trunk")).then_some(ends)
     }
 
     /// Where the ground has to give way. Only looks at the ends of decks and
@@ -472,7 +531,7 @@ impl<'a> Decks<'a> {
     }
 
     /// A profile that depends on nothing farther than the margin.
-    fn common(&self, c: usize, ends: [f64; 2], ground: &Ground, decks: Option<&[Vec<f64>]>) -> Vec<f64> {
+    fn common(&self, c: usize, ends: [f64; 2], ground: &Ground, decks: Option<&[Vec<f64>]>, offset: &[f64]) -> Vec<f64> {
         let chain = &self.chains[c];
         let sign = self.sign(c);
         let n = chain.stations[chain.stations.len() - 1];
@@ -497,6 +556,7 @@ impl<'a> Decks<'a> {
                 *base = sign * ((a * ahead + b * back) / whole + off[0] * fade(s) + off[1] * fade(n - s));
             }
         }
+        for (z, dz) in base.iter_mut().zip(offset) { *z += sign * dz; }
         // Humps over what is in the way.
         let mut humps: Vec<(f64, f64, f64)> = vec![];
         let mut need = |s: f64, half: f64, height: f64| {
@@ -512,7 +572,7 @@ impl<'a> Decks<'a> {
                 None => need(pass.station, pass.half + ROUND, ground.floor(pass.at) * sign + if sign < 0. { self.bores[c].depth() } else { CLEAR }),
                 Some(o) => if let Some(decks) = decks {
                     let line = &self.chains[o];
-                    need(pass.station, pass.half + ROUND, sign * interpolate(&line.stations, &decks[o], geom::project(&line.line, pass.at).0) + CLEAR);
+                    need(pass.station, pass.half + ROUND, sign * interpolate(&line.stations, &decks[o], geom::project(&line.line, pass.at).0) + self.clearance(c));
                 }
             }
         }
@@ -532,7 +592,7 @@ impl<'a> Decks<'a> {
     }
 
     /// The best profile, from end to end.
-    fn level(&self, c: usize, ends: [f64; 2], ground: &Ground, levels: &[Vec<f64>]) -> Vec<f64> {
+    fn level(&self, c: usize, ends: [f64; 2], ground: &Ground, levels: &[Vec<f64>], common: &[Vec<f64>]) -> Vec<f64> {
         let chain = &self.chains[c];
         let n = chain.stations[chain.stations.len() - 1];
         let tunnel = self.net.roads[chain.roads[0].0].structure == Structure::Tunnel;
@@ -561,11 +621,11 @@ impl<'a> Decks<'a> {
                 None => ground.floor(pass.at),
                 Some(o) => {
                     let line = &self.chains[o];
-                    if levels[o].is_empty() { continue; }
-                    interpolate(&line.stations, &levels[o], geom::project(&line.line, pass.at).0)
+                    let heights = if levels[o].is_empty() { &common[o] } else { &levels[o] };
+                    interpolate(&line.stations, heights, geom::project(&line.line, pass.at).0)
                 }
             };
-            let height = other * sign + if tunnel && pass.line < self.net.roads.len() { self.bores[c].depth() } else { CLEAR };
+            let height = other * sign + if tunnel && pass.line < self.net.roads.len() { self.bores[c].depth() } else { self.clearance(c) };
             need(pass.station, pass.half, height);
         }
         // The string pulled tight over all of it, its kinks rounded.
@@ -764,6 +824,12 @@ impl<'a> Decks<'a> {
 }
 
 impl Chain {
+    /// Road carrying the segment between two consecutive samples.
+    fn road_at(&self, segment: usize) -> usize {
+        let i = self.marks.partition_point(|m| m[0].max(m[m.len() - 1]) <= segment);
+        self.roads[i].0
+    }
+
     fn new(net: &Network, roads: Vec<(usize, bool)>) -> Self {
         let end = |&(r, forward): &(usize, bool), last: bool| if forward == last { net.roads[r].to } else { net.roads[r].from };
         let mut line: Vec<P> = vec![];
@@ -859,6 +925,63 @@ mod tests {
     }
 
     #[test]
+    fn split_link_bores_keep_their_reference_under_a_ridge() {
+        let ramp = "highway=trunk_link tunnel=yes";
+        let mut inputs = roads(&[
+            (ramp, &[[-600, 0], [0, 0]]),
+            (ramp, &[[0, 0], [600, 0]]),
+        ]);
+        // The terrain on the unit boundary has little bearing on
+        // the elevation of the tunnel passing underneath it.
+        inputs.terrain.heights.fill(640.);
+        for f in &inputs.features {
+            let Geometry::Line(nodes) = &f.geometry else { unreachable!() };
+            for &(node, p) in nodes { inputs.deck_heights.insert((Structure::Tunnel, node), 395. + 0.01 * p.x); }
+        }
+        let (roads, _) = crate::build(&inputs);
+        let [deck] = roads.decks.as_slice() else { panic!("split at an ordinary way boundary") };
+        assert!((deck.height(P::ZERO) - 395.).abs() < 0.01);
+        for (p, h) in deck.line.iter().zip(&deck.heights) {
+            assert!((h - (395. + 0.01 * p.x)).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn a_layer_change_beyond_the_unit_cannot_flip_two_crossing_bores() {
+        let mut inputs = roads(&[
+            ("highway=trunk tunnel=yes layer=-2", &[[-500, 0], [500, 0]]),
+            ("highway=trunk_link tunnel=yes layer=-1", &[[0, -500], [0, 500]]),
+            ("highway=trunk_link tunnel=yes layer=-2", &[[0, -700], [0, -500]]),
+        ]);
+        inputs.terrain.heights.fill(600.);
+        for f in &inputs.features {
+            let Geometry::Line(nodes) = &f.geometry else { unreachable!() };
+            for &(node, p) in nodes {
+                let z = if f.id.number() == 1 { 463. + 0.02 * p.x } else { 446. };
+                inputs.deck_heights.insert((Structure::Tunnel, node), z);
+            }
+        }
+        let mut seam = vec![];
+        for _ in 0..2 {
+            let (roads, _) = crate::build(&inputs);
+            let [lower, upper] = [1, 2].map(|id| roads.decks.iter()
+                .find(|d| d.roads.iter().any(|&i| roads.roads[i].id.number() == id)).unwrap());
+            for p in [P::ZERO, P::new(2., 3.), P::new(-2., -3.)] {
+                assert!(lower.height(p) + lower.bore.depth() <= upper.height(p));
+            }
+            for deck in [upper, lower] {
+                for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+                    let grade = (h[1] - h[0]).abs() / w[0].distance(w[1]);
+                    assert!(grade < 0.12, "{grade}");
+                }
+            }
+            seam.push(upper.height(P::new(0., 90.)));
+            inputs.features.pop();
+        }
+        assert!((seam[0] - seam[1]).abs() < 0.001);
+    }
+
+    #[test]
     fn split_approach_continues_over_a_drop_at_the_abutment() {
         let mut inputs = roads(&[
             ("highway=motorway", &[[-100, 0], [-4, 0]]),
@@ -892,15 +1015,21 @@ mod tests {
     #[test]
     fn wide_bridge_and_exit_share_the_same_height_in_the_edge_blend() {
         let y = (fixture::town().frame.side / 2.).round() as i32 - 50;
-        let inputs = roads(&[
+        let mut inputs = roads(&[
             (BRIDGE, &[[-200, y], [0, y], [200, y]]),
             ("highway=motorway_link lanes=1 bridge=yes layer=1", &[[0, y], [120, y - 60]]),
             ("highway=secondary", &[[-90, y - 100], [-90, y + 100]]),
         ]);
-        let (roads, _) = crate::build(&inputs);
-        assert_eq!(roads.decks.len(), 2);
-        let p = P::new(0., y.into());
-        let step = roads.decks[0].height(p) - roads.decks[1].height(p);
-        assert!(step.abs() < 1e-6, "{step}");
+        for reference in [false, true] {
+            if reference {
+                let Geometry::Line(nodes) = &inputs.features[1].geometry else { unreachable!() };
+                for &(node, _) in nodes { inputs.deck_heights.insert((Structure::Bridge, node), 400.); }
+            }
+            let (roads, _) = crate::build(&inputs);
+            assert_eq!(roads.decks.len(), 2);
+            let p = P::new(0., y.into());
+            let step = roads.decks[0].height(p) - roads.decks[1].height(p);
+            assert!(step.abs() < 1e-6, "{reference} {step}");
+        }
     }
 }
