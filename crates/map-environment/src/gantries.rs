@@ -1,0 +1,388 @@
+//! Free-flow toll readers. Each mapped point belongs to a carriageway.
+//! A pair across a median shares a span, with both feet on the outer verges.
+use crate::tags::{hidden, length, one_of, yes};
+use map_core::geom::{self, Rows};
+use map_core::{Environment, Evidence, Feature, Geometry, Ground, Id, Inputs, Kind, Polygon, Road, Roads, Structure, P};
+
+/// In the unit's frame, looking along the direction of the first mapped
+/// approach. Elevations are absolute metres above sea level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TollGantry {
+    /// The smaller node id for a shared span.
+    pub id: Id,
+    pub left: P,
+    pub right: P,
+    /// Ground at the centres of the left and right posts, respectively.
+    pub foot: [f64; 2],
+    /// The lowest overhead part, including the readers.
+    pub underside: f64,
+    /// Lane centres on the beam axis, from left to right.
+    pub readers: Vec<P>,
+}
+
+// The support fits in a 36 cm radius. The beam and equipment reach 75 cm
+// along the road, up to 1.25 m above the underside. A 90 cm capsule about
+// the axis covers even the outside corners.
+const POST: f64 = 0.46;
+const BEAM: f64 = 0.9;
+
+#[derive(Clone, Copy)]
+struct Approach<'a> {
+    id: Id,
+    index: usize,
+    road: &'a Road,
+    at: P,
+    along: P,
+}
+
+fn open(f: &Feature) -> bool {
+    !hidden(f) && !one_of(f, "location", &["bridge", "tunnel"])
+        && !["bridge", "covered", "tunnel", "construction", "disused", "abandoned"].iter().any(|k| yes(f, k))
+        && !f.is("motor_vehicle", "no") && !f.is("access", "no")
+}
+
+/// Match the source node to its own way before projecting it. A motorway
+/// mapped along a lane divider may have moved by more than a metre.
+fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approach<'a>> {
+    if !f.is("highway", "toll_gantry") || f.evidence != Evidence::Mapped
+        || f.id != Id::new(Kind::OsmNode, f.id.number()) || !open(f) || yes(f, "barrier") { return None; }
+    let Geometry::Point(p) = f.geometry else { return None };
+    if !p.is_finite() || p.abs().max_element() > inputs.frame.side / 2. + 60. { return None; }
+    let m = inputs.frame.metre(p);
+    let mut ways = inputs.features.iter().filter(|way| {
+        matches!(&way.geometry, Geometry::Line(nodes) if way.tag("highway").is_some()
+            && nodes.iter().any(|&(id, q)| id == f.id.number() && p.distance(q) < 0.05 * m))
+    });
+    let way = ways.next()?;
+    if ways.next().is_some() || !open(way) { return None; }
+    let mut parts = roads.roads.iter().enumerate().filter(|(_, r)| r.id == way.id)
+        .filter_map(|(i, r)| {
+            let (s, d) = geom::project(&r.line, p);
+            let limit = if way.tag("placement").is_some() { r.width / 2. } else { 0.6 * m };
+            (d <= limit).then_some((i, r, s))
+        });
+    let (index, road, s) = parts.next()?;
+    if parts.next().is_some() || road.structure != Structure::Ground || road.layer != 0 || road.roundabout || road.unpaved
+        || !matches!(road.class.as_str(), "motorway" | "trunk" | "motorway_link" | "trunk_link")
+        || !(1..=6).contains(&road.lanes) || way.tag("lanes")?.trim().parse::<u32>().ok()? != road.lanes
+        || road.carriageway() != [road.width / 2., -road.width / 2.]
+        || !(2.7..=4.5).contains(&(road.width / (f64::from(road.lanes) * m)))
+        || roads.toll_tapers.contains_key(&index) { return None; }
+    let reach = 4. * m;
+    if s < reach || geom::length(&road.line) - s < reach { return None; }
+    let at = geom::at(&road.line, s)?.0;
+    let before = geom::at(&road.line, s - reach)?.0;
+    let after = geom::at(&road.line, s + reach)?.0;
+    let along = (after - before).try_normalize()?;
+    ((after - before).length() >= 1.998 * reach).then_some(Approach { id: f.id, index, road, at, along })
+}
+
+impl Approach<'_> {
+    /// The other carriageway must be directly opposite and on our left.
+    fn paired(self, other: Self, m: f64) -> bool {
+        if !self.road.oneway || !other.road.oneway || self.along.dot(other.along) > -0.996 { return false; }
+        let along = (self.along - other.along).normalize();
+        let offset = other.at - self.at;
+        let gap = along.perp_dot(offset) - (self.road.width + other.road.width) / 2.;
+        offset.dot(along).abs() <= 2. * m && (0. ..=10. * m).contains(&gap)
+    }
+}
+
+/// First edge of this carriageway, including its paved shoulder. The usual
+/// motorway rail stands 65 cm beyond the edge. Leave room behind it.
+fn post(pavement: &Rows, p: P, out: P, half: f64, m: f64) -> Option<P> {
+    if !pavement.contains(p) { return None; }
+    let limit = half + 5.1 * m;
+    let end = p + out * limit;
+    let edge = pavement.edges([p.min(end), p.max(end)]).filter_map(|[a, b]| {
+        let (u, v) = (out.perp_dot(a - p), out.perp_dot(b - p));
+        ((u > 0.) != (v > 0.)).then(|| out.dot(a.lerp(b, u / (u - v)) - p))
+    }).filter(|&d| d > 0.).reduce(f64::min)?;
+    if edge < half - 0.4 * m || edge > limit { return None; }
+    Some(p + out * (edge + 1.5 * m))
+}
+
+/// A centre segment with a circular margin. Also used for a single foot.
+/// Testing complete edges catches even a diagonal fence between the posts.
+#[derive(Clone, Copy)]
+struct Zone([P; 2], f64);
+
+impl Zone {
+    fn point(self, p: P) -> bool {
+        geom::project(&self.0, p).1 <= self.1
+    }
+
+    fn edge(self, c: P, d: P) -> bool {
+        let Self([a, b], gap) = self;
+        if !geom::overlaps([a.min(b) - gap, a.max(b) + gap], [c.min(d), c.max(d)]) { return false; }
+        let straddles = |a: P, b: P, c: P, d: P| (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) < 0.;
+        straddles(a, b, c, d) && straddles(c, d, a, b)
+            || self.point(c) || self.point(d) || geom::project(&[c, d], a).1 <= gap || geom::project(&[c, d], b).1 <= gap
+    }
+
+    fn area(self, area: &Polygon) -> bool {
+        let Self([a, b], gap) = self;
+        geom::overlaps([a.min(b) - gap, a.max(b) + gap], area.bounds()) && (area.contains(a)
+            || area.rings.iter().any(|r| (0..r.len()).any(|i| self.edge(r[i], r[(i + 1) % r.len()]))))
+    }
+
+    fn hits(self, f: &Feature) -> bool {
+        match &f.geometry {
+            Geometry::Point(p) => self.point(*p),
+            Geometry::Line(line) => line.windows(2).any(|w| self.edge(w[0].1, w[1].1)),
+            Geometry::Area(a) => self.area(a),
+        }
+    }
+}
+
+impl TollGantry {
+    fn beam(&self, extra: f64) -> Zone {
+        Zone([self.right, self.left], BEAM + extra)
+    }
+
+    fn posts(&self, extra: f64) -> [Zone; 2] {
+        [self.left, self.right].map(|p| Zone([p, p], POST + extra))
+    }
+
+    fn blocked(&self, f: &Feature) -> bool {
+        if f.is("highway", "toll_gantry") { return false; }
+        if f.is("barrier", "toll_booth") { return self.beam(20.).hits(f); }
+        if one_of(f, "natural", &["tree", "tree_row"]) || f.is("scan", "yes") {
+            return self.beam(length(f, "diameter_crown").unwrap_or(10.) / 2.).hits(f);
+        }
+        if yes(f, "building") || yes(f, "building:part") || yes(f, "bridge") || yes(f, "tunnel")
+            || yes(f, "covered") || yes(f, "power") || crate::is_noise_screen(f)
+            || one_of(f, "man_made", &["bridge", "gantry", "canopy", "tower", "mast"])
+            || one_of(f, "highway", &["street_lamp", "traffic_signals", "crossing"]) {
+            return self.beam(0.5).hits(f);
+        }
+        if yes(f, "barrier") {
+            let half = length(f, "width").unwrap_or(1.) / 2.;
+            if length(f, "height").is_some_and(|h| h >= 4.) { return self.beam(half).hits(f); }
+            return self.posts(half).into_iter().any(|z| z.hits(f));
+        }
+        if yes(f, "railway") || yes(f, "waterway") || f.is("natural", "water") || yes(f, "area:highway")
+            || one_of(f, "highway", &["footway", "cycleway", "path", "steps", "track", "pedestrian"]) {
+            return self.posts(length(f, "width").unwrap_or(4.) / 2.).into_iter().any(|z| z.hits(f));
+        }
+        false
+    }
+
+    /// Check the final positions of objects the sources alone cannot
+    /// locate, including shifted walls, inferred rails and planted trees.
+    pub fn clear(&self, environment: &Environment) -> bool {
+        let beam = self.beam(0.);
+        !environment.props.iter().any(|p| self.beam(p.width / 2.).point(p.at))
+            && !environment.buildings.iter().any(|b| beam.area(&b.polygon))
+            && !environment.platforms.iter().any(|p| beam.area(&p.polygon))
+            && !environment.barriers.iter().any(|b| {
+                let half = b.thickness / 2.;
+                b.line.windows(2).any(|w| self.posts(half).into_iter().any(|z| z.edge(w[0], w[1]))
+                    || (b.height >= 4. || !b.tops.is_empty()) && self.beam(half).edge(w[0], w[1]))
+            })
+            && !environment.wires.iter().any(|w| w.line.windows(2).any(|l| beam.edge(l[0], l[1])))
+    }
+}
+
+/// Ground is planar inside each triangle, so its highest point under the
+/// full depth of the equipment is one of the clipped vertices.
+fn underside(ground: &Ground, left: P, right: P, along: P, m: f64) -> Option<f64> {
+    let (u, v) = (along * (0.75 * m), along.perp() * (0.36 * m));
+    let [a, b, c, d] = [right - v - u, right - v + u, left + v + u, left + v - u];
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for tri in [[a, b, c], [a, c, d]] {
+        ground.cut(tri, |part| {
+            for &p in part {
+                let z = ground.at(p);
+                low = low.min(z);
+                high = high.max(z);
+            }
+        });
+    }
+    (high.is_finite() && high - low <= 2.).then_some(high + 5.6)
+}
+
+fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Approach, b: Option<Approach>) -> Option<TollGantry> {
+    let (centre, along) = b.map_or((a.at, a.along), |b| ((a.at + b.at) / 2., (a.along - b.along).normalize()));
+    let m = inputs.frame.metre(centre);
+    let across = along.perp();
+    // Intersect the lane axes with one transverse line. A slight stagger
+    // of the nodes must not pull the equipment out from under the beam.
+    let lane = |r: Approach, by: f64| {
+        let offset = r.along.perp_dot(r.at - centre) + by;
+        centre + across * (offset / along.dot(r.along))
+    };
+    let l = b.unwrap_or(a);
+    let left = post(pavement, lane(l, 0.), across, l.road.width / 2., m)?;
+    let right = post(pavement, lane(a, 0.), -across, a.road.width / 2., m)?;
+    if left.distance(right) > 42. * m { return None; }
+    let mut readers = vec![];
+    for r in [Some(a), b].into_iter().flatten() {
+        for k in 0..r.road.lanes {
+            let by = r.road.width * (0.5 - (f64::from(k) + 0.5) / f64::from(r.road.lanes));
+            let p = lane(r, by);
+            if !pavement.contains(p) { return None; }
+            readers.push(p);
+        }
+    }
+    readers.sort_by(|p, q| q.dot(across).total_cmp(&p.dot(across)));
+    let span = TollGantry {
+        id: a.id, left, right, readers, foot: [left, right].map(|p| ground.floor(p)),
+        underside: underside(ground, left, right, along, m)?,
+    };
+    for post in span.posts(0.) {
+        if [&roads.asphalt, &roads.sidewalk, &roads.island].iter().any(|shape| shape.0.iter().any(|p| post.area(p))) { return None; }
+    }
+    let beam = span.beam(0.);
+    if roads.decks.iter().any(|d| d.outline.0.iter().any(|p| beam.area(p)))
+        || ground.cuts.iter().any(|c| c.shape.0.iter().any(|p| beam.area(p))) { return None; }
+    for (i, road) in roads.roads.iter().enumerate() {
+        if i == a.index || b.is_some_and(|b| i == b.index) { continue; }
+        // No third carriageway, nor a post in a narrow median next to
+        // an opposite carriageway with no matching node.
+        let gap = road.width / 2. + if b.is_none() { 3. * m } else { 0. };
+        if road.line.windows(2).any(|w| span.beam(gap).edge(w[0], w[1])) { return None; }
+    }
+    for f in &inputs.features {
+        // Some countries also map the gantry itself as a transverse way.
+        if f.is("man_made", "gantry") && matches!(&f.geometry, Geometry::Line(line)
+            if line.iter().any(|n| n.0 == a.id.number()) && b.is_none_or(|b| line.iter().any(|n| n.0 == b.id.number()))) { continue; }
+        if span.blocked(f) { return None; }
+    }
+    Some(span)
+}
+
+/// Fit free-flow readers only at explicit, attached toll nodes. Keep a
+/// whole span wherever it can cross a unit edge. Tiles clip it afterwards.
+pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<TollGantry> {
+    let mut approaches: Vec<_> = inputs.features.iter().filter_map(|f| approach(inputs, roads, f)).collect();
+    if approaches.is_empty() { return vec![]; }
+    approaches.sort_by_key(|a| a.id);
+    let pavement = Rows::new(&roads.asphalt);
+    let mut out = vec![];
+    for &a in &approaches {
+        let m = inputs.frame.metre(a.at);
+        let mut opposite = approaches.iter().copied().filter(|&b| a.paired(b, m));
+        let b = opposite.next();
+        if b.is_some_and(|b| b.id < a.id) || opposite.next().is_some() { continue; }
+        let Some(span) = fit(inputs, roads, ground, &pavement, a, b) else { continue };
+        if out.iter().any(|other: &TollGantry| other.beam(2. * m).edge(span.left, span.right)) { continue; }
+        out.push(span);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_core::fixture;
+
+    const DIR: P = P::new(0.8, 0.6);
+
+    fn at(x: f64, y: f64) -> P {
+        P::new(30., -40.) + DIR * x + DIR.perp() * y
+    }
+
+    fn feature(n: u64, tags: &str, geometry: Geometry) -> Feature {
+        let kind = if matches!(geometry, Geometry::Point(_)) { Kind::OsmNode } else { Kind::OsmWay };
+        let tags = tags.split_whitespace().filter_map(|s| s.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
+        Feature { id: Id::new(kind, n), source: 0, evidence: Evidence::Mapped, geometry, tags }
+    }
+
+    fn motorway(pair: bool) -> Inputs {
+        let mut inputs = fixture::town();
+        inputs.features = vec![
+            feature(1, "highway=toll_gantry", Geometry::Point(at(0., 0.))),
+            feature(3, "highway=motorway lanes=2 oneway=yes toll=yes", Geometry::Line(vec![
+                (10, at(-120., 0.)), (1, at(0., 0.)), (11, at(120., 0.)),
+            ])),
+        ];
+        if pair {
+            inputs.features.insert(1, feature(2, "highway=toll_gantry", Geometry::Point(at(0.4, 12.))));
+            inputs.features.push(feature(4, "highway=motorway lanes=3 oneway=yes placement=right_of:1",
+                Geometry::Line(vec![(12, at(120., 12.)), (2, at(0.4, 12.)), (13, at(-120., 12.))])));
+        }
+        inputs
+    }
+
+    fn place(inputs: &Inputs) -> Vec<TollGantry> {
+        let (roads, ground) = map_roads::build(inputs);
+        toll_gantries(inputs, &roads, &ground)
+    }
+
+    #[test]
+    fn one_span_for_both_directions_with_readers_on_the_corrected_axes() {
+        let mut inputs = motorway(true);
+        inputs.features.push(feature(5, "man_made=gantry", Geometry::Line(vec![
+            (14, at(0., -8.)), (1, at(0., 0.)), (2, at(0.4, 12.)), (15, at(0.4, 24.)),
+        ])));
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let environment = crate::build(&inputs, &roads, &mut ground);
+        let spans = toll_gantries(&inputs, &roads, &ground);
+        let [span] = spans.as_slice() else { panic!("{spans:?}") };
+        assert!(span.clear(&environment));
+        assert_eq!(span.id, inputs.features[0].id);
+        assert!((span.left - span.right).normalize().dot(DIR.perp()) > 0.99999);
+        assert_eq!(span.readers.len(), 5);
+        for (&reader, y) in span.readers.iter().zip([17.625, 13.875, 10.125, 1.875, -1.875]) {
+            assert!(reader.distance(at(0.2, y)) < 0.02, "{reader:?} vs {y}");
+        }
+        for (p, z) in [span.left, span.right].into_iter().zip(span.foot) {
+            assert_eq!(z, ground.floor(p));
+            for a in 0..64 {
+                let q = p + P::from_angle(f64::from(a) * 0.1) * 0.36;
+                assert!(!roads.asphalt.contains(q) && !roads.island.contains(q));
+            }
+        }
+        for i in 0..=160 {
+            let p = span.left.lerp(span.right, f64::from(i) / 160.);
+            for side in [-0.75, 0., 0.75] {
+                assert!(span.underside - ground.floor(p + DIR * side) >= 5.59);
+            }
+        }
+    }
+
+    #[test]
+    fn an_attached_radio_reader_is_distinct_from_booths_fees_and_signs() {
+        assert_eq!(place(&motorway(false))[0].readers.len(), 2);
+        for tags in [
+            "toll=yes", "barrier=toll_booth", "man_made=gantry toll=yes", "highway=toll_gantry barrier=toll_booth",
+            "highway=toll_gantry tunnel=yes", "highway=toll_gantry covered=yes", "highway=toll_gantry disused=yes",
+        ] {
+            let mut inputs = motorway(false);
+            inputs.features[0] = feature(1, tags, Geometry::Point(at(0., 0.)));
+            assert!(place(&inputs).is_empty(), "{tags}");
+        }
+        let mut inputs = motorway(false);
+        inputs.features[0].id = Id::new(Kind::OsmNode, 8);
+        assert!(place(&inputs).is_empty());
+    }
+
+    #[test]
+    fn no_jumping_an_untagged_carriageway_or_standing_in_its_median() {
+        let mut inputs = motorway(true);
+        inputs.features.push(feature(5, "highway=service", Geometry::Line(vec![(24, at(-50., 6.)), (25, at(50., 6.))])));
+        assert!(place(&inputs).is_empty());
+        inputs.features.pop();
+        inputs.features.remove(1);
+        assert!(place(&inputs).is_empty());
+    }
+
+    #[test]
+    fn reject_obstacles_even_between_the_readers_or_at_the_edge_of_a_foot() {
+        let inputs = motorway(true);
+        let (roads, ground) = map_roads::build(&inputs);
+        let span = toll_gantries(&inputs, &roads, &ground).remove(0);
+        for (tags, geometry) in [
+            ("barrier=fence", Geometry::Line(vec![(24, span.left - DIR * 4.), (25, span.left + DIR * 4.)])),
+            ("natural=tree", Geometry::Point(span.right - DIR.perp())),
+            ("building=roof", Geometry::Area(Polygon::rectangle([at(0.2, 6.) - 0.1, at(0.2, 6.) + 0.1]))),
+            ("highway=footway bridge=yes", Geometry::Line(vec![(26, at(-8., 5.)), (27, at(10., 7.))])),
+            ("barrier=toll_booth", Geometry::Point(at(-12., 0.))),
+        ] {
+            let mut copy = inputs.clone();
+            copy.features.push(feature(7, tags, geometry));
+            assert!(toll_gantries(&copy, &roads, &ground).is_empty(), "{tags}");
+        }
+    }
+}

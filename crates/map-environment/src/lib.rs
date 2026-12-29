@@ -10,6 +10,7 @@ mod crowd;
 mod edges;
 mod fixtures;
 mod forecourt;
+mod gantries;
 mod garages;
 mod index;
 mod lamps;
@@ -21,6 +22,7 @@ mod terraces;
 mod tolls;
 mod wires;
 
+pub use gantries::{toll_gantries, TollGantry};
 pub use street::is_noise_screen;
 
 use crowd::Crowd;
