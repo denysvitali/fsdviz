@@ -260,7 +260,10 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, (track, road): (&Track, &Road),
             } else { lo += 0.22; }
             let span = half.min((hi - lo) * 0.5 - 0.25);
             if span < 0.65 { return false; }
-            let left = (v.left - offset(v.distance)).clamp(lo + span + 0.2, hi - span - 0.2);
+            // The paired bank is already registered to the photo. A row
+            // beside a bending median can leave the nominal lane axis.
+            let target = if taper.is_some() { v.left } else { v.left - offset(v.distance) };
+            let left = target.clamp(lo + span + 0.2, hi - span - 0.2);
             let vertex = |y: f64, by| track.at(gate + sign * (v.distance + v.rise * y.abs() + by), left + span * y);
             let polygon = Polygon::new(vec![vec![
                 vertex(-1., -0.32), vertex(0., -0.32), vertex(1., -0.32),

@@ -115,6 +115,54 @@ fn paved(photo: &Photo, a: P, b: P, m: f64) -> bool {
     neutral * 4 >= n && (neutral + yellow) * 3 >= 2 * n
 }
 
+/// In the middle of a yellow V there may be no bare asphalt left
+/// across a narrow gap. Allow a short interruption in the pavement
+/// test only over a bright painted surface with no vegetation or void.
+fn yellow(photo: &Photo, a: P, b: P) -> bool {
+    let n = (a.distance(b) / 0.4).ceil().max(3.) as u32;
+    let mut paint = 0;
+    for i in 0..n {
+        let Some([r, g, b]) = photo.at(a.lerp(b, (f64::from(i) + 0.5) / f64::from(n))) else { return false; };
+        if b < 102. || r < 132. || g > r + 4. || g < b - 8. || r - b > 94. { return false; }
+        if r > g && r - b > 24. && g - b > 12. { paint += 1; }
+    }
+    paint * 4 >= n
+}
+
+/// A one-lane link can turn away before the actual payment lanes
+/// separate. Extend only the inner edge, over visible pavement, up to
+/// the measured median. Keep the original width at the mapped junction.
+pub(super) fn median(photo: &Photo, centre: P, along: P, left: P, reach: f64, end: P) -> Option<P> {
+    let [start, last] = map_core::toll_photo::median(photo, centre, along)?;
+    let ahead = |p: P| (p - centre).dot(along);
+    let axis = centre + along * reach;
+    let stop = (ahead(end) - 6.).min(ahead(last));
+    let first = reach.max(ahead(start));
+    if stop - first < 3. { return None; }
+    let mut tip = None;
+    let mut gap = 0;
+    let n = (stop - first).ceil() as u32;
+    for i in 0..=n {
+        let d = first + (stop - first) * f64::from(i) / f64::from(n);
+        let p = axis.lerp(end, (d - reach) / (ahead(end) - reach));
+        let q = start.lerp(last, (d - ahead(start)) / (ahead(last) - ahead(start)));
+        let extra = (q - p).dot(left);
+        if extra < 0.4 { continue; }
+        if extra > 10. { break; }
+        let (a, b) = (p - left * 0.5, q - left * 0.2);
+        if !paved(photo, a, b, 1.) {
+            // One V and its edging can span three one-metre samples.
+            // Require neutral pavement again before moving the tip.
+            if gap >= 3 || !yellow(photo, a, b) { break; }
+            gap += 1;
+            continue;
+        }
+        gap = 0;
+        tip = Some(q);
+    }
+    tip.filter(|p| ahead(*p) >= reach + 3.)
+}
+
 fn joins(photo: &Photo, roof: &Polygon, fans: &[TollFan], m: f64) -> Vec<Polygon> {
     let mut rows: Vec<_> = fans.iter().filter(|f| roof.contains(f.centre)).collect();
     if rows.len() != 4 || rows.iter().any(|f| f.edges != map_core::TollEdges::Both) { return vec![]; }

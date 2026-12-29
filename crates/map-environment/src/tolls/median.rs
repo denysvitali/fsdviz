@@ -11,6 +11,7 @@ pub(super) struct Edge {
     pub road: u32,
     /// Straight lengths before and after a measured row with both end islands.
     pub reach: Option<[f64; 2]>,
+    pub divided: bool,
 }
 
 /// Cover the half-metre between successive samples including the base
@@ -78,8 +79,19 @@ pub(super) fn build(site: &mut Site, edges: &[Edge]) -> Vec<Barrier> {
             for sign in [-1., 1.] {
                 // Start beyond the islands and stop at the first side
                 // road, mapped barrier, crossing, or converging lane.
-                let point = |k| centre + along * (sign * m * f64::from(k) * 0.5);
+                let dir = along * sign;
+                let trace = if first.divided && second.divided {
+                    site.inputs.photo.as_ref().and_then(|photo| map_core::toll_photo::median(photo, centre, dir))
+                } else { None };
+                let start = centre + dir * (7. * m);
+                let straight = [start, centre + dir * (72. * m)];
+                let curve = trace.map(|[a, b]| [start, centre + dir * (20. * m), a, b]);
+                let path = curve.as_ref().map_or(straight.as_slice(), |line| line.as_slice());
+                let length = geom::length(path);
+                let station = |k| f64::from(k - 14) * 0.5 * m;
+                let point = |k| geom::at(path, station(k)).unwrap().0;
                 let Some(last) = (14..=144).take_while(|&k| {
+                    if station(k) > length + 1e-6 { return false; }
                     let p = point(k);
                     let inside = |axis: Axis, [before, after]: [f64; 2]| {
                         (-before..=after).contains(&(p - axis.centre).dot(axis.unit / m))
@@ -89,7 +101,11 @@ pub(super) fn build(site: &mut Site, edges: &[Edge]) -> Vec<Barrier> {
                     (!wide || site.roads.toll_slabs.contains(p)) && clear(site, &obstacles, &near, p, m, measured)
                 }).last() else { continue };
                 if last < 38 { continue; }
-                let line = vec![point(14), point(last)];
+                let mut line = vec![start];
+                for i in 1..path.len() - 1 {
+                    if geom::length(&path[..=i]) < station(last) - 0.1 * m { line.push(path[i]); }
+                }
+                line.push(point(last));
                 let (lat, lon) = site.inputs.frame.unproject(line[0]);
                 let id = Id::derived("toll_median", lat, lon);
                 let reserved = geom::stroke(&line, 0.7 * m, geom::Cap::Butt);

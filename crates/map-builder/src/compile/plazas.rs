@@ -452,6 +452,10 @@ fn a_likely_roof_without_booth_or_lane_tags_needs_both_approaches_in_the_photo()
 /// A three-lane entrance and five-lane exit. The outside is painted,
 /// with a raised median continuing beyond the seven island noses.
 fn divided(outer_lines: bool, median: bool, all_tips: bool) -> Inputs {
+    divided_with_surface(outer_lines, median, all_tips, |_, _| [121, 123, 125])
+}
+
+fn divided_with_surface(outer_lines: bool, median: bool, all_tips: bool, surface: impl Fn(f64, f64) -> [u8; 3]) -> Inputs {
     let mut inputs = compact(false, false);
     for link in inputs.features.iter_mut().filter(|w| w.is("highway", "motorway_link")) {
         link.tags.insert("lanes".into(), "1".into());
@@ -464,7 +468,7 @@ fn divided(outer_lines: bool, median: bool, all_tips: bool) -> Inputs {
             && (y - (y / 5.).round() * 5.).abs() < ((31. - d) * 0.11).min(0.9);
         let edge = (outer_lines || x > 0.) && d > 9. && (y.abs() - 19.25).abs() < 0.13;
         let rail = (median || x < 0.) && d > 28. && ((y + 5.).abs() - 0.8).abs() < 0.16;
-        if tip || edge || rail { [233, 236, 234] } else { [121, 123, 125] }
+        if tip || edge || rail { [233, 236, 234] } else { surface(x, y) }
     }).collect();
     inputs.photo = Some(Photo::new(1200, &pixels, P::new(600., 300.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
     inputs
@@ -492,6 +496,23 @@ fn a_divided_row_ends_at_paint_and_places_one_shared_median_island() {
         assert!((bank.pitch - 5.).abs() < 0.15);
         assert!(bank.centre.y * bank.along.x < 0.);
         clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 3.);
+    }
+}
+
+#[test]
+fn a_marked_median_keeps_the_approach_paved_past_yellow_paint_but_stops_at_a_verge() {
+    for (colour, paved) in [([227, 211, 157], true), ([75, 115, 51], false)] {
+        let inputs = divided_with_surface(true, true, true, |x, y| {
+            if (47. ..50.).contains(&x) && y < -5. { colour } else { [121, 123, 125] }
+        });
+        let (roads, _) = map_roads::build(&inputs);
+        let entry = roads.toll_fans.iter().find(|f| f.channels == 3).unwrap();
+        let beside = P::new(52., -6.);
+        assert_eq!(entry.apron.contains(beside), paved);
+        assert_eq!(roads.asphalt.contains(beside), paved);
+        // The other carriageway and the mapped end of the link stay put.
+        assert!(!entry.apron.contains(P::new(52., -4.)));
+        assert!(!entry.apron.contains(P::new(60., -6.)));
     }
 }
 
@@ -1028,12 +1049,12 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                 dividers.sort_unstable();
                 assert_eq!(dividers, (1..expected).collect::<Vec<_>>(), "{name} incomplete island tips");
             }
-            if fan.channels >= 4 {
-                let arrows = paint.paint.iter().filter(|p| p.kind == Marking::Arrow
-                    && p.material == Material::PaintYellow && p.evidence == Evidence::Detected
-                    && fan.apron.contains(p.polygon.centroid()));
-                assert!(arrows.count() >= 4, "{name} missing payment chevrons");
-            }
+            let arrows = paint.paint.iter().filter(|p| p.kind == Marking::Arrow
+                && p.material == Material::PaintYellow && p.evidence == Evidence::Detected
+                && fan.apron.contains(p.polygon.centroid()));
+            let expected_arrows = match fan.channels { 5 | 3 => 4, 4 => 9, _ => 0 };
+            assert_eq!(arrows.count(), expected_arrows, "{name} payment chevrons");
+
             assert!((fan.pitch - pitch).abs() < 0.15);
             counts.push(fan.channels);
         } else if name == "it/a1-napoli-nord" {

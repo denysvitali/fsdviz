@@ -241,9 +241,15 @@ pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     });
     let side = along.perp() * (width * 0.5 + if edges == TollEdges::Both { 0.9 } else { 0. });
     let [before, after] = approach.map(|d| along * d);
-    let apron = Polygon::new(vec![vec![
-        a, b, mid - before - side, mid + after - side, d, c, mid + after + side, mid - before + side,
-    ]]);
+    let mut ring = vec![a, b, mid - before - side, mid + after - side, d, c];
+    let median = |sign, reach, end| {
+        partner?;
+        super::paving::median(inputs.photo.as_ref()?, mid + side, along * sign, along.perp(), reach, end)
+    };
+    ring.extend(median(1., approach[1], c));
+    ring.extend([mid + after + side, mid - before + side]);
+    ring.extend(median(-1., approach[0], a));
+    let apron = Polygon::new(vec![ring]);
     for f in &inputs.features {
         match &f.geometry {
             Geometry::Point(p) if f.id != id && Some(f.id) != partner && f.is("barrier", "toll_booth") && apron.contains(*p) => return None,

@@ -104,26 +104,50 @@ impl Profile {
 // A lane stripe is bright in the middle. A raised median has a shaded
 // spine between two bright edges. Test the 16 m beyond the other noses.
 // Allow 1.6 m of initial offset and a bend of up to 0.2 m per metre.
-fn median(photo: &Photo, p: P, along: P) -> bool {
+fn marks(xs: &[Option<f32>]) -> bool {
+    let [Some(a), Some(l0), Some(l1), Some(mid), Some(r0), Some(r1), Some(b)]
+        = [xs[0], xs[4], xs[5], xs[8], xs[11], xs[12], xs[16]] else { return false };
+    let l = l0.max(l1);
+    let r = r0.max(r1);
+    l.min(r) > mid + 14. && l.max(r) > 177. && (l > a + 7. || r > b + 7.)
+}
+
+fn fit(photo: &Photo, p: P, along: P) -> Option<(P, P)> {
     let left = along.perp();
     let mut masks = [[false; 49]; 32];
     for (k, mask) in masks.iter_mut().enumerate() {
         let at = p + along * (31. + k as f64 * 0.5);
         let cross: Vec<_> = (-32..=32).map(|i| grey(photo, at + left * (f64::from(i) / SCALE))).collect();
-        for (hit, xs) in mask.iter_mut().zip(cross.windows(17)) {
-            let [Some(a), Some(l0), Some(l1), Some(mid), Some(r0), Some(r1), Some(b)]
-                = [xs[0], xs[4], xs[5], xs[8], xs[11], xs[12], xs[16]] else { continue };
-            let l = l0.max(l1);
-            let r = r0.max(r1);
-            *hit = l.min(r) > mid + 14. && l.max(r) > 177. && (l > a + 7. || r > b + 7.);
+        for (hit, xs) in mask.iter_mut().zip(cross.windows(17)) { *hit = marks(xs); }
+    }
+    let mut best = (0, i32::MIN, 0, 0);
+    for offset in -8_i32..=8 {
+        for slope in -10_i32..=10 {
+            let count = masks.iter().enumerate().filter(|(k, mask)| {
+                let i = 24 + offset + (f64::from(slope) * 0.05 * *k as f64).round() as i32;
+                mask[i as usize]
+            }).count();
+            best = best.max((count, -offset.abs() - slope.abs(), offset, slope));
         }
     }
-    (-8..=8).any(|offset| (-10..=10).any(|slope| {
-        masks.iter().enumerate().filter(|(k, mask)| {
-            let i = 24 + offset + (f64::from(slope) * 0.05 * *k as f64).round() as i32;
-            mask[i as usize]
-        }).count() >= 20
-    }))
+    let (hits, _, offset, slope) = best;
+    (hits >= 20).then_some((p + along * 31. + left * (f64::from(offset) / SCALE),
+                            along + left * (f64::from(slope) * 0.02)))
+}
+
+/// Near and far points of the divider outside a confirmed toll bank.
+/// Follow the fitted direction only while both rims remain visible.
+/// Allow short gaps at shadows or a sign on the divider.
+pub fn median(photo: &Photo, p: P, along: P) -> Option<[P; 2]> {
+    let (start, dir) = fit(photo, p, along)?;
+    let mut last = 0;
+    for i in 0..=58 {
+        let at = start + dir * (f64::from(i) * 0.5);
+        let cross: Vec<_> = (-10..=10).map(|k| grey(photo, at + along.perp() * (f64::from(k) / SCALE))).collect();
+        if cross.windows(17).any(marks) { last = i; }
+        if i >= 32 && i - last >= 5 { break; }
+    }
+    (last >= 20).then_some([start, start + dir * (f64::from(last) * 0.5)])
 }
 
 pub(super) fn divided(photo: &Photo, roof: &Polygon, ways: [(P, P); 2], origin: P, along: P, gap: f64) -> Option<[Channels; 2]> {
@@ -141,7 +165,7 @@ pub(super) fn divided(photo: &Photo, roof: &Polygon, ways: [(P, P); 2], origin: 
             let axis = (along + along.perp() * (shift / 42.)).normalize();
             for k in 2..=n - 2 {
                 let split = origin + along.perp() * (start + pitch * f64::from(k));
-                if !median(photo, split, -axis) || !median(photo, split, axis) { continue; }
+                if fit(photo, split, -axis).is_none() || fit(photo, split, axis).is_none() { continue; }
                 let banks = [(k, axis), (n - k, -axis)].map(|(count, along)| {
                     let centre = split - along.perp() * (pitch * f64::from(count) * 0.5);
                     Channels { centre, along, count, pitch }

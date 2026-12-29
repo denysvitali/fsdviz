@@ -677,7 +677,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         let Some(roof) = roof else { continue };
         if road.oneway && (channels >= 3 || edge == map_core::TollEdges::Median) && path.is_some() {
             edges.push(median::Edge { roof: roof.index, axis: axis.offset(half), road: i,
-                reach: fan.filter(|_| ends).map(|f| f.approach) });
+                reach: fan.filter(|_| ends).map(|f| f.approach), divided: edge == map_core::TollEdges::Median });
         }
         let mut parts = Parts { out: &mut out, id: roof.building.id };
         if trimmed.insert(roof.index) { roof.trim(site, &mut parts, metre); }

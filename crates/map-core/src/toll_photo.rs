@@ -6,6 +6,7 @@
 mod curbs;
 mod rows;
 mod shared;
+pub use curbs::median;
 pub use shared::shared;
 pub use rows::{islands, paired, single_approaches, Channels, Pair};
 
