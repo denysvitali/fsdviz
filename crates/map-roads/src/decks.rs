@@ -1208,7 +1208,14 @@ impl<'a> Decks<'a> {
                         let (mine, theirs) = (self.sign(c), self.sign(o));
                         if mine < theirs || mine == theirs && o > c { continue; }
                     }
-                    let near = Shape(whole[c][0].and(&whole[o][0]).0.into_iter().filter(|p| p.contains(at) || p.rings[0].iter().any(|q| q.distance(at) < 6.)).collect());
+                    let near = Shape(whole[c][0].and(&whole[o][0]).0.into_iter().filter(|p| {
+                        // A wide mouth can have both corners far from the
+                        // node, with the node right on its rounded edge.
+                        let ring = &p.rings[0];
+                        p.contains(at) || ring.iter().enumerate().any(|(i, &a)| {
+                            a.distance(at) < 6. || geom::project(&[a, ring[(i + 1) % ring.len()]], at).1 < 0.001
+                        })
+                    }).collect());
                     if !near.is_empty() {
                         out[c] = [out[c][0].minus(&near), out[c][1].minus(&near)];
                         // The mouth has no parapet.

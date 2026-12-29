@@ -24,17 +24,30 @@ fn a_bridge_paves_both_sides_of_the_bend_at_a_square_portal() {
     use super::tests::roads;
     use map_core::P;
 
-    for y in [-8, 8] {
-        let bridge = ("highway=motorway bridge=yes layer=1 lanes=2 width=8", &[[-120, y], [0, 0]][..]);
-        let tunnel = ("highway=motorway tunnel=yes layer=-1 lanes=2 width=8", &[[0, 0], [120, 0]][..]);
-        for ways in [[bridge, tunnel], [tunnel, bridge]] {
-            let (roads, _) = crate::build(&roads(&ways));
-            let deck = |kind| roads.decks.iter().find(|d| d.structure == kind).unwrap();
-            for side in -7..=7 {
-                for (kind, x) in [(Structure::Bridge, -0.02), (Structure::Tunnel, 0.02)] {
-                    let p = P::new(x, f64::from(side) / 2.);
-                    let d = deck(kind);
-                    assert!(d.outline.contains(p) && d.asphalt.contains(p), "{kind:?} at {p}");
+    // The middle of a wide cap is on its boundary, so a point-in-polygon
+    // check alone can give different results in the two orientations.
+    for (lanes, width) in [(2, 8), (3, 12)] {
+        let road = format!("highway=motorway lanes={lanes} width={width}");
+        let span = format!("{road} bridge=yes layer=1");
+        let bore = format!("{road} tunnel=yes layer=-1");
+        for (x, y) in [(-120_i32, -8), (-120, 8), (120, -8), (120, 8)] {
+            let bridge = (span.as_str(), &[[-x, y], [0, 0]][..]);
+            let tunnel = (bore.as_str(), &[[0, 0], [x, 0]][..]);
+            for ways in [[bridge, tunnel], [tunnel, bridge]] {
+                let (network, _) = crate::build(&roads(&ways));
+                let deck = |kind| network.decks.iter().find(|d| d.structure == kind).unwrap();
+                let paved = |kind, p| deck(kind).outline.contains(p) && deck(kind).asphalt.contains(p);
+                // Smoothing turns the first segment away from the mapped axis.
+                let mouth = &deck(Structure::Tunnel).line;
+                let into = (mouth[1] - mouth[0]).normalize();
+                for side in 1 - width..width {
+                    let offset = f64::from(side) / 2.;
+                    for (kind, step) in [(Structure::Bridge, -0.02), (Structure::Tunnel, 0.02)] {
+                        let p = P::new(step * f64::from(x.signum()), offset);
+                        assert!(paved(Structure::Bridge, p) || paved(Structure::Tunnel, p), "gap at {p}");
+                        let face = mouth[0] + into * step + into.perp() * offset;
+                        assert!(paved(kind, face), "{kind:?} at {face}, {x} {y} {width}");
+                    }
                 }
             }
         }
