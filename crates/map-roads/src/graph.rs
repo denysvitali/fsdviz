@@ -156,6 +156,7 @@ pub fn build(inputs: &Inputs) -> Network {
     crossovers(inputs, &mut net);
     recesses(inputs, &mut net);
     bores(&mut net, &known);
+    narrow_bores(&mut net);
     bridge_crossings(inputs, &mut net);
     survey(inputs, &mut net);
     room(inputs, &mut net);
@@ -363,6 +364,51 @@ fn bores(net: &mut Network, known: &[bool]) {
         Some((i, Road { lanes, forward, width: from.width - strips(from) + strips(me), ..me.clone() }))
     }).collect();
     for (i, road) in found { net.roads[i] = road; }
+}
+
+/// Short stretches widen at tunnel exits. The normal lane width can
+/// extend the fourth lane into traffic going the other way. Reserve a
+/// strip of lining along a sustained overlap, keeping measured widths.
+fn narrow_bores(net: &mut Network) {
+    let main = |r: &Road| r.structure == Structure::Tunnel && r.oneway && matches!(r.class.as_str(), "motorway" | "trunk");
+    // Only use a complete section and neighbours visible to either unit.
+    let inferred = |r: &Road| r.lanes >= 4 && r.width_evidence == Evidence::Inferred
+        && geom::length(&r.line) < WHOLE * net.frame.metre(r.line[0]);
+    if !net.roads.iter().any(|r| main(r) && inferred(r)) { return; }
+    let others = Index::new(net.roads.iter().map(|r| if main(r) { r.line.as_slice() } else { &[] }));
+    let mut widths = vec![];
+    for (i, r) in net.roads.iter().enumerate() {
+        if !main(r) || !inferred(r) { continue; }
+        let m = net.frame.metre(r.line[0]);
+        let mut width = r.width;
+        let mut run = [r.width; 3];
+        let steps = (geom::length(&r.line) / (4. * m)).floor() as usize;
+        for k in 0..steps {
+            let Some((p, dir)) = geom::at(&r.line, (4. * k as f64 + 2.) * m) else { continue };
+            let mut allowed = r.width;
+            for hit in others.near(p, 24. * m) {
+                let other = &net.roads[hit.line];
+                // The two directions may change layer at different
+                // points. Stacked bores have too little lateral offset.
+                if i == hit.line || r.layer.abs_diff(other.layer) > 1 || hit.along.dot(dir) > -0.94 { continue; }
+                let side = (hit.at - p).perp_dot(dir).abs();
+                let half = (r.width + other.width) / 2.;
+                if side < 0.85 * half || side < 0.98 * hit.distance { continue; }
+                let shortage = (half + 0.8 * m - side).max(0.);
+                // A width adjustment frees half as much space along
+                // this edge. Share the loss in proportion to the widths
+                // when both sides can give up some room.
+                let share = if inferred(other) { r.width / half } else { 2. };
+                allowed = allowed.min(r.width - shortage * share);
+            }
+            // Three consecutive stations rule out a single kink.
+            run[k % 3] = allowed;
+            width = width.min(run.into_iter().fold(0., f64::max));
+        }
+        let width = width.max(3.15 * m * f64::from(r.lanes));
+        if width < r.width { widths.push((i, width)); }
+    }
+    for (i, width) in widths { net.roads[i].width = width; }
 }
 
 /// Of the circle through three points, at the middle one.

@@ -806,7 +806,27 @@ impl<'a> Decks<'a> {
         for c in 1..shapes.len() {
             for o in 0..c {
                 let shared = shapes[c][0].and(&shapes[o][0]);
-                let level = Shape(shared.0.into_iter().filter(|s| { let p = s.centroid(); (height(c, p) - height(o, p)).abs() < 1.5 }).collect());
+                let level = Shape(shared.0.into_iter().filter(|s| {
+                    let p = s.centroid();
+                    let difference = height(c, p) - height(o, p);
+                    let gap = difference.abs();
+                    if gap < 1.5 { return true; }
+                    // In neighbouring bores even a wall starting a few
+                    // metres higher can cut through the other bore. Keep
+                    // the outlines independent at crossings and where
+                    // the lower roof fits entirely under the upper road.
+                    let lower = if difference < 0. { c } else { o };
+                    if self.sign(c) > 0. || self.sign(o) > 0. || gap >= self.bores[lower].depth() { return false; }
+                    let outside = |i: usize| {
+                        let chain = &self.chains[i];
+                        let (x, d) = geom::project(&chain.line, p);
+                        let k = chain.stations.partition_point(|&t| t < x).saturating_sub(1).min(chain.line.len() - 2);
+                        let road = &self.net.roads[chain.road_at(k)];
+                        if !road.oneway || d < road.width * 0.3 { return None; }
+                        Some((chain.line[k + 1] - chain.line[k]).normalize_or_zero())
+                    };
+                    if let (Some(a), Some(b)) = (outside(c), outside(o)) { a.dot(b).abs() > 0.94 } else { false }
+                }).collect());
                 if level.is_empty() { continue; }
                 let kept = shapes[c][1].minus(&shapes[o][1]);
                 let mut mine = level.and(&kept);

@@ -1927,3 +1927,38 @@ fn the_lanes_of_a_shallow_fork_share_one_height_until_the_decks_separate() {
         }
     }
 }
+
+#[test]
+fn leave_the_wall_between_four_lane_tunnels_outside_the_asphalt() {
+    for fixed in ["", "width=15"] {
+        let mut place = Place::new(flat);
+        place.way("highway=motorway tunnel=yes lanes=4", &[[-75., 0.], [75., 0.]])
+            .way(&format!("highway=motorway tunnel=yes layer=-2 lanes=4 {fixed}"), &[[75., 14.7], [-75., 14.7]]);
+        let (roads, ground) = place.build();
+        check(&roads, &ground);
+        let widths = roads.roads.iter().map(|r| r.width).collect::<Vec<_>>();
+        assert!(widths.iter().sum::<f64>() / 2. < 14.2, "{widths:?}");
+        if !fixed.is_empty() { assert!((widths[1] - 15.).abs() < 0.01); }
+        for r in &roads.roads {
+            assert_eq!(r.lanes, 4);
+            assert!(r.width >= 12.5);
+        }
+    }
+}
+
+#[test]
+fn parallel_tunnel_linings_must_stay_apart_even_with_different_floor_heights() {
+    let mut place = Place::new(|p| 400. + 0.4 * p.y + (60. - p.x.abs()).max(0.) * 0.5);
+    place.way("highway=motorway tunnel=yes lanes=2", &[[-130., 0.], [130., 0.]])
+        .way("highway=motorway tunnel=yes lanes=2", &[[130., 8.5], [-130., 8.5]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    let (a, b) = (&roads.decks[0], &roads.decks[1]);
+    let gap = (a.height(P::ZERO) - b.height(P::ZERO)).abs();
+    assert!((2.5..4.3).contains(&gap), "gap {gap}");
+    assert!(a.outline.and(&b.outline).area() < 0.01, "overlapping lining");
+    for d in [a, b] {
+        let p = d.line[0];
+        for y in [-3.7, 3.7] { assert!(d.asphalt.contains(P::new(0., p.y + y))); }
+    }
+}
