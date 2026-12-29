@@ -12,6 +12,9 @@ use map_core::{geom, Cut, Frame, Ground, Inputs, Shape, Structure, Terrain, P};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
+mod highway;
+use highway::Run;
+
 /// Smoothing length, applied twice, metres.
 const SMOOTH: f64 = 8.;
 /// Distance between samples along a road.
@@ -50,6 +53,7 @@ struct Sample {
     weight: f64,
     /// Who keeps its level where the grid can't do justice to two roads.
     priority: f64,
+    highway: bool,
     mainline: bool,
     /// Neighbours along the same or the continuing road.
     pair: Option<[(usize, f64); 2]>,
@@ -63,6 +67,7 @@ struct Sample {
 pub struct Profile {
     samples: Vec<Sample>,
     links: Vec<Vec<(usize, f64)>>,
+    runs: Vec<Run>,
     /// Samples of each road, along it.
     roads: Vec<Vec<usize>>,
     nodes: BTreeMap<u64, usize>,
@@ -90,10 +95,12 @@ struct Sunk {
 impl Profile {
     pub fn new(net: &Network, inputs: &Inputs, bare: &Ground) -> Self {
         let height = |p: P| inputs.terrain.at(p).unwrap_or_else(|| bare.at(p));
-        let mut it = Self { samples: vec![], links: vec![], roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![], terrain: inputs.terrain.clone(), frame: inputs.frame };
+        let mut it = Self { samples: vec![], links: vec![], runs: vec![], roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![], terrain: inputs.terrain.clone(), frame: inputs.frame };
         for (i, road) in net.roads.iter().enumerate() {
             if road.structure != Structure::Ground { continue; }
             let half = road.width / 2.;
+            let highway = matches!(tags::kind(&road.class), "motorway" | "trunk");
+            let mainline = matches!(road.class.as_str(), "motorway" | "trunk");
             let reach = half + road.left.sidewalk.max(road.right.sidewalk);
             let priority = match tags::rank(&road.class) { r if r <= tags::rank("tertiary_link") => 1., r if r <= tags::rank("residential") => 0.4, _ => 0.05 };
             let mut points: Vec<(P, P)> = vec![];
@@ -111,7 +118,7 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, mainline: false, pair: None, head: None, portal: false });
+                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -119,9 +126,14 @@ impl Profile {
                 it.samples[id].half = it.samples[id].half.max(half);
                 it.samples[id].reach = it.samples[id].reach.max(reach);
                 it.samples[id].priority = it.samples[id].priority.max(priority);
-                it.samples[id].mainline |= matches!(road.class.as_str(), "motorway" | "trunk");
+                it.samples[id].mainline |= mainline;
+                it.samples[id].highway |= highway;
                 if let Some(&before) = it.roads[i].last() {
                     let d = it.apart(before, id);
+                    if highway {
+                        let limit = d * if mainline { 0.07 } else { 0.085 };
+                        it.runs.push(Run { a: before, b: id, limit });
+                    }
                     it.links[before].push((id, d));
                     it.links[id].push((before, d));
                     it.samples[before].weight += d / 2.;
@@ -274,6 +286,7 @@ impl Profile {
                 if change < 1e-6 { break; }
             }
         }
+        self.limit_grades(&mut out);
         out
     }
 
@@ -350,6 +363,19 @@ impl Profile {
             }
         }
         for i in self.spread(&last, SHARED + STEP).into_keys() { sunk.apart[i] = false; }
+        // A cut borrows the ground's triangles at its ends. Allow the
+        // neighbouring highway to shape them even when its samples are in
+        // a different cut. Leave roads on distinct levels independent.
+        for &(i, _) in &last {
+            let s = &self.samples[i];
+            for j in index.within(s.at, SHARED * s.metre + widest) {
+                let other = &self.samples[j];
+                if (s.highway || other.highway) && other.priority >= 1. && (levels[i] - levels[j]).abs() < DROP
+                    && s.at.distance(other.at) < SHARED * s.metre + other.half {
+                    sunk.apart[j] = false;
+                }
+            }
+        }
         let mut banks = vec![];
         for i in (0..n).filter(|&i| sunk.apart[i]) {
             let s = &self.samples[i];
@@ -567,6 +593,9 @@ impl Profile {
                 for off in [-1., 0., 1.] { points.push(((a.at + b.at) / 2. + side * off, (levels[w[0]] + levels[w[1]]) / 2., a.priority.min(b.priority))); }
             }
         }
+        for (i, s) in self.samples.iter().enumerate() {
+            if s.highway && mine(i) { points.push((s.at, levels[i], 4.)); }
+        }
         let corners: Vec<[(usize, f64); 3]> = points.iter().map(|p| ground.corners(p.0)).collect();
         let mut sums = vec![(0., 0.); ground.heights.len()];
         for _ in 0..8 {
@@ -585,6 +614,7 @@ impl Profile {
             // What a bank's triangle has beyond the nodes in work.
             for c in corners.iter().flatten() { sums[c.0] = (0., 0.); }
         }
+        self.fit_grades(ground, levels, mine);
     }
 }
 

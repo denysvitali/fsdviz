@@ -1199,3 +1199,20 @@ fn a_service_spur_does_not_raise_the_last_piece_of_a_motorway_tunnel() {
     assert!(rise < 0.6, "six metre bore rises {rise:.3} m");
     assert!(throat.heights[0] < 397.);
 }
+
+#[test]
+fn a_short_ridge_does_not_make_a_motorway_or_its_link_follow_the_dem() {
+    for class in ["motorway", "motorway_link"] {
+        let mut place = Place::new(|p| 400. + 8. * (1. - (p.x / 23.).abs()).max(0.));
+        let tags = format!("highway={class} lanes=2");
+        place.way(&tags, &[[-150., 0.], [-17., 0.]])
+            .way(&tags, &[[-17., 0.], [0., 0.]])
+            .way(&tags, &[[0., 0.], [140., 0.]]);
+        let (_, ground) = place.build();
+        for x in -80..80 {
+            let p = P::new(f64::from(x), 0.);
+            let rise = (ground.floor(p) - ground.floor(p + P::X)).abs();
+            assert!(rise < 0.13, "{class} at {x} m rises {rise:.3}");
+        }
+    }
+}
