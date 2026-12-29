@@ -423,6 +423,12 @@ pub fn hood(deck: &Deck, surface: &Surface) -> Shape {
     Shape::union(open).and(&deck.outline)
 }
 
+/// The bank and its retaining face must both finish below a bridge,
+/// including the raised kerb of a lower street.
+pub fn bank_limit(deck: &Deck, p: P) -> f64 {
+    deck.height(p) - map_core::RAISED - 0.03
+}
+
 fn split(cuts: &mut Vec<P>, start: P, p: P) {
     if cuts.iter().any(|q| q.distance(p) < 0.001) { return; }
     let i = cuts.partition_point(|q| q.distance_squared(start) < p.distance_squared(start));
@@ -495,15 +501,26 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     // Under a roofed bridge the parapet of a lower street
                     // cut would rise through the lanes. Keep its wall.
                     let level = |d: &Deck| (cut.at(ground, middle).max(bank(middle)) - d.height(middle)).abs() < 1.;
-                    let landing = bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d))
-                        || covered.iter().any(|(d, part, _)| part.contains(middle) && level(d));
+                    let shelter = covered.iter().find(|(d, part, _)| {
+                        if !part.contains(middle) { return false; }
+                        // A steep bank can stand well above the deck at
+                        // one end, while the cut runs entirely below.
+                        level(d) || other.is_none() && (0..2).any(|k| {
+                            let road = d.height(w[k]);
+                            floor[k] < road - SLAB && high[k] > road - 1.
+                        })
+                    });
+                    let landing = shelter.is_some() || bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d));
                     let lip = if landing { [0.; 2] } else {
                         [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET)
                     };
                     let some = lip[0] + lip[1] > 0.02;
                     let concrete = mesh(meshes, Material::Concrete);
                     if step > 0. {
-                        let high = high.map(|h| h + theirs);
+                        let high = [0, 1].map(|k| {
+                            let h = shelter.map_or(high[k], |(d, _, _)| high[k].min(bank_limit(d, w[k])));
+                            h + theirs
+                        });
                         wall(concrete, local, [w[1], w[0]], [low[1], low[0]], [high[1].max(low[1]) + lip[1], high[0].max(low[0]) + lip[0]], 0);
                         if some { coping(concrete, local, [w[1], w[0]], out * THICK, [high[1].max(low[1]), high[0].max(low[0])], [lip[1], lip[0]]); }
                     } else {

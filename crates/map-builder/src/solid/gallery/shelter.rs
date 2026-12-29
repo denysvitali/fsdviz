@@ -1,5 +1,5 @@
 //! Roofs carried by the existing road or bridge, above the ground.
-use super::{columns, faces, geom, mesh, Bore, Builder, Deck, Frame, Local, Material, Member, Meshes, Polygon, Roads, Shape, BAY, COLUMN, PARAPET, P};
+use super::{columns, faces, geom, mesh, stations, Bore, Builder, Deck, Frame, Local, Material, Member, Meshes, Polygon, Roads, Shape, Strip, Surface, BAY, COLUMN, PARAPET, P};
 use glam::DVec3;
 use map_core::{Ground, Model, Prop, Structure};
 use map_roads::{Shelter, ShelterSection};
@@ -13,6 +13,7 @@ const BEAM: f64 = 0.42;
 #[derive(Default)]
 pub struct Shelters {
     spans: Vec<Span>,
+    grade: geom::Rows,
 }
 
 struct Span {
@@ -27,17 +28,18 @@ fn inward(s: ShelterSection) -> P {
     (s.wall - s.open).normalize_or_zero()
 }
 
+fn strips(run: &Shelter) -> impl Iterator<Item = Polygon> + '_ {
+    run.sections.windows(2).map(|w| {
+        let [a, b] = [w[0], w[1]];
+        let [u, v] = [a, b].map(|s| inward(s) * 0.3);
+        Polygon::quad([a.open - u, b.open - v, b.wall + v, a.wall + u])
+    })
+}
+
 /// Keep the rail outside the part where the parapet or wall takes its place.
 pub(super) fn covered(shelters: &[Shelter], deck: &Deck) -> Shape {
-    let mut strips = vec![];
-    for run in shelters.iter().filter(|s| deck.roads.contains(&s.road)) {
-        for w in run.sections.windows(2) {
-            let [a, b] = [w[0], w[1]];
-            let [u, v] = [a, b].map(|s| inward(s) * 0.3);
-            strips.push(Polygon::quad([a.open - u, b.open - v, b.wall + v, a.wall + u]));
-        }
-    }
-    Shape::union(strips)
+    if shelters.is_empty() { return Shape::default(); }
+    Shape::union(shelters.iter().filter(|s| deck.roads.contains(&s.road)).flat_map(strips))
 }
 
 /// Work in one direction, with the opening on the right, so a change
@@ -103,6 +105,7 @@ fn portal(s: ShelterSection, at: P, sign: f64, roads: &Roads, ground: &Ground) -
 
 impl Shelters {
     pub fn new(shelters: &[Shelter], roads: &Roads, frame: &Frame, ground: &Ground) -> Self {
+        if shelters.is_empty() { return Self::default(); }
         let mut spans = vec![];
         let runs: Vec<_> = shelters.iter().filter(|s| s.sections.len() >= 2).map(|s| Run::new(s, roads, frame)).collect();
         let mut nodes = BTreeMap::<_, Vec<_>>::new();
@@ -143,12 +146,35 @@ impl Shelters {
                 spans.push(Span::new([w[0], w[1]], ends, run.pitch, (!run.bridge).then_some(ground)));
             }
         }
-        Self { spans }
+        // Include the shoulder and the nearest approach vertices of
+        // the simplified pavement. Bridges carry their own road.
+        let grade = shelters.iter().filter(|s| roads.roads[s.road].structure == Structure::Ground);
+        let grade = geom::Rows::new(&Shape::union(grade.flat_map(strips)).buffer(ground.step / 2.));
+        Self { spans, grade }
+    }
+
+    pub fn on_grade(&self, p: P) -> bool {
+        !self.spans.is_empty() && self.grade.contains(p)
+    }
+
+    // The two coarse samples either side of a narrow shelf may both
+    // be on the hillside. Don't stretch a vertical skirt across it.
+    pub fn split_skirt(&self, surface: &Surface, [a, b]: [P; 2], points: &mut Vec<P>) {
+        if surface.stride == 1 || self.spans.is_empty() { return; }
+        let fine = Surface { stride: 1, ..*surface };
+        for p in stations(&fine, a, b) {
+            if self.grade.contains(p) { crate::solid::split(points, a, p); }
+        }
     }
 
     pub fn draw(&self, meshes: &mut Meshes, local: &Local) {
+        if self.spans.is_empty() { return; }
+        // A support is barely two overview steps wide. Keep the
+        // horizontal precision and the owner of each clipped piece.
+        let part = local.part((local.rim[0] + local.rim[1]) / 2.);
+        let fine = Local { grain: [1., local.grain[1]], ..*local };
         for span in &self.spans {
-            if geom::overlaps(local.rim, span.bounds) { span.draw(meshes, local); }
+            if geom::overlaps(local.rim, span.bounds) { span.draw(meshes, &fine, part); }
         }
     }
 
@@ -158,10 +184,13 @@ impl Shelters {
         if !matches!(prop.model, Model::Lamp | Model::LampSuspended | Model::Lantern | Model::LampWall) { return Some(prop.height); }
         for span in &self.spans {
             if !geom::overlaps(span.bounds, [prop.at; 2]) { continue; }
-            let Some(ceiling) = span.ceiling(prop.at) else { continue; };
+            let inside = span.ceiling(prop.at, HALF);
+            let Some(ceiling) = inside.or_else(|| span.ceiling(prop.at, -HALF)) else { continue; };
             let h = ceiling - foot;
             let lower = span.sections.iter().map(|s| s.open_z.min(s.wall_z)).fold(f64::INFINITY, f64::min);
             if h < 2. || foot < lower - 2. { continue; }
+            // A fixture inside a wall or beam has no room on this level.
+            inside?;
             if prop.model == Model::LampSuspended { return Some(h - 0.02); }
             if prop.height > h - 0.15 { return None; }
         }
@@ -183,34 +212,41 @@ impl Span {
         Self { sections, ends, pitch, bounds: [lo - HALF, hi + HALF], feet }
     }
 
-    fn ceiling(&self, p: P) -> Option<f64> {
-        let [[a, d], [b, c]] = self.sections.map(|s| {
-            let inset = inward(s) * HALF;
-            [(s.open - inset).extend(s.ceiling), (s.wall + inset).extend(s.ceiling)]
+    fn slab(&self, inset: f64) -> [DVec3; 4] {
+        let [[a, b], [d, c]] = self.sections.map(|s| {
+            let u = inward(s) * inset;
+            [(s.open + u).extend(s.ceiling), (s.wall - u).extend(s.ceiling)]
         });
+        [a, b, c, d]
+    }
+
+    // Use exactly the same two triangles as the underside. The
+    // diagonal matters when the road changes width on a grade.
+    fn ceiling(&self, p: P, inset: f64) -> Option<f64> {
+        let [a, b, c, d] = self.slab(inset);
         for (q, r) in [(b, c), (c, d)] {
             let [u, v] = [q, r].map(|q| (q - a).truncate());
             let det = u.perp_dot(v);
             if det.abs() < 1e-9 { continue; }
             let w = p - a.truncate();
             let (i, j) = (w.perp_dot(v) / det, u.perp_dot(w) / det);
-            if i >= 0. && j >= 0. && i + j <= 1. { return Some(a.z + i * (q.z - a.z) + j * (r.z - a.z)); }
+            if i >= -1e-9 && j >= -1e-9 && i + j <= 1. + 1e-9 { return Some(a.z + i * (q.z - a.z) + j * (r.z - a.z)); }
         }
         None
     }
 
-    fn draw(&self, meshes: &mut Meshes, local: &Local) {
+    fn draw(&self, meshes: &mut Meshes, local: &Local, part: u32) {
         let sections = self.sections;
         let [start, end] = self.ends;
         let out = mesh(meshes, Material::Concrete);
+        out.part(part);
         let mut face = |quad| clipped(out, local, quad);
         // The entire slab, including the exposed top and ends. Nothing
         // across the carriageway below the soffit.
-        let [a, b] = sections.map(|s| {
-            let outer = s.open - inward(s) * HALF;
-            let back = s.wall + inward(s) * HALF;
-            let top = s.ceiling + Bore::COVER;
-            [outer.extend(s.ceiling), outer.extend(top), back.extend(top), back.extend(s.ceiling)]
+        let [u, v, w, x] = self.slab(-HALF);
+        let [a, b] = [[u, v], [x, w]].map(|[p, q]| {
+            let cover = DVec3::Z * Bore::COVER;
+            [p, p + cover, q + cover, q]
         });
         face([a[1], b[1], b[2], a[2]]);
         face([a[0], b[0], b[1], a[1]]);
@@ -231,10 +267,13 @@ impl Span {
                 Member::Column => [at(-0.14, sill - 0.08), at(-0.17, beam + 0.05), at(0.17, beam + 0.05), at(0.14, sill - 0.08)],
             }
         });
-        for m in [Member::Parapet, Member::Beam] { faces(member(m), self.ends, m, &mut face); }
-        columns(sections.map(|s| s.station), [self.pitch, COLUMN], member(Member::Column), self.ends, |strip, ends| {
-            faces(strip, ends, Member::Column, &mut face);
-        });
+        // At a distance keep the silhouette of each member.
+        let mut draw = |[l, r]: Strip, ends, m| {
+            if part == 0 { faces([l, r], ends, m, &mut face); }
+            else { face([l[0], r[0], r[1], l[1]]); }
+        };
+        for m in [Member::Parapet, Member::Beam] { draw(member(m), self.ends, m); }
+        columns(sections.map(|s| s.station), [self.pitch, COLUMN], member(Member::Column), self.ends, |strip, ends| draw(strip, ends, Member::Column));
 
         let [l, r] = [0, 1].map(|i| {
             let s = sections[i];
@@ -243,12 +282,16 @@ impl Span {
             [(s.wall - u).extend(bottom), (s.wall - u).extend(s.ceiling), (s.wall + u).extend(s.ceiling), (s.wall + u).extend(bottom)]
         });
         face([l[2], r[2], r[3], l[3]]);
+        if part != 0 {
+            face([a[0], a[3], b[3], b[0]]);
+            out.part(0);
+            return;
+        }
         if start { face(l); }
         if end { face([r[3], r[2], r[1], r[0]]); }
         let lining = mesh(meshes, Material::TunnelLining);
-        let [u, v] = sections.map(|s| (s.open + inward(s) * HALF).extend(s.ceiling));
         clipped(lining, local, [l[0], r[0], r[1], l[1]]);
-        clipped(lining, local, [u, l[1], r[1], v]);
+        clipped(lining, local, self.slab(HALF));
     }
 }
 
@@ -259,7 +302,7 @@ fn clipped(out: &mut Builder, local: &Local, quad: [DVec3; 4]) {
     out.edge();
     let [a, b, c, d] = quad;
     'triangle: for tri in [[a, b, c], [a, c, d]] {
-        if tri.iter().all(|p| local.owns(p.truncate())) {
+        if tri.iter().all(|p| p.truncate().cmpge(local.rim[0]).all() && p.truncate().cmplt(local.rim[1]).all()) {
             out.face(tri.map(at), 0);
             continue;
         }
@@ -303,7 +346,7 @@ mod tests {
             let bounds = [P::new(west, 64.), P::new(west + 32., 96.)];
             let local = Local { tile: map_core::fixture::town().frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
             let mut meshes = Meshes::new();
-            span().draw(&mut meshes, &local);
+            span().draw(&mut meshes, &local, 0);
             let x = local.at(P::new(0., 80.), 400.)[0];
             let mut seam = vec![];
             for (material, m) in meshes {
@@ -329,13 +372,49 @@ mod tests {
     }
 
     #[test]
+    fn a_light_on_a_widening_uses_the_drawn_diagonal() {
+        let [a, mut b] = span().sections;
+        b.open.x -= 2.;
+        b.wall.y += 2.;
+        let run = Span::new([a, b], [true; 2], BAY, None);
+        let [u, v, w, x] = run.slab(HALF);
+        for q in [v, x] {
+            let p = (u + w + q) / 3.;
+            assert!((run.ceiling(p.truncate(), HALF).unwrap() - p.z).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn seat_both_edges_of_a_support_on_a_steep_bank() {
+        let town = map_core::fixture::town();
+        let mut ground = Ground::new(&town.frame, &town.terrain);
+        for i in 0..ground.heights.len() { ground.heights[i] = 400. + 0.8 * (ground.node(i).y - 80.); }
+        let mut sections = span().sections;
+        for s in &mut sections {
+            s.open_z = ground.floor(s.open);
+            s.wall_z = ground.floor(s.wall);
+        }
+        let on_grade = Span::new(sections, [true; 2], BAY, Some(&ground));
+        let bridge = Span::new(sections, [true; 2], BAY, None);
+        for (s, (land, deck)) in sections.into_iter().zip(on_grade.feet.into_iter().zip(bridge.feet)) {
+            for (p, foot, bed) in [(s.open, land[0], deck[0]), (s.wall, land[1], deck[1])] {
+                for sign in [-1., 1.] { assert!(foot < ground.floor(p + inward(s) * sign * HALF)); }
+                assert!((bed - ground.floor(p)).abs() < 0.1);
+            }
+        }
+    }
+
+    #[test]
     fn lights_meet_the_roof_on_their_own_level() {
-        let run = Shelters { spans: vec![span()] };
+        let run = Shelters { spans: vec![span()], ..Default::default() };
         let mut lamp = Prop {
             at: P::new(5., 80.), model: Model::LampSuspended, foot: None, yaw: 0., height: 7.,
             evidence: Evidence::Inferred, width: 0.7, crown: 0.,
         };
         assert!((run.lamp(&lamp, 400.15).unwrap() - 5.18).abs() < 1e-6);
+        lamp.at.y = 84.;
+        assert_eq!(run.lamp(&lamp, 400.15), None);
+        lamp.at.y = 80.;
         lamp.model = Model::Lamp;
         assert_eq!(run.lamp(&lamp, 400.15), None);
         for foot in [395., 406.] { assert_eq!(run.lamp(&lamp, foot), Some(7.)); }

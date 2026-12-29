@@ -338,6 +338,7 @@ impl<'a> World<'a> {
         for (&tile, cover) in &self.covers {
             let local = Local { rim: self.inputs.frame.bounds(tile), ..local };
             self.cover(&mut meshes, &local, &surface, &self.afar(cover, &local), false);
+            self.shelters.draw(&mut meshes, &local);
             self.barriers.screens(&mut meshes, &local, &surface);
             for p in self.environment.platforms.iter().filter(|p| p.polygon.area() > SPECK && map_core::geom::overlaps(p.polygon.bounds(), local.rim)) {
                 solid::platform(&mut meshes, &local, &map_core::Platform { piles: None, ..p.clone() });
@@ -407,6 +408,13 @@ impl<'a> World<'a> {
         Cover { ground: layers, cuts: vec![] }
     }
 
+    // The coarse grid can miss a mountainside road completely, carrying
+    // the road itself over its roof. Keep the fitted height at the shared
+    // vertices of the road and bank, including tile edges.
+    fn surface_height(&self, surface: &Surface, p: P) -> f64 {
+        if surface.stride > 1 && self.shelters.on_grade(p) { self.ground.floor(p) } else { surface.at(p) }
+    }
+
     fn cover(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, cover: &Cover, close: bool) {
         for (i, layers) in &cover.cuts {
             let cut = &self.ground.cuts[*i];
@@ -421,19 +429,20 @@ impl<'a> World<'a> {
             let overlap = approach_overlap(&layers[1].2, &self.roads.decks, self.ground);
             if !overlap.is_empty() { rest = rest.minus(&overlap); }
         }
+        let base = |p| self.surface_height(surface, p);
         // Asphalt shares the terrain triangles with its paint.
         for (material, raise, shape) in &layers[..2] {
-            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &|p| surface.at(p), None);
+            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &base, None);
         }
         // A coarse river bank can poke through the deck at either end.
         // Keep the land and its edge together, below the running surface.
         let bridges: Vec<_> = self.roads.decks.iter().filter(|d| d.structure == Structure::Bridge)
             .map(|d| (d.outline.bounds(), d)).filter(|(b, _)| map_core::geom::overlaps(*b, local.rim)).collect();
         let height = |p: P| {
-            let mut h = surface.at(p);
+            let mut h = base(p);
             for &(bounds, deck) in &bridges {
                 if map_core::geom::overlaps(bounds, [p, p]) && deck.outline.contains(p) {
-                    h = h.min(deck.height(p) - RAISED - 0.03);
+                    h = h.min(solid::bank_limit(deck, p));
                 }
             }
             h
@@ -461,6 +470,9 @@ impl<'a> World<'a> {
                 // otherwise rise through the asphalt at the tunnel mouth.
                 if !gallery.covered.is_empty() && map_core::geom::overlaps(gallery.covered.bounds(), local.rim) {
                     let bed = gallery.covered.buffer(0.1).and(&deck.outline.buffer(-0.01));
+                    for (m, raise, shape) in &layers[WALKS + 1..] {
+                        spread(meshes, local, surface, &mut rest, *m, *raise, &shape.and(&bed), &height, Some(&self.banks));
+                    }
                     spread(meshes, local, surface, &mut rest, Material::Land, 0., &bed, &height, Some(&self.banks));
                 }
                 if gallery.bank.is_empty() { continue; }
@@ -500,7 +512,10 @@ impl<'a> World<'a> {
         };
         for i in 0..4 {
             out.edge();
-            for w in crate::drape::stations(surface, corners[i], corners[(i + 1) % 4]).windows(2) {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            let mut edge = crate::drape::stations(surface, a, b);
+            self.shelters.split_skirt(surface, [a, b], &mut edge);
+            for w in edge.windows(2) {
                 let levels = [w[0], w[1], (w[0] + w[1]) / 2.].map(level);
                 // Water is as high at every level. From above, rounding would
                 // bring a skirt seen edge-on through it: a bright line.
@@ -511,7 +526,7 @@ impl<'a> World<'a> {
                     let cuts = self.ground.cuts.iter().filter(|c| map_core::geom::overlaps(c.bounds, [p - 9., p + 9.]) && [0., 0.5, 1.].iter().any(|&t| c.rows.contains(w[0].lerp(w[1], t)))).map(|c| c.at(self.ground, p));
                     let decks = self.roads.decks.iter().zip(&self.hoods).zip(&self.galleries)
                         .filter(|((_, hood), gallery)| on(hood) || surface.stride == 1 && on(&gallery.bank)).map(|((d, _), _)| d.height(p));
-                    cuts.chain(decks).fold(surface.at(p), f64::min)
+                    cuts.chain(decks).fold(self.surface_height(surface, p), f64::min)
                 };
                 let h = [0, 1].map(|k| below(w[k]).min(levels[k]) - 0.05);
                 solid::wall(out, local, [w[0], w[1]], h.map(|h| h - depth), h, 0);
@@ -540,7 +555,7 @@ impl<'a> World<'a> {
             let walks = cut.map(|c| &c.1).or(cover.map(|c| &c.ground)).map(|l| &l[WALKS].2);
             let raise = if walks.is_some_and(|w| w.contains(p.at)) { RAISED } else { 0. } + cut.map_or(0., |c| self.ground.cuts[c.0].at(self.ground, p.at) - surface.at(p.at));
             let foot = p.foot.unwrap_or_else(|| {
-                let ground = surface.at(p.at) + raise;
+                let ground = self.surface_height(surface, p.at) + raise;
                 if raise != 0. || cut.is_some() { return ground; }
                 banks.iter().filter(|(_, g)| g.bank.contains(p.at)).fold(ground, |z, (d, _)| z.min(d.height(p.at) + RAISED))
             });
@@ -875,6 +890,16 @@ mod tests {
                 triangles.extend(faces(&world, id).into_iter().filter(|(m, _)| matches!(m, Material::Concrete | Material::TunnelLining)));
             }
             let at = |x, y, h| DVec3::new(x, 80. + y * sign, grade(x) + h);
+            let overview = world.overview();
+            let far = decoded(&overview, town.frame.bounds(town.frame.tile));
+            let slab = overview.meshes.iter().find(|m| m.kind() == Material::Concrete).unwrap().decode().unwrap();
+            let owners = slab.runs.iter().map(|run| run.part).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(owners.len(), 2);
+            assert!(!owners.contains(&0));
+            for x in [-17.94, -0.15, 0.15, 17.94] {
+                let cover = far.iter().filter(|(m, t)| *m == Material::Concrete && hit(at(x, 0., 5.65), at(x, 0., 5.96), *t));
+                assert_eq!(cover.count(), 1, "the zoomed-out slab at {x}");
+            }
             let hits = |a, b| triangles.iter().filter_map(|(m, t)| hit(a, b, *t).then_some(*m)).collect::<Vec<_>>();
             for dir in [-1., 1.] {
                 for dx in [0.17, 1.52] {
@@ -902,6 +927,38 @@ mod tests {
     }
 
     #[test]
+    fn a_mountainside_road_stays_under_its_gallery_in_the_overview() {
+        let edge = map_core::fixture::town().frame.side / 2.;
+        let x = edge.round() as i32;
+        let town = gallery_town(&[("avalanche_protector:right=open", [[x - 60, 65], [x + 50, 65]])]);
+        let (roads, mut ground) = map_roads::build(&town);
+        // A road cut into a shelf between two overview rows.
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = if ground.node(i).y > 74. { 416. } else { 400. };
+        }
+        let coarse = Surface { ground: &ground, stride: 4 };
+        assert!(coarse.at(P::new(edge, 65.)) > 406.);
+        let mut env = Environment::default();
+        let marks = Markings::default();
+        let world = World::new(&town, &roads, &ground, &marks, &mut env);
+        let faces = decoded(&world.overview(), town.frame.bounds(town.frame.tile));
+        for y in [62.1, 65.1, 67.9] {
+            for h in [400.55, 401.55, 403.5, 405.] {
+                let (a, b) = (DVec3::new(edge - 0.2, y, h), DVec3::new(edge + 0.2, y, h));
+                assert!(faces.iter().all(|(_, t)| !hit(a, b, *t)), "skirt across the road at {a}");
+            }
+            for x in [edge - 39.2, edge - 12.4, edge - 0.17] {
+                let p = P::new(x, y);
+                let over = |z, h| faces.iter().filter_map(|(m, t)| hit(p.extend(z), p.extend(h), *t).then_some(*m)).collect::<Vec<_>>();
+                assert!(over(399.9, 400.1).contains(&Material::Asphalt), "road at {p}");
+                assert!(over(400.1, 405.1).is_empty(), "lane at {p}");
+                assert_eq!(over(405.7, 405.9), [Material::Concrete], "roof at {p}");
+                assert!(over(405.95, 417.).is_empty(), "above the roof at {p}");
+            }
+        }
+    }
+
+    #[test]
     fn a_gallery_on_a_bridge_keeps_the_street_below_and_the_lanes_above_clear() {
         let town = gallery_town(&[
             ("", [[-120, 80], [-15, 80]]),
@@ -912,25 +969,34 @@ mod tests {
         ]);
         let (mut roads, mut ground) = map_roads::build(&town);
         for d in &mut roads.decks { d.heights.fill(400.); }
-        // A cut below the bridge. Its parapet would project 45 cm above
-        // the bridge deck if left uninterrupted across the carriageway.
-        ground.heights.fill(399.6);
+        // The parapet on the west side of the cut would rise through
+        // the lanes. To the east the soil itself is above the bridge.
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 399.6 + (0.5 * (ground.node(i).x + 2.)).clamp(0., 1.8);
+        }
         let street = Polygon::rectangle([P::new(-4.5, 20.), P::new(4.5, 140.)]);
         let low = (0..ground.heights.len()).map(|i| (i, 394.)).collect();
         ground.cuts = vec![map_core::Cut::new(0, street.into(), low)];
         let mut env = Environment::default();
+        env.land.push((Material::Grass, Polygon::rectangle([P::new(-10., 75.), P::new(10., 85.)]).into()));
         let marks = Markings::default();
         let world = World::new(&town, &roads, &ground, &marks, &mut env);
-        let id = town.frame.tile.descendants(16).find(|&t| world.frame_of(t).owns(P::new(3., 80.))).unwrap();
-        let triangles = faces(&world, id);
+        let area = [P::new(-9., 74.), P::new(9., 95.)];
+        let tiles = town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area));
+        let triangles: Faces = tiles.flat_map(|id| faces(&world, id)).collect();
         let hits = |a, b| triangles.iter().filter_map(|(m, t)| hit(a, b, *t).then_some(*m)).collect::<Vec<_>>();
         let across = |y| hits(DVec3::new(1.6, y - 4.6, 400.94), DVec3::new(1.6, y + 4.6, 400.94));
         assert!(!across(80.).contains(&Material::Metal));
         assert!(across(90.).contains(&Material::Metal));
         for y in [76.31, 80.11, 83.69] {
-            let along = |z| hits(DVec3::new(1., y, z), DVec3::new(9., y, z));
-            assert!(along(395.5).contains(&Material::Concrete));
-            assert!(along(400.25).is_empty());
+            for side in [-1., 1.] {
+                let along = |z| hits(DVec3::new(side, y, z), DVec3::new(9. * side, y, z));
+                assert!(along(395.5).contains(&Material::Concrete));
+                assert!(along(400.25).is_empty(), "wall across y={y} on side {side}");
+                let bank = P::new(4.55 * side, y);
+                assert!(hits(bank.extend(399.), bank.extend(400.)).contains(&Material::Grass), "bank below {bank}");
+                assert!(hits(bank.extend(400.05), bank.extend(405.1)).is_empty(), "bank at {bank}");
+            }
             let vertical = |lo, hi| hits(DVec3::new(0.14, y, lo), DVec3::new(0.14, y, hi));
             assert!(vertical(394.2, 398.6).is_empty());
             assert!(vertical(398.6, 399.2).contains(&Material::Concrete));
@@ -950,7 +1016,8 @@ mod tests {
         ]);
         let (mut roads, mut ground) = map_roads::build(&town);
         for d in &mut roads.decks { d.heights.fill(400.); }
-        ground.heights.fill(400.);
+        // Soil approaching the tunnel stands higher than the bridge.
+        for i in 0..ground.heights.len() { ground.heights[i] = 400. + ((ground.node(i).x - 15.) * 0.04).clamp(0., 0.25); }
         ground.cuts.clear();
         let mut env = Environment::default();
         let marks = Markings::default();
@@ -1001,11 +1068,44 @@ mod tests {
             for x in [dx, 33. + dx] {
                 for y in [76.32, 80., 83.68] {
                     let at = |h| DVec3::new(x, y, 400. + h);
-                    assert!(hits(at(0.2), at(4.27)).is_empty(), "blocked at {x}, {y}");
-                    let roof = hits(at(4.27), at(6.));
+                    assert!(hits(at(0.05), at(4.27)).is_empty(), "blocked at {x}, {y} {:?}", hits(at(0.05), at(4.27)));
+                    let roof = hits(at(4.27), at(6.2));
                     assert!(roof.contains(&Material::TunnelLining), "gap at {x}, {y}: {roof:?}");
                     assert!(roof.contains(&Material::Concrete), "slab at {x}, {y}: {roof:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gallery_roof_and_post_meet_on_a_bend_at_a_tile_cut() {
+        let tags = "highway=primary oneway=no width=7.5 sidewalk=separate tunnel=avalanche_protector";
+        let right = format!("{tags} avalanche_protector:right=open");
+        let left = format!("{tags} avalanche_protector:left=open");
+        for reverse in [false, true] {
+            let next = if reverse { [[60, 89], [0, 80]] } else { [[0, 80], [60, 89]] };
+            let town = gallery_town(&[(&right, [[-24, 80], [0, 80]]), (if reverse { &left } else { &right }, next)]);
+            let (roads, mut ground) = map_roads::build(&town);
+            ground.heights.fill(400.);
+            let marks = Markings::default();
+            let mut env = Environment::default();
+            let world = World::new(&town, &roads, &ground, &marks, &mut env);
+            let area = [P::new(-2., 74.), P::new(2., 86.)];
+            let tiles = town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area));
+            let tris: Faces = tiles.flat_map(|id| faces(&world, id)).collect();
+            let hits = |a, b| tris.iter().filter_map(|(m, t)| hit(a, b, *t).then_some(*m)).collect::<Vec<_>>();
+            let axis = (P::X + P::new(60., 9.).normalize()).normalize();
+            for dx in [-0.125, -0.044, -0.017, 0.013, 0.053, 0.118] {
+                let p = P::new(0., 80.) + axis * dx;
+                for dy in [-3.65, -1.82, 0., 1.82, 3.65] {
+                    let q = p + axis.perp() * dy;
+                    let over = |z, h| hits(q.extend(z), q.extend(h));
+                    assert!(over(400.1, 405.15).is_empty(), "lane at {q}");
+                    assert_eq!(over(405.15, 405.25), [Material::TunnelLining], "soffit at {q}");
+                    assert_eq!(over(405.75, 405.85), [Material::Concrete], "roof at {q}");
+                }
+                let post = hits(p.extend(401.5), (p - axis.perp() * 7.).extend(401.5));
+                assert_eq!(post, [Material::Concrete; 2], "post at {p}");
             }
         }
     }
