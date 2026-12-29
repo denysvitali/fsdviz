@@ -1,7 +1,12 @@
 //! A terrain sample can be the top of a retaining wall or the ground over
 //! a portal. Keep short ridges out of both the profile and its terrain mesh.
 use super::Profile;
-use map_core::Ground;
+use map_core::{Ground, P};
+
+fn floor(ground: &Ground, p: P) -> Option<usize> {
+    ground.cuts.iter().enumerate().filter(|(_, c)| c.contains(p))
+        .min_by(|(_, a), (_, b)| a.at(ground, p).total_cmp(&b.at(ground, p))).map(|(i, _)| i)
+}
 
 /// Two consecutive samples of the same carriageway, with a rise in metres.
 pub(super) struct Run {
@@ -65,8 +70,7 @@ impl Profile {
                 let mut last = None;
                 for j in 0..=n {
                     let p = start.at.lerp(end.at, j as f64 / n as f64) + across * side;
-                    let cut = ground.cuts.iter().enumerate().filter(|(_, c)| c.contains(p))
-                        .min_by(|(_, a), (_, b)| a.at(ground, p).total_cmp(&b.at(ground, p))).map(|(i, _)| i);
+                    let cut = floor(ground, p);
                     let triangle = ground.corners(p);
                     let key = (cut, triangle[0].0);
                     if j != n && last == Some(key) { continue; }
@@ -87,6 +91,19 @@ impl Profile {
                 }
             }
         }
+        // Side-by-side abutments may differ by only a few centimetres.
+        // Preserve their relative rise while fitting the ground triangles
+        // or the deck solver has to steepen the entire connected viaduct.
+        for &Run { a, b, limit } in &self.spans {
+            let [first, last] = [a, b].map(|i| {
+                let p = self.samples[i].at;
+                let cut = floor(ground, p);
+                let triangle = ground.corners(p);
+                let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
+                Constraint::new(ids, triangle.map(|(_, w)| w), 0.)
+            });
+            mesh.spans.push((first, last, limit));
+        }
         mesh.fit(ground);
     }
 }
@@ -99,6 +116,7 @@ struct Mesh {
     heights: Vec<f64>,
     anchors: Vec<Constraint>,
     slopes: Vec<Constraint>,
+    spans: Vec<(Constraint, Constraint, f64)>,
 }
 
 impl Mesh {
@@ -130,6 +148,14 @@ impl Mesh {
                 if change.abs() > 0.002 { s.move_by(&mut self.heights, change); }
             };
             if turn % 2 == 0 { self.slopes.iter().for_each(&mut limit); } else { self.slopes.iter().rev().for_each(&mut limit); }
+            for (a, b, limit) in &self.spans {
+                let h = b.value(&self.heights) - a.value(&self.heights);
+                let change = h - h.clamp(-*limit, *limit);
+                if change.abs() < 0.002 { continue; }
+                a.move_by(&mut self.heights, change / 2.);
+                b.move_by(&mut self.heights, -change / 2.);
+                worst = worst.max(change.abs());
+            }
             if worst < 0.003 { break; }
         }
         for ((layer, i), k) in self.vertices {

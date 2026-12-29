@@ -2200,3 +2200,39 @@ fn motorway_divider_placement_follows_the_mapped_direction() {
         }
     }
 }
+
+#[test]
+fn keep_both_arms_of_a_shallow_exit_above_the_crossing_street() {
+    // The street ends under the ramp. Its path crosses only one axis,
+    // but the motorway still shares most of the ramp's deck here.
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=3 bridge=yes layer=1", &[[-160., 0.], [0., 0.]])
+        .way("highway=motorway lanes=2 bridge=yes layer=1", &[[0., 0.], [160., 0.]])
+        .way("highway=motorway_link lanes=1 bridge=yes layer=1", &[[0., 0.], [70., 8.75], [160., 25.]])
+        .way("highway=motorway lanes=3", &[[-260., 0.], [-160., 0.]])
+        .way("highway=motorway lanes=2", &[[160., 0.], [260., 0.]])
+        .way("highway=motorway_link lanes=1", &[[160., 25.], [260., 25.]])
+        .way("highway=secondary width=5", &[[28., 1.5], [28., 110.]]);
+    let (roads, ground) = place.build();
+    check_motorway_grades(&roads);
+    let p = P::new(28., 3.5);
+    let mut heights = roads.decks.iter().map(|d| d.height(p));
+    let (a, b) = (heights.next().unwrap(), heights.next().unwrap());
+    assert!(a.min(b) - ground.floor(p) > 4.7, "the bridge sank to {a}, {b}");
+    assert!((a - b).abs() < 0.1, "the shared deck has a step: {a}, {b}");
+}
+
+#[test]
+fn side_by_side_abutments_preserve_the_grade_of_the_whole_viaduct() {
+    let mut place = Place::new(|p| 400. + (p.y * 0.35).clamp(-3., 3.));
+    place.way("highway=motorway lanes=2", &[[-220., 0.], [-120., 0.]])
+        .way("highway=motorway bridge=yes lanes=2 layer=1", &[[-120., 0.], [0., 0.]])
+        .way("highway=secondary", &[[-35., -110.], [-35., 110.]]);
+    for sign in [-1., 1.] {
+        let end = [25., 2.35 * sign];
+        place.way("highway=motorway_link bridge=yes lanes=1 layer=1", &[[0., 0.], end])
+            .way("highway=motorway_link lanes=1", &[end, [120., 16. * sign]]);
+    }
+    let (roads, _) = place.build();
+    check_motorway_grades(&roads);
+}

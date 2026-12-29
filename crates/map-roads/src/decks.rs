@@ -413,8 +413,13 @@ impl<'a> Decks<'a> {
             for group in groups { group.fit(&mut common, &[], &ceilings); }
             grades::crossings(self, ground, &mut common, &mut levels, &mut ceilings, true);
         }
-        // Limit the shared profile first so the shared stations themselves
-        // form a feasible set of heights on both sides of a tile edge.
+        // A street may cross only the ramp axis under a shared deck.
+        // Spread its clearance to the mainline before pinning the ramp
+        // to that height. Do this for both the common and local profiles.
+        let merged = joins.iter().any(|arms| !arms.is_empty());
+        if merged {
+            for group in groups { group.fit(&mut common, &[], &ceilings); }
+        }
         let pinned_common = self.flush_all(joins, ground, &mut common);
         for group in groups { group.fit(&mut common, &pinned_common, &ceilings); }
         let mut shared = vec![vec![]; self.chains.len()];
@@ -441,6 +446,9 @@ impl<'a> Decks<'a> {
                     levels[k] = common[k] + (levels[k] - common[k]) * t * t * (3. - 2. * t);
                 }
             }
+        }
+        if merged {
+            for group in groups { group.fit(&mut levels, &shared, &ceilings); }
         }
         let pinned_local = self.flush_all(joins, ground, &mut levels);
         for (fixed, pinned) in shared.iter_mut().zip(pinned_local) { fixed.extend(pinned); }

@@ -232,7 +232,7 @@ pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], p
             // still leaves too little headroom for its lanes.
             for pass in &decks.passes[c] {
                 let Some(road) = decks.net.roads.get(pass.line) else { continue };
-                if !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
+                if !chain.highway(decks.net) && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
                 let top = interpolate(&chain.stations, &levels[c], pass.station);
                 let height = top - street(decks, ground, pass, 1.);
                 if height >= CLEAR - 0.2 { continue; }
