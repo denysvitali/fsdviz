@@ -204,6 +204,10 @@ impl<'a> Decks<'a> {
                     let main = |a: &Arm| !net.roads[a.road].class.ends_with("_link");
                     if same.iter().any(main) { same.retain(main); }
                 }
+                // When the two arms on the bridge both run away from
+                // the bore on the same side, neither continues the
+                // other. A U-turn here rounds the end over the portal.
+                if same.len() == 2 && same.len() < arms.len() && same[0].away.dot(same[1].away) > 0.65 { continue; }
                 let known: Vec<_> = same.iter().map(|a| (a.away, tags::rank(&net.roads[a.road].class))).collect();
                 if let Some((i, j)) = through(&known).filter(|&(i, j)| same[i].road != same[j].road) {
                     next.insert((same[i].road, same[i].start), same[j]);
@@ -860,6 +864,11 @@ impl<'a> Decks<'a> {
             for o in 0..c {
                 let shared = shapes[c][0].and(&shapes[o][0]);
                 let level = Shape(shared.0.into_iter().filter(|s| {
+                    // A shared end was already partitioned by shapes().
+                    // Cutting a sub-millimetre remnant again can generate
+                    // a full-height return across the mouth.
+                    let [lo, hi] = s.bounds();
+                    if self.sign(c) != self.sign(o) && s.area() < 0.001 * lo.distance(hi) { return false; }
                     let p = s.centroid();
                     let difference = height(c, p) - height(o, p);
                     let gap = difference.abs();
@@ -1049,7 +1058,14 @@ impl<'a> Decks<'a> {
                 if self.heads.contains(&node) { continue; }
                 for (o, other) in self.chains.iter().enumerate() {
                     let inner = other.roads.iter().any(|&(r, _)| [self.net.roads[r].from, self.net.roads[r].to].contains(&node));
-                    if o == c || !inner || (other.from == node || other.to == node) && o > c { continue; }
+                    if o == c || !inner { continue; }
+                    // Keep a tunnel end square when it opens onto a
+                    // skew bridge. The bridge takes the bevel, otherwise
+                    // the tunnel lining follows it right across a lane.
+                    if other.from == node || other.to == node {
+                        let (mine, theirs) = (self.sign(c), self.sign(o));
+                        if mine < theirs || mine == theirs && o > c { continue; }
+                    }
                     let near = Shape(whole[c][0].and(&whole[o][0]).0.into_iter().filter(|p| p.contains(at) || p.rings[0].iter().any(|q| q.distance(at) < 6.)).collect());
                     if !near.is_empty() {
                         out[c] = [out[c][0].minus(&near), out[c][1].minus(&near)];
@@ -1139,6 +1155,33 @@ mod tests {
     }
 
     const BRIDGE: &str = "highway=motorway lanes=3 bridge=yes layer=1";
+
+    #[test]
+    fn a_skew_service_bridge_keeps_a_square_tunnel_entrance() {
+        let bridge = ("highway=motorway bridge=yes layer=1 lanes=2", &[[-140, 0], [0, 0]][..]);
+        let service = ("highway=service bridge=yes layer=1 width=4.1", &[[-30, 8], [0, 0]][..]);
+        let bore = ("highway=motorway tunnel=yes layer=-1 lanes=2", &[[0, 0], [140, 0]][..]);
+        for ways in [[bridge, service, bore], [bore, service, bridge]] {
+            let (network, _) = crate::build(&roads(&ways));
+            let deck = network.decks.iter().find(|d| d.structure == Structure::Tunnel).unwrap();
+            for y in -12..=12 {
+                let at = P::new(0.06, f64::from(y) / 4.);
+                assert!(deck.outline.contains(at) && deck.asphalt.contains(at), "wall at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_three_lane_bores_leave_room_for_the_centre_wall() {
+        let tunnel = "highway=motorway lanes=3 oneway=yes tunnel=yes layer=-1";
+        let (network, _) = crate::build(&roads(&[
+            (tunnel, &[[-30, 0], [30, 0]]), (tunnel, &[[30, 10], [-30, 10]]),
+        ]));
+        for road in &network.roads {
+            assert_eq!(road.lanes, 3);
+            assert!((9.4..9.6).contains(&road.width), "width {}", road.width);
+        }
+    }
 
     #[test]
     fn trimming_two_bores_never_slices_the_retained_pavement() {

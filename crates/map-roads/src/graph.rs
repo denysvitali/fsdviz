@@ -111,7 +111,7 @@ pub fn build(inputs: &Inputs) -> Network {
         // Keep width estimates local even on long, unbroken tunnel ways.
         // Use the original nodes so nearby junctions outside the margin
         // cannot shift these boundaries from one unit to the next.
-        let wide = wide_bore(&way.road);
+        let wide = wide_bore(&way.road) && way.road.lanes >= 4;
         let mut length = 0.;
         for i in 1..=last {
             let split = if wide && i < last {
@@ -421,11 +421,11 @@ fn main_bore(r: &Road) -> bool {
 }
 
 fn wide_bore(r: &Road) -> bool {
-    main_bore(r) && r.lanes >= 4 && r.width_evidence == Evidence::Inferred
+    main_bore(r) && r.lanes >= 3 && r.width_evidence == Evidence::Inferred
 }
 
 /// Short stretches widen at tunnel exits. The normal lane width can
-/// extend the fourth lane into traffic going the other way. Reserve a
+/// extend a merge lane into traffic going the other way. Reserve a
 /// strip of lining along a sustained overlap, keeping measured widths.
 fn narrow_bores(net: &mut Network) {
     // Only use a complete section and neighbours visible to either unit.

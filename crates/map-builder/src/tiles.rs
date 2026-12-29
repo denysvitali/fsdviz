@@ -128,6 +128,28 @@ fn planted(inputs: &Inputs, roads: &Roads) -> Shape {
     roads.island.buffer(-KERB).and(&beds)
 }
 
+/// A bridge entering a tunnel can be metres below the surrounding
+/// terrain. Even if its vertices are clear, a hillside triangle can
+/// cross the last metres of pavement. Split the bank at the portal.
+fn portal_bed(deck: &map_core::Deck, roads: &Roads, ground: &Ground, bounds: [P; 2]) -> Shape {
+    if deck.structure != Structure::Bridge { return Shape::default(); }
+    let mut bed = Shape::default();
+    let reach = deck.roads.iter().map(|&i| roads.roads[i].width).fold(10., f64::max) + ground.step;
+    for k in [0, deck.line.len() - 1] {
+        let (p, h) = (deck.line[k], deck.heights[k]);
+        let area = [p - reach, p + reach];
+        if !map_core::geom::overlaps(area, bounds) || ground.at(p) < h - 0.5 { continue; }
+        let joins = roads.decks.iter().any(|d| d.structure == Structure::Tunnel
+            && [0, d.line.len() - 1].into_iter().any(|i| d.line[i].distance(p) < 0.1 && (d.heights[i] - h).abs() < 0.25));
+        if !joins { continue; }
+        // Include the corners of a skew joint and the sliver between
+        // the two differently oriented end caps.
+        let end = Polygon::rectangle(area);
+        bed = bed.or(&deck.outline.and(&end.into()).buffer(0.5));
+    }
+    bed
+}
+
 /// Surveyed approach pavement can continue beyond a mapped abutment.
 /// Let the deck own that overlap, otherwise a rising bank hides its paint.
 /// Keep the pavement of roads passing underneath.
@@ -469,11 +491,12 @@ impl<'a> World<'a> {
         // Only natural ground remains. Leave water, cuts and paving alone.
         if close {
             for (deck, gallery) in self.roads.decks.iter().zip(&self.galleries) {
-                // Split coarse bank triangles at a roofed bridge. A
-                // triangle with all three vertices outside the deck can
-                // otherwise rise through the asphalt at the tunnel mouth.
+                let mut bed = portal_bed(deck, self.roads, self.ground, local.rim);
                 if !gallery.covered.is_empty() && map_core::geom::overlaps(gallery.covered.bounds(), local.rim) {
-                    let bed = gallery.covered.buffer(0.1).and(&deck.outline.buffer(-0.01));
+                    bed = bed.or(&gallery.covered.buffer(0.1).and(&deck.outline.buffer(-0.01)));
+                }
+                if !bed.is_empty() {
+                    let height = |p| height(p).min(solid::bank_limit(deck, p));
                     for (m, raise, shape) in &layers[WALKS + 1..] {
                         spread(meshes, local, surface, &mut rest, *m, *raise, &shape.and(&bed), &height, Some(&self.banks));
                     }
@@ -905,6 +928,42 @@ mod tests {
         assert!(crosses(Material::Asphalt, 399.8, 400.2));
         assert!(crosses(Material::TunnelLining, 404., 406.));
         assert!(!crosses(Material::Land, 400.2, 404.));
+    }
+
+    #[test]
+    fn a_skew_bridge_enters_a_tunnel_below_the_hillside() {
+        let town = gallery_town(&[
+            ("bridge=yes layer=1", [[-56, 31], [11, 5]]),
+            ("tunnel=yes layer=-1", [[11, 5], [70, -22]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&town);
+        ground.cuts.clear();
+        for road in &mut roads.roads { road.heights.fill(400.); }
+        for deck in &mut roads.decks { deck.heights.fill(400.); }
+        let marks = Markings::default();
+        let p = P::new(11., 5.);
+        let along = P::new(67., -26.).normalize();
+        for over in [3.8, 6.4] {
+            ground.heights.fill(400. + over);
+            let mut env = Environment::default();
+            let world = World::new(&town, &roads, &ground, &marks, &mut env);
+            let area = [p - 7., p + 7.];
+            for id in town.frame.tile.descendants(16).filter(|&id| map_core::geom::overlaps(town.frame.bounds(id), area)) {
+                let triangles = faces(&world, id);
+                for side in [-3., -1.6, 0., 1.6, 3.] {
+                    let q = p + side * along.perp();
+                    for z in [400.1, 401.5, 403.5] {
+                        let from = (q - along * 5.).extend(z);
+                        let to = (q + along * 2.).extend(z);
+                        for (material, face) in &triangles {
+                            if matches!(material, Material::Concrete | Material::Land | Material::TunnelLining) {
+                                assert!(!hit(from, to, *face), "{material:?} at {side}, {z} under {over} m: {face:.2?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
