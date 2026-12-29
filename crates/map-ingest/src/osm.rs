@@ -5,7 +5,7 @@ use crate::Error;
 use osmpbf::{BlobDecode, BlobReader, ByteOffset, PrimitiveBlock, RelMemberType};
 use prost::Message;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 mod coverage;
@@ -310,6 +310,51 @@ impl Extract {
             .and_then(|bytes| crate::cache::write(path, &bytes))
     }
 
+    /// Combines extracts from adjacent countries so cross-border ways and
+    /// multipolygons keep all their nodes and members.
+    pub fn merge(mut extracts: Vec<Self>) -> Self {
+        if extracts.len() == 1 { return extracts.pop().unwrap(); }
+        type Tags = Vec<(String, String)>;
+        let mut nodes: BTreeMap<i64, (i32, i32)> = BTreeMap::new();
+        let mut points: BTreeMap<i64, Tags> = BTreeMap::new();
+        let mut ways: BTreeMap<i64, (Tags, Vec<i64>)> = BTreeMap::new();
+        let mut relations: BTreeMap<i64, (Tags, Vec<(i64, bool)>)> = BTreeMap::new();
+        fn coords(v: &[i32]) -> impl Iterator<Item = i32> + '_ {
+            v.iter().scan(0_i32, |sum, v| { *sum = sum.wrapping_add(*v); Some(*sum) })
+        }
+        for extract in extracts {
+            for (id, (lat, lon)) in sums(&extract.nodes).zip(coords(&extract.latitudes).zip(coords(&extract.longitudes))) {
+                nodes.entry(id).or_insert((lat, lon));
+            }
+            let decode_tags = |o: &Object| -> Tags {
+                o.tags.chunks_exact(2).map(|t| (extract.strings[t[0] as usize].clone(), extract.strings[t[1] as usize].clone())).collect()
+            };
+            for o in &extract.points {
+                let tags = decode_tags(o);
+                if points.get(&o.id).is_none_or(|old| tags.len() > old.len()) { points.insert(o.id, tags); }
+            }
+            for o in &extract.ways {
+                let (tags, refs): (_, Vec<i64>) = (decode_tags(o), sums(&o.refs).collect());
+                if ways.get(&o.id).is_none_or(|old| (refs.len(), tags.len()) > (old.1.len(), old.0.len())) {
+                    ways.insert(o.id, (tags, refs));
+                }
+            }
+            for o in &extract.relations {
+                let tags = decode_tags(o);
+                let members: Vec<_> = sums(&o.refs).enumerate().map(|(i, id)| (id, o.inner.contains(&(i as u32)))).collect();
+                if relations.get(&o.id).is_none_or(|old| (members.len(), tags.len()) > (old.1.len(), old.0.len())) {
+                    relations.insert(o.id, (tags, members));
+                }
+            }
+        }
+        pack(
+            nodes.into_iter().map(|(id, (lat, lon))| (id, lat, lon)).collect(),
+            points.into_iter().collect(),
+            ways.into_iter().map(|(id, (tags, refs))| ((id, tags), refs)).collect(),
+            relations.into_iter().map(|(id, (tags, members))| Relation { tagged: (id, tags), members }).collect(),
+        )
+    }
+
     /// The objects as points, lines and areas, and how many multipolygons
     /// are broken or cut off at the extract's border.
     pub fn items(&self) -> (Vec<Item>, usize) {
@@ -474,5 +519,31 @@ pub mod tests {
         let crate::areas::Shape::Area(rings) = &items[2].shape else { panic!() };
         assert_eq!(rings.iter().map(Vec::len).collect::<Vec<_>>(), [4, 3]);
         assert_eq!(items[2].tags.len(), 1);
+    }
+
+    #[test]
+    fn merges_cross_border_extracts() {
+        let road = vec![("highway".into(), "primary".into())];
+        let wood = vec![("natural".into(), "wood".into())];
+        let a = pack(
+            vec![(1, 458_350_000, 90_250_000), (2, 458_340_000, 90_260_000), (10, 458_350_000, 90_240_000), (11, 458_350_000, 90_270_000)],
+            vec![(1, vec![("highway".into(), "crossing".into())])],
+            vec![((100, road.clone()), vec![1, 2, 3, 4]), ((200, vec![]), vec![10, 11, 12])],
+            vec![Relation { tagged: (7, wood.clone()), members: vec![(200, false), (201, false)] }],
+        );
+        let b = pack(
+            vec![(3, 458_330_000, 90_270_000), (4, 458_320_000, 90_280_000), (12, 458_320_000, 90_270_000), (13, 458_320_000, 90_240_000)],
+            vec![(1, vec![("highway".into(), "crossing".into()), ("crossing".into(), "marked".into())])],
+            vec![((100, road), vec![3, 4]), ((201, vec![]), vec![12, 13, 10])],
+            vec![Relation { tagged: (7, wood), members: vec![(200, false), (201, false)] }],
+        );
+        assert_eq!(a.items().1, 1);
+        let merged = Extract::merge(vec![a, b]);
+        let (items, broken) = merged.items();
+        assert_eq!(broken, 0);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [Id::new(Kind::OsmNode, 1), Id::new(Kind::OsmWay, 100), Id::new(Kind::OsmRelation, 7)]);
+        assert_eq!(items[0].tags.len(), 2);
+        let crate::areas::Shape::Line(line) = &items[1].shape else { panic!() };
+        assert_eq!(line.iter().map(|n| n.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
     }
 }

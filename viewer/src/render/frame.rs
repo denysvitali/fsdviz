@@ -138,6 +138,10 @@ pub struct Status {
     pub loading_map: bool,
     /// And it doesn't show at all yet.
     pub awaits_map: bool,
+    /// The detailed map is active around the car.
+    pub mapped: bool,
+    /// Source credits for the active detailed map snapshot.
+    pub map_credits: Option<std::sync::Arc<str>>,
     /// Why there is no map although one could be shown.
     pub without_map: Option<&'static str>,
     /// Traffic models that failed to load ("Unavailable traffic assets").

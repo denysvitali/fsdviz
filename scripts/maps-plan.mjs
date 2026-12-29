@@ -43,15 +43,34 @@ const read = (name) => {
   return readFileSync(`regions/${country}/${place.join("-")}.toml`, "utf8");
 };
 
-/** Resolve each region once, sharing its extract across all parts. */
-export function buildPlan(wish) {
+function osmExtracts(text, name) {
+  const found = [];
+  for (const section of text.split(/^(?=\[)/m)) {
+    if (!/^(?:\[osm\]|\[\[osm\]\])\s*(?:#.*)?$/.test(section.split(/\r?\n/, 1)[0])) continue;
+    const md5 = /^md5 *= *"([0-9a-f]{32})"/m.exec(section)?.[1];
+    const url = /^url *= *"(https:\/\/[\w./-]+\.osm\.pbf)"/m.exec(section)?.[1];
+    if (!md5 || !url) throw Error(`Invalid OSM extract for ${name}`);
+    found.push(`${md5} ${url}`);
+  }
+  if (!found.length) {
+    const inline = /^osm *= *(\[[\s\S]*?\]|\{[^}]*\})/m.exec(text)?.[1];
+    for (const [, block] of inline?.matchAll(/\{([^}]+)\}/g) ?? []) {
+      const md5 = /\bmd5 *= *"([0-9a-f]{32})"/.exec(block)?.[1];
+      const url = /\burl *= *"(https:\/\/[\w./-]+\.osm\.pbf)"/.exec(block)?.[1];
+      if (!md5 || !url) throw Error(`Invalid OSM extract for ${name}`);
+      found.push(`${md5} ${url}`);
+    }
+  }
+  if (!found.length) throw Error(`Invalid OSM extract for ${name}`);
+  return found;
+}
+
+/** Resolve each region once, sharing its extracts across all parts. */
+export function buildPlan(wish, readRegion = read) {
   const extracts = new Set();
   const result = plan(wish, (name) => {
-    const text = read(name);
-    const md5 = /^md5 *= *"([0-9a-f]{32})"/m.exec(text)?.[1];
-    const url = /^url *= *"(https:\/\/[\w./-]+\.osm\.pbf)"/m.exec(text)?.[1];
-    if (!md5 || !url) throw Error(`Invalid OSM extract for ${name}`);
-    extracts.add(`${md5} ${url}`);
+    const text = readRegion(name);
+    for (const extract of osmExtracts(text, name)) extracts.add(extract);
     const parts = Number(/^parts *= *(\d+)/m.exec(text)?.[1] ?? 1);
     if (!parts) throw Error(`No build parts for ${name}`);
     return parts;

@@ -129,10 +129,12 @@ fn train_plazas() {
     let mut rows = BTreeMap::new();
     for region in ["it/a9-grandate", "at/bosruck", "si/hrusica", "ch/transit"] {
         let r = Region::read(&Path::new("../../regions").join(format!("{region}.toml"))).unwrap();
-        let path = Path::new(&cache).join("osm").join(r.osm.url.rsplit('/').next().unwrap());
-        assert_eq!(cache::hash::<md5::Md5>(&path).unwrap().0, r.osm.md5);
         let start = rows.len();
-        samples(&extract(&path), &mut rows);
+        for osm in &r.osm {
+            let path = Path::new(&cache).join("osm").join(osm.url.rsplit('/').next().unwrap());
+            assert_eq!(cache::hash::<md5::Md5>(&path).unwrap().0, osm.md5);
+            samples(&extract(&path), &mut rows);
+        }
         println!("{region} added {} roofs", rows.len() - start);
     }
     let mut raw = [0; 4];

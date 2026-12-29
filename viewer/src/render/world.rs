@@ -417,7 +417,7 @@ impl World {
     /// Fewer details, for slow devices.
     pub fn lean(&mut self, lean: bool) {
         use map_render::Quality;
-        self.renderer.quality = if lean { Quality { shadows: 1024, ..Quality::LOW } } else { Quality::HIGH };
+        self.renderer.quality = if lean { Quality::LOW } else { Quality::HIGH };
     }
 
     /// Loads along the way too.
@@ -429,6 +429,22 @@ impl World {
     /// Whether the map is the world now.
     pub fn shown(&self) -> bool {
         self.shown
+    }
+
+    /// Milliseconds since the frame before.
+    pub fn passed(&self) -> f64 {
+        self.passed
+    }
+
+    /// Deduplicated source credits for the active snapshot, in order.
+    pub fn credits(&self) -> Option<String> {
+        let mut seen: Vec<&str> = vec![];
+        for s in self.map.snapshot().iter().flat_map(|s| &s.sources) {
+            if !s.credit.is_empty() && !seen.contains(&s.credit.as_str()) {
+                seen.push(&s.credit);
+            }
+        }
+        (!seen.is_empty()).then(|| seen.join(" · "))
     }
 
     /// Whether it has no streets here.

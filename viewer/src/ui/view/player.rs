@@ -839,7 +839,7 @@ pub fn Player(
                 <Show when=move || !s.panel.get() && !notice.with(String::is_empty)>
                     <div class="rp-notice"><small>"Recorded message"</small>{move || notice.get()}</div>
                 </Show>
-                <Credits s />
+                <Credits s status=status.read_only() />
                 <Show when=move || !warning.with(String::is_empty)>
                     <div class="rp-warning" role="alert">
                         {move || warning.get()}
@@ -869,10 +869,23 @@ pub fn Controls(hidden: RwSignal<bool>, children: Children) -> impl IntoView {
 /// The map sources in view. Their licences ask for it on the map itself,
 /// so it stays when the controls are hidden.
 #[component]
-fn Credits(s: State) -> impl IntoView {
+fn Credits(s: State, status: ReadSignal<Status>) -> impl IntoView {
     let line = move || {
         let layers = s.layers.get();
         let google = layers.photos() && crate::scenery::google::settings().active().is_some();
+        let st = status.get();
+        if st.mapped {
+            if let Some(credits) = st.map_credits {
+                let mut parts = vec![format!("Map data: {credits}")];
+                if layers.photos() {
+                    parts.push("© swisstopo · Esri, Vantor, Earthstar Geographics".into());
+                }
+                if google {
+                    parts.push("© Google".into());
+                }
+                return parts.join(" · ");
+            }
+        }
         [
             (layers.has(Layer::RealBuildings), "© OpenStreetMap · OpenMapTiles · OpenFreeMap · Overture"),
             (layers.has(Layer::RealBuildings) && layers.mode().uses_map(), "Meta, WRI (CC BY)"),

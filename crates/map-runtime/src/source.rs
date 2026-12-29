@@ -9,7 +9,7 @@ mod folder;
 mod http;
 #[cfg(feature = "net")]
 pub(crate) mod net;
-#[cfg(feature = "net")]
+#[cfg(any(feature = "net", target_arch = "wasm32", test))]
 pub(crate) mod packs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use folder::Folder;

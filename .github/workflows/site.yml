@@ -42,9 +42,11 @@ jobs:
       - run: pnpm run wasm
       - run: pnpm test
       - run: pnpm run build
-      # The current map snapshot (docs/maps.md), once there is one.
+        env:
+          VITE_MAPS_URL: ${{ vars.MAPS_URL }}
+      # The current map snapshot (docs/maps.md), once there is one, unless hosted externally.
       - name: Take the map along
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && vars.MAPS_URL == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

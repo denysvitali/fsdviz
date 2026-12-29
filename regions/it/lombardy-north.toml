@@ -1,0 +1,13 @@
+id = "it-lombardy-north"
+name = "Northern Lombardy"
+country = "IT"
+neighbour = "CH"
+parts = 4
+start = [45.81301, 9.07916, 264.0]
+bbox = [8.90, 45.76, 9.10, 45.86]
+photo = ["lombardy"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"

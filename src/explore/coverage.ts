@@ -36,17 +36,22 @@ export function explorerLink(eye: { lat: number; lon: number; heading: number } 
 
 /** The z14 tiles where the published map has streets, as "x/y". Empty while
  * there is no map, or one this page can't read. */
-export async function coverage(): Promise<Set<string>> {
+export async function coverage(store?: string): Promise<Set<string>> {
   try {
-    const store = storeUrl(new URLSearchParams(location.search).get("maps"), location.href);
-    const read = async (path: string, cache: RequestCache) => {
-      const r = await fetch(new URL(path, store), { cache });
-      if (!r.ok) throw Error(`${path}: ${r.status}`);
+    const resolved = store ?? storeUrl(new URLSearchParams(location.search).get("maps"), location.href);
+    const trimmed = resolved.replace(/\/+$/, "");
+    const packed = trimmed.endsWith(".fsdmap");
+    const root = resolved.endsWith("/") ? resolved : `${resolved}/`;
+    const read = async (url: string | URL, cache: RequestCache) => {
+      const r = await fetch(url, { cache });
+      if (!r.ok) throw Error(`${url}: ${r.status}`);
       return new Uint8Array(await r.arrayBuffer());
     };
-    const id = new TextDecoder().decode(fields(await read("channels/rolling.pb", "no-cache")).find(([n]) => n === 1)?.[1] as Uint8Array);
+    const channel = await read(packed ? trimmed : new URL("channels/rolling.pb", root), "no-cache");
+    const id = new TextDecoder().decode(fields(channel).find(([n]) => n === 1)?.[1] as Uint8Array);
     if (!/^[0-9a-f]{20}$/.test(id)) return new Set();
-    return units(await read(`snapshots/${id}.pb`, "default"));
+    const snapshot = packed ? new URL(`snapshot-${id}.pb`, trimmed) : new URL(`snapshots/${id}.pb`, root);
+    return units(await read(snapshot, "default"));
   } catch {
     return new Set();
   }

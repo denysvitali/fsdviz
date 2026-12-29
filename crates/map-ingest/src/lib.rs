@@ -85,7 +85,7 @@ pub struct Region {
     pub units: Vec<TileId>,
     /// Kilometres around the units that are drawn as distant terrain.
     backdrop: f64,
-    osm: OsmSource,
+    osm: Vec<OsmSource>,
     photo: Vec<PhotoSource>,
     survey: Vec<SurveySource>,
     scan: Vec<String>,
@@ -140,7 +140,8 @@ struct RegionFile {
     columns: Option<Vec<[u32; 3]>>,
     #[serde(default = "backdrop")]
     backdrop: f64,
-    osm: OsmSource,
+    #[serde(deserialize_with = "one_or_many")]
+    osm: Vec<OsmSource>,
     #[serde(default)]
     photo: Vec<PhotoSource>,
     #[serde(default)]
@@ -148,7 +149,7 @@ struct RegionFile {
     /// Laser scans to find trees in.
     #[serde(default)]
     scan: Vec<String>,
-    /// Whose rules hold across the border. Swiss regions only.
+    /// Whose rules hold across the Swiss border.
     #[serde(default)]
     neighbour: Option<String>,
     /// Into how many jobs CI cuts it (scripts/maps-plan.mjs).
@@ -158,6 +159,25 @@ struct RegionFile {
 
 fn backdrop() -> f64 {
     12.
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OsmSource>, D::Error> {
+    struct Visit;
+    impl<'de> serde::de::Visitor<'de> for Visit {
+        type Value = Vec<OsmSource>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an OSM extract or a list of extracts")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            Ok(vec![OsmSource::deserialize(serde::de::value::MapAccessDeserializer::new(map))?])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = vec![];
+            while let Some(item) = seq.next_element()? { out.push(item); }
+            Ok(out)
+        }
+    }
+    d.deserialize_any(Visit)
 }
 
 impl Region {
@@ -212,7 +232,12 @@ impl Region {
         };
         let neighbour = file.neighbour.as_deref().map(country).transpose()?;
         let country = country(&file.country)?;
-        if neighbour.is_some() && country != Country::CH { return bad("neighbour: only the Swiss border is known"); }
+        if let Some(neighbour) = neighbour {
+            if (country != Country::CH && neighbour != Country::CH) || neighbour == country {
+                return bad("neighbour: only the Swiss border is known");
+            }
+        }
+        if file.osm.is_empty() { return bad("osm: at least one extract"); }
         if !(0. ..=60.).contains(&file.backdrop) { return bad("backdrop: 0 to 60 km"); }
         let tile = |lat: f64, lon: f64| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT);
         let corridor = file.columns.is_some();
@@ -288,6 +313,25 @@ mod tests {
         for (from, to) in [("swissimage", "nowhere"), ("av-zh", "av-xx"), ("\"CH\"", "\"ch\""), ("8.54, 90", "9.54, 90"), ("name", "nam"), ("47.378", "47.3")] {
             assert!(Region::parse(&REGION.replace(from, to), Path::new("")).is_err(), "{from} {to}");
         }
+        assert_eq!(region.osm.len(), 1);
+    }
+
+    #[test]
+    fn parses_multiple_osm_extracts_and_border_neighbours() {
+        let multi = REGION.replace(
+            r#"osm = { url = "https://example.org/x.osm.pbf", md5 = "00" }"#,
+            "[[osm]]\nurl = \"https://example.org/ch.osm.pbf\"\nmd5 = \"00\"\n[[osm]]\nurl = \"https://example.org/it.osm.pbf\"\nmd5 = \"11\"",
+        );
+        let region = Region::parse(&multi, Path::new("")).unwrap();
+        assert_eq!(region.osm.len(), 2);
+        assert_eq!(region.osm[1].md5, "11");
+        let empty = REGION.replace(r#"osm = { url = "https://example.org/x.osm.pbf", md5 = "00" }"#, "osm = []");
+        assert!(Region::parse(&empty, Path::new("")).is_err());
+        let foreign = REGION.replace("country = \"CH\"", "country = \"IT\"\nneighbour = \"CH\"");
+        let foreign = Region::parse(&foreign, Path::new("")).unwrap();
+        assert_eq!((foreign.country, foreign.neighbour), (Country::IT, Some(Country::CH)));
+        assert!(Region::parse(&REGION.replace("country = \"CH\"", "country = \"IT\"\nneighbour = \"FR\""), Path::new("")).is_err());
+        assert!(Region::parse(&REGION.replace("country = \"CH\"", "country = \"CH\"\nneighbour = \"CH\""), Path::new("")).is_err());
     }
 
     #[test]

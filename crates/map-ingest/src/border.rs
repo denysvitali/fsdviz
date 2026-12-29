@@ -40,6 +40,12 @@ pub fn outside(frame: &Frame) -> Polygon {
     Polygon::new(std::iter::once(Polygon::rectangle([-far, far]).rings.remove(0)).chain(rings).collect())
 }
 
+/// All that is in Switzerland, for asking about places anywhere from a
+/// neighbouring country.
+pub fn inside(frame: &Frame) -> Polygon {
+    Polygon::new(rings().into_iter().map(|r| r.iter().map(|p| frame.project(p[0], p[1])).collect()).collect())
+}
+
 /// What is abroad of a unit and its margin.
 pub fn abroad(frame: &Frame) -> Shape {
     let reach = P::splat(frame.side / 2. + MARGIN);
@@ -68,7 +74,9 @@ mod tests {
             for (dx, dy) in [(0, 0), (0, 1), (0, -1), (7, 3)] {
                 let t = TileId::containing(f64::to_radians(lat), f64::to_radians(lon), 14);
                 let frame = Frame::new(TileId { x: t.x.strict_add_signed(dx), y: t.y.strict_add_signed(dy), ..t });
-                assert_eq!(outside(&frame).contains(frame.project(lat, lon)), is, "{lat} {lon} from {}", frame.tile);
+                let p = frame.project(lat, lon);
+                assert_eq!(outside(&frame).contains(p), is, "{lat} {lon} from {}", frame.tile);
+                assert_eq!(inside(&frame).contains(p), !is, "{lat} {lon} from {}", frame.tile);
             }
         }
     }

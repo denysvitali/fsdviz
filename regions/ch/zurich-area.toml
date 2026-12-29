@@ -2,6 +2,7 @@ id = "ch-zurich-area"
 name = "Zürich and around"
 country = "CH"
 neighbour = "DE"
+parts = 48
 start = [47.37692, 8.54032, 92.0]
 bbox = [8.36, 47.165, 8.985, 47.695]
 photo = ["swissimage"]

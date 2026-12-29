@@ -133,6 +133,10 @@ impl Store {
         self.files.into_inner().unwrap()
     }
 
+    pub fn snapshot(&self) -> BTreeMap<String, Entry> {
+        self.files.lock().unwrap().clone()
+    }
+
     pub fn list(&self, path: &str, entry: Entry) {
         self.files.lock().unwrap().insert(path.into(), entry);
     }

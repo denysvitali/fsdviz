@@ -63,7 +63,7 @@ To add a region write its TOML file and check each provider's coverage and licen
 
 ## Motorway coverage
 
-`ch-transit` follows Swiss A1 and A2 mainlines, common stretches such as
+`ch-transit` follows Swiss A1, A2, A4 and A14 mainlines, common stretches such as
 `A1;A4`, and connected motorway and trunk ramps. The region lists inclusive
 z14 columns `[x, first_y, last_y]` so it can cross the country without
 importing the entire rectangle. Both the route audit and the importer trace
@@ -77,7 +77,7 @@ URL and checksum. Add `--emit` to print replacement columns for review.
 
 ```sh
 mise exec -- uv run scripts/maps-highways.py regions/ch/transit.toml \
-  ~/.cache/fsdviz-maps/osm/switzerland-261226.osm.pbf A1 A2
+  ~/.cache/fsdviz-maps/osm/switzerland-261226.osm.pbf A1 A2 A4 A14
 ```
 
 The source audit counts OSM ways with matching `ref` values and follows

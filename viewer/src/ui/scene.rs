@@ -163,7 +163,7 @@ impl Scene {
     #[cfg(target_arch = "wasm32")]
     pub async fn webgl(canvas: HtmlCanvasElement, overlay: HtmlCanvasElement, file: RecordFile) -> Result<Scene, String> {
         let gpu = crate::render::Gpu::webgl(&canvas).await?;
-        let renderer = Renderer::with_gpu(canvas.clone(), gpu, Some(Quality::Fast));
+        let renderer = Renderer::with_gpu(canvas.clone(), gpu, None);
         Ok(Self::with_renderer(canvas, overlay, file, renderer))
     }
 

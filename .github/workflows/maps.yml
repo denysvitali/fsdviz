@@ -244,6 +244,17 @@ jobs:
           fi
           ./map-builder validate --store maps
           bash maps-release.sh publish
+      - name: Upload to object storage
+        env:
+          MAPS_S3_BUCKET: ${{ secrets.MAPS_S3_BUCKET }}
+          AWS_ENDPOINT_URL: ${{ secrets.AWS_ENDPOINT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: ${{ vars.MAPS_AWS_REGION || 'auto' }}
+        run: |
+          if [ -n "$MAPS_S3_BUCKET" ]; then
+            ./map-builder upload "$MAPS_S3_BUCKET" --store maps --jobs 16
+          fi
       # A pack-only push already builds the site with the same snapshot.
       - if: needs.plan.outputs.jobs != '[]' || needs.plan.outputs.rollback != '' || needs.plan.outputs.drop != ''
         run: gh workflow run site.yml --ref main

@@ -39,6 +39,9 @@ const SLOT: f64 = 2.;
 /// Over which `common` gives way inside a unit.
 const BLEND: f64 = 80.;
 
+/// Where a deck's end meets another deck and yields its shared gore.
+type Gore = (bool, usize, Shape);
+
 /// Roads that share one deck, with whether each runs along it.
 struct Chain {
     roads: Vec<(usize, bool)>,
@@ -86,14 +89,15 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
         }
         ground = profile.shape(bare);
     }
-    let mut levels = decks.levels(&ground, &groups);
+    let (mut shapes, joins) = decks.shapes();
+    let mut levels = decks.levels(&ground, &groups, &joins);
     let cuts = grades::corrections(&decks, &ground, &levels, profile);
     if !cuts.is_empty() {
         for (index, depth) in cuts {
             profile.cut(&[(index, 0.)], depth, LANDING);
         }
         ground = profile.shape(bare);
-        levels = decks.levels(&ground, &groups);
+        levels = decks.levels(&ground, &groups, &joins);
     }
     let wants = decks.wants(&ground);
     for want in wants.iter().filter(|w| w.short > 0.5) {
@@ -105,22 +109,51 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
             notes.push(Note { at: p, stage: "roads", text: "deck ends beyond the terrain".into() });
         }
     }
-    let mut shapes = decks.shapes();
     decks.part(&levels, &mut shapes);
     decks.join(&levels, &mut shapes);
-    let mut heights = vec![];
+    let mut updates = vec![];
     let mut out = vec![];
     for ((chain, levels), [outline, asphalt]) in decks.chains.iter().zip(levels).zip(shapes) {
         let first = &net.roads[chain.roads[0].0];
         for (&(road, _), marks) in chain.roads.iter().zip(&chain.marks) {
-            heights.push((road, marks.iter().map(|&m| levels[m]).collect::<Vec<_>>()));
+            let mut line = vec![net.roads[road].line[0]];
+            let mut heights = vec![levels[marks[0]]];
+            for (i, w) in marks.windows(2).enumerate() {
+                let (a, b) = (w[0], w[1]);
+                let span = (chain.stations[b] - chain.stations[a]).abs();
+                if a.abs_diff(b) > 1 && span > 1e-6 {
+                    let (ha, hb, sa) = (levels[a], levels[b], chain.stations[a]);
+                    let step: isize = if b > a { 1 } else { -1 };
+                    let mut curved = false;
+                    let mut k = (a as isize + step) as usize;
+                    while k != b {
+                        let t = (chain.stations[k] - sa).abs() / span;
+                        if (levels[k] - (ha + (hb - ha) * t)).abs() > 0.1 { curved = true; break; }
+                        k = (k as isize + step) as usize;
+                    }
+                    if curved {
+                        let mut k = (a as isize + step) as usize;
+                        while k != b {
+                            line.push(chain.line[k]);
+                            heights.push(levels[k]);
+                            k = (k as isize + step) as usize;
+                        }
+                    }
+                }
+                line.push(net.roads[road].line[i + 1]);
+                heights.push(levels[b]);
+            }
+            updates.push((road, line, heights));
         }
         out.push(Deck {
             structure: first.structure, layer: first.layer, line: chain.line.clone(), heights: levels, outline, asphalt,
             roads: chain.roads.iter().map(|r| r.0).collect(), bore: decks.bores[out.len()],
         });
     }
-    for (road, heights) in heights { net.roads[road].heights = heights; }
+    for (road, line, heights) in updates {
+        net.roads[road].line = line;
+        net.roads[road].heights = heights;
+    }
     (out, ground)
 }
 
@@ -313,7 +346,7 @@ impl<'a> Decks<'a> {
     }
 
     /// The height at each point of each chain.
-    fn levels(&self, ground: &Ground, groups: &[grades::Group<'_>]) -> Vec<Vec<f64>> {
+    fn levels(&self, ground: &Ground, groups: &[grades::Group<'_>], joins: &[Vec<Gore>]) -> Vec<Vec<f64>> {
         let mut alone = self.solve(|c, ends, _| self.common(c, ends, ground, None, &[]), ground);
         let offsets = self.separate(ground, &mut alone);
         let mut common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone), &offsets[c]), ground);
@@ -337,7 +370,8 @@ impl<'a> Decks<'a> {
         }
         // Limit the shared profile first so the shared stations themselves
         // form a feasible set of heights on both sides of a tile edge.
-        for group in groups { group.fit(&mut common, &[], &ceilings); }
+        let pinned_common = self.flush_all(joins, ground, &mut common);
+        for group in groups { group.fit(&mut common, &pinned_common, &ceilings); }
         let mut shared = vec![vec![]; self.chains.len()];
         for (((chain, levels), common), fixed) in self.chains.iter().zip(&mut levels).zip(common).zip(&mut shared) {
             // Use one blend weight at a fork, even for a narrow exit off a
@@ -363,8 +397,70 @@ impl<'a> Decks<'a> {
                 }
             }
         }
+        let pinned_local = self.flush_all(joins, ground, &mut levels);
+        for (fixed, pinned) in shared.iter_mut().zip(pinned_local) { fixed.extend(pinned); }
         for group in groups { group.fit(&mut levels, &shared, &ceilings); }
         levels
+    }
+
+    /// A ramp whose end merges onto another deck rides flush with that deck
+    /// across their shared gore, then eases smoothly onto its own grade.
+    /// Returns the stations pinned to the joined deck so grade fitting keeps
+    /// them flush while respecting slope limits on the rest of the ramp.
+    fn flush_all(&self, joins: &[Vec<Gore>], ground: &Ground, levels: &mut [Vec<f64>]) -> Vec<Vec<usize>> {
+        let mut pinned_all = vec![vec![]; self.chains.len()];
+        let mut left: Vec<usize> = (0..self.chains.len()).filter(|&c| !joins[c].is_empty()).collect();
+        while !left.is_empty() {
+            let place = left.iter().position(|&c| joins[c].iter().all(|&(_, o, _)| !left.contains(&o))).unwrap_or(0);
+            let c = left.remove(place);
+            let chain = &self.chains[c];
+            let len = chain.line.len();
+            if len < 2 { continue; }
+            let sign = self.sign(c);
+            if sign < 0. { continue; }
+            for &(start, o, ref near) in &joins[c] {
+                if levels[o].is_empty() { continue; }
+                let other = &self.chains[o];
+                let other_h = |p: P| interpolate(&other.stations, &levels[o], geom::project(&other.line, p).0);
+                let mut count = 0;
+                while count < len {
+                    let k = if start { count } else { len - 1 - count };
+                    if near.contains(chain.line[k]) { count += 1; } else { break; }
+                }
+                if count <= 1 { continue; }
+                if count == len {
+                    let pinned: Vec<f64> = (0..len).map(|k| other_h(chain.line[k])).collect();
+                    levels[c] = pinned;
+                    pinned_all[c].extend(0..len);
+                    continue;
+                }
+                let nose = if start { count - 1 } else { len - count };
+                let old_nose = levels[c][nose];
+                let range = if start { 0..nose + 1 } else { nose..len };
+                let pinned: Vec<f64> = range.clone().map(|k| other_h(chain.line[k])).collect();
+                levels[c][range.clone()].copy_from_slice(&pinned);
+                pinned_all[c].extend(range);
+                let delta = levels[c][nose] - old_nose;
+                if delta.abs() < 1e-4 { continue; }
+                let avail = if start { chain.stations[len - 1] - chain.stations[nose] } else { chain.stations[nose] };
+                let reach = avail.min(28. * self.net.frame.metre(chain.line[nose]));
+                if reach < 1e-6 { continue; }
+                let tail = if start { nose + 1..len } else { 0..nose };
+                for k in tail {
+                    let d = (chain.stations[k] - chain.stations[nose]).abs();
+                    if d >= reach { continue; }
+                    let t = (d / reach).clamp(0., 1.);
+                    let w = 1. - t * t * (3. - 2. * t);
+                    let old = levels[c][k];
+                    let mut next = old + delta * w;
+                    if sign > 0. && delta < 0. {
+                        next = next.max((ground.floor(chain.line[k]) + 0.05).min(old));
+                    }
+                    levels[c][k] = next;
+                }
+            }
+        }
+        pinned_all
     }
 
     /// Profiles by `level`, given a chain and the heights at its ends. A
@@ -726,7 +822,14 @@ impl<'a> Decks<'a> {
                 // A hair left at an edge would be a wall in a tunnel.
                 let clean = |s: Shape| if bores { s.buffer(0.02) } else { s };
                 let theirs = clean(level.minus(&mine)).minus(&mine);
-                shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&theirs)];
+                // Only drop a deck's own asphalt where the other deck's asphalt
+                // is actually flush with it; a vertically offset deck cannot
+                // serve as this lane's floor.
+                let flush = Shape(theirs.0.iter().filter(|s| {
+                    let p = s.centroid();
+                    (height(c, p) - height(o, p)).abs() < 0.45
+                }).cloned().collect());
+                shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&flush)];
                 shapes[o][0] = shapes[o][0].minus(&clean(mine));
             }
         }
@@ -835,9 +938,9 @@ impl<'a> Decks<'a> {
         Some([ribbon(margin), ribbon([0.; 2])])
     }
 
-    /// Outline and asphalt of each deck. Where one joins another its share
-    /// ends at the other's edge.
-    fn shapes(&self) -> Vec<[Shape; 2]> {
+    /// Outline and asphalt of each deck, plus each joined end's shared gore
+    /// where one deck yields to the deck it merges with.
+    fn shapes(&self) -> (Vec<[Shape; 2]>, Vec<Vec<Gore>>) {
         let kerbs = crate::graph::surveyed_kerbs(self.inputs, "road");
         let walks = crate::graph::surveyed_kerbs(self.inputs, "walk");
         let whole: Vec<[Shape; 2]> = self.chains.iter().zip(&self.bores).map(|(chain, bore)| {
@@ -865,20 +968,24 @@ impl<'a> Decks<'a> {
             all.map(Shape::union)
         }).collect();
         let mut out = whole.clone();
+        let mut joins: Vec<Vec<Gore>> = vec![vec![]; self.chains.len()];
         for (c, chain) in self.chains.iter().enumerate() {
-            for (node, at) in [(chain.from, chain.line[0]), (chain.to, chain.line[chain.line.len() - 1])] {
+            for (start, node, at) in [(true, chain.from, chain.line[0]), (false, chain.to, chain.line[chain.line.len() - 1])] {
                 if self.heads.contains(&node) { continue; }
                 for (o, other) in self.chains.iter().enumerate() {
                     let inner = other.roads.iter().any(|&(r, _)| [self.net.roads[r].from, self.net.roads[r].to].contains(&node));
                     if o == c || !inner || (other.from == node || other.to == node) && o > c { continue; }
                     let near = Shape(whole[c][0].and(&whole[o][0]).0.into_iter().filter(|p| p.contains(at) || p.rings[0].iter().any(|q| q.distance(at) < 6.)).collect());
-                    out[c] = [out[c][0].minus(&near), out[c][1].minus(&near)];
-                    // The mouth has no parapet.
-                    out[o][1] = out[o][1].or(&whole[c][1].and(&near));
+                    if !near.is_empty() {
+                        out[c] = [out[c][0].minus(&near), out[c][1].minus(&near)];
+                        // The mouth has no parapet.
+                        out[o][1] = out[o][1].or(&whole[c][1].and(&near));
+                        joins[c].push((start, o, near));
+                    }
                 }
             }
         }
-        out
+        (out, joins)
     }
 }
 

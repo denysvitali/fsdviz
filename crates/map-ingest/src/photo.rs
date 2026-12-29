@@ -345,6 +345,20 @@ pub fn roads(frame: &Frame, features: &[Feature]) -> Vec<(P, f64)> {
     out
 }
 
+fn filter_uncovered(photo: &Photo, roads: &mut Vec<(P, f64)>) {
+    let around = [P::ZERO, P::X, P::Y, -P::X, -P::Y];
+    roads.retain(|&(p, near)| around.iter().any(|&d| photo.at(p + d * near).is_none()));
+}
+
+/// Road points not yet covered by `providers`.
+pub fn uncovered(cache: &Path, files: &Files, frame: &Frame, roads: &[(P, f64)], providers: &[(u32, Provider)]) -> Result<Vec<(P, f64)>, Error> {
+    let mut remaining = roads.to_vec();
+    if let Some(photo) = load(cache, files, frame, roads, providers)? {
+        filter_uncovered(&photo, &mut remaining);
+    }
+    Ok(remaining)
+}
+
 /// The photo of a unit along its roads. Later providers fill in where the
 /// first has no image. None if nobody has.
 pub fn load(cache: &Path, files: &Files, frame: &Frame, roads: &[(P, f64)], providers: &[(u32, Provider)]) -> Result<Option<Photo>, Error> {
@@ -352,8 +366,7 @@ pub fn load(cache: &Path, files: &Files, frame: &Frame, roads: &[(P, f64)], prov
     let mut roads = roads.to_vec();
     for (source, provider) in providers {
         if let Some(photo) = &photo {
-            let around = [P::ZERO, P::X, P::Y, -P::X, -P::Y];
-            roads.retain(|&(p, near)| around.iter().any(|&d| photo.at(p + d * near).is_none()));
+            filter_uncovered(photo, &mut roads);
         }
         let Some(sheet) = sheet(cache, files, frame, &roads, provider)? else { continue };
         let resolution = sheet.matrix.determinant().abs().sqrt().recip();
@@ -659,7 +672,7 @@ mod tests {
         let files = store.files();
         let provider = Provider::local(&temp.0, &file).unwrap();
         let roads = [(P::new(-40., 0.), 15.), (P::new(35., 0.), 15.)];
-        let photo = load(&temp.0, &files, &frame, &roads, &[(3, provider)]).unwrap().unwrap();
+        let photo = load(&temp.0, &files, &frame, &roads, &[(3, provider.clone())]).unwrap().unwrap();
         assert_eq!(photo.source, 3);
         assert!((photo.resolution - 0.2).abs() < 0.001);
         let p = P::new(-40., 0.);
@@ -669,5 +682,6 @@ mod tests {
         assert!((f64::from(found[0]) - expected[0]).abs() < 1. && (f64::from(found[1]) - expected[1]).abs() < 1., "{found:?} {expected:?}");
         assert_eq!(found[2], 77.);
         assert_eq!(photo.at(P::new(50., 0.)), None);
+        assert_eq!(uncovered(&temp.0, &files, &frame, &roads, &[(3, provider)]).unwrap(), [(P::new(35., 0.), 15.)]);
     }
 }

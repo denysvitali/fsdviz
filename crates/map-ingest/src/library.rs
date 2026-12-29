@@ -97,7 +97,8 @@ fn settled(region: &Region, items: &[Item]) -> Region {
         if region.neighbour.is_none() { return true; }
         let frame = Frame::new(*unit);
         let own = map_core::Polygon::rectangle(frame.bounds(*unit)).into();
-        border::abroad(&frame).and(&own).area() < 0.98 * frame.side * frame.side
+        let swiss = border::abroad(&frame).and(&own).area() < 0.98 * frame.side * frame.side;
+        if region.country == map_core::Country::CH { swiss } else { !swiss }
     };
     let units: Vec<_> = region.units.iter().filter(|u| seen.contains(u)).filter(|u| home(u)).copied().collect();
     // By column, so that a part shares its photo and laser sheets.
@@ -115,10 +116,13 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
         return Err(Error(format!("{}: a corridor unit lost its road, regenerate the columns", region.id)));
     }
     let region = &local;
+    let osm_version = region.osm.iter()
+        .map(|s| s.url.rsplit('/').next().unwrap_or_default().trim_end_matches(".osm.pbf"))
+        .collect::<Vec<_>>().join(", ");
     let mut sources = vec![
         SourceInfo {
-            id: "osm".into(), version: region.osm.url.rsplit('/').next().unwrap_or_default().trim_end_matches(".osm.pbf").into(),
-            credit: "© OpenStreetMap contributors".into(), license: "https://opendatacommons.org/licenses/odbl/".into(), url: region.osm.url.clone(),
+            id: "osm".into(), version: osm_version,
+            credit: "© OpenStreetMap contributors".into(), license: "https://opendatacommons.org/licenses/odbl/".into(), url: region.osm[0].url.clone(),
         },
         mapterhorn("terrain", "https://mapterhorn.com/attribution"),
     ];
@@ -142,17 +146,30 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
         (frame, photo::roads(&frame, &features))
     }).collect();
     // Kerbs and paint must survive a refresh. A failed download leaves the
-    // previous lock in place and lets the caller retry.
-    for source in &region.photo {
-        match source {
-            crate::PhotoSource::Named(id) => sources.push(Provider::named(id)?.fetch(&store, &units)?),
-            // The user's own file must be there.
-            crate::PhotoSource::File(file) => {
-                let info = photo::adopt(&store, file, "photo")?;
-                Provider::local(cache, file)?;
-                sources.push(info);
+    // previous lock in place and lets the caller retry. Secondary providers
+    // only fetch where earlier ones left road points uncovered.
+    let mut fetched_photos: Vec<(u32, Provider)> = vec![];
+    for (i, source) in region.photo.iter().enumerate() {
+        let wanted: Vec<_> = if i == 0 {
+            units.clone()
+        } else {
+            let files = store.snapshot();
+            units.par_iter().map(|(frame, roads)| {
+                Ok((*frame, photo::uncovered(cache, &files, frame, roads, &fetched_photos)?))
+            }).collect::<Result<Vec<_>, Error>>()?
+                .into_iter().filter(|(_, roads)| !roads.is_empty()).collect()
+        };
+        if i > 0 && wanted.is_empty() { continue; }
+        let (info, provider) = match source {
+            crate::PhotoSource::Named(id) => {
+                let provider = Provider::named(id)?;
+                (provider.fetch(&store, &wanted)?, provider)
             }
-        }
+            // The user's own file must be there.
+            crate::PhotoSource::File(file) => (photo::adopt(&store, file, "photo")?, Provider::local(cache, file)?),
+        };
+        fetched_photos.push((sources.len() as u32, provider));
+        sources.push(info);
     }
     for source in &region.survey {
         match source {
@@ -180,7 +197,8 @@ fn mapterhorn(id: &str, license: &str) -> SourceInfo {
 }
 
 fn extract_path(region: &Region) -> String {
-    let key = Sha256::digest(format!("{EXTRACT} {} {:?}", region.osm.md5, region.units));
+    let md5s: Vec<_> = region.osm.iter().map(|s| s.md5.as_str()).collect();
+    let key = Sha256::digest(format!("{EXTRACT} {} {:?}", md5s.join(" "), region.units));
     format!("regions/{}/osm-{}.gz", region.id, hex(&key[..6]))
 }
 
@@ -192,17 +210,6 @@ fn fetch_osm(region: &Region, store: &Store) -> Result<Extract, Error> {
         store.made(&path)?;
         return Ok(extract);
     }
-    let url = &region.osm.url;
-    let pbf = store.root.join("osm").join(url.rsplit('/').next().unwrap_or_default());
-    let mut md5 = hash::<Md5>(&pbf).ok().map(|h| h.0);
-    if md5.as_ref() != Some(&region.osm.md5) {
-        md5 = store.download::<Md5>(&pbf, url, Check::Starts(&[0, 0, 0]))?.map(|h| h.0);
-    }
-    match md5 {
-        Some(md5) if md5 == region.osm.md5 => {}
-        Some(md5) => return Err(Error(format!("{url}: MD5 is {md5} instead of {}", region.osm.md5))),
-        None => return Err(Error(format!("{url}: not found. Old extracts are deleted: pin a newer one"))),
-    }
     let bounds: Vec<_> = region.units.iter().map(|unit| {
         let frame = Frame::new(*unit);
         // A metre more, for rounding.
@@ -210,7 +217,22 @@ fn fetch_osm(region: &Region, store: &Store) -> Result<Extract, Error> {
         let ((s, w), (n, e)) = (frame.unproject(-reach), frame.unproject(reach));
         [w, s, e, n]
     }).collect();
-    let extract = osm::extract(&pbf, &bounds)?;
+    let mut extracts = Vec::with_capacity(region.osm.len());
+    for source in &region.osm {
+        let url = &source.url;
+        let pbf = store.root.join("osm").join(url.rsplit('/').next().unwrap_or_default());
+        let mut md5 = hash::<Md5>(&pbf).ok().map(|h| h.0);
+        if md5.as_ref() != Some(&source.md5) {
+            md5 = store.download::<Md5>(&pbf, url, Check::Starts(&[0, 0, 0]))?.map(|h| h.0);
+        }
+        match md5 {
+            Some(md5) if md5 == source.md5 => {}
+            Some(md5) => return Err(Error(format!("{url}: MD5 is {md5} instead of {}", source.md5))),
+            None => return Err(Error(format!("{url}: not found. Old extracts are deleted: pin a newer one"))),
+        }
+        extracts.push(osm::extract(&pbf, &bounds)?);
+    }
+    let extract = Extract::merge(extracts);
     extract.write(&full)?;
     store.made(&path)?;
     Ok(extract)
@@ -294,9 +316,12 @@ impl Library {
         items.sort_by_key(|i| i.2.id);
         items.dedup_by_key(|i| i.2.id);
         let mut photos = vec![];
-        for photo in &region.photo {
+        for (i, photo) in region.photo.iter().enumerate() {
             let id = match photo { crate::PhotoSource::Named(id) => id.clone(), crate::PhotoSource::File(f) => f.id()? };
-            let source = source(&id).ok_or_else(|| Error(format!("{}: missing aerial photos {id}", region.id)))?;
+            let Some(source) = source(&id) else {
+                if i > 0 && !lock.missing.contains(&id) { continue; }
+                return Err(Error(format!("{}: missing aerial photos {id}", region.id)));
+            };
             photos.push((source, Provider::read(cache, photo)?));
         }
         Ok(Self { region: region.clone(), cache: cache.into(), lock, items, deck_heights, photos, backdrop: backdrop(region), distant: distant(region) })
@@ -337,9 +362,12 @@ impl Library {
     pub fn inputs(&self, unit: TileId) -> Result<Inputs, Error> {
         let (frame, features) = self.features(unit)?;
         let photo = photo::load(&self.cache, &self.lock.files, &frame, &photo::roads(&frame, &features), &self.photos)?;
+        let borders = self.region.neighbour.map(|n| {
+            (n, if self.region.country == map_core::Country::CH { border::outside(&frame) } else { border::inside(&frame) })
+        }).into_iter().collect();
         Ok(Inputs {
             deck_heights: self.deck_heights(&features),
-            frame, country: self.region.country, borders: self.region.neighbour.map(|n| (n, border::outside(&frame))).into_iter().collect(), features, photo,
+            frame, country: self.region.country, borders, features, photo,
             terrain: dem::terrain(&self.cache, &self.lock.files, unit)?,
             sources: self.lock.sources.iter().map(|s| s.id.clone()).collect(),
         })
@@ -464,20 +492,56 @@ mod tests {
         let mut region = stage(&temp);
         let path = Lock::path(&temp.0, "town");
         let mut lock = Lock::read(&path).unwrap();
-        let mut check = |region: &Region, id: &str| {
+        let check = |lock: &mut Lock, region: &Region, missing: Option<&str>| {
             lock.config = config(region);
-            lock.missing = vec![id.into()];
+            lock.missing = missing.map(str::to_owned).into_iter().collect();
             lock.write(&path).unwrap();
             Library::open(region, &temp.0)
         };
         region.survey.push(crate::SurveySource::Named("av-zh".into()));
-        assert!(check(&region, "av-zh").err().unwrap().0.contains("av-zh"));
+        assert!(check(&mut lock, &region, Some("av-zh")).err().unwrap().0.contains("av-zh"));
         region.survey.clear();
         region.photo.push(crate::PhotoSource::Named("swissimage".into()));
-        assert!(check(&region, "swissimage").err().unwrap().0.contains("swissimage"));
+        assert!(check(&mut lock, &region, Some("swissimage")).err().unwrap().0.contains("swissimage"));
+        // Secondary photo skipped because earlier coverage sufficed (not in lock.missing) is allowed,
+        // while one that failed (in lock.missing) is still rejected.
+        lock.sources.push(SourceInfo { id: "swissimage".into(), version: String::new(), credit: String::new(), license: String::new(), url: String::new() });
+        region.photo.push(crate::PhotoSource::Named("lombardy".into()));
+        assert!(check(&mut lock, &region, Some("lombardy")).err().unwrap().0.contains("lombardy"));
+        assert!(check(&mut lock, &region, None).is_ok());
         region.photo.clear();
+        lock.sources.retain(|s| s.id != "swissimage");
         region.survey.push(crate::SurveySource::Named("gwr-zh".into()));
-        assert!(check(&region, "gwr-zh").is_ok());
+        assert!(check(&mut lock, &region, Some("gwr-zh")).is_ok());
+    }
+
+    #[test]
+    fn border_regions_partition_units_strictly() {
+        let ch_text = r#"
+            id = "ch-border"
+            name = "Border"
+            country = "CH"
+            neighbour = "IT"
+            start = [45.836, 9.025, 0.0]
+            bbox = [9.01, 45.80, 9.09, 45.85]
+            osm = { url = "https://example.org/x.osm.pbf", md5 = "00" }
+        "#;
+        let it_text = ch_text.replace("country = \"CH\"", "country = \"IT\"").replace("neighbour = \"IT\"", "neighbour = \"CH\"");
+        let ch = Region::parse(ch_text, Path::new("")).unwrap();
+        let it = Region::parse(&it_text, Path::new("")).unwrap();
+        assert_eq!(ch.units, it.units);
+        let roads: Vec<_> = ch.units.iter().enumerate().map(|(i, u)| {
+            let (a, b) = (u.at(0.2, 0.5), u.at(0.8, 0.5));
+            let tags = [("highway".into(), "residential".into())].into();
+            Item::way(i as u64 + 1, tags, vec![(1, [a.0.to_degrees(), a.1.to_degrees()]), (2, [b.0.to_degrees(), b.1.to_degrees()])]).unwrap()
+        }).collect();
+        let ch_units = settled(&ch, &roads).units;
+        let it_units = settled(&it, &roads).units;
+        assert!(!ch_units.is_empty() && !it_units.is_empty());
+        assert!(ch_units.iter().all(|u| !it_units.contains(u)));
+        let mut combined: Vec<_> = ch_units.into_iter().chain(it_units).collect();
+        combined.sort();
+        assert_eq!(combined, ch.units);
     }
 
     #[test]

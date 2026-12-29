@@ -7,6 +7,7 @@ use crate::render::quality::{Quality, SceneryDetail};
 use crate::render::renderer::Renderer;
 use crate::render::world::{Moment, Opening};
 use glam::Vec2;
+use std::sync::Arc;
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
@@ -24,13 +25,22 @@ struct Patience {
 }
 
 impl Patience {
-    /// Milliseconds of slow frames before the next step.
-    const SLOW: f64 = 2500.;
+    /// Milliseconds of slow frames before dropping map shadows.
+    const LEAN: f64 = 2500.;
+    /// Milliseconds of unusable frames while lean before dropping the map.
+    const DROP: f64 = 5000.;
+    /// Frame delta (ms) considered too slow even when lean (< ~15 FPS).
+    const UNUSABLE_MS: f64 = 65.;
 
-    fn watch(&mut self, slow: bool, now: f64) {
+    fn watch(&mut self, constrained: bool, passed: f64, now: f64) {
+        let (slow, wait) = match self.level {
+            0 => (constrained, Self::LEAN),
+            1 => (constrained && passed > Self::UNUSABLE_MS, Self::DROP),
+            _ => return,
+        };
         self.since = if slow { self.since.or(Some(now)) } else { None };
-        if self.since.is_some_and(|s| now - s >= Self::SLOW) {
-            (self.level, self.since) = ((self.level + 1).min(2), None);
+        if self.since.is_some_and(|s| now - s >= wait) {
+            (self.level, self.since) = (self.level + 1, None);
         }
     }
 }
@@ -51,6 +61,8 @@ pub struct WorldLayer {
     coming: bool,
     /// And doesn't show yet.
     awaited: bool,
+    mapped: bool,
+    credits: Option<Arc<str>>,
     without: Option<&'static str>,
     patience: Patience,
 }
@@ -62,17 +74,22 @@ impl SceneLayer for WorldLayer {
 
     fn status(&self, out: &mut Status) {
         (out.loading_map, out.awaits_map, out.without_map) = (self.coming, self.awaited, self.without);
+        (out.mapped, out.map_credits) = (self.mapped, self.credits.clone());
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
         let now = crate::render::now_ms();
-        self.patience.watch(f.seekable && f.playing && r.mapped() && r.constrained(), now);
+        let passed = r.world.as_ref().map_or(0., |w| w.passed());
+        self.patience.watch(f.seekable && f.playing && r.mapped() && r.constrained(), passed, now);
         // Software draws the plain layers of Fast, or nothing would move. The
         // pane decides anew with every step of its budget: the map is the first
         // thing it gives up (`LiveBudget`).
         let able = f.quality == Quality::Full && if f.seekable { self.patience.level < 2 } else { r.scenery_detail() == SceneryDetail::Full };
         let on = able && r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings) && !f.layers.has(Toggle::SignalsOnly) && r.parked.is_none();
-        if r.world.as_ref().is_some_and(|w| !w.fits(r)) { (r.world, self.opening) = Default::default(); }
+        if r.world.as_ref().is_some_and(|w| !w.fits(r)) {
+            (r.world, self.opening) = Default::default();
+            (self.mapped, self.credits) = (false, None);
+        }
         // The pane compiles everything before it shows, whatever it shows first.
         let geo = if on { r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) } else { None };
         if r.world.is_none() && (on || cfg!(feature = "native")) {
@@ -85,7 +102,10 @@ impl SceneLayer for WorldLayer {
         } else if self.patience.level > 1 {
             Some("The detailed map was too slow here. Reload the page to try again.")
         } else { None };
-        let Some(mut world) = r.world.take() else { return };
+        let Some(mut world) = r.world.take() else {
+            self.mapped = false;
+            return;
+        };
         self.opening.dress(&mut world);
         world.lean(self.patience.level > 0);
         let astray = r.scenery.astray();
@@ -94,6 +114,10 @@ impl SceneLayer for WorldLayer {
         // Paused, or where the map just came, nobody watches it move.
         if let Some(off) = world.off() { changed |= r.scenery.steer(off, !f.playing && f.seekable || !r.mapped_before); }
         r.mapped_before = world.shown();
+        self.mapped = world.shown();
+        if self.credits.is_none() {
+            self.credits = world.credits().map(Arc::from);
+        }
         if let (Some(geo), Some(pose)) = (&geo, f.pose.as_ref().filter(|p| p.heading.is_finite())) {
             changed |= world.watch(r, geo, f.log, f.time, pose);
         }
@@ -112,11 +136,23 @@ impl SceneLayer for WorldLayer {
 #[test]
 fn only_lasting_slowness_costs_detail() {
     let mut p = Patience::default();
-    for t in 0..100 { p.watch(t % 20 != 0, f64::from(t) * 100.); }
+    for t in 0..100 { p.watch(t % 20 != 0, 80., f64::from(t) * 100.); }
     assert_eq!(p.level, 0);
-    for t in 100..130 { p.watch(true, f64::from(t) * 100.); }
+    for t in 100..130 { p.watch(true, 80., f64::from(t) * 100.); }
     assert_eq!(p.level, 1);
-    for t in 130..300 { p.watch(true, f64::from(t) * 100.); }
-    p.watch(false, 40_000.);
+    for t in 130..300 { p.watch(true, 80., f64::from(t) * 100.); }
+    p.watch(false, 16., 40_000.);
+    assert_eq!(p.level, 2);
+}
+
+#[test]
+fn smooth_lean_playback_keeps_detailed_map() {
+    let mut p = Patience::default();
+    for t in 0..600 { p.watch(true, 33., f64::from(t) * 33.); }
+    assert_eq!(p.level, 1);
+    let base = 600. * 33.;
+    for i in 0..60 { p.watch(true, 80., base + f64::from(i) * 80.); }
+    assert_eq!(p.level, 1);
+    for i in 60..70 { p.watch(true, 80., base + f64::from(i) * 80.); }
     assert_eq!(p.level, 2);
 }

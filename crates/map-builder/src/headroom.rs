@@ -203,17 +203,63 @@ pub fn check(roads: &Roads, terrain: &map_core::Ground, local: &Local, tile: &Re
 pub fn pavement(roads: &Roads, ground: &map_core::Ground, local: &Local, tile: &RenderTile) -> Vec<Note> {
     let mut asphalt = None;
     let mut out = vec![];
+    // On ground roads, surveyed kerbs or aerial-photo lane fitting can shift
+    // the real carriageway up to ~2.5 m laterally from OSM's centreline.
+    let metre = 1. / local.tile.at(0.5, 0.5).0.cos();
+    let shifts = [0., 0.5, -0.5, 1., -1., 1.5, -1.5, 2., -2., 2.5, -2.5];
     for (i, road) in roads.roads.iter().enumerate().filter(|(_, r)| matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link") && !r.unpaved) {
         let bank = roads.toll_tapers.get(&i).filter(|t| t.bank.is_some());
-        let margin = P::splat(road.width + 2. * bank.and_then(|t| t.bank).unwrap_or(0.));
+        let margin = P::splat(road.width + 2. * bank.and_then(|t| t.bank).unwrap_or(0.) + 2.5 * metre);
         if !geom::overlaps(geom::bounds(&road.line), [local.bounds[0] - margin, local.bounds[1] + margin]) { continue; }
         let floor = asphalt.get_or_insert_with(|| Lid::new(tile, |m| m == Material::Asphalt));
         let lanes = f64::from(road.lanes);
+        if road.structure == Structure::Ground {
+            let total = geom::length(&road.line).max(0.01);
+            let sides: Vec<f64> = (0..road.lanes).map(|lane| 0.5 - (f64::from(lane) + 0.5) / lanes).collect();
+            let mut station = 0.;
+            let mut gap = 0.;
+            let mut worst = (0., P::ZERO);
+            for w in road.line.windows(2) {
+                let delta = w[1] - w[0];
+                let length = delta.length();
+                let n = (length / STEP).ceil().max(1.);
+                let perp = delta.normalize_or_zero().perp();
+                for k in 0..n as usize {
+                    let t = (k as f64 + 0.5) / n;
+                    let c = w[0] + delta * t;
+                    let width = road.width + bank.map_or(0., |taper| 2. * taper.extra((station + length * t) / total));
+                    let owned0 = sides.iter().filter(|&&s| local.owns(c + perp * (s * width))).count();
+                    if owned0 == 0 { gap = 0.; continue; }
+                    let ok = shifts.iter().any(|&sh| {
+                        let shift = sh * metre;
+                        let mut seen = 0;
+                        let covered = sides.iter().all(|&s| {
+                            let p = c + perp * (s * width + shift);
+                            if !local.owns(p) { return true; }
+                            seen += 1;
+                            floor.over(local.at(p, ground.floor(p))).any(|up| up.abs() < ABOVE)
+                        });
+                        covered && seen >= owned0
+                    });
+                    if ok {
+                        gap = 0.;
+                    } else {
+                        gap += length / n;
+                        if gap > worst.0 { worst = (gap, c); }
+                    }
+                }
+                station += length;
+            }
+            if worst.0 >= STEP * FEWEST as f64 {
+                out.push(Note { at: worst.1, stage: "pavement", text: format!("{} {} ({}), {:?}: {:.0} m without asphalt",
+                    road.class, road.name, road.id.describe(), road.structure, worst.0) });
+            }
+            continue;
+        }
         for lane in 0..road.lanes {
             let side = 0.5 - (f64::from(lane) + 0.5) / lanes;
             let offset = |fraction| side * (road.width + bank.map_or(0., |t| 2. * t.extra(fraction)));
-            let heights = (road.structure != Structure::Ground).then_some(road.heights.as_slice());
-            let worst = longest_gap(floor, ground, local, &road.line, heights, offset);
+            let worst = longest_gap(floor, ground, local, &road.line, Some(road.heights.as_slice()), offset);
             if worst.0 >= STEP * FEWEST as f64 {
                 out.push(Note { at: worst.1, stage: "pavement", text: format!("{} {} ({}), {:?} lane {}: {:.0} m without asphalt",
                     road.class, road.name, road.id.describe(), road.structure, lane + 1, worst.0) });
@@ -317,6 +363,69 @@ mod tests {
         let notes = pavement(&roads, &ground, &local, &made);
         assert_eq!(notes.len(), 2);
         assert!(notes.iter().all(|n| n.text.contains("Bridge")));
+    }
+
+    #[test]
+    fn shallow_bridge_merge_keeps_continuous_pavement() {
+        // A ramp climbing from ground onto a higher viaduct at a shallow angle
+        // shares a long gore with the viaduct; both must stay flush across it.
+        let inputs = place(|p| if p.x < -120. { 400. } else { 406. }, &[
+            ("highway=trunk lanes=2 oneway=yes bridge=yes layer=1", &[[-260., -150.], [-120., -150.], [40., -150.]]),
+            ("highway=trunk lanes=2 oneway=yes", &[[-360., -150.], [-260., -150.]]),
+            ("highway=trunk lanes=2 oneway=yes", &[[40., -150.], [140., -150.]]),
+            ("highway=trunk_link lanes=1 oneway=yes", &[[-260., -175.], [-200., -164.]]),
+            ("highway=trunk_link lanes=1 oneway=yes bridge=yes layer=1", &[[-200., -164.], [-120., -150.]]),
+        ]);
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let marks = map_markings::build(&inputs, &roads);
+        let mut env = map_environment::build(&inputs, &roads, &mut ground);
+        let world = World::new(&inputs, &roads, &ground, &marks, &mut env);
+        let notes: Vec<_> = inputs.frame.tile.descendants(16).flat_map(|t| {
+            let made = world.detail(t);
+            pavement(&roads, &ground, &world.frame_of(t), &made)
+        }).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn surveyed_ground_highway_shifted_from_centreline_passes_pavement_while_narrow_fails() {
+        let mut inputs = place(|_| 400., &[
+            ("highway=motorway lanes=4 oneway=yes ref=A1", &[[-200., -150.], [200., -150.]]),
+        ]);
+        // Full 16 m surveyed carriageway shifted 2 m south of OSM's centreline,
+        // with a real median island starting 5.5 m north of the centreline.
+        let m = inputs.frame.metre(P::new(0., -150.));
+        let rect = |y0: f64, y1: f64| map_core::Polygon::rectangle([P::new(-220., -150. + y0 * m), P::new(220., -150. + y1 * m)]);
+        inputs.features.push(Feature {
+            id: Id::new(Kind::Survey, 100), source: 0, evidence: Evidence::Surveyed,
+            tags: [("survey:surface".into(), "road".into())].into(),
+            geometry: Geometry::Area(rect(-11., 5.5)),
+        });
+        inputs.features.push(Feature {
+            id: Id::new(Kind::Survey, 101), source: 0, evidence: Evidence::Surveyed,
+            tags: [("survey:surface".into(), "island".into())].into(),
+            geometry: Geometry::Area(rect(5.5, 8.5)),
+        });
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let marks = map_markings::build(&inputs, &roads);
+        let mut env = map_environment::build(&inputs, &roads, &mut ground);
+        let world = World::new(&inputs, &roads, &ground, &marks, &mut env);
+        let check_all = |world: &World, roads: &Roads, ground: &map_core::Ground| -> Vec<Note> {
+            inputs.frame.tile.descendants(16).flat_map(|t| {
+                let made = world.detail(t);
+                pavement(roads, ground, &world.frame_of(t), &made)
+            }).collect()
+        };
+        assert!(check_all(&world, &roads, &ground).is_empty());
+
+        // Narrow the surveyed road to only 6 m for a 4-lane motorway: must fail.
+        inputs.features[1].geometry = Geometry::Area(rect(-3., 3.));
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let marks = map_markings::build(&inputs, &roads);
+        let mut env = map_environment::build(&inputs, &roads, &mut ground);
+        let world = World::new(&inputs, &roads, &ground, &marks, &mut env);
+        let notes = check_all(&world, &roads, &ground);
+        assert!(!notes.is_empty(), "narrow carriageway should fail pavement check");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Hosting and fetching maps
 
-A viewer loads only the part of a [map](maps.md) around its drive. A static host can serve the files individually. The native viewer and `map pull` can also read compressed packs from GitHub Releases or any HTTPS host with byte ranges.
+A viewer loads only the part of a [map](maps.md) around its drive. A static host can serve the files individually. The native viewer, the browser (`?explore` and web replay) and `map pull` can also read compressed packs from GitHub Releases or any HTTPS host with byte ranges.
 
 ## Seekable releases
 
@@ -18,6 +18,7 @@ This URL covers all published regions. GitHub [limits each asset to less than 2 
 - Each object is already a Zstandard frame. Preserve these bytes and serve files without HTTP content encoding. Specify both ends of a range, as in `Range: bytes=100-199`. GitHub's CDN has returned `501` for suffix ranges such as `bytes=-100`. The reader requires `206` with matching `Content-Range`, checks the length and verifies each object's SHA-256 before caching it. It rejects a whole-file `200` immediately. A cut transfer can resume once from the first missing byte. Redirect URLs are reused in memory for up to ten minutes.
 - A worker can join consecutive requested frames of equal priority, up to roughly a second of data or 2 MiB. It never fills gaps or waits for a neighbour. Below 256 KiB/s it requests one object at a time. The disk cache still holds individual objects shared across versions and hosts.
 - `regions-v1-*.zst` preserves the builder's region indices and objects hidden at overlaps. Only a full restore needs these. The release workflow also writes an inventory of checksums named by the channel hash.
+- In the browser, pointing `?maps=` or `VITE_MAPS_URL` at `<channel>.fsdmap` reads `snapshot-<id>.pb` and byte ranges of `tiles-v1-*.zst` directly (`Http` requires `206` and checks the received length; it rejects a whole-file `200`). Cross-origin hosts must allow `Range` in CORS (`Access-Control-Allow-Origin: *` and `Access-Control-Allow-Headers: Range`).
 
 To make or restore the assets locally, use the [map-builder commands](maps.md#build-a-region). Pack into an empty directory.
 
@@ -50,6 +51,13 @@ map upload BUCKET/PREFIX --jobs 16
 It speaks the S3 protocol, with the bucket in the path. It lists what is there, sends the missing objects, then the snapshot, then the channel. Readers see the old map or the new one. Run it again after an interruption. Keys come from the environment only: never write them into a file here.
 
 It deletes nothing. Before removing old objects from a host remember that a running viewer has pinned its snapshot, and a parked car may come back with one that is weeks old.
+
+### Deploying with external hosting
+
+GitHub Pages caps the site at 1 GB (and `maps-release.sh` caps `site.tar` at 700 MB). To host larger maps on S3, Cloudflare R2, or a CORS-enabled `.fsdmap` host:
+
+- Set repository variable `MAPS_URL` (wired to `VITE_MAPS_URL` in [site.yml](../.github/workflows/site.yml)) to the public map URL (either a loose store root or a `<channel>.fsdmap` URL). When `MAPS_URL` is set, the site uses it as the default store instead of `./maps/` (still overridable with `?maps=`) and skips bundling `site.tar` into Pages.
+- Optionally set secrets `MAPS_S3_BUCKET`, `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` (and optional variable `MAPS_AWS_REGION`, default `auto`) so [maps.yml](../.github/workflows/maps.yml) uploads each published snapshot to object storage with `map-builder upload`.
 
 ## Fill a car at home
 

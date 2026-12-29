@@ -20,11 +20,42 @@ describe("maps-plan", () => {
     ]);
   });
 
-  it("shares one download across parts while keeping separate country extracts", () => {
+  it("shares downloads across parts while keeping separate country extracts", () => {
     const { jobs, extracts } = buildPlan({ regions: ["ch-ticino-south", "si-hrusica"] });
     expect(jobs.length).toBeGreaterThan(2);
     expect(jobs).toContain("si-hrusica");
-    expect(extracts).toHaveLength(2);
+    expect(extracts).toHaveLength(3);
+  });
+
+  it("collects every extract from a cross-border region with multiple [[osm]] entries", () => {
+    const files = {
+      "ch-border": `
+id = "ch-border"
+parts = 2
+
+[[osm]]
+url = "https://download.geofabrik.de/europe/switzerland-261226.osm.pbf"
+md5 = "27e0484df9fb09fd3ff6ebd254851217"
+
+[[osm]]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"
+`,
+      "it-next": `
+id = "it-next"
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"
+`,
+    };
+    const { jobs, extracts } = buildPlan({ regions: ["ch-border", "it-next"] }, (name) => files[name]);
+    expect(jobs).toEqual(["ch-border@1/2", "ch-border@2/2", "it-next"]);
+    expect(extracts).toEqual([
+      "27e0484df9fb09fd3ff6ebd254851217 https://download.geofabrik.de/europe/switzerland-261226.osm.pbf",
+      "35fdf8e83aa80095dc4f67c4da026759 https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf",
+    ]);
+    expect(() => buildPlan({ regions: ["ch-empty"] }, () => "id = \"ch-empty\"\nosm = []\n")).toThrow();
   });
 
   it("does nothing for ordinary commits", () => {
