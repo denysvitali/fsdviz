@@ -15,7 +15,9 @@ pub(super) fn fit(net: &mut Network) {
         let approach = &net.roads[bank.road];
         if upper.structure != Structure::Bridge || approach.structure != Structure::Ground
             || !matches!(upper.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
-            || upper.class != approach.class || upper.lanes != approach.lanes || deck.away.dot(bank.away) > -0.96 { continue; }
+            // A climbing lane or shoulder lane often ends at the bridge.
+            // Clear the wider bank, but leave large flares alone.
+            || upper.class != approach.class || upper.lanes.abs_diff(approach.lanes) > 1 || deck.away.dot(bank.away) > -0.96 { continue; }
         let index = ground.get_or_insert_with(|| Index::new(net.roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] })));
         let line = net.outward(deck);
         let m = net.frame.metre(line[0]);

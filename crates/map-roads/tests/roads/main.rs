@@ -1100,11 +1100,14 @@ fn the_rising_side_of_a_short_underpass_leaves_every_motorway_lane_covered() {
 
 #[test]
 fn a_skew_motorway_bridge_clears_the_cut_at_both_outer_corners() {
-    for (skew, half, walk) in [(-0.52, 6.2, "both"), (0.52, 6.2, "both"), (0.26, 5.3, "no"), (0., 14., "both")] {
+    for (skew, half, walk, lanes) in [
+        (-0.52, 6.2, "both", 2), (0.52, 6.2, "both", 2), (0.26, 5.3, "no", 2), (0., 14., "both", 2),
+        (-0.62, 7., "both", 3), (0.62, 7., "both", 3),
+    ] {
         let mut place = Place::new(flat);
-        place.way("highway=motorway lanes=2 name=West", &[[-140., 0.], [-half, 0.]])
+        place.way(&format!("highway=motorway lanes={lanes} name=West"), &[[-140., 0.], [-half, 0.]])
             .way("highway=motorway lanes=2 name=Bridge bridge=yes layer=1", &[[-half, 0.], [half, 0.]])
-            .way("highway=motorway lanes=2 name=East", &[[half, 0.], [140., 0.]])
+            .way(&format!("highway=motorway lanes={lanes} name=East"), &[[half, 0.], [140., 0.]])
             .way(&format!("highway=tertiary width=6 sidewalk={walk}"), &[[-100. * skew, -100.], [100. * skew, 100.]]);
         let (roads, ground) = place.build();
         let bridge = named(&roads, "Bridge")[0];
@@ -1114,8 +1117,8 @@ fn a_skew_motorway_bridge_clears_the_cut_at_both_outer_corners() {
             assert_eq!(start.to, end.from);
             assert!(start.line.last().unwrap().distance(end.line[0]) < 1e-6);
             assert!((start.heights.last().unwrap() - end.heights[0]).abs() < 0.02);
-            for y in [-3.75, -1.875, 0., 1.875, 3.75] {
-                let p = end.line[0] + P::new(0., y);
+            for off in [-0.5, -0.25, 0., 0.25, 0.5] {
+                let p = end.line[0] + P::new(0., off * start.width.max(end.width));
                 assert!((ground.floor(p) - 400.).abs() < 0.4, "at {p:?} the lane drops to {}", ground.floor(p));
             }
         }
