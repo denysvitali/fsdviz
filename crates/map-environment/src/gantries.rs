@@ -134,17 +134,21 @@ impl Approach<'_> {
     }
 }
 
+/// Distances to asphalt edges on this ray. An edge can occupy several rows.
+fn crossings(pavement: &Rows, p: P, out: P, limit: f64) -> impl Iterator<Item = f64> + '_ {
+    let end = p + out * limit;
+    pavement.edges([p.min(end), p.max(end)]).filter_map(move |[a, b]| {
+        let (u, v) = (out.perp_dot(a - p), out.perp_dot(b - p));
+        ((u > 0.) != (v > 0.)).then(|| out.dot(a.lerp(b, u / (u - v)) - p))
+    }).filter(move |&d| d > 0. && d <= limit)
+}
+
 /// First edge of this carriageway, including its paved shoulder. The usual
 /// motorway rail stands 65 cm beyond the edge. Leave room behind it.
 fn post(pavement: &Rows, p: P, out: P, half: f64, m: f64) -> Option<P> {
     if !pavement.contains(p) { return None; }
-    let limit = half + 5.1 * m;
-    let end = p + out * limit;
-    let edge = pavement.edges([p.min(end), p.max(end)]).filter_map(|[a, b]| {
-        let (u, v) = (out.perp_dot(a - p), out.perp_dot(b - p));
-        ((u > 0.) != (v > 0.)).then(|| out.dot(a.lerp(b, u / (u - v)) - p))
-    }).filter(|&d| d > 0.).reduce(f64::min)?;
-    if edge < half - 0.4 * m || edge > limit { return None; }
+    let edge = crossings(pavement, p, out, half + 5.1 * m).reduce(f64::min)?;
+    if edge < half - 0.4 * m { return None; }
     Some(p + out * (edge + 1.5 * m))
 }
 
@@ -294,8 +298,17 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         &roads.roads[r.parts[usize::from(downstream)]]
     };
     let l = b.unwrap_or(a);
-    let left = post(pavement, lane(l, 0.), across, under(l).width / 2., m)?;
-    let right = post(pavement, lane(a, 0.), -across, under(a).width / 2., m)?;
+    let (from, to) = (lane(a, 0.), lane(l, 0.));
+    if b.is_some() {
+        // There can be two inner edges or continuous pavement. A third
+        // strip between the roads may have no centre line in the graph.
+        let mut edges: Vec<_> = crossings(pavement, from, across, from.distance(to)).collect();
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        if edges.len() > 2 { return None; }
+    }
+    let left = post(pavement, to, across, under(l).width / 2., m)?;
+    let right = post(pavement, from, -across, under(a).width / 2., m)?;
     if left.distance(right) > MAX_SPAN * m { return None; }
     let mut readers = vec![];
     for r in [Some(a), b].into_iter().flatten() {
@@ -317,8 +330,8 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
     if roads.decks.iter().any(|d| d.outline.0.iter().any(|p| beam.area(p)))
         || ground.cuts.iter().any(|c| c.shape.0.iter().any(|p| beam.area(p))) { return None; }
     for (i, road) in roads.roads.iter().enumerate() {
-        if a.parts.contains(&i) || b.is_some_and(|b| b.parts.contains(&i)) { continue; }
         if b.is_none() && a.divided(road, m) { return None; }
+        if a.parts.contains(&i) || b.is_some_and(|b| b.parts.contains(&i)) { continue; }
         // No third carriageway. Leave extra room around a single span.
         let gap = road.width / 2. + if b.is_none() { 3. * m } else { 0. };
         if road.line.windows(2).any(|w| span.beam(gap).edge(w[0], w[1])) { return None; }
@@ -536,6 +549,9 @@ mod tests {
         let [span] = spans.as_slice() else { panic!("{spans:?}") };
         assert_eq!(span.readers.len(), 5);
         assert!((span.left - span.right).length() > 35.);
+        let (mut roads, ground) = map_roads::build(&inputs);
+        roads.asphalt.0.push(Polygon::quad([at(-30., 7.), at(30., 7.), at(30., 11.), at(-30., 11.)]));
+        assert!(toll_gantries(&inputs, &roads, &ground).is_empty());
         let mut single = inputs.clone();
         single.features.remove(1);
         assert!(place(&single).is_empty());
