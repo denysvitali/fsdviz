@@ -19,6 +19,10 @@ const part = (name) => !only || only === name;
 const at = flags(process.argv)("site");
 const server = at ? undefined : await preview({ preview: { host: "127.0.0.1", port: 0 } });
 const site = at ?? server.resolvedUrls.local[0];
+// The Pages build can default to a remote .fsdmap via VITE_MAPS_URL.
+// Both the intercepted pages and the plain cache host serve the fixture here.
+const fixture = `?maps=${encodeURIComponent("./maps/")}`;
+const explore = `${fixture}&explore`;
 const shots = await mkdtemp(join(tmpdir(), "fsdviz-explore-"));
 console.log("Screenshots:", shots);
 const browser = await launchWith(["--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--disable-dev-shm-usage"]);
@@ -80,9 +84,9 @@ async function rests(page, least, most) {
 try {
   if (part("desktop")) {
     // As on a site whose map isn't published. It appears without a reload.
-    const page = await open("?map", { viewport: { width: 640, height: 400 } });
+    const page = await open(`${fixture}&map`, { viewport: { width: 640, height: 400 } });
     await page.getByText("No map here yet").waitFor();
-    assert.equal(new URL(page.url()).search, "?explore");
+    assert.equal(new URL(page.url()).search, explore);
     assert(!(await page.locator("#message").isVisible()) && !(await page.locator(".modes").isVisible()));
     await shoot(page, "absent");
     published = true;
@@ -138,9 +142,9 @@ try {
     for (let i = 0; i < 3; i++) await page.mouse.wheel(0, 80);
     await page.keyboard.up("Control");
     await rests(page, 2600, Infinity);
-    assert.equal(new URL(page.url()).search, "?explore");
+    assert.equal(new URL(page.url()).search, explore);
     // A saved aerial view stays there until the user zooms in.
-    await page.goto(new URL(`?map&maps=./maps/#16/${lat}/${lon}/0/0`, site).href);
+    await page.goto(new URL(`${fixture}&map#16/${lat}/${lon}/0/0`, site).href);
     await page.locator("#terrain canvas").first().waitFor();
     await page.mouse.move(320, 200);
     await page.mouse.wheel(0, -180);
@@ -150,7 +154,7 @@ try {
 
   published = true;
   if (part("phone")) {
-    const phone = await open("?explore&quality=low&light=sunset", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+    const phone = await open(`${explore}&quality=low&light=sunset`, { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
     await phone.getByText("Loading the map…").waitFor();
     await drawn(phone, "phone");
     assert.equal(await phone.getByLabel("Lighting").inputValue(), "sunset");
@@ -212,7 +216,7 @@ try {
   }
 
   if (part("inspector")) {
-    const inspector = await open("?inspect&quality=low", { viewport: { width: 900, height: 600 } });
+    const inspector = await open(`${fixture}&inspect&quality=low`, { viewport: { width: 900, height: 600 } });
     await inspector.getByText("Tile borders and ids").click();
     await inspector.locator("#labels span").first().waitFor();
     await drawn(inspector, "inspector");
@@ -239,7 +243,7 @@ try {
     const visitor = await browser.newPage({ viewport: { width: 640, height: 400 } });
     const kept = new Set();
     visitor.on("requestfinished", (request) => kept.add(new URL(request.url()).pathname.split("/maps/")[1]));
-    const address = `http://127.0.0.1:${host.address().port}${pathname}?explore`;
+    const address = `http://127.0.0.1:${host.address().port}${pathname}${explore}`;
     await visitor.goto(address);
     await drawn(visitor, "elsewhere");
     await rests(visitor, 1.4, 1.8);
