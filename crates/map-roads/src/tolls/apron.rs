@@ -162,7 +162,7 @@ pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id
     spread(inputs, net, parts, id, Channels { centre: mid, along, count: channels, pitch }, false)
 }
 
-fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: Channels, short: bool) -> Option<TollFan> {
+pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: Channels, short: bool) -> Option<TollFan> {
     let Channels { centre: mid, along, count: channels, pitch } = row;
     let (i, station) = parts[0];
     let road = &net.roads[i];
@@ -207,5 +207,5 @@ fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, row: C
             _ => {}
         }
     }
-    Some(TollFan { booth: id, centre: mid, along, channels, pitch, outer_islands, approach, bars: vec![], apron })
+    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, outer_islands, approach, bars: vec![], apron })
 }

@@ -472,7 +472,7 @@ mod tests {
         let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
         roads.toll_fans.push(map_core::TollFan {
             booth: Id::new(Kind::OsmNode, 7), centre: P::splat(64.), along: P::X, channels: 8, pitch: 5.,
-            outer_islands: false, approach: [38.; 2], bars: vec![],
+            register: None, outer_islands: false, approach: [38.; 2], bars: vec![],
             apron: map_core::Polygon::rectangle([P::new(26., 44.), P::new(102., 84.)]),
         });
         // The top channel is missing its asphalt. The bottom one has

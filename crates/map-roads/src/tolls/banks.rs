@@ -13,7 +13,11 @@ pub(super) struct Bank {
     centre: P,
     width: f64,
     parts: Vec<Part>,
+    registered: bool,
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fit { Full, Compact, Registered }
 
 struct Part {
     index: usize,
@@ -175,7 +179,7 @@ fn split(peaks: &[f64], lanes: u32, [left, right]: [f64; 2]) -> Option<[Row; 2]>
 
 impl Bank {
     fn new(inputs: &Inputs, net: &Network, gate: Gate, centre: P, along: P, width: f64) -> Option<Self> {
-        Self::layout(inputs, net, gate, centre, along, width, false)
+        Self::layout(inputs, net, gate, centre, along, width, Fit::Full)
     }
 
     /// The closest contiguous group of channels carries the mapped
@@ -188,11 +192,14 @@ impl Bank {
         let start = (spare + (at - row.centre).dot(across) / row.pitch).round().clamp(0., 2. * spare);
         let through = row.centre + across * ((start - spare) * row.pitch);
         if through.distance(at) > row.pitch * 0.55 { return None; }
-        Self::layout(inputs, net, gate, through, row.along, row.pitch * f64::from(r.lanes), true)
+        let fit = if row.register.is_some() { Fit::Registered } else { Fit::Compact };
+        Self::layout(inputs, net, gate, through, row.along, row.pitch * f64::from(r.lanes), fit)
     }
 
-    fn layout(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64, short: bool) -> Option<Self> {
+    fn layout(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64, fit: Fit) -> Option<Self> {
         let main = &net.roads[i];
+        let short = fit != Fit::Full;
+        let registered = fit == Fit::Registered;
         if width < main.width - 0.01 || main.width_evidence == Evidence::Mapped && (width - main.width).abs() > 0.01 { return None; }
         let mut indices: Vec<_> = pieces(net, i, at).into_iter().map(|(j, _)| j).collect();
         let n = indices.len();
@@ -216,8 +223,8 @@ impl Bank {
                 indices.push(next.road);
                 d = far(next.road).0;
             }
-            if d < minimum || d > 175. && (main.lanes > 3 || far(i).0 > 175.) { return None; }
-            *end = d.min(if main.lanes > 3 { 160. } else { apron::MERGE });
+            if d < minimum || d > 175. && (main.lanes > 3 && !registered || far(i).0 > 175.) { return None; }
+            *end = d.min(if main.lanes > 3 && !registered { 160. } else { apron::MERGE });
         }
         let shift = |p: P| {
             let d = station(p);
@@ -255,7 +262,8 @@ impl Bank {
             let extra = (width - road.width) / 2.;
             let taper = if short && widen && index != i && far > 30. && extra > 0. {
                 // Restore the original approach width at the fork.
-                let offsets = ends.map(|d| extra * (far - d) / (far - 18.));
+                let end = far.min(apron::MERGE);
+                let offsets = ends.map(|d| extra * (end - d) / (end - 18.));
                 Some(TollTaper { offsets, bank: Some(extra) })
             } else if widen && index != i && near < 66. && far >= 120. && extra > 0. {
                 let end = (far - 10.).min(66. + (extra * 10.).max(44.));
@@ -272,7 +280,7 @@ impl Bank {
             }).collect::<Option<_>>()?;
             parts.push(Part { index, line, stations, widen, taper });
         }
-        Some(Self { id, centre, width, parts })
+        Some(Self { id, centre, width, parts, registered })
     }
 
     pub(super) fn apply(self, net: &mut Network, out: &mut Roads) {
@@ -289,7 +297,11 @@ impl Bank {
             net.refresh_arms(part.index);
         }
         out.toll_centres.insert(self.id, self.centre);
-        out.notes.push(Note { stage: "toll-photo", at: self.centre, text: format!("aligned {:.1} m bank with measured islands", self.width) });
+        out.notes.push(if self.registered {
+            Note { stage: "toll-register", at: self.centre, text: format!("aligned {:.1} m of through lanes with registered passages", self.width) }
+        } else {
+            Note { stage: "toll-photo", at: self.centre, text: format!("aligned {:.1} m bank with measured islands", self.width) }
+        });
     }
 }
 
@@ -302,7 +314,7 @@ pub(super) fn align(inputs: &Inputs, net: &mut Network, out: &mut Roads, gates: 
         }).collect();
         let Ok(pair) = <[Gate; 2]>::try_from(under) else { continue };
         if pair.iter().any(|g| out.toll_centres.contains_key(&g.2)) { continue; }
-        if let Some((banks, fans)) = fit(inputs, net, &pair, roof) {
+        if let Some((banks, fans)) = super::register::fit(inputs, net, &pair, roof).or_else(|| fit(inputs, net, &pair, roof)) {
             for bank in banks { bank.apply(net, out); }
             out.toll_fans.extend(fans);
         }

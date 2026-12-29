@@ -6,6 +6,7 @@ mod bands;
 mod banks;
 mod compact;
 mod paving;
+mod register;
 mod tapers;
 
 pub(crate) use tapers::build as tapers;
@@ -221,10 +222,10 @@ pub fn measure(inputs: &Inputs, net: &mut Network, out: &mut Roads) {
 }
 
 fn measure_banks(inputs: &Inputs, net: &mut Network, out: &mut Roads, mut gates: Vec<banks::Gate>) {
-    let Some(photo) = &inputs.photo else { return };
     // Resolve the widest bank first. It constrains the opposite apron.
     gates.sort_by_key(|&(i, _, id)| (std::cmp::Reverse(net.roads[i].lanes), id));
     banks::align(inputs, net, out, &gates);
+    let Some(photo) = &inputs.photo else { return };
     for (i, at, id) in gates {
         if out.toll_centres.contains_key(&id) { continue; }
         let r = &net.roads[i];

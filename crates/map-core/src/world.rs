@@ -207,6 +207,9 @@ impl Deck {
 #[derive(Clone, Debug)]
 pub struct TollFan {
     pub booth: Id,
+    /// The operator record when the passage counts were published
+    /// separately from the number of lanes on the road.
+    pub register: Option<Id>,
     pub centre: P,
     /// Unit vector with the traffic.
     pub along: P,

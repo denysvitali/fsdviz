@@ -5,7 +5,14 @@ country = "AT"
 start = [47.5729508, 14.3138286, 30.7]
 bbox = [14.306, 47.563, 14.3479, 47.591]
 photo = ["austria"]
-survey = []
+# ASFINAG's 2026 completion report counts the actual passages. The
+# aircraft captured the temporary lanes during construction.
+# https://www.asfinag.at/ueber-uns/presse/pressemeldungen/fertigstellung-mautstelle-bosruck/
+# https://shop.asfinag.at/de/produkte/digitale-streckenmaut/a-9-pyhrn-bosruck-und-gleinalmtunnel/
+# https://aneun.at/referenzen/10/
+survey = [
+  { path = "bosruck-2026.geojson", credit = "Bosruck passage counts and widths · ASFINAG", license = "https://www.asfinag.at/ueber-uns/presse/pressemeldungen/fertigstellung-mautstelle-bosruck/" },
+]
 
 [osm]
 url = "https://download.geofabrik.de/europe/austria-261226.osm.pbf"

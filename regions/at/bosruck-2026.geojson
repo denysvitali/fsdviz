@@ -1,0 +1,14 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": { "type": "Point", "coordinates": [14.31800, 47.57730] },
+      "properties": {
+        "kind": "toll_plaza", "bearing": 36,
+        "forward": 6, "backward": 7, "clear_width": 3.5,
+        "height": 8.5, "timber": true, "solar": true, "green_left": true
+      }
+    }
+  ]
+}

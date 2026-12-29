@@ -133,7 +133,7 @@ Use the following sites to check both approaches and the merge.
 | `it-a1-milano-sud` | 22 and 9 lanes, two groups of transverse bars, coloured guides and the median |
 | `it-a9-grandate` | 11 lanes opposite two through lanes that fan into nine payment channels |
 | `it-a58-paullo` | Two single-lane links, three and five payment channels, nine islands including one shared in the middle |
-| `at-bosruck` | Five and six lanes between the A9 bridges and tunnel portals |
+| `at-bosruck` | Five and six through lanes feeding six northbound and seven southbound passages between the A9 bridges and tunnel portals |
 | `si-hrusica` | Three broad warning bars, four through lanes widening to seven channels and a separate service lane (GURS DOF 2023) |
 
 The [canopy classifier](../crates/map-ingest/src/plazas.rs) looks for missing
@@ -144,6 +144,15 @@ positions and independent paint evidence. Three narrowing transverse bars
 can establish the paved width of an approach without adding lanes. Inferred
 white guides stop at ambiguous forks. Repeated coloured chevrons can colour the overhead
 panels. The tiles carry no live lane availability or payment information.
+
+At Bosruck the aerial survey caught temporary lanes. The
+[2026 completion report](https://www.asfinag.at/ueber-uns/presse/pressemeldungen/fertigstellung-mautstelle-bosruck/)
+gives the new counts and approximately 3.5 m of clear width per lane.
+A [survey point](../regions/at/bosruck-2026.geojson) records both directions
+relative to a compass bearing in degrees. It only applies after finding
+both toll stops under the same roof. The counts must fit the roof, the
+road directions, the mapped widths and the unobstructed approaches as a
+pair. Island widths, the central gap and exact positions remain estimates.
 
 Run the following from the repository root. The first test masks the
 mapped booths, checks the inferred positions, then restores the source

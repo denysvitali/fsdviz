@@ -32,17 +32,17 @@ fn synthetic(noses: bool, stripes: bool) -> Inputs {
 }
 
 /// Check the entire driveable width, not just dots along a centreline.
-fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes: u32, pitch: f64) {
+fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes: u32, pitch: f64, width: f64) {
     for i in 0..lanes {
         let y = (f64::from(lanes) * 0.5 - f64::from(i) - 0.5) * pitch;
         let centre = origin + along.perp() * y;
-        let path = geom::stroke(&[centre - along * 5., centre + along * 5.], 2.96, geom::Cap::Butt);
+        let path = geom::stroke(&[centre - along * 5., centre + along * 5.], width, geom::Cap::Butt);
         let h = ground.floor(centre);
         for p in &environment.platforms {
             if p.top < h + 0.05 || p.bottom >= h + 4. || !geom::overlaps(path.bounds(), p.polygon.bounds()) { continue; }
             assert!(path.and(&Shape::from(p.polygon.clone())).is_empty(), "lane {} obstructed by {:?}", i + 1, p.id);
         }
-        let approach = geom::stroke(&[centre - along * 30., centre + along * 30.], 2.96, geom::Cap::Butt);
+        let approach = geom::stroke(&[centre - along * 30., centre + along * 30.], width, geom::Cap::Butt);
         for b in &environment.barriers {
             if !geom::overlaps(approach.bounds(), geom::bounds(&b.line)) { continue; }
             let wall = geom::stroke(&b.line, b.thickness, geom::Cap::Butt);
@@ -53,8 +53,8 @@ fn clear(environment: &Environment, ground: &Ground, origin: P, along: P, lanes:
 
 /// Trace the bent approaches as well as the short straight stretch under
 /// the roof. Each channel needs space all the way past the island ends.
-fn clear_islands(env: &Environment, id: Id, line: &[P]) {
-    let path = geom::stroke(line, 2.96, geom::Cap::Butt);
+fn clear_islands(env: &Environment, id: Id, line: &[P], width: f64) {
+    let path = geom::stroke(line, width, geom::Cap::Butt);
     for b in env.barriers.iter().filter(|b| b.material == Material::Concrete && b.height == 0.86) {
         if geom::overlaps(path.bounds(), geom::bounds(&b.line)) {
             assert!(path.and(&geom::stroke(&b.line, 0.58, geom::Cap::Butt)).is_empty(), "median crosses a lane at {id:?}");
@@ -92,8 +92,8 @@ fn measured_channels_share_the_apron_with_two_through_lanes() {
             && p.polygon.contains(P::new(-24., y))), "no painted nose {k}");
         assert!(paint.paint.iter().any(|p| p.kind == Marking::Lane && p.polygon.contains(P::new(-40., y))), "no divider {k}");
     }
-    clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
-    clear(&env, &ground, P::ZERO, P::X, 2, roads.roads[0].width / 2.);
+    clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 2.96);
+    clear(&env, &ground, P::ZERO, P::X, 2, roads.roads[0].width / 2., 2.96);
 }
 
 #[test]
@@ -143,10 +143,10 @@ fn two_unmarked_links_share_a_measured_row_of_eight_payment_channels() {
         assert!(bank.outer_islands && bank.approach.iter().all(|&d| (50. ..51.).contains(&d)));
         assert!((bank.pitch - 5.).abs() < 0.08);
         assert!(env.platforms.iter().filter(|p| p.id == bank.booth && p.bottom < 410.).count() >= bank.channels as usize - 1);
-        clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
+        clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 2.96);
         for path in bank.paths() {
             assert!(roads.asphalt.contains(path[0]) && roads.asphalt.contains(path[1]));
-            clear_islands(&env, bank.booth, &path);
+            clear_islands(&env, bank.booth, &path, 2.96);
         }
     }
 }
@@ -290,8 +290,8 @@ fn short_guides_and_both_verges_are_needed_before_a_nearby_split() {
     assert_eq!(roads.roads[0].lanes, 4);
     let marks = map_markings::build(&inputs, &roads);
     let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &marks.paint);
-    clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
-    for line in bank.paths() { clear_islands(&env, bank.booth, &line); }
+    clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 2.96);
+    for line in bank.paths() { clear_islands(&env, bank.booth, &line, 2.96); }
     for (edges, lines, space) in [(false, true, 53.), (true, false, 53.), (true, true, 37.)] {
         let (roads, _) = map_roads::build(&short_plaza(edges, lines, space));
         assert!(roads.toll_fans.is_empty());
@@ -347,6 +347,81 @@ fn only_a_shared_pavement_change_extends_the_plaza_between_banks() {
     for rgb in [0, 0x898885] { assert!(surface.runs.iter().any(|r| r.rgb == rgb)); }
 }
 
+fn paired_plaza() -> Inputs {
+    let mut inputs = synthetic(false, false);
+    inputs.photo = None;
+    let mut features = vec![];
+    for (k, sign, lanes) in [(0, 1., 3), (10, -1., 4)] {
+        let p = P::new(0., -sign * 11.);
+        let mut gate = inputs.features[0].clone();
+        gate.id = Id::new(Kind::OsmNode, k + 2);
+        gate.geometry = Geometry::Point(p);
+        let mut way = inputs.features[1].clone();
+        way.id = Id::new(Kind::OsmWay, k + 3);
+        way.geometry = Geometry::Line(vec![(k + 1, p - P::X * sign * 98.), (k + 2, p), (k + 3, p + P::X * sign * 98.)]);
+        way.tags.insert("lanes".into(), lanes.to_string());
+        features.extend([gate, way]);
+    }
+    let mut roof = inputs.features[2].clone();
+    roof.geometry = Geometry::Area(Polygon::rectangle([P::new(-7., -24.), P::new(7., 24.)]));
+    let record = Feature {
+        id: Id::new(Kind::Survey, 1), geometry: Geometry::Point(P::ZERO), source: 0, evidence: Evidence::Surveyed,
+        tags: [("survey:register", "toll_plaza"), ("direction", "90"), ("channels:forward", "4"),
+            ("channels:backward", "5"), ("clear_width", "3.5"), ("colour:left", "green")]
+            .map(|(k,v)| (k.into(), v.into())).into(),
+    };
+    features.extend([roof, record]);
+    features.sort_by_key(|f| f.id);
+    inputs.features = features;
+    inputs
+}
+
+#[test]
+fn a_registered_plaza_keeps_the_through_lanes_and_clears_all_payment_paths() {
+    let inputs = paired_plaza();
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let mut through = roads.roads.iter().map(|r| r.lanes).collect::<Vec<_>>();
+    through.sort_unstable();
+    assert_eq!(through, [3, 4]);
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    assert_eq!(roads.toll_fans.len(), 2);
+    for fan in &roads.toll_fans {
+        assert_eq!(fan.register, Some(Id::new(Kind::Survey, 1)));
+        assert_eq!(fan.channels, if fan.along.x > 0. { 4 } else { 5 });
+        assert!((fan.pitch - 4.86).abs() < 0.01);
+        assert!(env.platforms.iter().any(|p| p.id == fan.booth));
+        clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch, 3.48);
+        for path in fan.paths() { clear_islands(&env, fan.booth, &path, 3.48); }
+    }
+}
+
+#[test]
+fn a_stale_or_ambiguous_register_never_moves_just_one_bank() {
+    for change in 0..6 {
+        let mut inputs = paired_plaza();
+        let record = inputs.features.last_mut().unwrap();
+        match change {
+            0 => { record.tags.insert("direction".into(), "180".into()); }
+            1 => { record.tags.insert("channels:forward".into(), "2".into()); }
+            2 => { record.tags.insert("channels:backward".into(), "6".into()); }
+            3 => record.evidence = Evidence::Mapped,
+            4 => {
+                let mut other = record.clone();
+                other.id = Id::new(Kind::Survey, 2);
+                inputs.features.push(other);
+            }
+            _ => inputs.features.push(Feature {
+                id: Id::new(Kind::OsmWay, 18), source: 0, evidence: Evidence::Mapped,
+                geometry: Geometry::Line(vec![(20, P::new(-22., 21.)), (21, P::new(22., 21.))]),
+                tags: [("barrier".into(), "wall".into())].into(),
+            }),
+        }
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_fans.is_empty() && roads.toll_centres.is_empty(), "case {change}");
+    }
+}
+
 fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     let mut counts = vec![];
     let (roads, mut ground) = map_roads::build(inputs);
@@ -364,8 +439,14 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     }
     if name == "at/bosruck" {
         let area = roads.toll_slabs.area();
-        assert!((5_000. ..6_500.).contains(&area), "{name} lost pavement at the booths: {area} m²");
+        assert!((7_000. ..7_900.).contains(&area), "{name} lost pavement at the booths: {area} m²");
         assert_eq!(medians, 2, "{name} missing median on the measured apron");
+        assert_eq!(roads.toll_fans.len(), 2);
+        assert!(roads.toll_fans.iter().all(|f| f.register.is_some() && (f.pitch - 4.86).abs() < 0.01));
+        let mut counts: Vec<_> = roads.toll_fans.iter().map(|f| (f.along.y > 0., f.channels)).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [(false, 7), (true, 6)]);
+        assert!(roads.notes.iter().all(|n| n.stage != "toll"));
     } else {
         assert!(roads.toll_slabs.is_empty(), "{name} unconfirmed pavement change");
     }
@@ -489,12 +570,12 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
             assert!((5.5..6.).contains(&fan.pitch));
         }
         assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");
-        clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes));
+        clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes), 2.96);
         for r in roads.roads.iter().filter(|r| r.structure == road.structure && r.lanes == road.lanes
             && (r.width - road.width).abs() < 0.15 && geom::project(&r.line, q).1 < 28.) {
             for lane in 0..r.lanes {
                 let offset = (0.5 - (f64::from(lane) + 0.5) / f64::from(r.lanes)) * r.width;
-                clear_islands(&env, id, &geom::offset(&r.line, offset));
+                clear_islands(&env, id, &geom::offset(&r.line, offset), 2.96);
             }
         }
         let nearby = paint.paint.iter().filter(|m| matches!(m.kind, Marking::Edge | Marking::Lane)
@@ -503,8 +584,10 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         println!("{name} {} lanes, {nearby} nearby guides", road.lanes);
     }
     for fan in &roads.toll_fans {
-        clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch);
-        for line in fan.paths() { clear_islands(&env, fan.booth, &line); }
+        // One centimetre on either side for geometry rounding at the kerb.
+        let width = if fan.register.is_some() { 3.48 } else { 2.96 };
+        clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch, width);
+        for line in fan.paths() { clear_islands(&env, fan.booth, &line, width); }
         println!("{name} {} payment channels at {:.2} m", fan.channels, fan.pitch);
     }
     counts

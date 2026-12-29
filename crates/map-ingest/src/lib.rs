@@ -350,11 +350,29 @@ mod tests {
     fn the_checked_in_regions_are_valid() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../regions");
         let mut ids = std::collections::BTreeSet::new();
+        let mut files = std::collections::BTreeSet::new();
+        let mut surveys = std::collections::BTreeSet::new();
+        let cache = cache::tests::Temp::new("regions");
+        let store = cache::Store::new(&cache.0);
         for country in std::fs::read_dir(root).unwrap() {
             for file in std::fs::read_dir(country.unwrap().path()).unwrap() {
-                assert!(ids.insert(Region::read(&file.unwrap().path()).unwrap().id));
+                let path = file.unwrap().path();
+                if path.extension().is_some_and(|s| s == "geojson") {
+                    files.insert(path);
+                    continue;
+                }
+                let region = Region::read(&path).unwrap();
+                for source in &region.survey {
+                    if let SurveySource::File(f) = source {
+                        surveys.insert(f.path.clone());
+                        source.fetch(&store, &region.id, &region.units).unwrap();
+                        assert!(!source.items(&cache.0, &region.id).unwrap().is_empty());
+                    }
+                }
+                assert!(ids.insert(region.id));
             }
         }
+        assert_eq!(surveys, files);
         assert!(ids.contains("ch-lugano"));
     }
 }
