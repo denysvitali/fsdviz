@@ -43,6 +43,7 @@ fn cell(p: P) -> (i32, i32) {
 }
 
 impl Galleries {
+    /// Build once for a unit, after fitting its road and ground heights.
     pub fn new(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Self {
         let mut out = Self::default();
         let mut bores = None;
@@ -103,22 +104,21 @@ impl Galleries {
         let Some(&key) = deck.roads.first() else { return false };
         let (x, y) = cell(p);
         let Some(near) = self.cells.get(&(key, x, y)) else { return false };
-        let mut best = f64::INFINITY;
-        let mut open = false;
+        let (mut opening, mut wall) = (f64::INFINITY, f64::INFINITY);
         for &(i, sign) in near {
             let (a, b) = (deck.line[i], deck.line[i + 1]);
             let d = b - a;
             let t = (p - a).dot(d) / d.length_squared();
             let dist = p.distance_squared(a + d * t.clamp(0., 1.));
-            if dist < best {
-                best = dist;
-                open = d.perp_dot(p - a) * sign > 0. && (i > 0 || t >= 0.) && (i + 2 < deck.line.len() || t <= 1.);
-            } else if dist == best && sign == 0. {
-                // Right at a transition, keep the ordinary tunnel closed.
-                open = false;
+            if d.perp_dot(p - a) * sign > 0. && (i > 0 || t >= 0.) && (i + 2 < deck.line.len() || t <= 1.) {
+                opening = opening.min(dist);
+            } else {
+                wall = wall.min(dist);
             }
         }
-        open
+        // At a joint roundoff can put either segment a little closer.
+        // Keep the wall on a tie, whichever way the deck runs.
+        opening + 1e-9 < wall
     }
 }
 
@@ -195,6 +195,7 @@ mod tests {
             ("avalanche_protector:left=open", [true, false]),
             ("avalanche_protector:right=open", [false, true]),
             ("avalanche_protector:left=open oneway=-1", [true, false]),
+            ("avalanche_protector:right=open avalanche_protector:left=no lanes:backward=2", [false, true]),
             ("avalanche_protector:left=open avalanche_protector:right=open", [false, false]),
         ] {
             let (inputs, roads, ground) = site(&[(&format!("{GALLERY} {tag}"), -60, 60, 0)], 0.);
@@ -211,6 +212,18 @@ mod tests {
         let g = Galleries::new(&inputs, &roads, &ground);
         for x in [-12.1, -12., -11.9, 0., 11.9, 12., 12.1] {
             assert_eq!(sides(&g, &roads.decks[0], x, 0.), [false, x.abs() < 12.], "{x}");
+        }
+    }
+
+    #[test]
+    fn opposite_side_tags_meet_at_a_solid_joint() {
+        let left = format!("{GALLERY} avalanche_protector:left=open");
+        let right = format!("{GALLERY} avalanche_protector:right=open");
+        let (inputs, roads, ground) = site(&[(&left, -60, 0, 0), (&right, 0, 60, 0)], 0.);
+        assert_eq!(roads.decks.len(), 1);
+        let g = Galleries::new(&inputs, &roads, &ground);
+        for x in [-0.001, 0., 0.001] {
+            assert_eq!(sides(&g, &roads.decks[0], x, 0.), [x < 0., x > 0.]);
         }
     }
 
@@ -236,6 +249,12 @@ mod tests {
         for z in &mut ground.heights { *z += 12.; }
         assert_eq!(check(&ground), [false; 2]);
         ground.heights.fill(400.);
+        assert_eq!(check(&ground), [false; 2]);
+        // A dip beside the road, with the larger hillside falling the other way.
+        for i in 0..ground.heights.len() {
+            let y = ground.node(i).y;
+            ground.heights[i] = 400. + if y.abs() < 22. { 0.4 * y } else { -0.4 * y };
+        }
         assert_eq!(check(&ground), [false; 2]);
     }
 
@@ -286,7 +305,16 @@ mod tests {
         for d in &roads.decks {
             assert_eq!(sides(&g, d, 0., d.line[0].y), [false; 2]);
         }
-        let (inputs, roads, ground) = site(&[(TUNNEL, -60, 60, 0)], 0.4);
-        assert_eq!(sides(&Galleries::new(&inputs, &roads, &ground), &roads.decks[0], 0., 0.), [false; 2]);
+        for tags in [
+            TUNNEL,
+            "covered=yes layer=-1 name=Galerie",
+            "bridge=yes tunnel=avalanche_protector avalanche_protector:right=open",
+            "tunnel=building_passage covered=yes layer=-1 avalanche_protector:right=open",
+            "tunnel=avalanche_protector covered=yes layer=-1 avalanche_protector:right=closed",
+        ] {
+            let (inputs, roads, ground) = site(&[(tags, -60, 60, 0)], 0.4);
+            let g = Galleries::new(&inputs, &roads, &ground);
+            assert_eq!(sides(&g, &roads.decks[0], 0., 0.), [false; 2], "{tags}");
+        }
     }
 }
