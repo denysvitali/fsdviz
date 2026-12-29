@@ -34,7 +34,20 @@ pub struct Site {
     pub parts: Vec<Id>,
     data: OnceLock<String>,
     layout: OnceLock<Layout>,
-    props: OnceLock<BTreeMap<String, String>>,
+    files: OnceLock<BTreeMap<String, String>>,
+    pieces: OnceLock<Vec<Piece<'static>>>,
+}
+
+// Pair each set of placements with its own model once, when a matching
+// site first needs it. Repainting an OBJ never changes the shared file.
+pub(super) struct Piece<'a> {
+    pub group: &'a Instances,
+    pub asset: Asset<'a>,
+}
+
+pub(super) enum Asset<'a> {
+    Mesh(super::obj::Geometry),
+    Fixture(&'a Fixture),
 }
 
 pub struct Library {
@@ -42,21 +55,18 @@ pub struct Library {
     pub credits: Vec<Credit>,
 }
 
-impl Pool {
-    pub fn apron_ring(&self) -> Vec<P> {
-        if let &[x, y, u, v] = self.apron.as_slice() {
-            [(x, y), (u, y), (u, v), (x, v)].map(|(a, b)| P::new(a, b)).into()
-        } else {
-            self.apron.chunks_exact(2).map(P::from_slice).collect()
-        }
+pub(super) fn apron(xy: &[f64]) -> Vec<P> {
+    if let &[x, y, u, v] = xy {
+        [P::new(x, y), P::new(u, y), P::new(u, v), P::new(x, v)].into()
+    } else {
+        xy.chunks_exact(2).map(P::from_slice).collect()
     }
+}
 
-    fn valid_apron(&self) -> bool {
-        if self.apron.is_empty() { return true; }
-        if self.apron.len() < 4 || !self.apron.len().is_multiple_of(2) || self.apron.iter().any(|n| !n.is_finite() || n.abs() > 125.) { return false; }
-        let ring = self.apron_ring();
-        map_core::geom::ring_area(&ring).abs() > 0.01 && ring.iter().zip(ring.iter().cycle().skip(1)).all(|(a, b)| a != b)
-    }
+fn valid_apron(xy: &[f64]) -> bool {
+    if xy.len() < 4 || !xy.len().is_multiple_of(2) || xy.iter().any(|n| !n.is_finite() || n.abs() > 125.) { return false; }
+    let ring = apron(xy);
+    map_core::geom::ring_area(&ring).abs() > 0.01 && ring.iter().zip(ring.iter().cycle().skip(1)).all(|(a, b)| a != b)
 }
 
 fn placements(at: &[Placement]) -> bool {
@@ -76,6 +86,13 @@ impl Layout {
         if self.props.is_empty() && self.planting.is_empty() && self.walk.is_empty() && self.lamp.is_empty() {
             return false;
         }
+        if !self.shopfront.is_empty() {
+            let mut ways = std::collections::BTreeSet::new();
+            if !matches!(feature, poi::Feature::Promenade(_)) || !self.shopfront.iter().all(|s| {
+                s.way != 0 && ways.insert(s.way) && valid_apron(&s.apron)
+                    && (1..=0xffffff).contains(&s.wall_rgb) && s.upper() != map_core::Front::Unspecified
+            }) { return false; }
+        }
         let height = match feature {
             poi::Feature::Building(b) => match b.anchor {
                 Some(building::Anchor::GroundHeight(h)) => h,
@@ -83,6 +100,10 @@ impl Layout {
                 _ => 0.,
             },
             poi::Feature::Pool(_) if self.walk.is_empty() => 20.,
+            poi::Feature::Promenade(_) if !self.walk.is_empty() && self.planting.is_empty()
+                && self.walk.iter().all(|w| w.rgb.is_none()) && self.props.iter().all(|g| {
+                    matches!(g.surface(), super::Material::Paving | super::Material::Grass)
+                }) => 0.,
             poi::Feature::Grounds(_) if self.walk.is_empty() && self.planting.is_empty()
                 && self.props.iter().all(|p| p.surface() != super::Material::Unspecified) => 0.,
             _ => return false,
@@ -90,7 +111,18 @@ impl Layout {
         self.props.iter().all(|g| {
             let mut seen = std::collections::BTreeSet::new();
             use super::Material;
-            !g.obj.is_empty() && placements(&g.at)
+            let valid = match &g.source {
+                Some(instances::Source::Obj(file)) => !file.is_empty(),
+                Some(instances::Source::Fixture(f)) => matches!(feature, poi::Feature::Promenade(_) | poi::Feature::Grounds(_))
+                    && matches!(f.model(), Model::Lantern | Model::Shrub | Model::Bench | Model::WasteBasket)
+                    && matches!(g.surface(), Material::Paving | Material::Grass | Material::Land | Material::Sand)
+                    && g.paint.is_empty() && g.at.iter().all(|a| {
+                        let scale = a.scale.unwrap_or(1.);
+                        (0.15..=8.).contains(&(f.height * scale)) && (0.1..=6.).contains(&(f.width * scale))
+                    }),
+                None => false,
+            };
+            valid && placements(&g.at)
                 && matches!(g.surface(), Material::Unspecified | Material::Land | Material::Sand | Material::Gravel
                     | Material::Grass | Material::Paving | Material::Asphalt | Material::Water)
                 && g.paint.iter().all(|p| seen.insert(p.source) && (1..=0xffffff).contains(&p.source) && (1..=0xffffff).contains(&p.rgb))
@@ -101,7 +133,12 @@ impl Layout {
                     (0.15..=50.).contains(&(g.height * scale)) && (0.15..=35.).contains(&(g.width * scale))
                 }))
             && self.walk.iter().all(|w| (0.05..=20.).contains(&w.width) && w.rgb.is_none_or(|rgb| (1..=0xffffff).contains(&rgb))
-                && w.xy.len() >= 4 && w.xy.len() % 2 == 0 && w.xy.iter().all(|v| v.abs() <= 125.)
+                && w.xy.len() >= 4 && w.xy.len() % 2 == 0 && w.xy.chunks_exact(2).all(|xy| {
+                    // Leave room for the width and the unit margin, and keep both
+                    // axes within the signed 16-bit texture coordinates.
+                    if matches!(feature, poi::Feature::Promenade(_)) { P::from_slice(xy).length() <= 220. }
+                    else { xy.iter().all(|v| v.abs() <= 125.) }
+                })
                 && w.xy.windows(4).step_by(2).all(|edge| edge[..2] != edge[2..]))
             && self.lamp.iter().all(|lamp| lamp.valid(height))
     }
@@ -110,7 +147,17 @@ impl Layout {
 fn replaceable(model: map_core::Model) -> bool {
     use map_core::Model;
     matches!(model, Model::Bench | Model::CafeTable | Model::CafeSet | Model::WasteBasket
-        | Model::BicycleRack | Model::Bicycle | Model::DrinkingFountain | Model::Fountain)
+        | Model::BicycleRack | Model::Bicycle | Model::DrinkingFountain | Model::Fountain | Model::TreeGrate)
+}
+
+impl Poi {
+    fn replacements(&self) -> &[grounds::Furniture] {
+        match &self.feature {
+            Some(poi::Feature::Grounds(g)) => &g.furniture,
+            Some(poi::Feature::Promenade(p)) => &p.furniture,
+            _ => &[],
+        }
+    }
 }
 
 pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
@@ -132,7 +179,7 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 && p.rim_width.is_none_or(|v| (0.04..=1.5).contains(&v))
                 && p.rim_height.is_none_or(|v| (0.02..=0.50).contains(&v))
                 && (p.deck_finish == 0 || (p.deck_finish() == map_format::proto::Finish::Herringbone && p.deck_material() != super::Material::Gravel))
-                && p.valid_apron() && (!p.replace_apron_vegetation || !p.apron.is_empty())
+                && (p.apron.is_empty() || valid_apron(&p.apron)) && (!p.replace_apron_vegetation || !p.apron.is_empty())
                 && (1..=0xffffff).contains(&p.rgb) && p.lanes.is_none_or(|l| (1..=20).contains(&l.count)
                     && (!l.ropes || ((1..=0xffffff).contains(&l.rope_rgb) && (1..=0xffffff).contains(&l.end_rgb)
                         && l.outer_rgb <= 0xffffff && (l.band == 0. || (0.2..=10.).contains(&l.band))))
@@ -140,11 +187,12 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                     && l.edge_inset.is_none_or(|d| (0. ..=5.).contains(&d))),
             Some(poi::Feature::Pitch(p)) => poi.plan.is_none() && !p.sport.is_empty() && !p.shape.is_empty()
                 && (1. ..=200.).contains(&p.length) && (1. ..=p.length).contains(&p.width),
-            Some(poi::Feature::Grounds(g)) => {
-                let mut seen = std::collections::BTreeSet::new();
-                parts.len() == 1 && g.area.is_finite() && g.area > 0.
-                    && (poi.plan.is_some() || !g.furniture.is_empty())
-                    && g.furniture.iter().all(|f| seen.insert(f.model) && !f.obj.is_empty() && replaceable(f.model()))
+            Some(poi::Feature::Grounds(g)) => parts.len() == 1 && g.area.is_finite() && g.area > 0.
+                && (poi.plan.is_some() || !g.furniture.is_empty()),
+            Some(poi::Feature::Promenade(p)) => {
+                use map_format::proto::Finish;
+                poi.way.len() == 1 && parts.len() == 1 && poi.plan.is_some()
+                    && (1..=0xffffff).contains(&p.rgb) && matches!(p.finish(), Finish::ExposedAggregate | Finish::Setts)
             }
             Some(poi::Feature::Point(p)) => {
                 parts.push(Id::new(Kind::OsmNode, p.node));
@@ -153,12 +201,15 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             }
             None => false,
         };
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(poi.replacements().iter().all(|f| seen.insert(f.model) && !f.obj.is_empty() && replaceable(f.model())),
+            "invalid furniture for {}", poi.name);
         assert!(valid && !poi.name.is_empty() && poi.lat.abs() < 86. && poi.lon.abs() <= 180.
             && !parts.is_empty() && parts.iter().all(|&id| ids.insert(id)), "invalid or duplicate POI {}", poi.name);
         if let Some(poi::Plan::Inline(layout)) = &poi.plan {
             assert!(layout.valid(poi.feature.as_ref().unwrap()), "invalid layout for {}", poi.name);
         }
-        Site { poi, parts, data: OnceLock::new(), layout: OnceLock::new(), props: OnceLock::new() }
+        Site { poi, parts, data: OnceLock::new(), layout: OnceLock::new(), files: OnceLock::new(), pieces: OnceLock::new() }
     }).collect();
     Library { sites, credits: catalog.credit }
 });
@@ -193,32 +244,48 @@ impl Site {
 
     pub fn groups(&self) -> &[Instances] { &self.layout().props }
 
-    fn models(&self) -> Vec<(&str, &[Repaint])> {
-        let mut files = vec![];
-        if let Some(poi::Feature::Grounds(g)) = &self.poi.feature {
-            files.extend(g.furniture.iter().map(|p| (p.obj.as_str(), [].as_slice())));
-        }
-        if let Some(poi::Feature::Point(p)) = &self.poi.feature {
-            files.push((p.obj.as_str(), [].as_slice()));
-        }
-        files.extend(self.groups().iter().map(|g| (g.obj.as_str(), g.paint.as_slice())));
-        files
+    fn replacements(&self) -> impl Iterator<Item = (map_core::Model, &str)> {
+        let point = match &self.poi.feature {
+            Some(poi::Feature::Point(p)) => Some((p.model(), p.obj.as_str())),
+            _ => None,
+        };
+        self.poi.replacements().iter().map(|p| (p.model(), p.obj.as_str())).chain(point)
     }
 
-    fn props(&self) -> &BTreeMap<String, String> {
-        self.props.get_or_init(|| {
-            let mut data = BTreeMap::new();
-            for (path, _) in self.models() { data.entry(path.to_owned()).or_insert_with(|| read(path)); }
-            data
+    fn files(&self) -> &BTreeMap<String, String> {
+        self.files.get_or_init(|| {
+            let paths = self.groups().iter().filter_map(|g| match &g.source {
+                Some(instances::Source::Obj(path)) => Some(path.as_str()),
+                _ => None,
+            });
+            let mut files = BTreeMap::new();
+            for path in self.replacements().map(|(_, path)| path).chain(paths) {
+                files.entry(path.to_owned()).or_insert_with(|| read(path));
+            }
+            files
         })
     }
 
-    pub fn furniture(&self) -> Vec<super::obj::Geometry> {
-        self.models().into_iter().map(|(path, paint)| {
-            let mut model = super::obj::Geometry::read(&self.props()[path]).unwrap_or_else(|line| panic!("{path}: invalid OBJ at line {line}"));
-            assert!(model.repaint(paint), "absent paint colour in {path}");
-            model
-        }).collect()
+    fn geometry(&self, path: &str) -> super::obj::Geometry {
+        super::obj::Geometry::read(&self.files()[path]).unwrap_or_else(|line| panic!("{path}: invalid OBJ at line {line}"))
+    }
+
+    pub fn furniture(&self) -> Vec<(map_core::Model, super::obj::Geometry)> {
+        self.replacements().map(|(model, path)| (model, self.geometry(path))).collect()
+    }
+
+    pub(super) fn pieces(&'static self) -> &'static [Piece<'static>] {
+        self.pieces.get_or_init(|| self.groups().iter().map(|group| {
+            let asset = match group.source.as_ref().expect("validated prop source") {
+                instances::Source::Obj(path) => {
+                    let mut mesh = self.geometry(path);
+                    assert!(mesh.repaint(&group.paint), "absent paint colour in {path}");
+                    Asset::Mesh(mesh)
+                }
+                instances::Source::Fixture(f) => Asset::Fixture(f),
+            };
+            Piece { group, asset }
+        }).collect())
     }
 
     pub fn shape(&self, file: &str) -> Shape {
@@ -257,7 +324,7 @@ pub fn digest(frame: &Frame, key: &mut Sha256) {
         key.update(site.poi.encode_length_delimited_to_vec());
         key.update(Sha256::digest(site.data()));
         if let Some(poi::Plan::Layout(_)) = site.poi.plan { key.update(site.layout().encode_length_delimited_to_vec()); }
-        for data in site.props().values() { key.update(Sha256::digest(data)); }
+        for data in site.files().values() { key.update(Sha256::digest(data)); }
     }
 }
 
@@ -284,5 +351,18 @@ mod tests {
         assert!(!furniture.valid(&grounds));
         furniture.props[0].set_surface(map_format::proto::Material::Paving);
         assert!(furniture.valid(&grounds));
+        let mut post = layout("props { fixture { model: LANTERN height: 4 width: 0.48 } at {} surface: PAVING }");
+        assert!(post.valid(&grounds));
+        assert!(!post.valid(&house));
+        post.props[0].set_surface(map_format::proto::Material::Asphalt);
+        assert!(!post.valid(&grounds));
+        let street = Feature::Promenade(Promenade::default());
+        assert!(!garden.valid(&street));
+        assert!(!furniture.valid(&street));
+        let walk = layout("walk { xy:[-160,0, 170,5] width: 5 }");
+        assert!(walk.valid(&street));
+        assert!(!walk.valid(&house));
+        assert!(!layout("walk { xy:[0,0, 170,170] width: 5 }").valid(&street));
+        assert!(!layout("walk { xy:[0,0, 2,1] width: 1 rgb: 21 }").valid(&street));
     }
 }

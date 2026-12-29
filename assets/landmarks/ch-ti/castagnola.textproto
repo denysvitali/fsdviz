@@ -1,0 +1,233 @@
+# South promenade, with a break for Via Lido. East and north from the kerb.
+walk { xy: [-120.7,-22.1, 43.3,5.1] width: 6.15 }
+walk { xy: [56.3,7.3, 131.4,19.8] width: 6.15 }
+# Low lights on the garden side. The traffic lights and road lamps are separate.
+props { fixture { model: LANTERN height: 3.64 width: 0.48 } surface: PAVING
+  at { x: -97.00 y: -19.61 }
+  at { x: -87.10 y: -17.98 }
+  at { x: -77.30 y: -16.36 }
+  at { x: -67.40 y: -14.73 }
+  at { x: -57.60 y: -13.11 }
+  at { x: -37.80 y: -9.85 }
+  at { x: -27.90 y: -8.90 }
+  at { x: -18.10 y: -7.29 }
+  at { x: -8.20 y: -5.65 }
+  at { x: 1.60 y: -4.04 }
+  at { x: 11.50 y: -2.40 }
+  at { x: 21.30 y: -0.79 }
+  at { x: 31.20 y: 0.85 }
+  at { x: 41.10 y: 2.48 }
+  at { x: 60.80 y: 5.73 }
+  at { x: 70.60 y: 7.35 }
+  at { x: 80.50 y: 8.98 }
+  at { x: 90.30 y: 10.60 }
+  at { x: 100.20 y: 12.23 }
+  at { x: 110.10 y: 13.87 }
+  at { x: 119.90 y: 15.48 }
+}
+props { obj: "shared/slab-bench.obj" surface: PAVING
+  at { x: -21.40 y: -7.62 degrees: 9.4 scale: 1.10 }
+  at { x: 8.10 y: -2.75 degrees: 9.4 scale: 1.10 }
+  at { x: 65.50 y: 6.72 degrees: 9.4 scale: 1.10 }
+  at { x: 104.80 y: 13.20 degrees: 9.4 scale: 1.10 }
+}
+# Summer flower beds. The planting needs grass beneath it.
+props { fixture { model: SHRUB height: 0.36 width: 1.03 } surface: GRASS
+  at { x: -77.75 y: -5.96 degrees: 344 scale: 0.94 }
+  at { x: -76.43 y: -5.69 degrees: 158 scale: 0.88 }
+  at { x: -75.11 y: -5.55 degrees: 311 scale: 0.78 }
+  at { x: -73.79 y: -5.36 degrees: 163 scale: 1.10 }
+  at { x: -72.47 y: -4.98 degrees: 28 scale: 0.86 }
+  at { x: -71.15 y: -4.98 degrees: 109 scale: 1.12 }
+  at { x: -67.75 y: -4.20 degrees: 164 scale: 0.81 }
+  at { x: -66.43 y: -3.98 degrees: 163 scale: 0.97 }
+  at { x: -65.11 y: -3.97 degrees: 284 scale: 1.02 }
+  at { x: -63.79 y: -3.73 degrees: 16 scale: 1.03 }
+  at { x: -62.47 y: -3.27 degrees: 286 scale: 1.06 }
+  at { x: -61.15 y: -3.06 degrees: 47 scale: 0.79 }
+  at { x: -57.75 y: -2.52 degrees: 209 scale: 0.76 }
+  at { x: -56.43 y: -2.57 degrees: 98 scale: 0.84 }
+  at { x: -55.11 y: -2.17 degrees: 242 scale: 0.94 }
+  at { x: -53.79 y: -1.98 degrees: 157 scale: 0.94 }
+  at { x: -52.47 y: -2.02 degrees: 194 scale: 0.95 }
+  at { x: -51.15 y: -1.46 degrees: 341 scale: 0.90 }
+  at { x: -27.75 y: 2.03 degrees: 227 scale: 0.98 }
+  at { x: -26.43 y: 2.60 degrees: 359 scale: 1.11 }
+  at { x: -25.11 y: 2.91 degrees: 247 scale: 1.05 }
+  at { x: -23.79 y: 3.02 degrees: 144 scale: 1.11 }
+  at { x: -22.47 y: 3.03 degrees: 208 scale: 1.14 }
+  at { x: -21.15 y: 3.24 degrees: 246 scale: 1.11 }
+  at { x: -18.75 y: 3.52 degrees: 166 scale: 0.92 }
+  at { x: -17.43 y: 3.81 degrees: 163 scale: 1.14 }
+  at { x: -16.11 y: 4.42 degrees: 88 scale: 1.12 }
+  at { x: -14.79 y: 4.58 degrees: 171 scale: 0.93 }
+  at { x: -13.47 y: 4.81 degrees: 300 scale: 1.06 }
+  at { x: -12.15 y: 4.92 degrees: 320 scale: 0.77 }
+  at { x: -8.75 y: 5.27 degrees: 138 scale: 0.80 }
+  at { x: -7.43 y: 5.80 degrees: 60 scale: 0.79 }
+  at { x: -6.11 y: 6.02 degrees: 311 scale: 0.84 }
+  at { x: -4.79 y: 5.84 degrees: 5 scale: 1.03 }
+  at { x: -3.47 y: 6.24 degrees: 190 scale: 0.97 }
+  at { x: -2.15 y: 6.25 degrees: 211 scale: 1.14 }
+  at { x: 0.25 y: 7.10 degrees: 70 scale: 1.09 }
+  at { x: 1.57 y: 7.09 degrees: 301 scale: 1.07 }
+  at { x: 2.89 y: 7.47 degrees: 57 scale: 0.85 }
+  at { x: 4.21 y: 7.48 degrees: 255 scale: 1.08 }
+  at { x: 5.53 y: 8.00 degrees: 8 scale: 1.06 }
+  at { x: 6.85 y: 8.13 degrees: 148 scale: 0.96 }
+  at { x: 10.25 y: 8.46 degrees: 170 scale: 0.97 }
+  at { x: 11.57 y: 8.56 degrees: 230 scale: 0.91 }
+  at { x: 12.89 y: 8.83 degrees: 103 scale: 0.79 }
+  at { x: 14.21 y: 9.07 degrees: 271 scale: 0.83 }
+  at { x: 15.53 y: 9.23 degrees: 237 scale: 0.95 }
+  at { x: 16.85 y: 9.61 degrees: 120 scale: 1.02 }
+  at { x: 20.25 y: 9.95 degrees: 172 scale: 0.79 }
+  at { x: 21.57 y: 10.25 degrees: 121 scale: 1.05 }
+  at { x: 22.89 y: 10.68 degrees: 253 scale: 1.09 }
+  at { x: 24.21 y: 10.89 degrees: 137 scale: 0.99 }
+  at { x: 25.53 y: 11.19 degrees: 201 scale: 0.87 }
+  at { x: 26.85 y: 11.52 degrees: 59 scale: 0.90 }
+  at { x: 30.25 y: 11.91 degrees: 169 scale: 1.14 }
+  at { x: 31.57 y: 11.93 degrees: 121 scale: 0.91 }
+  at { x: 32.89 y: 12.42 degrees: 197 scale: 0.97 }
+  at { x: 34.21 y: 12.68 degrees: 319 scale: 0.79 }
+  at { x: 35.53 y: 12.56 degrees: 220 scale: 0.84 }
+  at { x: 36.85 y: 13.11 degrees: 144 scale: 1.04 }
+  at { x: 39.25 y: 13.53 degrees: 120 scale: 1.01 }
+  at { x: 40.57 y: 13.59 degrees: 193 scale: 1.04 }
+  at { x: 41.89 y: 13.73 degrees: 50 scale: 0.92 }
+  at { x: 43.21 y: 14.11 degrees: 111 scale: 0.82 }
+  at { x: 44.53 y: 14.00 degrees: 168 scale: 0.83 }
+  at { x: 45.85 y: 14.40 degrees: 217 scale: 0.83 }
+  at { x: 49.25 y: 15.11 degrees: 69 scale: 0.80 }
+  at { x: 50.57 y: 15.42 degrees: 75 scale: 0.93 }
+  at { x: 51.89 y: 15.41 degrees: 203 scale: 1.08 }
+  at { x: 53.21 y: 15.83 degrees: 195 scale: 0.97 }
+  at { x: 54.53 y: 15.89 degrees: 226 scale: 1.08 }
+  at { x: 55.85 y: 16.06 degrees: 159 scale: 0.96 }
+  at { x: 59.25 y: 16.65 degrees: 144 scale: 0.98 }
+  at { x: 60.57 y: 16.89 degrees: 346 scale: 1.13 }
+  at { x: 61.89 y: 17.02 degrees: 86 scale: 0.77 }
+  at { x: 63.21 y: 17.18 degrees: 158 scale: 1.09 }
+  at { x: 64.53 y: 17.65 degrees: 230 scale: 0.84 }
+  at { x: 65.85 y: 17.48 degrees: 129 scale: 1.14 }
+  at { x: 69.25 y: 18.24 degrees: 187 scale: 0.96 }
+  at { x: 70.57 y: 18.42 degrees: 15 scale: 0.81 }
+  at { x: 71.89 y: 18.62 degrees: 143 scale: 0.98 }
+  at { x: 73.21 y: 19.09 degrees: 318 scale: 1.02 }
+  at { x: 74.53 y: 19.06 degrees: 179 scale: 1.02 }
+  at { x: 75.85 y: 19.13 degrees: 93 scale: 1.06 }
+  at { x: 79.25 y: 20.13 degrees: 147 scale: 0.77 }
+  at { x: 80.57 y: 19.93 degrees: 162 scale: 0.93 }
+  at { x: 81.89 y: 20.56 degrees: 261 scale: 0.93 }
+  at { x: 83.21 y: 20.51 degrees: 124 scale: 0.86 }
+  at { x: 84.53 y: 20.85 degrees: 240 scale: 0.97 }
+  at { x: 85.85 y: 21.13 degrees: 132 scale: 1.03 }
+  at { x: 89.25 y: 21.82 degrees: 221 scale: 0.79 }
+  at { x: 90.57 y: 21.85 degrees: 198 scale: 1.05 }
+  at { x: 91.89 y: 22.12 degrees: 90 scale: 0.81 }
+  at { x: 93.21 y: 22.38 degrees: 154 scale: 0.91 }
+  at { x: 94.53 y: 22.34 scale: 1.03 }
+  at { x: 95.85 y: 22.57 degrees: 32 scale: 1.00 }
+  at { x: 99.25 y: 23.24 degrees: 163 scale: 0.99 }
+  at { x: 100.57 y: 23.29 degrees: 252 scale: 0.82 }
+  at { x: 101.89 y: 23.47 degrees: 320 scale: 0.86 }
+  at { x: 103.21 y: 23.93 degrees: 102 scale: 0.93 }
+  at { x: 104.53 y: 24.17 degrees: 5 scale: 1.06 }
+  at { x: 105.85 y: 24.37 degrees: 81 scale: 1.00 }
+  at { x: 109.25 y: 24.90 degrees: 313 scale: 0.87 }
+  at { x: 110.57 y: 25.00 degrees: 177 scale: 1.06 }
+  at { x: 111.89 y: 25.53 degrees: 340 scale: 0.83 }
+  at { x: 113.21 y: 25.34 degrees: 14 scale: 0.79 }
+  at { x: 114.53 y: 25.88 degrees: 204 scale: 0.98 }
+  at { x: 115.85 y: 25.99 degrees: 241 scale: 0.81 }
+}
+props { obj: "shared/border-flowers.obj" surface: GRASS
+  at { x: -76.43 y: -5.69 degrees: 265 scale: 0.88 }
+  at { x: -75.11 y: -5.55 degrees: 346 scale: 0.78 }
+  at { x: -4.79 y: 5.84 degrees: 293 scale: 1.03 }
+  at { x: -2.15 y: 6.25 degrees: 11 scale: 1.14 }
+  at { x: 1.57 y: 7.09 degrees: 107 scale: 1.07 }
+  at { x: 2.89 y: 7.47 degrees: 171 scale: 0.85 }
+  at { x: 34.21 y: 12.68 degrees: 254 scale: 0.79 }
+  at { x: 36.85 y: 13.11 degrees: 196 scale: 1.04 }
+  at { x: 40.57 y: 13.59 degrees: 232 scale: 1.04 }
+  at { x: 41.89 y: 13.73 degrees: 188 scale: 0.92 }
+  at { x: 73.21 y: 19.09 degrees: 302 scale: 1.02 }
+  at { x: 75.85 y: 19.13 degrees: 263 scale: 1.06 }
+  at { x: 80.57 y: 19.93 degrees: 164 scale: 0.93 }
+  at { x: 81.89 y: 20.56 degrees: 340 scale: 0.93 }
+  at { x: 113.21 y: 25.34 degrees: 87 scale: 0.79 }
+  at { x: 115.85 y: 25.99 degrees: 312 scale: 0.81 }
+}
+props { obj: "shared/border-flowers.obj" surface: GRASS
+  paint { source: 0xf2b147 rgb: 0xcf71c1 }
+  paint { source: 0xe48245 rgb: 0xb449a8 }
+  paint { source: 0xffe6a6 rgb: 0xefc8e9 }
+  at { x: -73.79 y: -5.36 degrees: 284 scale: 1.10 }
+  at { x: -71.15 y: -4.98 degrees: 33 scale: 1.12 }
+  at { x: -66.43 y: -3.98 degrees: 3 scale: 0.97 }
+  at { x: -65.11 y: -3.97 degrees: 201 scale: 1.02 }
+  at { x: -26.43 y: 2.60 degrees: 83 scale: 1.11 }
+  at { x: -25.11 y: 2.91 degrees: 17 scale: 1.05 }
+  at { x: 4.21 y: 7.48 degrees: 158 scale: 1.08 }
+  at { x: 6.85 y: 8.13 degrees: 316 scale: 0.96 }
+  at { x: 11.57 y: 8.56 degrees: 138 scale: 0.91 }
+  at { x: 12.89 y: 8.83 degrees: 65 scale: 0.79 }
+  at { x: 43.21 y: 14.11 degrees: 16 scale: 0.82 }
+  at { x: 45.85 y: 14.40 degrees: 67 scale: 0.83 }
+  at { x: 50.57 y: 15.42 degrees: 291 scale: 0.93 }
+  at { x: 51.89 y: 15.41 degrees: 48 scale: 1.08 }
+  at { x: 83.21 y: 20.51 degrees: 31 scale: 0.86 }
+  at { x: 85.85 y: 21.13 degrees: 229 scale: 1.03 }
+  at { x: 90.57 y: 21.85 degrees: 74 scale: 1.05 }
+  at { x: 91.89 y: 22.12 degrees: 239 scale: 0.81 }
+}
+props { obj: "shared/border-flowers.obj" surface: GRASS
+  paint { source: 0xf2b147 rgb: 0xe17079 }
+  paint { source: 0xe48245 rgb: 0xd94373 }
+  paint { source: 0xffe6a6 rgb: 0xffddd8 }
+  at { x: -63.79 y: -3.73 degrees: 186 scale: 1.03 }
+  at { x: -61.15 y: -3.06 degrees: 61 scale: 0.79 }
+  at { x: -56.43 y: -2.57 degrees: 346 scale: 0.84 }
+  at { x: -55.11 y: -2.17 degrees: 183 scale: 0.94 }
+  at { x: -23.79 y: 3.02 degrees: 236 scale: 1.11 }
+  at { x: -21.15 y: 3.24 degrees: 198 scale: 1.11 }
+  at { x: -17.43 y: 3.81 degrees: 318 scale: 1.14 }
+  at { x: -16.11 y: 4.42 degrees: 181 scale: 1.12 }
+  at { x: 14.21 y: 9.07 degrees: 66 scale: 0.83 }
+  at { x: 16.85 y: 9.61 degrees: 3 scale: 1.02 }
+  at { x: 21.57 y: 10.25 degrees: 156 scale: 1.05 }
+  at { x: 22.89 y: 10.68 degrees: 229 scale: 1.09 }
+  at { x: 53.21 y: 15.83 degrees: 1 scale: 0.97 }
+  at { x: 55.85 y: 16.06 degrees: 92 scale: 0.96 }
+  at { x: 60.57 y: 16.89 degrees: 120 scale: 1.13 }
+  at { x: 61.89 y: 17.02 degrees: 247 scale: 0.77 }
+  at { x: 93.21 y: 22.38 degrees: 151 scale: 0.91 }
+  at { x: 95.85 y: 22.57 degrees: 212 scale: 1.00 }
+  at { x: 100.57 y: 23.29 degrees: 336 scale: 0.82 }
+  at { x: 101.89 y: 23.47 degrees: 147 scale: 0.86 }
+}
+props { obj: "shared/border-flowers.obj" surface: GRASS
+  paint { source: 0xf2b147 rgb: 0xe5d199 }
+  paint { source: 0xe48245 rgb: 0xb89263 }
+  paint { source: 0xffe6a6 rgb: 0xfaebbe }
+  at { x: -53.79 y: -1.98 degrees: 248 scale: 0.94 }
+  at { x: -51.15 y: -1.46 degrees: 124 scale: 0.90 }
+  at { x: -14.79 y: 4.58 degrees: 330 scale: 0.93 }
+  at { x: -12.15 y: 4.92 degrees: 6 scale: 0.77 }
+  at { x: -7.43 y: 5.80 degrees: 101 scale: 0.79 }
+  at { x: -6.11 y: 6.02 degrees: 36 scale: 0.84 }
+  at { x: 24.21 y: 10.89 degrees: 114 scale: 0.99 }
+  at { x: 26.85 y: 11.52 degrees: 96 scale: 0.90 }
+  at { x: 31.57 y: 11.93 degrees: 344 scale: 0.91 }
+  at { x: 32.89 y: 12.42 degrees: 315 scale: 0.97 }
+  at { x: 63.21 y: 17.18 degrees: 155 scale: 1.09 }
+  at { x: 65.85 y: 17.48 degrees: 308 scale: 1.14 }
+  at { x: 70.57 y: 18.42 degrees: 220 scale: 0.81 }
+  at { x: 71.89 y: 18.62 degrees: 321 scale: 0.98 }
+  at { x: 103.21 y: 23.93 degrees: 346 scale: 0.93 }
+  at { x: 105.85 y: 24.37 degrees: 172 scale: 1.00 }
+  at { x: 110.57 y: 25.00 degrees: 87 scale: 1.06 }
+  at { x: 111.89 y: 25.53 degrees: 42 scale: 0.83 }
+}

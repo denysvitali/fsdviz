@@ -87,6 +87,20 @@ fn half_plane(g: P, c: f64, near: P) -> Shape {
     Polygon::quad([foot - t, foot + t, foot + t - far, foot - t - far]).into()
 }
 
+/// Verified streetside shops retain the surveyed building and roof.
+struct Shopfront {
+    apron: Polygon,
+    upper: map_core::Front,
+    wall_rgb: u32,
+}
+
+impl Shopfront {
+    fn faces(&self, a: P, b: P) -> bool {
+        // The probe is half a metre outside the wall.
+        a.distance(b) >= 2.5 && self.apron.contains(a.midpoint(b) - 0.5 * (b - a).normalize().perp())
+    }
+}
+
 /// What stands around a wall and decides on its windows.
 pub struct Around<'a> {
     inputs: &'a Inputs,
@@ -94,6 +108,7 @@ pub struct Around<'a> {
     /// By cells of [`CELL`] metres.
     near: HashMap<[i32; 2], Vec<u32>>,
     shops: HashMap<[i32; 2], Vec<P>>,
+    frontages: BTreeMap<map_core::Id, Shopfront>,
     /// Where people walk or drive.
     streets: [&'a Shape; 2],
 }
@@ -118,7 +133,7 @@ impl<'a> Around<'a> {
                 || f.tag("amenity").is_some_and(|a| matches!(a, "restaurant" | "cafe" | "bar" | "pub" | "fast_food" | "bank" | "pharmacy" | "ice_cream" | "post_office"));
             if open { shops.entry(cell(p)).or_default().push(p); }
         }
-        Self { inputs, buildings, near, shops, streets }
+        Self { inputs, buildings, near, shops, frontages: BTreeMap::new(), streets }
     }
 
     /// At how many of three places along a wall another building stands before
@@ -140,6 +155,7 @@ impl<'a> Around<'a> {
         let out = -along.perp();
         if self.covered(a, c, eaves * 0.75) > 1 { return 2; }
         if b.min_height > 0. || n < 2.5 { return 0; }
+        if let Some(shop) = self.frontages.get(&b.id) { return u32::from(shop.faces(a, c)); }
         let p = a.lerp(c, 0.5);
         if ![2.5, 6., 11.].iter().any(|d| self.streets.iter().any(|s| s.contains(p + out * *d))) { return 0; }
         let retail = matches!(b.usage.as_str(), "retail" | "commercial" | "supermarket" | "kiosk" | "hotel");
@@ -186,13 +202,18 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     walls.part(part);
     // Centimetres.
     let grain = if part > 0 { 10. } else { 1. };
-    let looks = Run { rgb: b.wall_rgb, ..Default::default() };
+    let shop = around.frontages.get(&b.id);
+    let looks = Run { rgb: shop.map_or(b.wall_rgb, |s| s.wall_rgb), ..Default::default() };
     // Decks fill the wall to the eaves. Keep any mapped gables above.
     let decks = parking && part == 0;
     if decks {
         garages::walls(walls, local, surface, around, b, [floor, foot + b.min_height, eaves]);
     } else {
-        walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
+        let front = shop.map_or(b.front, |s| s.upper);
+        let use_at_street = if shop.is_some() && b.ground_use.is_empty() { GroundFloor::Shop } else { ground(&b.ground_use) };
+        walls.begin(if facade { Run {
+            front: front as i32, levels: b.levels, built: b.built[1], ground: use_at_street as i32, ..looks
+        } } else { looks });
     }
     let rings = if decks && planes.len() == 1 { &[][..] } else { b.polygon.rings.as_slice() };
     for ring in rings {

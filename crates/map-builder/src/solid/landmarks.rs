@@ -14,6 +14,7 @@ pub use catalog::digest;
 pub use ground::{Grounds, Pitches};
 pub use pools::Pools;
 
+type Copies = std::collections::BTreeMap<i32, Vec<map_format::mesh::Copy>>;
 type Paint = (Material, u32, proto::Finish);
 
 fn axes(ring: &[P]) -> (P, P, P) {
@@ -27,7 +28,6 @@ struct Placed {
     centre: P,
     first: usize,
     geometry: obj::Geometry,
-    props: Vec<obj::Geometry>,
     walks: Vec<ground::Layer>,
     sidewalk: Shape,
 }
@@ -144,15 +144,14 @@ impl Landmarks {
             let mut sidewalk = Shape::default();
             let mut walks = vec![];
             for walk in &site.layout().walk {
-                let line: Vec<_> = walk.xy.chunks_exact(2).map(|xy| centre + P::from_slice(xy)).collect();
-                let path = map_core::geom::stroke(&line, walk.width, map_core::geom::Cap::Butt);
+                let (path, _) = walk.path(centre);
                 if let Some(rgb) = walk.rgb {
                     walks.push(ground::Layer::plain(path, rgb));
                 } else {
                     sidewalk = sidewalk.or(&path);
                 }
             }
-            placed.push(Placed { site, building, centre, first, geometry, props: site.furniture(), walks, sidewalk });
+            placed.push(Placed { site, building, centre, first, geometry, walks, sidewalk });
         }
         Self(placed)
     }
@@ -196,7 +195,7 @@ impl Landmarks {
             };
             let mut model = Model { meshes, height, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot };
             if local.owns(l.centre) { l.geometry.draw(&mut model); }
-            model.furnish(l.site.groups(), &l.props, None);
+            model.furnish(l.site.pieces(), None, None);
         }
     }
 }
@@ -212,8 +211,8 @@ struct Model<'a> {
 }
 
 impl Model<'_> {
-    fn furnish(&mut self, groups: &[catalog::Instances], models: &[obj::Geometry], area: Option<&map_core::Polygon>) {
-        for (group, model) in groups.iter().zip(models) {
+    fn furnish(&mut self, pieces: &[catalog::Piece<'_>], area: Option<&map_core::Polygon>, mut copies: Option<&mut Copies>) {
+        for catalog::Piece { group, asset } in pieces {
             let grounded = group.surface() != Material::Unspecified;
             if !grounded && !self.local.owns(self.centre) { continue; }
             for at in &group.at {
@@ -224,8 +223,20 @@ impl Model<'_> {
                     (foot, self.local.part(centre))
                 } else { (self.foot, self.part) };
                 let along = self.along.rotate(P::from_angle(at.degrees.to_radians()));
-                model.draw_scaled(&mut Model { meshes: self.meshes, local: self.local, centre, along,
-                    height: None, foot: foot + at.z, part }, at.scale.unwrap_or(1.));
+                let scale = at.scale.unwrap_or(1.);
+                match asset {
+                    catalog::Asset::Mesh(model) => model.draw_scaled(&mut Model {
+                        meshes: self.meshes, local: self.local, centre, along, height: None, foot: foot + at.z, part,
+                    }, scale),
+                    catalog::Asset::Fixture(f) => {
+                        let out = copies.as_deref_mut().expect("fixture outside a surface layout");
+                        out.entry(f.model).or_default().push(map_format::mesh::Copy {
+                            at: self.local.at(centre, foot + at.z), yaw: (-along.to_angle() * 1000.).round() as i32,
+                            height: (f.height * scale * 1000.).round() as i32,
+                            width: (f.width * scale * 1000.).round() as i32, crown: 0,
+                        });
+                    }
+                }
             }
         }
     }
@@ -323,6 +334,7 @@ mod tests {
             ..Default::default()
         };
         let model = obj::Geometry::read("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl wall_ffffff\nf 1 2 3").unwrap();
+        let boat = catalog::Piece { group: &group, asset: catalog::Asset::Mesh(model) };
         for west in [-20., 0.] {
             let bounds = [P::new(west, -10.), P::new(west + 20., 10.)];
             let local = Local { tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
@@ -331,11 +343,40 @@ mod tests {
             let water = [P::new(-15., -8.), P::new(15., -8.), P::new(0., 4.)];
             mesh(&mut meshes, Material::Water).face(water.map(|p| local.at(p, 405.5)), 0);
             Model { meshes: &mut meshes, local: &local, part: 0, centre: -P::X, along: P::X, foot: 420., height: None }
-                .furnish(std::slice::from_ref(&group), std::slice::from_ref(&model), Some(&area));
+                .furnish(std::slice::from_ref(&boat), Some(&area), None);
             let wall = meshes.remove(&(Material::Wall as i32)).unwrap_or_default().finish();
             assert_eq!(wall.indices.len(), if west < 0. { 0 } else { 3 });
             assert!(wall.vertices.iter().all(|v| v.at[2] == 5750));
         }
+    }
+
+    #[test]
+    fn a_light_and_its_plinth_share_the_finished_pavement() {
+        use catalog::{Asset, Fixture, Instances, Piece, Placement};
+        let tile = map_core::fixture::town().frame.tile;
+        let bounds = [P::splat(-10.), P::splat(10.)];
+        let local = Local { tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        let mut meshes = Meshes::new();
+        let slab = [P::new(-6., -5.), P::new(6., -5.), P::new(0., 6.)];
+        mesh(&mut meshes, Material::Paving).face(slab.map(|p| local.at(p, 402.25)), 0);
+        let group = Instances {
+            surface: Material::Paving as i32,
+            // Only the first of the two positions has paving beneath it.
+            at: [0., 8.].map(|x| Placement { x, degrees: 90., scale: Some(0.75), ..Default::default() }).into(),
+            ..Default::default()
+        };
+        let lamp = Fixture { model: proto::Model::Lantern as i32, height: 4., width: 0.48 };
+        let plinth = obj::Geometry::read("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl wall_eeeeee\nf 1 2 3").unwrap();
+        let pieces = [Piece { group: &group, asset: Asset::Fixture(&lamp) }, Piece { group: &group, asset: Asset::Mesh(plinth) }];
+        let mut copies = Copies::new();
+        Model { meshes: &mut meshes, local: &local, part: 0, centre: P::ZERO, along: P::X, foot: 410., height: None }
+            .furnish(&pieces, None, Some(&mut copies));
+        assert_eq!(copies[&lamp.model], [map_format::mesh::Copy {
+            at: local.at(P::ZERO, 402.25), yaw: -1571, height: 3000, width: 360, crown: 0,
+        }]);
+        let top = meshes.remove(&(Material::Wall as i32)).unwrap().finish();
+        assert_eq!(top.indices.len(), 3);
+        assert!(top.vertices.iter().all(|v| v.at[2] == 2250));
     }
 
     fn footprints(site: &Site, centre: P) -> Vec<Building> {

@@ -73,10 +73,15 @@ const QUAY = 10u;
 const RIPRAP = 11u;
 const CASCADE = 12u;
 const SOLID_WOOD = 14u;
+const HERRINGBONE = 15u;
 const SHOWCASE = 16u;
 const BACKLIT = 17u;
 const TREAD = 18u;
 const RIBBED = 19u;
+const EXPOSED_AGGREGATE = 20u;
+const SETTS = 21u;
+// The first 256 values in kind.z on paving are street directions.
+const LOCAL_GRID = 256u;
 
 // As TileId::place in map-format.
 fn place(a: vec4u) -> vec3f {
@@ -138,9 +143,10 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
         out.aside = (f32(b >> 16u) - 32768.0) / 256.0;
     }
     if ((a.z & (1u << 29u)) != 0u) {
-        out.along = (along - 32768.0) / 256.0;
-        out.aside = (f32(b >> 16u) - 32768.0) / 256.0;
-        out.kind.z = 256u; // beyond the 256 street directions
+        let scale = select(128.0, 256.0, out.kind.z == HERRINGBONE);
+        out.along = (along - 32768.0) / scale;
+        out.aside = (f32(b >> 16u) - 32768.0) / scale;
+        out.kind.z += LOCAL_GRID;
     }
     if (material == WATER && out.kind.z != 0u) {
         out.along = (along - 32768.0) / 8192.0;
@@ -416,17 +422,57 @@ fn herringbone(p: vec2f, foot: f32) -> vec2f {
     return mix(vec2f(0.057, 0.5), vec2f(joint, hash(origin)), seen);
 }
 
+// A row of small stone setts curves across the path in repeating arcs.
+// Stagger the short joints in neighbouring courses. Once the gaps are
+// smaller than a pixel their average darkness remains.
+fn setts(p: vec2f, foot: f32, grainy_edge: f32) -> vec2f {
+    let seen = 1.0 - smoothstep(0.022, 0.095, foot);
+    let average = vec2f(0.145, 0.5);
+    if (seen == 0.0) { return average; }
+    let arc = floor(p.y / 1.26);
+    let y = p.y - (arc + 0.5) * 1.26;
+    let x = sqrt(0.86 * 0.86 - y * y);
+    let course = (p.x - x) / 0.106;
+    let row = floor(course);
+    // Arc length from the centre, in stones.
+    let s = y * (1.0 + y * y * (0.225 + y * y * 0.22)) / 0.099;
+    let along = s + 0.5 * (row - 2.0 * floor(0.5 * row)) + 0.29 * hash(vec2f(row, arc));
+    let cell = vec2f(course, along);
+    let edge = 0.5 - abs(fract(cell) - 0.5);
+    let gap = min(edge.x * x / 0.86, edge.y) * 0.10 + grainy_edge * 0.009;
+    let joint = (1.0 - smoothstep(0.001, 0.006 + foot * 0.68, gap)) * min(1.0, 0.008 / foot);
+    return mix(average, vec2f(joint, hash(floor(cell) + arc * 113.0)), seen);
+}
+
 fn paving(in: TileOut, foot: f32) -> vec3f {
     let p = in.site.xz;
     let detail = finish_at(p, 2.5).g;
     let bent = follows(in.along) && in.aside < WALK;
     let plain = vec2f(dot(p, in.lane), dot(p, vec2f(-in.lane.y, in.lane.x)));
-    var s: vec2f;
-    if (in.kind.z == 256u) { s = herringbone(vec2f(in.along, in.aside), foot); }
-    else { s = slabs(select(plain, vec2f(in.along, in.aside), bent), vec2f(SLAB, 0.83), foot); }
-    relief = 0.33 * detail - 0.11 * s.x;
+    let uv = vec2f(in.along, in.aside);
+    let colour = vec3f(0.257, 0.248, 0.233) * select(vec3f(1.0), in.rgb / 0.33, in.kind.y != 0u);
     let stain = 0.26 * patches(p, 2.7, foot) + 0.14 * patches(p, 0.6, foot) + 0.18 * patches(p, 11.0, foot);
-    return vec3f(0.257, 0.248, 0.233) * (0.86 + 1.6 * detail + 0.28 * s.y) * (1.0 + stain) * (1.0 - 0.50 * s.x);
+    if (in.kind.z == LOCAL_GRID + EXPOSED_AGGREGATE) {
+        // Poured panels separated by light stone strips. The binder
+        // and the rough aggregate weather at different rates.
+        let coarse = finish_at(p, 0.94).g;
+        let seam = abs(fract(uv.x / 8.0 + 0.5) - 0.5) * 8.0;
+        let band = (1.0 - smoothstep(0.058, 0.074 + foot, seam)) * min(1.0, 0.14 / foot);
+        let mix_in = 0.95 + 1.3 * coarse + 0.5 * detail + 0.10 * patches(p, 0.27, foot);
+        relief = 0.55 * coarse + 0.15 * detail + 0.025 * band;
+        return mix(colour * mix_in, vec3f(0.42 + detail), band) * (1.0 + stain);
+    }
+    if (in.kind.z == LOCAL_GRID + SETTS) {
+        let stone = setts(uv, foot, detail);
+        relief = 0.32 * detail + 0.077 * stone.y - 0.16 * stone.x;
+        let range = vec3f(0.72, 0.62, 0.55) + vec3f(0.57, 0.76, 0.92) * stone.y;
+        return colour * range * (1.0 + 1.75 * detail + stain) * (1.0 - 0.64 * stone.x);
+    }
+    var s: vec2f;
+    if (in.kind.z == LOCAL_GRID + HERRINGBONE) { s = herringbone(uv, foot); }
+    else { s = slabs(select(plain, uv, bent), vec2f(SLAB, 0.83), foot); }
+    relief = 0.33 * detail - 0.11 * s.x;
+    return colour * (0.86 + 1.6 * detail + 0.28 * s.y) * (1.0 + stain) * (1.0 - 0.50 * s.x);
 }
 
 // Soft patches of several sizes, each turned: one alone shows its grid.
@@ -738,7 +784,7 @@ fn ground_albedo(in: TileOut, foot: f32) -> vec3f {
     let p = in.site.xz;
     switch in.kind.x {
         case ASPHALT: { return asphalt(in, foot) * select(vec3f(1.0), in.rgb / 0.12, in.kind.y != 0u); }
-        case PAVING: { return paving(in, foot) * select(vec3f(1.0), in.rgb / 0.33, in.kind.y != 0u); }
+        case PAVING: { return paving(in, foot); }
         case KERB: {
             // Blocks of a metre, each a little different.
             let detail = grain(p, 2.4);
@@ -893,7 +939,7 @@ fn fs_ground(in: TileOut) -> @location(0) vec4f {
     }
     // A triangle with both edges snapped to kerbs can report zero
     // distance across the entire lane. Keep the gutter on its own side.
-    if (alongside && (in.kind.x == ASPHALT || in.kind.x == PAVING)) {
+    if (alongside && (in.kind.x == ASPHALT || (in.kind.x == PAVING && in.kind.z < LOCAL_GRID))) {
         albedo = litter(in, foot, albedo);
     }
     var c = surface_light(albedo, n, embossed(n, in.rel), in.rel, 1.0, roughness);

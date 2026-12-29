@@ -23,7 +23,7 @@ use std::ops::Range;
 /// | 2 | normal: 10 + 10 bits octahedral, material: 5, the sixteenth it goes with ([`Site::part`]): 4 |
 /// | 3 | rgb, then the finish for solids or the street's way in 1/256 of half a turn for paving and kerbs. Facades: their number in the tile |
 /// | 3, 4 | Marked pools: lane count above rgb, signed u,v biased by 32768 as for wire mesh |
-/// | 2, 4 | Interlocking paving: bit 29, then signed u,v in 1/256 of a metre biased by 32768 |
+/// | 2, 4 | Site paving: bit 29 for a local grid, the finish in word 3 and signed u,v biased by 32768 |
 /// | 4 | Wire mesh: two 16-bit coordinates in periods / 64, biased by 32768 |
 /// | 3, 4 | Pitch: RGB ground, 8 + 16 bits RGB markings, distance in 1/256 of a half-width from -128 |
 /// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Modelled walls: same height offset, then total height in cm. Paving and kerbs: how far along its kerb, in steps of [`ALONG`], then centimetres to it. Asphalt and paint have the same offsets as paving. Water and sand: proximity to a bank in per cent there |
@@ -211,6 +211,7 @@ fn parted(material: Material, mesh: &Triangles, site: &Site, metres: f32) -> (Ve
 impl Vertices {
     /// Returns the indices, from its own first vertex on.
     fn mesh(&mut self, material: Material, mesh: &Triangles, metres: f32) -> Vec<u32> {
+        use map_format::proto::Finish;
         // Slabs are only looked at from nearby.
         let paved = (material == Material::Paving && !self.site.coarse).then(|| self.lanes.paved(mesh));
         let mesh = paved.as_ref().map_or(mesh, |p| &p.mesh);
@@ -235,7 +236,8 @@ impl Vertices {
             let [x, y] = [v.at[0], v.at[1]].map(|c| (c.saturating_add(WEST)).clamp(0, (1 << 20) - 1) as u32);
             let h = v.at[2].saturating_add(DEEP).saturating_sub(down).clamp(0, (1 << 24) - 1) as u32;
             let rgb = colours.get(i).copied().unwrap_or_default();
-            let blocks = material == Material::Paving && rgb >> 24 == map_format::proto::Finish::Herringbone as u32;
+            let blocks = material == Material::Paving && matches!(Finish::try_from((rgb >> 24) as i32),
+                Ok(Finish::Herringbone | Finish::ExposedAggregate | Finish::Setts));
             let (rgb, lane) = match material {
                 Material::Paving if blocks => {
                     let [u, v] = v.uv.map(|q| (q.clamp(-32768, 32767) + 32768) as u32);
@@ -261,7 +263,7 @@ impl Vertices {
                     let across = v.uv[0].clamp(-32768, 32767) + 32768;
                     (rgb | (ink >> 16) << 24, (ink & 0xffff) | (across as u32) << 16)
                 }
-                Material::Wall if rgb >> 24 == map_format::proto::Finish::Showcase as u32 => {
+                Material::Wall if rgb >> 24 == Finish::Showcase as u32 => {
                     let [u, v] = v.uv.map(|q| q.clamp(0, 65535) as u32);
                     (rgb, u | (v << 16))
                 }
@@ -742,16 +744,19 @@ mod tests {
 
     #[test]
     fn paving_can_follow_a_local_grid_instead_of_the_nearest_road() {
-        let mesh = Triangles {
-            vertices: vec![vertex(0, 0, 0, [-256, 0]), vertex(500, 0, 0, [512, 0]), vertex(0, 500, 0, [0, 512])],
-            indices: vec![0, 1, 2],
-            runs: vec![Run { vertices: 3, rgb: 0x123456, finish: map_format::proto::Finish::Herringbone as i32, ..Default::default() }],
-        };
-        let p = Packed::new(TILE, 0, vec![(Material::Paving, mesh)], &[]);
-        let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices]);
-        assert_eq!(vertices.len(), 3);
-        assert!(vertices.iter().all(|v| v[2] >> 29 == 1 && v[3] == 0x0f123456));
-        assert_eq!(vertices[0][4], (32768 << 16) | (32768 - 256));
+        use map_format::proto::Finish;
+        for (finish, byte) in [(Finish::Herringbone, 15), (Finish::ExposedAggregate, 20), (Finish::Setts, 21)] {
+            let mesh = Triangles {
+                vertices: vec![vertex(0, 0, 0, [-256, 0]), vertex(500, 0, 0, [512, 0]), vertex(0, 500, 0, [0, 512])],
+                indices: vec![0, 1, 2],
+                runs: vec![Run { vertices: 3, rgb: 0x123456, finish: finish as i32, ..Default::default() }],
+            };
+            let p = Packed::new(TILE, 0, vec![(Material::Paving, mesh)], &[]);
+            let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices]);
+            assert_eq!(vertices.len(), 3);
+            assert!(vertices.iter().all(|v| v[2] >> 29 == 1 && v[3] == (byte << 24 | 0x123456)));
+            assert_eq!(vertices[0][4], (32768 << 16) | (32768 - 256));
+        }
     }
 
     #[test]

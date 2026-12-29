@@ -203,7 +203,7 @@ impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
         let pools = Pools::place(inputs, environment);
         let pitches = Pitches::place(inputs);
-        let grounds = Grounds::place(inputs);
+        let mut grounds = Grounds::place(inputs);
         let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
         let surface = Surface { ground, stride: 1 };
         landmarks.plant(&surface, environment);
@@ -219,6 +219,8 @@ impl<'a> World<'a> {
         let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
         let paved = landmarks.paving(paved, &environment.buildings);
+        let mut around = solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]);
+        let paved = grounds.forecourts(paved, &mut around);
         let planted = planted(inputs, roads);
         let whole: Vec<Shape> = [open, taken, paved, roads.asphalt.clone(), planted.clone()].into_iter().chain(environment.land.iter().rev().map(|l| l.1.clone())).collect();
         // By quarters, and only then anything slow: overlays and buffers take
@@ -278,7 +280,6 @@ impl<'a> World<'a> {
         gantries.retain(|span| span.clear(environment));
         solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
         let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
-        let around = solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]);
         let landings = solid::Landing::collect(&around, &surface, |b| !landmarks.replaces(b));
         Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, bridge_beds, shelters, gantries, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around, landings }
     }
@@ -471,7 +472,9 @@ impl<'a> World<'a> {
         // asphalt, including where the approach is in a cut.
         let pavement = |meshes: &mut Meshes, rest: &mut Shape, (kind, rise, shape): &(Material, f64, Shape), height: &dyn Fn(P) -> f64| {
             let slabs = &self.roads.toll_slabs;
-            if *kind == Material::Asphalt && !slabs.is_empty() && map_core::geom::overlaps(local.rim, slabs.bounds()) {
+            if *kind == Material::Paving {
+                self.grounds.pave(meshes, local, surface.step(), rest, shape, |p| height(p) + rise);
+            } else if *kind == Material::Asphalt && !slabs.is_empty() && map_core::geom::overlaps(local.rim, slabs.bounds()) {
                 let light = rest.and(shape).and(slabs);
                 if !light.is_empty() {
                     let out = mesh(meshes, Material::Asphalt);
@@ -517,9 +520,9 @@ impl<'a> World<'a> {
             }
             h
         };
+        for layer in &layers[2..=WALKS] { pavement(meshes, &mut rest, layer, &height); }
         let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, raise, shape, &height, Some(&self.banks));
         // Water lies under roads but over any land.
-        for (material, raise, shape) in &layers[2..=WALKS] { lay(meshes, *material, *raise, shape); }
         let mut wet = vec![];
         for (index, (shape, level)) in self.environment.water.iter().enumerate() {
             let part = lay(meshes, Material::Unspecified, 0., shape);
@@ -628,10 +631,10 @@ impl<'a> World<'a> {
     }
 
     fn finish<'p>(&self, local: &Local, mut meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface, shrubs: Vec<Copy>) -> RenderTile {
-        self.grounds.furnish(&mut meshes, local);
-        solid::gantries::draw(&mut meshes, local, &self.overview_surface(), &self.gantries);
         let mut copies: BTreeMap<i32, Vec<Copy>> = BTreeMap::new();
         if !shrubs.is_empty() { copies.insert(Model::Shrub as i32, shrubs); }
+        self.grounds.furnish(&mut meshes, local, &mut copies);
+        solid::gantries::draw(&mut meshes, local, &self.overview_surface(), &self.gantries);
         let cover = self.covers.get(&local.tile);
         let banks: Vec<_> = self.roads.decks.iter().zip(&self.galleries)
             .filter(|(_, g)| cover.is_some() && map_core::geom::overlaps(g.bank.bounds(), local.rim)).collect();

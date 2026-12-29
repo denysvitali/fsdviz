@@ -264,6 +264,21 @@ Use an `inline` block on the POI for a few placements. For a larger group set `l
 
 - [Centro Esposizioni Lugano](../assets/landmarks/ch-ti/conza.obj) joins five footprints to match the [seven exhibition halls](https://luganoconventions.com/it/strutture/centro-esposizioni#planimetry). The roof heights and vaults come from sheet 1353-21 (2024). The [Conza pavilion](https://luganoconventions.com/it/strutture/centro-esposizioni#photogallery) faces [Viale Castagnola](https://ingegnerispp.ch/portfolio/riqualifica-viale-castagnola-e-viale-dei-faggi/) and the main [MAC 1 entrance](https://luganoconventions.com/it/strutture/centro-esposizioni/mac-1) faces the forecourt on the other side.
 
+### Promenades
+
+Use a `promenade` POI for a distinctive stretch of pavement. Choose one OSM street way and put the anchor within 8 m of its centre line. The compiler skips a missing way, bridge or tunnel. Each `walk` in the layout selects a strip of **existing sidewalk** in metres east and north from the anchor. The first segment orients the joints. The builder clips the strip to the surveyed pavement and follows its slope. Kerbs, roads, grass and driveway cuts retain their own surfaces.
+
+| Site and layout | Reference | Detail |
+| --- | --- | --- |
+| [Viale Castagnola](../assets/landmarks/ch-ti/castagnola.textproto) | [City of Lugano](https://www.lugano.ch/la-mia-citta/la-citta-si-racconta/progetti/viale-castagnola.html) and [project photographs](https://ingegnerispp.ch/portfolio/riqualifica-viale-castagnola-e-viale-dei-faggi/) | Red permeable concrete on the south side, pale joints, tree guards, lamps and summer planting |
+| [Via Geretta](../assets/landmarks/ch-ti/geretta.textproto) | [Paradiso street works](https://ingegnerispp.ch/portfolio/sistemazione-e-riqualifica-varie-strade-a-paradiso/) and [porphyry paving](https://www.laregione.ch/cantone/luganese/1522896/selciato-veicoli-sosta-vietata-paradiso) | Porphyry setts on both sides, shrubs in weathering steel planters and [shop windows](https://www.floracity.ch/situazione/) on the north side |
+
+A verified `shopfront` joins a private forecourt to the public walk. Specify the building way, its upper façade style and colour, and a polygon for the paved `apron`. The builder requires a wall facing the apron and at least 1 m² of overlap with the selected sidewalk. A missing or moved building loses the extension. The survey still determines the roof, footprint and height. The windows use shared, illustrative displays.
+
+To spot similar walks, sample [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage) at 2 m intervals along a kerb. Compare a strip 0.8–4 m into the walk with the adjacent asphalt. Look for a sustained colour difference over about 50 m, away from roof edges. Check the material and extent in project photos before choosing a finish. Colour alone cannot distinguish concrete from stone.
+
+Use `furniture` to replace existing objects in the strip. For additional pieces use `props` with an OBJ or a shared model, e.g. `fixture { model: LANTERN height: 3.64 width: 0.48 }`. Dimensions are in metres. Fixtures keep their usual detail levels and lighting. Specify `surface: PAVING` or `surface: GRASS` for each group. An absent surface skips that placement. The two layouts use the aerial survey for alignment. The [FloraCity elevations](https://www.floracity.ch/situazione/) and the [premises at number 18](https://www.homegate.ch/louer/4003360551) establish which buildings have commercial space. Lamp spacing, joint spacing and planting are estimates.
+
 ### Outdoor baths
 
 Use one catalogue entry per basin. The compiler takes the outline and water height from the map. [Shared fittings](../crates/map-builder/src/solid/landmarks/pools.rs) use metres relative to that surface. The close tile adds ropes, blocks and railings. The overview retains the coloured water, lane lines and silhouette. Each basin has one owner for its fittings, even if several tiles cut its water. No POI list or model library ships to clients.

@@ -24,6 +24,19 @@ poi {
   building { obj: "ch-ti/lac.obj" altitude: 273 credit: "swissbuildings3d" paved: true }
 }
 poi {
+  name: "Viale Castagnola · south promenade" lat: 46.006 lon: 8.962715 way: 26356047
+  promenade {
+    rgb: 0xce9880 finish: FINISH_EXPOSED_AGGREGATE
+    furniture { model: TREE_GRATE obj: "shared/tree-guard.obj" }
+  }
+  layout: "ch-ti/castagnola.textproto"
+}
+poi {
+  name: "Via Geretta · porphyry walks" lat: 45.991311 lon: 8.944485 way: 35163673
+  promenade { rgb: 0xdaa987 finish: FINISH_SETTS }
+  layout: "ch-ti/geretta.textproto"
+}
+poi {
   name: "Centro Esposizioni Lugano" lat: 46.00676245 lon: 8.96334599
   way: [39213122,1417665697,1417665698,1417665699,1417665700]
   building { obj: "ch-ti/conza.obj" altitude: 275 credit: "swissbuildings3d" }

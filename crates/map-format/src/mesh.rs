@@ -165,7 +165,10 @@ mod tests {
     #[test]
     fn local_patterns_keep_both_columns_only_on_tiles_using_them() {
         use crate::proto::Finish;
-        for (material, finish) in [(Material::Metal, Finish::Tread), (Material::Metal, Finish::Ribbed), (Material::Paving, Finish::Herringbone)] {
+        for (material, finish) in [
+            (Material::Metal, Finish::Tread), (Material::Metal, Finish::Ribbed), (Material::Paving, Finish::Herringbone),
+            (Material::Paving, Finish::ExposedAggregate), (Material::Paving, Finish::Setts),
+        ] {
             let mut mesh = quad();
             for v in &mut mesh.vertices { v.uv = [0; 2]; }
             assert!(mesh.encode(material).u.is_empty());

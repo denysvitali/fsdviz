@@ -189,6 +189,9 @@ enum Finish {
   // Embossed surfaces. U and V are local X and Y in 1/256 m.
   FINISH_TREAD = 18;
   FINISH_RIBBED = 19;
+  // Paving in a street's local frame. U and V in 1/128 m.
+  FINISH_EXPOSED_AGGREGATE = 20;
+  FINISH_SETTS = 21;
 }
 
 enum GroundFloor {

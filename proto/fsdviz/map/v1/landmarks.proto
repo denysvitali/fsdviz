@@ -29,6 +29,7 @@ message Poi {
     Pitch pitch = 8;
     Grounds grounds = 9;
     Point point = 12;
+    Promenade promenade = 13;
   }
   // A separate Layout textproto opens only near the site. Keep small
   // arrangements here. A pitch has its own shape.
@@ -44,6 +45,14 @@ message Point {
   uint64 node = 1;
   fsdviz.map.v1.Model model = 2;
   string obj = 3;
+}
+
+// One mapped street. Layout.walk selects parts of its existing pavement.
+// The survey still sets every kerb, driveway and crossing.
+message Promenade {
+  uint32 rgb = 1;
+  fsdviz.map.v1.Finish finish = 2;
+  repeated Grounds.Furniture furniture = 3;
 }
 
 // Reuse mapped locations and headings within one surveyed site.
@@ -65,7 +74,17 @@ message Layout {
   repeated Instances props = 1;
   repeated Planting planting = 2;
   repeated CeilingLamp lamp = 3;
-  repeated Walk walk = 4; // buildings only
+  repeated Walk walk = 4; // buildings or promenades
+  repeated Shopfront shopfront = 5; // promenades only
+}
+
+// The public sidewalk may stop at a property line even when the paving
+// continues right up to a shop. Only walls facing this apron get displays.
+message Shopfront {
+  uint64 way = 1;
+  fsdviz.map.v1.Front upper = 2;
+  uint32 wall_rgb = 3;
+  repeated double apron = 4; // polygon in metres east, north from the POI
 }
 
 message Building {
@@ -82,13 +101,14 @@ message Building {
   reserved "ceiling_lamp", "props", "planting", "walk";
 }
 
-// A paved walk follows the existing ground in the building's frame.
-// Alternating x,y coordinates trace its centre, with square ends.
+// Alternating x,y coordinates trace a centre line, with square ends.
+// In a promenade layout the first segment aligns the finish. Metres
+// east and north from the POI as for a building.
 message Walk {
   repeated double xy = 1;
   double width = 2;
-  // By default this is a continuation of the public sidewalk, at kerb
-  // height. Set a colour for a separate path at the level of the grounds.
+  // Building layouts only. By default this is a continuation of the
+  // sidewalk at kerb height. A colour gives a path at ground level.
   optional uint32 rgb = 3;
 }
 
@@ -168,8 +188,19 @@ message Planting {
   repeated Placement at = 4;
 }
 
+// A shared renderer model keeps its levels of detail and, for a lantern,
+// the light it casts. Place these fixtures on the finished ground.
+message Fixture {
+  fsdviz.map.v1.Model model = 1;
+  double height = 2;
+  double width = 3;
+}
+
 message Instances {
-  string obj = 1;
+  oneof source {
+    string obj = 1;
+    Fixture fixture = 5;
+  }
   repeated Placement at = 2;
   // Replace one original sRGB colour per entry. Preserve the finish.
   repeated Repaint paint = 3;

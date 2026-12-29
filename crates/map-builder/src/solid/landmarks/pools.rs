@@ -1,6 +1,6 @@
 //! The water stays in the normal terrain pass, clipped at tile boundaries.
 //! Each basin's fittings travel together in the tile owning its centre.
-use super::{axes, catalog, ground::Layer, mesh, obj, Feature, Local, Meshes, Model, Paint, Site, Surface, LIBRARY, V};
+use super::{axes, catalog, ground::Layer, mesh, Feature, Local, Meshes, Model, Paint, Site, Surface, LIBRARY, V};
 use crate::drape::Builder;
 use map_format::{mesh::Vertex, proto::{Material, Run}};
 use map_core::{Environment, Geometry, Inputs, Polygon, Shape, P};
@@ -14,7 +14,6 @@ struct Basin {
     site: &'static Site,
     pool: &'static catalog::Pool,
     shape: Option<catalog::Shape>,
-    props: Vec<obj::Geometry>,
     deck: Layer,
     course: Option<Course>,
 }
@@ -115,7 +114,7 @@ impl Pools {
             let (centre, d, _) = axes(&basin.0[0].rings[0]);
             let mut deck = original.buffer(pool.deck);
             if !pool.apron.is_empty() {
-                let ring = pool.apron_ring().into_iter().map(|p| centre + d * p.x + d.perp() * p.y).collect();
+                let ring = catalog::apron(&pool.apron).into_iter().map(|p| centre + d * p.x + d.perp() * p.y).collect();
                 let apron = Polygon::new(vec![ring]);
                 if pool.replace_apron_vegetation { clear_apron(&mut environment.props, &apron); }
                 deck = deck.or(&apron.into());
@@ -124,7 +123,7 @@ impl Pools {
             found.push(Basin {
                 course: pool.lanes.and_then(|l| Course::fit(&p.rings[0], l)),
                 index, site, pool, shape: (!pool.shape.is_empty()).then(|| site.shape(&pool.shape)),
-                props: site.furniture(), deck: Layer::deck(deck, pool.deck_rgb, &basin.0[0].rings[0], *foot + pool.rim_height.unwrap_or(0.16), pool.deck_finish()),
+                deck: Layer::deck(deck, pool.deck_rgb, &basin.0[0].rings[0], *foot + pool.rim_height.unwrap_or(0.16), pool.deck_finish()),
             });
         }
         Self(found)
@@ -179,7 +178,7 @@ impl Pools {
             let (centre, along, half) = axes(ring);
             let part = local.part(centre);
             let mut m = Model { meshes, local, centre, along, part, height: None, foot: *foot };
-            m.furnish(b.site.groups(), &b.props, None);
+            m.furnish(b.site.pieces(), None, None);
             if !local.owns(centre) { continue; }
             let rim = b.pool.rim_height.unwrap_or(0.16);
             m.coping(basin, b.pool.rim_width.unwrap_or(0.55), rim);
