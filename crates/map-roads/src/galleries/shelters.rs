@@ -7,8 +7,9 @@ use crate::tags;
 use map_core::geom::{self, Rows};
 use map_core::{Bore, Deck, Feature, Ground, Inputs, Road, Roads, Structure, P};
 
-/// Half a support with room for rounding, within a 0.5 m bridge apron.
-const HALF: f64 = 0.21;
+/// Half a support and the space it needs after rounding.
+const HALF: f64 = 0.20;
+const RESERVED: f64 = HALF + 0.01;
 /// The feet can cover a step up to their embedment depth.
 const MAX_STEP: f64 = 0.08;
 /// Largest extra width for a shoulder when casting through the pavement.
@@ -87,7 +88,7 @@ impl<'a> Scene<'a> {
             for &i in &d.roads { decks[i] = Some(d); }
         }
         let widest = roads.roads.iter().map(|r| r.width / 2. + r.left.sidewalk.max(r.right.sidewalk))
-            .fold(0., f64::max) + SHOULDER + 0.25 + 2. * HALF;
+            .fold(0., f64::max) + SHOULDER + 0.25 + 2. * RESERVED;
         Self {
             roads, ground, decks, index: Index::roads(&roads.roads), widest,
             asphalt: Rows::new(&roads.asphalt), walks: Rows::new(&roads.sidewalk),
@@ -237,16 +238,8 @@ impl Site<'_> {
     /// and neither side may drop to a road below, even between stations.
     fn seated(&self, s: ShelterSection, z: f64) -> bool {
         let ground = self.scene.ground;
-        if self.outline.is_none() && !ground.cuts.is_empty() {
-            // floor() includes a rim for traffic entering a cut. A foot
-            // resting on that rim can hang above the actual sheet.
-            let rests = |p: P, base: f64| {
-                let surface = ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, [p; 2]) && c.rows.contains(p))
-                    .map(|c| c.at(ground, p)).reduce(f64::min).unwrap_or_else(|| ground.at(p));
-                (surface - base).abs() <= MAX_STEP
-            };
-            if !rests(s.open, s.open_z) || !rests(s.wall, s.wall_z) { return false; }
-        }
+        if self.outline.is_none() && !ground.cuts.is_empty() && [(s.open, s.open_z), (s.wall, s.wall_z)]
+            .into_iter().any(|(p, base)| (surface(ground, p) - base).abs() > MAX_STEP) { return false; }
         let outward = (s.open - s.wall).normalize_or_zero();
         (s.open_z - z).abs() <= 1.5 && s.wall_z >= z - 1.5 && s.wall_z <= z + self.headroom - 0.5
             && s.wall_z <= s.ceiling - 0.5
@@ -269,7 +262,7 @@ impl Site<'_> {
                 Structure::Bridge => walk + EDGE,
                 Structure::Tunnel => walk.max(Bore::WALK) + EDGE,
             };
-            let clearance = HALF + other.width / 2. + extra + 0.2;
+            let clearance = RESERVED + other.width / 2. + extra + 0.2;
             let reach = facing.distance(p) + clearance;
             if near.distance > reach {
                 // On a narrow median both rows can clear the asphalt
@@ -277,7 +270,7 @@ impl Site<'_> {
                 if self.outline.is_none() && other.structure == Structure::Ground
                     && near.distance <= reach + SHOULDER + 0.3 && candidate(inputs, other).is_some() {
                     let dir = if left { near.along.perp() } else { -near.along.perp() };
-                    if self.support(other, near.at, dir, walk).is_some_and(|q| facing.distance(q) <= 2. * HALF) { return true; }
+                    if self.support(other, near.at, dir, walk).is_some_and(|q| facing.distance(q) <= 2. * RESERVED) { return true; }
                 }
                 continue;
             }
@@ -306,7 +299,7 @@ impl Site<'_> {
     fn clear(&self, a: &ShelterSection, b: &ShelterSection) -> bool {
         let along = (b.open - a.open).normalize_or_zero();
         if along.dot((b.wall - a.wall).normalize_or_zero()) < 0.85 { return false; }
-        let [u, v] = [a, b].map(|s| (s.open - s.wall).normalize_or_zero() * HALF);
+        let [u, v] = [a, b].map(|s| (s.open - s.wall).normalize_or_zero() * RESERVED);
         for (p, q) in [(a.open, b.open), (a.wall, b.wall)] {
             let corners = [p + u, q + v, q - v, p - u];
             let bounds = geom::bounds(&corners);
@@ -362,23 +355,9 @@ impl Site<'_> {
             a.ceiling = a.ceiling.max(low);
             ceiling = ceiling.max(low);
         }
-        // A break in the centreline height matters to the support test
-        // but only a break under a footing needs another mesh section.
-        let mut cuts = vec![];
-        for (edge, split) in [([a.open, b.open], true), ([a.wall, b.wall], true), (line, false)] {
-            let [p, q] = edge.map(|p| (p - ground.origin) / ground.step);
-            for axis in [P::X, P::Y, P::ONE] {
-                let (s, t) = (p.dot(axis), q.dot(axis));
-                for k in s.min(t).ceil() as i64..=s.max(t).floor() as i64 {
-                    let f = (k as f64 - s) / (t - s);
-                    if f > 1e-6 && f < 1. - 1e-6 { cuts.push((f, split)); }
-                }
-            }
-        }
-        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let start = sections.len();
         let mut last = 0.;
-        for (f, split) in cuts {
+        for (f, split) in breaks(ground, a, *b, line) {
             if f - last < 1e-6 { continue; }
             let (open, wall) = (a.open.lerp(b.open, f), a.wall.lerp(b.wall, f));
             let s = ShelterSection {
@@ -398,5 +377,52 @@ impl Site<'_> {
         sections[start - 1] = a;
         b.ceiling = ceiling;
         true
+    }
+}
+
+/// The drawn surface stops at the actual cut. Ground::floor includes
+/// a small rim for traffic entering it, which cannot carry a support.
+fn surface(ground: &Ground, p: P) -> f64 {
+    ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, [p; 2]) && c.rows.contains(p))
+        .map(|c| c.at(ground, p)).reduce(f64::min).unwrap_or_else(|| ground.at(p))
+}
+
+fn breaks(ground: &Ground, a: ShelterSection, b: ShelterSection, line: [P; 2]) -> Vec<(f64, bool)> {
+    // A break in the centreline height matters to the support test
+    // but only a break under a footing needs another mesh section.
+    let mut cuts = vec![];
+    let feet = [[a.open, b.open], [a.wall, b.wall]];
+    for foot in feet { grid_crossings(ground, foot, |f| cuts.push((f, true))); }
+    let [u, v] = [a, b].map(|s| (s.open - s.wall).normalize_or_zero() * HALF);
+    // The corners can meet a crease before the centre. Test the
+    // span between existing sections, leaving level edges alone.
+    for [p, q] in feet {
+        for edge in [[p - u, q - v], [p + u, q + v]] {
+            grid_crossings(ground, edge, |f| {
+                let (mut lo, mut hi) = (0_f64, 1_f64);
+                for &(s, _) in &cuts {
+                    if s < f { lo = lo.max(s); } else { hi = hi.min(s); }
+                }
+                let corner = |t| surface(ground, edge[0].lerp(edge[1], t));
+                let base = |t| ground.floor(p.lerp(q, t)).min(corner(t));
+                let height = (base(lo) * (hi - f) + base(hi) * (f - lo)) / (hi - lo);
+                if height > corner(f) + MAX_STEP / 2. { cuts.push((f, true)); }
+            });
+        }
+    }
+    grid_crossings(ground, line, |f| cuts.push((f, false)));
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts
+}
+
+fn grid_crossings(ground: &Ground, edge: [P; 2], mut visit: impl FnMut(f64)) {
+    let [p, q] = edge.map(|p| (p - ground.origin) / ground.step);
+    for axis in [P::X, P::Y, P::ONE] {
+        let (s, t) = (p.dot(axis), q.dot(axis));
+        if s == t { continue; }
+        for k in s.min(t).ceil() as i64..=s.max(t).floor() as i64 {
+            let f = (k as f64 - s) / (t - s);
+            if f > 1e-6 && f < 1. - 1e-6 { visit(f); }
+        }
     }
 }

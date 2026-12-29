@@ -200,6 +200,26 @@ fn the_rim_of_a_cut_is_not_a_footing() {
 }
 
 #[test]
+fn a_support_edge_meets_a_steep_diagonal_after_its_centre() {
+    let tags = format!("{OPEN} width=7.5 shoulder=both");
+    let (inputs, roads, mut ground) = site(&[(&tags, -60, 60, 1)], 0.);
+    // The inside edge reaches the rising triangle 20 cm after the
+    // centre. Interpolating its feet across the crease leaves a gap.
+    for i in 0..ground.heights.len() {
+        if ground.node(i).distance(P::Y * ground.step) < 0.1 { ground.heights[i] += 3.75; }
+    }
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let inside = |s: &ShelterSection| s.open - P::Y * 0.2;
+    let distance = |s: &ShelterSection| inside(s).dot(P::ONE);
+    let span = g.shelters().iter().flat_map(|r| r.sections.windows(2))
+        .find(|w| distance(&w[0]) <= 0. && distance(&w[1]) > 0.).unwrap();
+    let (a, b) = (&span[0], &span[1]);
+    let t = -distance(a) / (distance(b) - distance(a));
+    let z = |s: &ShelterSection| ground.floor(inside(s));
+    assert!(z(a) + t * (z(b) - z(a)) <= ground.floor(inside(a).lerp(inside(b), t)) + 0.08);
+}
+
+#[test]
 fn a_crest_between_stations_clears_the_sign_and_a_low_footing_breaks_the_wall() {
     let tags = format!("{OPEN} width=7.5 shoulder=both maxheight=5.6");
     // Odd number of spans. Neither end of the central one sees the crest.
