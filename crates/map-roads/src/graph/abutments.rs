@@ -68,16 +68,19 @@ pub(super) fn fit(net: &mut Network) {
                 if cross([w[0], w[1]], segment).is_none() { continue; }
                 let dir = (segment[1] - segment[0]).normalize_or_zero();
                 let sin = along.perp_dot(dir).abs();
-                if sin < 0.4 { continue; }
                 let wall = lower.width / 2. + lower.left.sidewalk.max(lower.right.sidewalk) + EDGE;
                 let corner = span.width.max(approach.width) * 0.5 * along.dot(dir).abs();
                 let distance = (line[0] - segment[0]).perp_dot(dir).abs();
-                if distance < wall + corner {
-                    extra = extra.max((wall + corner + 0.6 * m - distance) / sin);
+                // A shallow crossing can still clear the entire footway
+                // within the available approach. Test the projected run
+                // before dividing, which also rules out parallel roads.
+                let short = wall + corner - distance;
+                if short > 0. && short + 0.6 * m <= 24. * m * sin {
+                    extra = extra.max((short + 0.6 * m) / sin);
                 }
             }
         }
-        if (0.05 * m..=24. * m).contains(&extra) { moves.push((deck, bank, other, extra)); }
+        if extra >= 0.05 * m { moves.push((deck, bank, other, extra)); }
     }
     for (deck, bank, other, extra) in moves {
         if let Some(b) = other { divide(net, deck, bank, b, extra); }

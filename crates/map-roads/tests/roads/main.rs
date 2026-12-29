@@ -254,6 +254,34 @@ fn short_motorway_spans_clear_the_whole_underpass_at_both_abutments() {
 }
 
 #[test]
+fn a_shallow_crossing_clears_the_footway_before_the_motorway_lands() {
+    let mut p = Place::new(flat);
+    p.way("highway=secondary width=6.2 sidewalk=right", &[[-180., -72.], [180., 72.]])
+        .way("highway=motorway lanes=2", &[[-140., 0.], [-55., 0.]])
+        .way("highway=motorway lanes=2 bridge=yes layer=1", &[[-55., 0.], [12.5, 0.]])
+        .way("highway=motorway lanes=2", &[[12.5, 0.], [120., 0.]]);
+    let (roads, ground) = p.build();
+    let deck = &roads.decks[0];
+    let end = deck.line.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    assert!((24. ..=30.).contains(&end), "deck ends at {end}");
+    for side in [-3., 0., 3.] {
+        for i in 0..=16 {
+            let at = P::new(end + f64::from(i) * 0.5, side);
+            assert!((ground.floor(at) - 400.).abs() < 0.25, "approach drops at {at:?}");
+        }
+    }
+    let along = P::new(1., 0.4).normalize();
+    for i in -18..=18 {
+        for side in [-2.4, 0., 2.4] {
+            let at = along * f64::from(i) + along.perp() * side;
+            if deck.asphalt.contains(at) {
+                assert!(deck.height(at) - ground.floor(at) >= 4.1, "low edge at {at:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_tunnel_stays_below_the_street() {
     let (with, ground) = crossing("tunnel=yes layer=-1", rolling);
     let deck = &with.decks[0];

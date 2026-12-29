@@ -361,6 +361,20 @@ impl Group<'_> {
         // If two fixed approaches are already too steep, distribute
         // that rise over the entire run instead of leaving a step.
         let scale = self.rises.iter().map(|&(a, b, rise)| (height(a) - height(b)).abs() / rise).fold(1., f64::max);
+        // Projecting a ramp onto another deck can put a shared sample
+        // below the lowest height reachable from a fixed approach. Bound
+        // that target before the last sweep can pull the abutment down.
+        let limited = !self.ends.is_empty() && self.lines.iter().any(|l| shared.get(l.index).is_some_and(|s| !s.is_empty()));
+        let lower = limited.then(|| {
+            let mut negated = self.empty();
+            for &(c, k) in &self.ends { negated[c][k] = -height((c, k)); }
+            self.spread(&mut negated, scale);
+            negated
+        });
+        let height = |(c, k): Point| {
+            let target = height((c, k));
+            lower.as_ref().map_or(target, |z| target.max(-z[c][k]))
+        };
         let mut z = self.empty();
         // A bridge can run straight into a tunnel. Reserve the tunnel
         // headroom before deciding how high to carry that bridge.
@@ -389,5 +403,22 @@ impl Group<'_> {
         for (c, k) in anchors.clone() { z[c][k] = height((c, k)); }
         self.spread(&mut z, scale);
         for (line, values) in self.lines.iter().zip(z) { levels[line.index] = values; }
+    }
+}
+
+#[test]
+fn shared_ramp_pavement_cannot_lower_a_fixed_abutment() {
+    let group = Group {
+        lines: vec![Line { index: 0, at: &[0., 4., 8., 12.], grade: 0.1, bridge: true }],
+        junctions: vec![], ties: vec![], floor: vec![],
+        ends: vec![(0, 0), (0, 3)], rises: vec![((0, 0), (0, 3), 1.2)],
+    };
+    // The height projected from the other deck is too low to reach
+    // from the approach in the four metres available.
+    for (k, mut heights) in [(1, vec![400., 399.45, 399.3, 399.]), (2, vec![399., 399.3, 399.45, 400.])] {
+        let ends = [heights[0], heights[3]];
+        group.fit(std::slice::from_mut(&mut heights), &[vec![k]], &[vec![]]);
+        assert_eq!([heights[0], heights[3]], ends);
+        assert!(heights.windows(2).all(|w| (w[0] - w[1]).abs() <= 0.40001));
     }
 }
