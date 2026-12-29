@@ -152,6 +152,7 @@ pub fn build(inputs: &Inputs) -> Network {
         net.refresh_arms(net.roads.len() - 1);
         assumed.push(!cut.walks_known);
     }
+    recesses(inputs, &mut net);
     bores(&mut net, &known);
     bridge_crossings(inputs, &mut net);
     survey(inputs, &mut net);
@@ -259,6 +260,30 @@ fn bridge_crossings(inputs: &Inputs, net: &mut Network) {
             road.forward = forward;
         }
     }
+}
+
+/// A short private dead end off the middle of a motorway bore can have
+/// only a layer tag. Treat it as part of that bore. At ground level it
+/// would punch a hole through the road above. A ramp out, a portal and
+/// an explicit open cut all stay as mapped.
+fn recesses(inputs: &Inputs, net: &mut Network) {
+    let mut changes = vec![];
+    for (i, road) in net.roads.iter().enumerate() {
+        if road.structure != Structure::Ground || road.class != "service" || road.layer >= 0
+            || geom::length(&road.line) > 40. * inputs.frame.metre(road.line[0]) { continue; }
+        let attached = |from, to| {
+            net.arms[&to].len() == 1 && net.arms[&from].iter().filter(|a| {
+                let r = &net.roads[a.road];
+                r.structure == Structure::Tunnel && r.layer == road.layer && r.class == "motorway"
+            }).count() >= 2
+        };
+        if !attached(road.from, road.to) && !attached(road.to, road.from) { continue; }
+        let Some(f) = inputs.features.iter().find(|f| f.id == road.id) else { continue };
+        if !f.is("access", "private") || f.tags.contains_key("tunnel") || f.tags.contains_key("location")
+            || tags::set(&f.tags, "cutting") || f.is("covered", "no") { continue; }
+        changes.push(i);
+    }
+    for i in changes { net.roads[i].structure = Structure::Tunnel; }
 }
 
 /// A tunnel or bridge without a word about its lanes has room for those of the

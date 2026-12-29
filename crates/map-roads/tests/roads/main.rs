@@ -1271,3 +1271,58 @@ fn complete_paid_lane_rows_can_separate_two_overlapping_motorway_banks() {
         }
     }
 }
+
+#[test]
+fn a_private_recess_at_a_motorway_fork_stays_below_the_surface() {
+    for (tags, end, expected) in [
+        ("access=private layer=-2", false, Structure::Tunnel),
+        ("access=private layer=-2 tunnel=no", false, Structure::Ground),
+        ("access=private layer=-2 cutting=yes", false, Structure::Ground),
+        ("access=private layer=-1", false, Structure::Ground),
+        ("layer=-2", false, Structure::Ground),
+        ("access=private layer=-2", true, Structure::Ground),
+    ] {
+        let mut place = Place::new(flat);
+        place.way("highway=motorway lanes=2 tunnel=yes layer=-2", &[[-180., 0.], [0., 0.], [180., 0.]])
+            .way("highway=motorway_link lanes=1", &[[-110., 5.], [110., 5.]])
+            .way(&format!("highway=service name=Recess {tags}"), &[[0., 15.], [0., 0.]]);
+        if end { place.way("highway=service", &[[0., 15.], [0., 60.]]); }
+        let (roads, ground) = place.build();
+        let spur = named(&roads, "Recess")[0];
+        assert_eq!(spur.structure, expected, "{tags} outlet={end}");
+        if expected == Structure::Tunnel {
+            let p = P::new(0., 5.);
+            assert!(ground.floor(p) - height(spur, p) >= 4.7);
+            assert!(ground.floor(p) > 399.9);
+        }
+    }
+}
+
+#[test]
+fn an_oblique_underpass_keeps_its_open_cut_clear_of_the_ramp_above() {
+    for (skew, half, extend) in [(0.36, 10., true), (-0.36, 10., true), (0.36, 30., false)] {
+        let mut place = Place::new(flat);
+        place.way("highway=secondary width=6 sidewalk=both name=West", &[[-160., 0.], [-half, 0.]])
+            .way("highway=secondary width=6 name=Bore tunnel=yes layer=-1", &[[-half, 0.], [half, 0.]])
+            .way("highway=secondary width=6 sidewalk=both name=East", &[[half, 0.], [160., 0.]])
+            .way("highway=motorway_link width=4 name=Ramp", &[[-130., -130. * skew], [130., 130. * skew]]);
+        let (roads, ground) = place.build();
+        let bore = named(&roads, "Bore")[0];
+        let west = named(&roads, "West")[0];
+        let east = named(&roads, "East")[0];
+        assert_eq!(geom::length(&bore.line) > 2. * half + 5., extend);
+        for (a, b) in [(west, bore), (bore, east)] {
+            assert_eq!(a.to, b.from);
+            assert!(a.line.last().unwrap().distance(b.line[0]) < 0.001);
+            assert!((a.heights.last().unwrap() - b.heights[0]).abs() < 0.02);
+        }
+        for x in -25..=25 {
+            let x = f64::from(x);
+            for side in [-1.5, 0., 1.5] {
+                let p = P::new(x, skew * x) + P::new(-skew, 1.).normalize() * side;
+                assert!(ground.floor(p) > 399.5, "at {p:?} the ramp drops to {}", ground.floor(p));
+            }
+        }
+        assert!(ground.floor(P::ZERO) - height(bore, P::ZERO) >= 4.7);
+    }
+}
