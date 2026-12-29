@@ -4,8 +4,8 @@ use crate::index::{yaw, Lattice, Points, Segments};
 use crate::street::right;
 use crate::tags::{hidden, one_of, yes};
 use crate::{prop, Site, CLEAR};
-use map_core::geom::{at, bounds, offset, overlaps, project, simplify};
-use map_core::{Deck, Evidence, Feature, Geometry, Ground, Material, Model, Platform, Roads, Shape, Structure, Wire, WireBase, WireKind, P};
+use map_core::geom::{at, bounds, offset, overlaps, project, simplify, Rows};
+use map_core::{Deck, Evidence, Feature, Geometry, Ground, Material, Model, Platform, Roads, Structure, Wire, WireBase, WireKind, P};
 use std::cell::OnceCell;
 mod poles;
 #[cfg(test)]
@@ -38,12 +38,29 @@ enum Network { Street, Rail, Rack }
 struct Bridge<'a> {
     deck: &'a Deck,
     bounds: [P; 2],
-    shadow: OnceCell<Shape>,
+    shadow: OnceCell<Rows>,
 }
 
 impl Bridge<'_> {
-    fn shadow(&self) -> &Shape {
-        self.shadow.get_or_init(|| self.deck.outline.buffer(EDGE))
+    /// Fractions of a straight wire under the slab. A viaduct can have
+    /// thousands of edges. Only intersect edges near this short segment.
+    fn covered(&self, [a, b]: [P; 2]) -> Vec<[f64; 2]> {
+        let rows = self.shadow.get_or_init(|| Rows::new(&self.deck.outline.buffer(EDGE)));
+        let u = b - a;
+        let mut cuts = vec![0., 1.];
+        for [p, q] in rows.edges(bounds(&[a, b])) {
+            let v = q - p;
+            let det = u.perp_dot(v);
+            if det.abs() < 1e-10 { continue; }
+            let t = (p - a).perp_dot(v) / det;
+            let s = (p - a).perp_dot(u) / det;
+            if t > 1e-8 && t < 1. - 1e-8 && (-1e-9..=1. + 1e-9).contains(&s) { cuts.push(t); }
+        }
+        // A vertex or an edge spanning several rows can occur more than
+        // once. Classify each interval independently, including holes.
+        cuts.sort_unstable_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
+        cuts.windows(2).filter(|w| rows.contains(a.lerp(b, (w[0] + w[1]) / 2.))).map(|w| [w[0], w[1]]).collect()
     }
 
     /// The builder samples the road grade at triangle vertices. Inside
@@ -136,12 +153,11 @@ impl<'a> Crossings<'a> {
     fn clear(&self, arm: [P; 2], top: impl Fn() -> f64) -> bool {
         let area = bounds(&arm);
         for bridge in self.bridges.iter().filter(|b| overlaps(b.bounds, area)) {
-            for part in bridge.shadow().clip(&arm, true) {
+            for span in bridge.covered(arm) {
                 let z = top();
-                for e in part.windows(2) {
-                    let n = e[0].distance(e[1]).ceil().max(1.);
-                    if (0..=n as u32).any(|i| bridge.ceiling(self.ground, e[0].lerp(e[1], f64::from(i) / n)) < z) { return false; }
-                }
+                let [a, b] = span.map(|t| arm[0].lerp(arm[1], t));
+                let n = a.distance(b).ceil().max(1.);
+                if (0..=n as u32).any(|i| bridge.ceiling(self.ground, a.lerp(b, f64::from(i) / n)) < z) { return false; }
             }
         }
         true
@@ -180,6 +196,7 @@ impl<'a> Crossings<'a> {
         let ends = [l, r].map(|s| (a + dir * s - self.ground.origin) / self.ground.step);
         for axis in [along * 8., across, P::ONE] {
             let [x, y] = ends.map(|p| p.dot(axis));
+            if x == y { continue; }
             for k in x.min(y).ceil() as i64..=x.max(y).floor() as i64 {
                 let t = (k as f64 - x) / (y - x);
                 if t > 0. && t < 1. { cuts.push(l + (r - l) * t); }
@@ -210,15 +227,8 @@ impl<'a> Crossings<'a> {
             let mut spans = vec![];
             let area = bounds(edge);
             for bridge in near.iter().filter(|b| overlaps(b.bounds, area)) {
-                for part in bridge.shadow().clip(edge, true) {
-                    // The overlay grid can move an endpoint a fraction
-                    // of a millimetre. Avoid tiny duplicate pieces.
-                    let s = |p: P| {
-                        let t = (p - a).dot(dir);
-                        if t < 0.001 { 0. } else if t > length - 0.001 { length } else { t }
-                    };
-                    let (x, y) = (s(part[0]), s(part[part.len() - 1]));
-                    let (l, r) = (x.min(y), x.max(y));
+                for span in bridge.covered([a, b]) {
+                    let [l, r] = span.map(|t| t * length);
                     // The kerb lane's offset wire can reach onto a
                     // neighbouring deck where the street joins it.
                     if !railway && (a == line[0] && l == 0. || b == line[line.len() - 1] && r == length)
@@ -393,17 +403,21 @@ fn pieces(line: &[P], metre: f64) -> Vec<P> {
 pub fn build(site: &Site, crowd: &mut Crowd, platforms: &[Platform]) -> Vec<Wire> {
     let mut out = vec![];
     poles::build(site, crowd, &mut out);
+    let mut crossings = None;
     for railway in [false, true] {
         let runs = runs(site, railway);
-        if !runs.is_empty() { connect(site, crowd, platforms, &runs, railway, &mut out); }
+        if runs.is_empty() { continue; }
+        let spans = crossings.get_or_insert_with(|| Crossings::new(site.roads, site.ground));
+        connect(site, crowd, platforms, spans, &runs, railway, &mut out);
     }
     out
 }
 
-// Separate the two networks. A tram crossing a station must not carry the
-// railway's contact wires, nor hang them from the nearest house.
-fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Feature, Run)], railway: bool, out: &mut Vec<Wire>) {
-    let mut crossings = Crossings::new(site.roads, site.ground);
+fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], crossings: &mut Crossings, runs: &[(&Feature, Run)], railway: bool, out: &mut Vec<Wire>) {
+    // Share the bridge outlines. Keep the attachments separate so a tram
+    // crossing a station can't carry the railway's contact wires.
+    crossings.fitted.clear();
+    crossings.middles = Points::default();
     let (mut axes, mut contacts) = (Segments::new(&site.inputs.frame), Segments::new(&site.inputs.frame));
     for (i, (f, run)) in runs.iter().enumerate() {
         let bridge = f.tag("bridge").is_some_and(|b| b != "no");
@@ -446,8 +460,8 @@ fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Fea
             .any(|(a, b)| rank(a, b) < rank(x, y) && candidate(a, b).is_some_and(|c| c.0.distance(q) < lattice.step() * 0.52));
         if close || site.keep.within(q, 0.5) { continue; }
         let Some((_, along)) = at(&runs[i as usize].1.axis, project(&runs[i as usize].1.axis, q).0) else { continue };
-        if railway { cantilever(site, &axes, &crossings, crowd, q, along, out); }
-        else { support(site, (&axes, &contacts), &crossings, crowd, q, along, out); }
+        if railway { cantilever(site, &axes, crossings, crowd, q, along, out); }
+        else { support(site, (&axes, &contacts), crossings, crowd, q, along, out); }
     }
 }
 

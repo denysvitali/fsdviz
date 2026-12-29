@@ -1,5 +1,5 @@
 use super::*;
-use map_core::{fixture, geom, Cut, Frame, Id, Inputs, Kind, Polygon};
+use map_core::{fixture, geom, Cut, Frame, Id, Inputs, Kind, Polygon, Shape};
 
 fn crossing() -> (Inputs, Roads, Ground) {
     let mut inputs = fixture::town();
@@ -26,6 +26,25 @@ fn lines(roads: &Roads, ground: &Ground) -> Vec<Wire> {
     let mut out = vec![];
     Crossings::new(roads, ground).conductors(WireBase::Ground, pieces(&[-P::X * 160., P::X * 160.], 1.), Network::Rail, &mut out);
     out
+}
+
+#[test]
+fn a_wire_can_enter_and_leave_the_same_deck_several_times() {
+    let (_, mut roads, ground) = crossing();
+    let hole = Polygon::rectangle([P::new(-3., -15.), P::new(3., 15.)]);
+    roads.decks[0].outline = strip(-8., 8.).minus(&hole.into());
+    let crossings = Crossings::new(&roads, &ground);
+    let bridge = &crossings.bridges[0];
+    for end in [P::new(10., 0.), P::new(9., 4.), P::new(-4., -8.)] {
+        let spans = bridge.covered([-end, end]);
+        assert_eq!(spans.len(), 2);
+        let inner = 3. - EDGE;
+        let outer = (8. + EDGE).min(end.x.abs());
+        for (t, x) in spans.iter().flatten().zip([outer, inner, inner, outer]) {
+            assert!(((-end).lerp(end, *t).x.abs() - x).abs() < 0.001);
+        }
+    }
+    assert!(bridge.covered([-P::Y * 8., P::Y * 8.]).is_empty());
 }
 
 /// The mesh interpolates the two altitudes, not the two offsets.
