@@ -4,6 +4,9 @@ use glam::DVec3;
 use map_core::Frame;
 use map_roads::Galleries;
 
+mod shelter;
+pub use shelter::Shelters;
+
 /// Metres between column centres, along a column and across the edge beam.
 const BAY: f64 = 6.;
 const COLUMN: f64 = 0.72;
@@ -81,6 +84,8 @@ pub struct Gallery {
     joins: Vec<f64>,
     above: Vec<usize>,
     pub bank: Shape,
+    /// Part of a bridge where the gallery provides its own barriers.
+    pub covered: Shape,
 }
 
 fn owns(local: &Local, [a, b]: [P; 2]) -> bool {
@@ -97,6 +102,9 @@ fn ledge(part: &Shape) -> Shape {
 
 impl Gallery {
     pub fn new(galleries: &Galleries, deck: &Deck, roads: &Roads, surface: &Surface, taken: &Shape, land: &[(Material, Shape)]) -> Self {
+        if deck.structure == Structure::Bridge && !galleries.shelters().is_empty() {
+            return Self { covered: shelter::covered(galleries.shelters(), deck), ..Self::default() };
+        }
         if deck.structure != Structure::Tunnel { return Self::default(); }
         let mut result = Self::default();
         let mut station = 0.;
@@ -198,11 +206,7 @@ impl Gallery {
     /// both the opening and its fascia on the gallery side of that cut.
     pub(super) fn cuts(&self, deck: &Deck, surface: &Surface, decks: &[Deck], a: P, b: P) -> Vec<P> {
         let mut cuts = stations(surface, a, b);
-        let mut insert = |p| {
-            if cuts.iter().any(|q| q.distance(p) < 0.001) { return; }
-            let i = cuts.partition_point(|q| q.distance_squared(a) < p.distance_squared(a));
-            cuts.insert(i, p);
-        };
+        let mut insert = |p| super::split(&mut cuts, a, p);
         for &i in &self.above {
             for p in decks[i].outline.clip(&[a, b], true).into_iter().flatten() { insert(p); }
         }
@@ -260,8 +264,6 @@ impl Gallery {
         if self.panels.is_empty() { return; }
         let frame = Frame::new(local.tile.ancestor(map_format::UNIT));
         let metre = frame.metre(deck.line[0]);
-        let pitch = BAY * metre;
-        let width = COLUMN * metre;
         let n = self.panels.len();
         for (i, &[a, b]) in self.panels.iter().enumerate() {
             if !owns(local, [a.at, b.at]) { continue; }
@@ -270,39 +272,39 @@ impl Gallery {
                 draw(out, local, [a, b].map(|s| s.corners(member)), ends, member);
             }
 
-            // The complete deck sets the rhythm. Intersect each column
-            // with this span, also when the rim runs against the road.
-            let (lo, hi) = (a.station.min(b.station), a.station.max(b.station));
             let column = [a, b].map(|s| s.corners(Member::Column));
-            for k in (lo / pitch).floor() as i64..=(hi / pitch).floor() as i64 {
-                let centre = (k as f64 + 0.5) * pitch;
-                let (from, to) = (centre - width / 2., centre + width / 2.);
-                if to <= lo || from >= hi { continue; }
-                // A round join on the outside of a bend projects onto a
-                // single station. Carry a column at that station around it.
-                let part = if hi - lo < 1e-6 { column } else {
-                    let mut limits = [from.max(lo), to.min(hi)];
-                    if a.station > b.station { limits.reverse(); }
-                    limits.map(|s| {
-                        let t = (s - a.station) / (b.station - a.station);
-                        std::array::from_fn(|k| column[0][k].lerp(column[1][k], t))
-                    })
-                };
-                let cap = |s: Section| s.station <= from || s.station >= to;
-                draw(out, local, part, [cap(a) || ends[0], cap(b) || ends[1]], Member::Column);
-            }
+            columns([a.station, b.station], [BAY * metre, COLUMN * metre], column, ends, |part, caps| draw(out, local, part, caps, Member::Column));
         }
     }
 }
 
+type Strip = [[DVec3; 4]; 2];
+
+/// Intersect each column with the span, also when the rim runs
+/// against the road. The full road sets the spacing before clipping.
+fn columns([a, b]: [f64; 2], [pitch, width]: [f64; 2], column: Strip, ends: [bool; 2], mut emit: impl FnMut(Strip, [bool; 2])) {
+    let (lo, hi) = (a.min(b), a.max(b));
+    for k in (lo / pitch).floor() as i64..=(hi / pitch).floor() as i64 {
+        let centre = (k as f64 + 0.5) * pitch;
+        let (from, to) = (centre - width / 2., centre + width / 2.);
+        if to <= lo || from >= hi { continue; }
+        // A round join on the outside of a bend projects onto a
+        // single station. Carry a column at that station around it.
+        let part = if hi - lo < 1e-6 { column } else {
+            let mut limits = [from.max(lo), to.min(hi)];
+            if a > b { limits.reverse(); }
+            limits.map(|s| {
+                let t = (s - a) / (b - a);
+                std::array::from_fn(|k| column[0][k].lerp(column[1][k], t))
+            })
+        };
+        let cap = |s| s <= from || s >= to;
+        emit(part, [cap(a) || ends[0], cap(b) || ends[1]]);
+    }
+}
+
 /// Long faces, exposed ends and either the coping or the soffit.
-fn draw(out: &mut Builder, local: &Local, strip: [[DVec3; 4]; 2], ends: [bool; 2], member: Member) {
-    let [a, b] = strip.map(|s| s.map(|p| local.at(p.truncate(), p.z)));
-    let mut face = |[a, b, c, d]: [[i32; 3]; 4]| {
-        out.edge();
-        out.face([a, b, c], 0);
-        out.face([a, c, d], 0);
-    };
+fn faces([a, b]: Strip, ends: [bool; 2], member: Member, mut face: impl FnMut([DVec3; 4])) {
     face([a[0], b[0], b[1], a[1]]);
     face([a[2], b[2], b[3], a[3]]);
     if ends[0] { face(a); }
@@ -312,6 +314,15 @@ fn draw(out: &mut Builder, local: &Local, strip: [[DVec3; 4]; 2], ends: [bool; 2
         Member::Beam => face([a[3], b[3], b[0], a[0]]),
         Member::Column => {}
     }
+}
+
+fn draw(out: &mut Builder, local: &Local, strip: Strip, ends: [bool; 2], member: Member) {
+    faces(strip, ends, member, |quad| {
+        let [a, b, c, d] = quad.map(|p| local.at(p.truncate(), p.z));
+        out.edge();
+        out.face([a, b, c], 0);
+        out.face([a, c, d], 0);
+    });
 }
 
 #[cfg(test)]

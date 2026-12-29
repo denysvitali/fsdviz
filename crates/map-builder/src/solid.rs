@@ -10,7 +10,7 @@ mod gallery;
 pub mod landmarks;
 mod lining;
 mod screens;
-pub use gallery::Gallery;
+pub use gallery::{Gallery, Shelters};
 pub use screens::Barriers;
 
 pub type Meshes = BTreeMap<i32, Builder>;
@@ -402,9 +402,15 @@ pub fn hood(deck: &Deck, surface: &Surface) -> Shape {
     Shape::union(open).and(&deck.outline)
 }
 
+fn split(cuts: &mut Vec<P>, start: P, p: P) {
+    if cuts.iter().any(|q| q.distance(p) < 0.001) { return; }
+    let i = cuts.partition_point(|q| q.distance_squared(start) < p.distance_squared(start));
+    cuts.insert(i, p);
+}
+
 /// What a wall keeps back: beyond it, the ground or another cut. `raised` says
 /// how high the paving at a place is above either.
-pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads, raised: impl Fn(P) -> f64) {
+pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roads, galleries: &[Gallery], raised: impl Fn(P) -> f64) {
     let ground = surface.ground;
     let area = [local.rim[0] - 1., local.rim[1] + 1.];
     let decks: Vec<&Deck> = roads.decks.iter().filter(|d| geom::overlaps(d.outline.bounds(), area)).collect();
@@ -412,6 +418,8 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     let tunnels: Vec<(&Deck, Vec<[P; 2]>)> = decks.iter().filter(|d| d.structure == Structure::Tunnel).map(|d| (*d, ends_of(d).collect())).collect();
     let bridges: Vec<_> = decks.iter().filter(|d| d.structure == Structure::Bridge)
         .flat_map(|d| ends_of(d).map(move |end| (*d, end))).collect();
+    let covered: Vec<_> = roads.decks.iter().zip(galleries).filter(|(_, g)| !g.covered.is_empty())
+        .map(|(d, g)| (d, &g.covered, g.covered.bounds())).filter(|(_, _, b)| geom::overlaps(*b, area)).collect();
     for cut in &cuts {
         for ring in cut.shape.and(&local.shape()).0.iter().flat_map(|p| &p.rings) {
             for i in 0..ring.len() {
@@ -419,7 +427,13 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                 if on_rim(local, a, b) { continue; }
                 let out = -(b - a).normalize_or_zero().perp();
                 mesh(meshes, Material::Concrete).edge();
-                for w in stations(surface, a, b).windows(2) {
+                let mut panels = stations(surface, a, b);
+                for (_, shape, bounds) in &covered {
+                    if geom::overlaps(*bounds, geom::bounds(&[a, b])) {
+                        for p in shape.clip(&[a, b], true).into_iter().flatten() { split(&mut panels, a, p); }
+                    }
+                }
+                for w in panels.windows(2) {
                     let beyond = (w[0] + w[1]) / 2. + out * 0.1;
                     let floor = w.iter().map(|&p| cut.at(ground, p)).collect::<Vec<_>>();
                     let other = cuts.iter().find(|c| !std::ptr::eq(**c, *cut) && c.rows.contains(beyond));
@@ -441,8 +455,11 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     // It rises with the drop.
                     // The approach can itself be a raised cut. Keep its
                     // abutment, but leave the way onto the bridge open.
-                    let landing = bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3
-                        && (cut.at(ground, middle).max(bank(middle)) - d.height(middle)).abs() < 1.);
+                    // Under a roofed bridge the parapet of a lower street
+                    // cut would rise through the lanes. Keep its wall.
+                    let level = |d: &Deck| (cut.at(ground, middle).max(bank(middle)) - d.height(middle)).abs() < 1.;
+                    let landing = bridges.iter().any(|(d, end)| geom::project(end, middle).1 < 1.3 && level(d))
+                        || covered.iter().any(|(d, part, _)| part.contains(middle) && level(d));
                     let lip = if landing { [0.; 2] } else {
                         [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET)
                     };
@@ -749,10 +766,16 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
             // At the bank a short return can fall on the paved approach.
             // A road underneath at another level is independent.
             if (surface.ground.floor(p) - deck.height(p)).abs() < 1.5 && approach.contains(p) { return; }
-            let h = [a, b].map(|p| deck.height(p));
-            // A gap below, so that it reads as a railing.
-            block(rail, local, [a, b], (b - a).normalize().perp() * 0.04, h.map(|h| h + 0.85), h.map(|h| h + 1.05));
-            block(rail, local, [a, b], (b - a).normalize().perp() * 0.02, h.map(|h| h + 0.45), h.map(|h| h + 0.52));
+            let mut railing = |a: P, b: P| {
+                let h = [a, b].map(|p| deck.height(p));
+                // A gap below, so that it reads as a railing.
+                block(rail, local, [a, b], (b - a).normalize().perp() * 0.04, h.map(|h| h + 0.85), h.map(|h| h + 1.05));
+                block(rail, local, [a, b], (b - a).normalize().perp() * 0.02, h.map(|h| h + 0.45), h.map(|h| h + 0.52));
+            };
+            if gallery.covered.is_empty() { return railing(a, b); }
+            for part in gallery.covered.clip(&[a, b], false) {
+                for w in part.windows(2) { railing(w[0], w[1]); }
+            }
         }
     });
     pavement
@@ -872,7 +895,7 @@ mod tests {
         let deck = Deck { structure: Structure::Bridge, layer: 1, heights: vec![2.; 2], asphalt: outline.clone(), outline, line, roads: vec![], bore: Bore::STREET };
         let roads = Roads { decks: vec![deck], ..Default::default() };
         let mut meshes = Meshes::new();
-        retain(&mut meshes, &local, &surface, &roads, |_| 0.);
+        retain(&mut meshes, &local, &surface, &roads, &[], |_| 0.);
         let wall = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
         // Across the road there is only the supporting wall. The side
         // parapets still rise above the approach.
