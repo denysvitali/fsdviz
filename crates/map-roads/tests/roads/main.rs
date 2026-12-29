@@ -1834,3 +1834,28 @@ fn only_a_roofed_carriageway_paired_with_a_bridge_crossing_the_same_street_is_ra
         }
     }
 }
+
+#[test]
+fn a_street_cut_beneath_a_bridge_still_has_room_for_the_motorway_tunnel_below() {
+    let mut place = Place::new(flat);
+    place.way("highway=tertiary width=7", &[[-150., 0.], [160., 0.]])
+        .way("highway=motorway lanes=2 bridge=yes layer=1", &[[-13., -8.], [-13., 8.]])
+        .way("highway=motorway lanes=2", &[[-13., -150.], [-13., -8.]])
+        .way("highway=motorway lanes=2", &[[-13., 8.], [-13., 150.]])
+        .way("highway=motorway lanes=2", &[[0., -150.], [0., -24.]])
+        .way("highway=motorway tunnel=yes lanes=2 layer=-1", &[[0., -24.], [0., 54.]])
+        .way("highway=motorway lanes=2", &[[0., 54.], [0., 160.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    check_motorway_grades(&roads);
+    let bore = roads.decks.iter().find(|d| d.structure == Structure::Tunnel).unwrap();
+    let bridge = roads.decks.iter().find(|d| d.structure == Structure::Bridge).unwrap();
+    for y in [0., -3., 3.] {
+        let p = P::new(0., y);
+        let gap = ground.floor(p) - bore.height(p);
+        assert!(gap > bore.bore.low + Bore::COVER, "tunnel at {p}: {gap}");
+        let q = P::new(-13., y);
+        let gap = bridge.height(q) - ground.floor(q);
+        assert!(gap > 4.6, "bridge at {q}: {gap}");
+    }
+}

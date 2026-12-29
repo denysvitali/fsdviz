@@ -3,7 +3,7 @@
 //! including the grade of the underlying reference profile.
 use super::{interpolate, Chain, Decks, Pass, CLEAR, GRADE, RISE, STEP};
 use crate::{grade::Profile, graph::Network, tags};
-use map_core::{geom, Ground, Structure, MARGIN};
+use map_core::{geom, Bore, Ground, Structure, MARGIN};
 use std::collections::BTreeMap;
 
 type Point = (usize, usize); // local chain and sample
@@ -105,6 +105,17 @@ pub(super) fn groups<'a>(decks: &'a Decks, profile: &mut Profile) -> Vec<Group<'
     out
 }
 
+/// Signed height of the least favourable part of the crossing street.
+fn street(decks: &Decks, ground: &Ground, pass: &Pass, sign: f64) -> f64 {
+    let line = &decks.net.roads[pass.line].line;
+    let s = geom::project(line, pass.at).0;
+    let length = geom::length(line);
+    let side = pass.under.min(24. * decks.net.frame.metre(pass.at));
+    [s - side, s + side].into_iter()
+        .filter_map(|x| geom::at(line, x.clamp(0., length)))
+        .map(|(p, _)| sign * ground.floor(p)).fold(sign * ground.floor(pass.at), f64::max)
+}
+
 /// Most demanding height across the width of a deck crossing, in
 /// signed heights (positive up for bridges, down for tunnels).
 fn stacked(decks: &Decks, levels: &[Vec<f64>], c: usize, pass: &Pass, other: usize) -> f64 {
@@ -134,13 +145,8 @@ pub(super) fn crossings(
         let last = chain.stations.len() - 1;
         for pass in &decks.passes[c] {
             if (pass.line >= decks.net.roads.len()) != stacks { continue; }
-            let target = if let Some(road) = decks.net.roads.get(pass.line) {
-                let s = geom::project(&road.line, pass.at).0;
-                let length = geom::length(&road.line);
-                let side = pass.under.min(24. * decks.net.frame.metre(pass.at));
-                let surface = [s - side, s + side].into_iter()
-                    .filter_map(|x| geom::at(&road.line, x.clamp(0., length)))
-                    .map(|(p, _)| sign * ground.floor(p)).fold(sign * ground.floor(pass.at), f64::max);
+            let target = if pass.line < decks.net.roads.len() {
+                let surface = street(decks, ground, pass, sign);
                 surface + if sign < 0. { decks.bores[c].depth() } else { CLEAR }
             } else {
                 stacked(decks, common, c, pass, pass.line - decks.net.roads.len())
@@ -167,13 +173,23 @@ pub(super) fn crossings(
 /// A lower tunnel with a very short run to its mouth may not have the
 /// grade left to pass beneath the crossing. Ease the missing height into
 /// the ground approach. Several overhead decks share a single correction.
-pub(super) fn mouths(decks: &Decks, levels: &[Vec<f64>], profile: &Profile) -> BTreeMap<usize, f64> {
+pub(super) fn mouths(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], profile: &Profile) -> BTreeMap<usize, f64> {
     let mut cuts = BTreeMap::new();
     for (c, chain) in decks.chains.iter().enumerate() {
         if decks.sign(c) > 0. || !affects_highway(decks, c) { continue; }
         for pass in &decks.passes[c] {
-            let Some(o) = pass.line.checked_sub(decks.net.roads.len()) else { continue };
-            let goal = -stacked(decks, levels, c, pass, o) - 0.12;
+            let goal = if let Some(o) = pass.line.checked_sub(decks.net.roads.len()) {
+                -stacked(decks, levels, c, pass, o) - 0.12
+            } else {
+                // The street over this tunnel may itself have been cut
+                // to pass under an adjacent bridge. Check its final floor.
+                if !chain.highway(decks.net) { continue; }
+                let h = -street(decks, ground, pass, -1.);
+                let bore = decks.bores[c];
+                let floor = interpolate(&chain.stations, &levels[c], pass.station);
+                if h - floor >= bore.low + Bore::COVER { continue; }
+                h - bore.depth() - 0.12
+            };
             let grade = if chain.highway(decks.net) { GRADE } else { 0.14 };
             let m = decks.net.frame.metre(pass.at);
             for (node, k) in [(chain.from, 0), (chain.to, chain.stations.len() - 1)] {
