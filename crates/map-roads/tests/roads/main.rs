@@ -1420,9 +1420,12 @@ fn overlapping_widths_on_a_terrace_keep_both_road_surfaces() {
     }
     let (_, ground) = place.build();
     for x in (-70..70).map(f64::from) {
-        for (y, width, height) in [(-4.2, 2.3, 400.), (0., 1.45, 405.)] {
+        // The top ramp rides the corners of several triangles that the
+        // lower roads also use. Check between samples and at both wheels.
+        for (y, width, height) in [(-4.2, 2.3, 400.), (0., 1.45, 405.), (7., 1.45, 410.)] {
             let z = ground.floor(at(x, y));
             assert!((z - height).abs() < 1.);
+            assert!((z - ground.floor(at(x + 1., y))).abs() < 0.11, "grade at {x}, {y}");
             for edge in [y - width, y + width] {
                 assert!((z - ground.floor(at(x, edge))).abs() < 0.25, "step at {x}, {edge}");
             }

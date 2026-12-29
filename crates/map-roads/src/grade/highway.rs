@@ -40,84 +40,118 @@ impl Profile {
         }
     }
 
-    /// The lateral fit can still leave a steep triangle between two good
-    /// samples, especially where an underpass approaches a bridge end.
-    /// Correct the rise without changing the mean level. Include the
-    /// intervening triangles, on each cut's own floor.
-    pub(super) fn fit_grades(&self, ground: &mut Ground, levels: &[f64], mine: impl Fn(usize) -> bool) {
-        let mut grades = vec![];
+    /// Apply the grade limits to the finished triangles, after the cut
+    /// mouths borrow their shared corners from the surrounding terrain.
+    /// The road profile alone cannot constrain a triangle between samples,
+    /// or a triangle carrying an outside lane on a diagonal carriageway.
+    pub(super) fn fit_grades(&self, ground: &mut Ground, levels: &[f64]) {
+        if self.runs.is_empty() { return; }
+        let mut mesh = Mesh::default();
         for &Run { a, b, .. } in &self.runs {
-            if !mine(a) || !mine(b) { continue; }
-            let (start, end) = (self.samples[a].at, self.samples[b].at);
-            let n = (start.distance(end) / 2.).ceil().max(1.) as usize;
-            let rise = (levels[b] - levels[a]) / n as f64;
-            let mut prev = ground.corners(start);
-            for i in 1..=n {
-                let next = ground.corners(start.lerp(end, i as f64 / n as f64));
-                if let Some(grade) = Fit::grade(prev, next, rise) { grades.push(grade); }
-                prev = next;
+            let (start, end) = (&self.samples[a], &self.samples[b]);
+            let Some(along) = (end.at - start.at).try_normalize() else { continue };
+            let across = along.perp() * start.half.min(end.half) * 0.66;
+            let n = (start.at.distance(end.at) / (0.5 * start.metre)).ceil().max(1.) as usize;
+            for side in [0., -1., 1.] {
+                let mut last = None;
+                for j in 0..=n {
+                    let p = start.at.lerp(end.at, j as f64 / n as f64) + across * side;
+                    let cut = ground.cuts.iter().enumerate().filter(|(_, c)| c.contains(p))
+                        .min_by(|(_, a), (_, b)| a.at(ground, p).total_cmp(&b.at(ground, p))).map(|(i, _)| i);
+                    let triangle = ground.corners(p);
+                    let key = (cut, triangle[0].0);
+                    if j != n && last == Some(key) { continue; }
+                    last = Some(key);
+                    let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
+                    if side == 0. && (j == 0 || j == n) {
+                        let level = levels[if j == 0 { a } else { b }];
+                        mesh.anchors.push(Constraint::new(ids, triangle.map(|(_, w)| w), level));
+                    }
+                    // The second and third corners are a grid step from
+                    // the first along x and y, both positive or both
+                    // negative. Only the absolute rise matters here.
+                    for (axis, slope) in [(along, 0.09), (along.perp(), 0.075)] {
+                        let rise = slope * ground.step / start.metre;
+                        mesh.slopes.push(Constraint::new(ids, [-axis.x - axis.y, axis.x, axis.y], rise));
+                    }
+                }
             }
         }
-        if grades.is_empty() { return; }
-        // A corner beyond the centreline can carry a different road.
-        // Preserve that road's fitted height, leaving individual corners
-        // free to move when a diagonal motorway cuts across a triangle.
-        let mut touched = vec![false; ground.heights.len()];
-        for grade in &grades {
-            for (i, w) in grade.weights {
-                if w.abs() > 0.001 { touched[i] = true; }
+        mesh.fit(ground);
+    }
+}
+
+/// A cut can share some corners with the ground and have its own heights
+/// at others. Give each independent height one variable across all roads.
+#[derive(Default)]
+struct Mesh {
+    vertices: std::collections::HashMap<(Option<usize>, usize), usize>,
+    heights: Vec<f64>,
+    anchors: Vec<Constraint>,
+    slopes: Vec<Constraint>,
+}
+
+impl Mesh {
+    fn vertex(&mut self, ground: &Ground, cut: Option<usize>, i: usize) -> usize {
+        let layer = cut.filter(|&k| ground.cuts[k].heights.contains_key(&i));
+        *self.vertices.entry((layer, i)).or_insert_with(|| {
+            self.heights.push(layer.map_or(ground.heights[i], |k| ground.cuts[k].heights[&i]));
+            self.heights.len() - 1
+        })
+    }
+
+    fn fit(mut self, ground: &mut Ground) {
+        // Start near the smoothed profiles, especially at portals and
+        // abutments where a single high bank can bias the mean height.
+        // Then allow movement along the road to meet the slope limits.
+        for turn in 0..48 {
+            let mut worst = 0f64;
+            if turn < 12 {
+                for anchor in &self.anchors {
+                    let error = anchor.target - anchor.value(&self.heights);
+                    worst = worst.max(error.abs());
+                    anchor.move_by(&mut self.heights, 0.7 * error);
+                }
             }
+            let mut limit = |s: &Constraint| {
+                let rise = s.value(&self.heights);
+                let change = rise.clamp(-s.target, s.target) - rise;
+                worst = worst.max(change.abs());
+                if change.abs() > 0.002 { s.move_by(&mut self.heights, change); }
+            };
+            if turn % 2 == 0 { self.slopes.iter().for_each(&mut limit); } else { self.slopes.iter().rev().for_each(&mut limit); }
+            if worst < 0.003 { break; }
         }
-        let mut anchors = vec![];
-        for (i, s) in self.samples.iter().enumerate() {
-            if s.highway || !mine(i) { continue; }
-            let corners = ground.corners(s.at);
-            if corners.iter().any(|&(k, _)| touched[k]) {
-                anchors.push(Fit::level(corners, ground.at(s.at)));
+        for ((layer, i), k) in self.vertices {
+            match layer {
+                Some(j) => *ground.cuts[j].heights.get_mut(&i).unwrap() = self.heights[k],
+                None => ground.heights[i] = self.heights[k],
             }
-        }
-        for turn in 0..16 {
-            let mut fit = |constraint: &Fit| constraint.fit(ground);
-            if turn % 2 == 0 { grades.iter().for_each(&mut fit); } else { grades.iter().rev().for_each(&mut fit); }
-            anchors.iter().for_each(&mut fit);
         }
     }
 }
 
-/// A height on a triangle, or the difference of two interpolated heights.
-struct Fit {
-    weights: [(usize, f64); 6],
+/// A height or a directional rise expressed in the three corner heights.
+struct Constraint {
+    ids: [usize; 3],
+    weights: [f64; 3],
     norm2: f64,
     target: f64,
 }
 
-impl Fit {
-    fn level(b: [(usize, f64); 3], target: f64) -> Self {
-        let mut weights = [(0, 0.); 6];
-        weights[..3].copy_from_slice(&b);
-        Self { weights, norm2: b.iter().map(|(_, w)| w * w).sum(), target }
+impl Constraint {
+    fn new(ids: [usize; 3], weights: [f64; 3], target: f64) -> Self {
+        Self { ids, weights, target, norm2: weights.iter().map(|w| w * w).sum() }
     }
 
-    fn grade(a: [(usize, f64); 3], b: [(usize, f64); 3], rise: f64) -> Option<Self> {
-        // Combine shared corners before computing the squared norm.
-        let mut weights = [(0, 0.); 6];
-        weights[..3].copy_from_slice(&b);
-        for (j, (i, w)) in a.into_iter().enumerate() {
-            let k = b.iter().position(|&(n, _)| n == i).unwrap_or(3 + j);
-            weights[k] = (i, weights[k].1 - w);
-        }
-        let norm2 = weights.iter().map(|(_, w)| w * w).sum();
-        // Almost coincident samples or a segment clamped to the grid rim.
-        (norm2 > 0.003).then_some(Self { weights, norm2, target: rise })
+    fn value(&self, heights: &[f64]) -> f64 {
+        (0..3).map(|i| heights[self.ids[i]] * self.weights[i]).sum()
     }
 
-    fn fit(&self, ground: &mut Ground) {
-        let actual: f64 = self.weights.iter().map(|&(i, w)| w * ground.heights[i]).sum();
-        let error = self.target - actual;
-        if error.abs() < 0.01 { return; }
-        // Damped least movement of the corners. Limit a single step where
-        // the road just grazes a triangle at a sharp bend.
-        let step = (0.7 * error / self.norm2).clamp(-1.5, 1.5);
-        for (i, w) in self.weights { ground.heights[i] += w * step; }
+    // Least movement of the corners. Gradient weights sum to zero,
+    // so correcting a slope preserves the mean level of the triangle.
+    fn move_by(&self, heights: &mut [f64], change: f64) {
+        let step = (change / self.norm2).clamp(-1.5, 1.5);
+        for i in 0..3 { heights[self.ids[i]] += self.weights[i] * step; }
     }
 }

@@ -535,6 +535,7 @@ impl Profile {
             ground.cuts.push(cut);
         }
         ground.cuts.retain(|c| !c.shape.is_empty());
+        self.fit_grades(&mut ground, &levels);
         ground
     }
 
@@ -663,7 +664,6 @@ impl Profile {
             // What a bank's triangle has beyond the nodes in work.
             for c in corners.iter().flatten() { sums[c.0] = (0., 0.); }
         }
-        self.fit_grades(ground, levels, mine);
     }
 }
 
