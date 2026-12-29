@@ -233,12 +233,16 @@ impl TollGantry {
     pub fn clear(&self, environment: &Environment) -> bool {
         let beam = self.beam(0.);
         !environment.props.iter().any(|p| {
-            // Lamps give their reach. Outer sprays extend past a tree's
-            // nominal crown. Width zero uses the model's usual size.
+            // The renderer's rotating leaf cards extend beyond the
+            // nominal crown. Bound their corners at every level of detail,
+            // including the shader's variation. Zero means the usual size.
+            let width = |usual| if p.width > 0. { p.width } else { usual };
             let radius = match p.model {
-                Model::Lamp | Model::LampWall => p.width.max(1.4),
-                Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub =>
-                    if p.width > 0. { p.width * 0.75 } else { 5. },
+                Model::TreeBroadleaf => width(6.5) * 1.1,
+                Model::TreeConifer => width(5.5),
+                Model::TreePalm => width(3.8) * 0.75,
+                Model::Shrub => width(1.7) * 1.25,
+                Model::Lamp | Model::LampWall => p.width.max(1.4) + 0.2,
                 _ => p.width / 2.,
             };
             self.beam(radius).point(p.at)
@@ -377,10 +381,10 @@ pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Tol
         let Some(span) = fit(inputs, roads, ground, &pavement, a, b) else { continue };
         if !span.beam(0.).area(&unit) { continue; }
         if out.iter().any(|other: &TollGantry| other.beam(2. * m).edge(span.left, span.right)) { continue; }
-        // Each unit owns only its own props. Near an edge, look far
-        // enough beyond it for the other post and any overhanging crown.
-        // Otherwise a tree in one unit could leave half a beam in the next.
-        let reach = 20. * m;
+        // Each unit owns only its own props. Account for the far post
+        // and overhanging crowns beyond the edge. A 26 m surveyed crown
+        // in plants can widen by 35% where the forest thins out.
+        let reach = 40. * m;
         if span.left.abs().max(span.right.abs()).max_element() + reach >= inputs.frame.side / 2. {
             let wider = neighbours.get_or_insert_with(|| {
                 crate::compile(inputs, roads, &mut ground.clone(), (MAX_SPAN + BEAM) * m + reach, &[], &[])
@@ -680,9 +684,16 @@ mod tests {
         assert!(!span.clear(&env));
         env.barriers.clear();
         env.props.push(Prop {
-            model: Model::TreeBroadleaf, at: span.left + DIR * 4.8, yaw: 0., width: 7., height: 11.,
+            model: Model::TreeBroadleaf, at: span.left + DIR * 7., yaw: 0., width: 7., height: 11.,
             evidence: Evidence::Procedural, foot: None, crown: 0.,
         });
+        assert!(!span.clear(&env));
+        env.props[0].width = 0.;
+        assert!(!span.clear(&env));
+        env.props[0].at = span.left + DIR * 8.5;
+        assert!(span.clear(&env));
+        env.props[0].model = Model::Lamp;
+        env.props[0].at = mid + DIR * 2.4;
         assert!(!span.clear(&env));
         env.props.clear();
         let patch = Shape::from(Polygon::rectangle([span.left - 0.2, span.left + 0.2]));
