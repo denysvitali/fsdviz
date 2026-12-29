@@ -117,7 +117,7 @@ impl Gallery {
             for pair in result.cuts(deck, surface, &roads.decks, a, b).windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 if !galleries.open(deck, (a + b) / 2.)
-                    || joined(deck, near.get_or_insert_with(|| joining(deck, &roads.decks)), a, b)
+                    || joined(deck, near.get_or_insert_with(|| joining(deck, roads)), a, b)
                     || !result.add(deck, surface, [a, b]) {
                     result.walls.push([a, b]);
                 }

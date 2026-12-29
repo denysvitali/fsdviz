@@ -626,12 +626,40 @@ fn ends_of(deck: &Deck) -> impl Iterator<Item = [P; 2]> + '_ {
     rim(deck).filter(|e| e.1).map(|e| e.0)
 }
 
+/// A separately mapped motorway exit can run through the same tunnel
+/// without sharing a node. Require sustained overlap of the carriageways
+/// themselves. Adjacent sidewalks and a crossing in plan aren't enough.
+fn shared_passage(a: &Deck, b: &Deck, roads: &Roads) -> bool {
+    if a.layer != b.layer { return false; }
+    let follows = |main: &map_core::Road, link: &map_core::Road| {
+        if !main.oneway || !link.oneway || main.lanes < 2 || link.lanes != 1
+            || !matches!((main.class.as_str(), link.class.as_str()), ("motorway", "motorway_link") | ("trunk", "trunk_link")) { return false; }
+        let half = (main.width + link.width) * 0.5;
+        let mut run = 0;
+        let n = (length(&link.line) / 6.) as usize;
+        for k in 0..=n {
+            let Some((p, dir)) = geom::at(&link.line, k as f64 * 6.) else { break };
+            let (s, distance) = geom::project(&main.line, p);
+            if distance < half - 0.15 && (a.height(p) - b.height(p)).abs() < 0.45
+                && geom::at(&main.line, s).is_some_and(|(_, along)| along.dot(dir) > 0.985) {
+                run += 1;
+                if run == 4 { return true; }
+            } else { run = 0; }
+        }
+        false
+    };
+    a.roads.iter().filter_map(|&i| roads.roads.get(i)).any(|r| {
+        b.roads.iter().filter_map(|&i| roads.roads.get(i)).any(|s| follows(r, s) || follows(s, r))
+    })
+}
+
 // Where another joins it there is no wall between them. Two bores side by
 // side have one.
-fn joining<'a>(deck: &Deck, decks: &'a [Deck]) -> Vec<&'a Deck> {
+fn joining<'a>(deck: &Deck, roads: &'a Roads) -> Vec<&'a Deck> {
+    let decks = &roads.decks;
     let [lo, hi] = deck.outline.bounds();
     decks.iter().filter(|o| !std::ptr::eq(*o, deck) && o.structure == Structure::Tunnel
-        && geom::overlaps(o.outline.bounds(), [lo - 0.16, hi + 0.16]) && meet(deck, o)).collect()
+        && geom::overlaps(o.outline.bounds(), [lo - 0.16, hi + 0.16]) && (meet(deck, o) || shared_passage(deck, o, roads))).collect()
 }
 
 fn joined(deck: &Deck, near: &[&Deck], a: P, b: P) -> bool {
@@ -642,11 +670,12 @@ fn joined(deck: &Deck, near: &[&Deck], a: P, b: P) -> bool {
 /// Walls and ceiling of a tunnel, all the way, and from outside whatever of it
 /// the ground doesn't cover (`hood`).
 #[expect(clippy::too_many_arguments)]
-fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], [outline, asphalt, walk]: [&Shape; 3], gallery: &Gallery) {
+fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, roads: &Roads, [outline, asphalt, walk]: [&Shape; 3], gallery: &Gallery) {
+    let decks = &roads.decks;
     let tile = local.shape();
     let ceiling = |p: P| deck.ceiling(p, surface.at(p));
     let top = |p: P| ceiling(p) + Bore::COVER;
-    let near = joining(deck, decks);
+    let near = joining(deck, roads);
     let joins: Vec<_> = near.iter().map(|&d| lining::Join::new(d)).collect();
     let joined = |a: P, b: P| {
         let p = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.15;
@@ -841,7 +870,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     let sidewalk = |a: P, b: P| walk.contains((a + b) / 2. + (b - a).normalize_or_zero().perp() * 0.03);
     curtain(mesh(meshes, Material::Kerb), local, surface, &walk, sidewalk, |p| [height(p), height(p) + KERB]);
     if deck.structure == Structure::Tunnel {
-        bore(meshes, local, surface, deck, open, decks, [&outline, &asphalt, &walk], gallery);
+        bore(meshes, local, surface, deck, open, roads, [&outline, &asphalt, &walk], gallery);
         return pavement;
     }
     // The ends stay open for traffic.
@@ -1025,6 +1054,42 @@ mod tests {
             ends += usize::from(end);
         }
         assert_eq!(ends, 4);
+    }
+
+    #[test]
+    fn adjacent_tunnel_walls_remain_between_unrelated_passages() {
+        let (mut roads, _) = map_roads::build(&map_core::fixture::town());
+        let pair = |index, from, to| {
+            let line = vec![from, to];
+            Deck {
+                structure: Structure::Tunnel, layer: -1, heights: vec![395.; 2],
+                asphalt: geom::stroke(&line, 7., geom::Cap::Butt), outline: geom::stroke(&line, 8., geom::Cap::Butt),
+                line, roads: vec![index], bore: Bore::STREET,
+            }
+        };
+        let a = pair(0, P::new(4., 22.), P::new(60., 22.));
+        let mut b = pair(1, P::new(4., 17.), P::new(60., 17.));
+        for (i, d) in [&a, &b].into_iter().enumerate() {
+            let r = &mut roads.roads[i];
+            r.class = ["motorway", "motorway_link"][i].into();
+            r.width = [7.5, 4.][i];
+            r.oneway = true;
+            r.lanes = [2, 1][i];
+            r.line = d.line.clone();
+        }
+        assert!(shared_passage(&a, &b, &roads) && shared_passage(&b, &a, &roads));
+        b.layer = -2;
+        assert!(!shared_passage(&a, &b, &roads));
+        b.layer = -1;
+        b.heights.fill(401.);
+        assert!(!shared_passage(&a, &b, &roads));
+        b.heights.fill(395.);
+        roads.roads[1].line.reverse();
+        assert!(!shared_passage(&a, &b, &roads));
+        roads.roads[1].line = vec![P::new(4., 15.8), P::new(60., 15.8)];
+        assert!(!shared_passage(&a, &b, &roads));
+        roads.roads[1].line = vec![P::new(4., 17.), P::new(14., 17.)];
+        assert!(!shared_passage(&a, &b, &roads));
     }
 
     #[test]

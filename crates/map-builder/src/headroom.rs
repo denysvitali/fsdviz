@@ -513,6 +513,27 @@ mod tests {
     }
 
     #[test]
+    fn an_independent_motorway_exit_can_share_a_tunnel() {
+        let inputs = place(|_| 400., &[
+            ("highway=motorway lanes=2 oneway=yes tunnel=yes layer=-1", &[[10., 80.], [175., 80.]]),
+            ("highway=motorway_link lanes=1 oneway=yes tunnel=yes layer=-1", &[[10., 75.], [95., 75.], [175., 74.]]),
+        ]);
+        let flaws = built(&inputs, |roads| {
+            for deck in &mut roads.decks { deck.heights.fill(398.); }
+            for road in &mut roads.roads { road.heights.fill(398.); }
+        }, |roads, over| {
+            assert_eq!(roads.decks.len(), 2);
+            for x in 11..175 {
+                for y in [75., 76.5, 78., 80., 82.] {
+                    let p = P::new(f64::from(x), y);
+                    assert!(over(p, 398., &[Material::TunnelLining]).iter().any(|up| (4. ..6.).contains(up)), "missing ceiling at {p}");
+                }
+            }
+        });
+        assert!(flaws.is_empty(), "{flaws:?}");
+    }
+
+    #[test]
     fn a_motorway_exit_through_an_exposed_tunnel_wall_stays_open() {
         let inputs = place(|_| 400., &[
             ("highway=motorway lanes=3 oneway=yes tunnel=yes layer=-1", &[[45., 80.], [60., 80.], [120., 80.]]),
