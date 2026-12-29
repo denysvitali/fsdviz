@@ -69,6 +69,48 @@ fn features(path: &Path) -> Result<Vec<Value>, Error> {
     }
 }
 
+/// An operator may publish the number and width of the passages before
+/// lane-level mapping or the next aerial survey. The point identifies a
+/// canopy. It is neither a road node nor the location of an island.
+fn toll_plaza(geometry: &Value, properties: &Value) -> Option<Item> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Plaza {
+        kind: String,
+        bearing: f64,
+        forward: u32,
+        backward: u32,
+        clear_width: f64,
+        #[serde(default)]
+        green_left: bool,
+        #[serde(default)]
+        timber: bool,
+        #[serde(default)]
+        solar: bool,
+        height: Option<f64>,
+    }
+    let [lon, lat]: [f64; 2] = serde_json::from_value(geometry.get("coordinates")?.clone()).ok()?;
+    let p: Plaza = serde_json::from_value(properties.clone()).ok()?;
+    if geometry.get("type")? != "Point" || p.kind != "toll_plaza"
+        || !(-85. ..=85.).contains(&lat) || !(-180. ..=180.).contains(&lon)
+        || !(0. ..360.).contains(&p.bearing) || !(3. ..=4.5).contains(&p.clear_width)
+        || ![p.forward, p.backward].iter().all(|n| (2..=24).contains(n))
+        || p.height.is_some_and(|h| !(5.5..=16.).contains(&h)) { return None; }
+    let mut tags = Tags::from([
+        ("survey:register".into(), p.kind),
+        ("direction".into(), p.bearing.to_string()),
+        ("channels:forward".into(), p.forward.to_string()),
+        ("channels:backward".into(), p.backward.to_string()),
+        ("clear_width".into(), p.clear_width.to_string()),
+    ]);
+    if p.green_left { tags.insert("colour:left".into(), "green".into()); }
+    if p.timber { tags.insert("building:material".into(), "wood".into()); }
+    if p.solar { tags.insert("roof:solar".into(), "yes".into()); }
+    if let Some(h) = p.height { tags.insert("height".into(), h.to_string()); }
+    let id = Id::derived("toll_register", lat, lon);
+    Some(Item::new(Id::new(Kind::Survey, id.number()), tags, Shape::Point([lat, lon])))
+}
+
 impl SurveySource {
     fn canton<'a>(id: &'a str, kind: &str) -> Option<(&'a str, &'static str)> {
         let canton = id.strip_prefix(kind)?;
@@ -100,7 +142,16 @@ impl SurveySource {
                 for f in features(&cache.join(file.cached("survey")))? {
                     let properties = &f["properties"];
                     let Some(surface) = properties["surface"].as_str().or(properties["kind"].as_str()) else { continue };
-                    items.extend(polygons(&f["geometry"], |[lon, lat]| [lat, lon]).into_iter().filter_map(|p| area(surface, p)));
+                    if surface == "toll_plaza" {
+                        let entry = toll_plaza(&f["geometry"], properties)
+                            .ok_or_else(|| Error(format!("{}: invalid toll plaza record", file.path.display())))?;
+                        if items.iter().any(|i: &Item| i.id == entry.id) {
+                            return Err(Error(format!("{}: duplicate toll plaza record", file.path.display())));
+                        }
+                        items.push(entry);
+                    } else {
+                        items.extend(polygons(&f["geometry"], |[lon, lat]| [lat, lon]).into_iter().filter_map(|p| area(surface, p)));
+                    }
                 }
             }
             Self::Named(id) if register(id).is_some() => items = read_register(&cache.join(register_path(region, id)))?,
@@ -223,6 +274,26 @@ impl LocalFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toll_register_records_passages_independently_of_road_lanes() {
+        let geom = serde_json::json!({ "type": "Point", "coordinates": [8.54, 47.37] });
+        let p = serde_json::json!({
+            "kind": "toll_plaza", "bearing": 80., "forward": 4, "backward": 3,
+            "clear_width": 3.4, "solar": true
+        });
+        let item = toll_plaza(&geom, &p).unwrap();
+        assert_eq!(item.shape, Shape::Point([47.37, 8.54]));
+        assert_eq!(item.tags["channels:forward"], "4");
+        assert_eq!(item.tags["channels:backward"], "3");
+        assert_eq!(item.tags["roof:solar"], "yes");
+        assert!(!item.tags.contains_key("lanes"));
+        for (key, bad) in [("bearing", 360), ("forward", 0), ("backward", 25), ("clear_width", 9), ("typo", 1)] {
+            let mut other = p.clone();
+            other[key] = bad.into();
+            assert!(toll_plaza(&geom, &other).is_none(), "{key}");
+        }
+    }
 
     #[test]
     fn local_surveys() {

@@ -75,7 +75,7 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     let mut booths = 0;
     let mut inferred = 0;
     let mut placed = 0;
-    for f in inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")) {
+    for f in inputs.features.iter().filter(|f| f.toll_stop()) {
         let map_core::Geometry::Point(p) = f.geometry else { continue };
         if !inputs.frame.fraction(p).iter().all(|v| (0. ..1.).contains(v)) { continue; }
         booths += 1;

@@ -238,9 +238,31 @@ pub(super) fn photo_points(frame: &Frame, features: &[Feature]) -> Vec<P> {
 }
 
 /// Infer missing toll nodes before roads, paint and scenery are built.
+/// Some ticket windows sit on a pedestrian path close to a road.
+/// Inherit an explicit vehicle prohibition only from a way sharing
+/// the node and never through a junction with a vehicle entrance.
+fn pedestrian_gates(features: &mut [Feature]) {
+    let restricted: Vec<_> = features.iter().enumerate().filter_map(|(i, gate)| {
+        if !gate.toll_stop() || gate.id != Id::new(map_core::Kind::OsmNode, gate.id.number())
+            || ["motor_vehicle", "vehicle", "motorcar", "bus", "hgv", "psv"].iter().any(|k| gate.tag(k).is_some()) { return None; }
+        let mut path = false;
+        for way in features.iter().filter(|w| w.tag("highway").is_some()) {
+            let Geometry::Line(nodes) = &way.geometry else { continue };
+            if !nodes.iter().any(|n| n.0 == gate.id.number()) { continue; }
+            if !matches!(way.tag("highway"), Some("footway" | "pedestrian" | "cycleway" | "path" | "steps"))
+                || !way.is("motor_vehicle", "no")
+                || ["motorcar", "bus", "hgv", "psv"].iter().any(|mode| way.tag(mode).is_some()) { return None; }
+            path = true;
+        }
+        path.then_some(i)
+    }).collect();
+    for i in restricted { features[i].tags.insert("motor_vehicle".into(), "no".into()); }
+}
+
 /// Keep each mapped booth. A different carriageway under the same roof
 /// may legitimately be free.
 pub fn recognize_plazas(inputs: &mut Inputs) {
+    pedestrian_gates(&mut inputs.features);
     let mut extra = vec![];
     for site in candidates(&inputs.frame, &inputs.features) {
         if predict(WEIGHTS, site.features()) < THRESHOLD { continue; }
@@ -300,6 +322,23 @@ mod tests {
             feature(3, &bank, Geometry::Line(vec![point(0.), point(60.)])),
         ];
         inputs
+    }
+
+    #[test]
+    fn a_ticket_window_on_a_footpath_is_not_a_motorway_gate() {
+        let mut inputs = fixture::town();
+        let point = feature(4, "barrier=toll_booth", Geometry::Point(P::ZERO));
+        let path = feature(5, "highway=footway motor_vehicle=no", Geometry::Line(vec![(3, P::Y * 10.), (4, P::ZERO)]));
+        for (id, keep) in [(8, false), (4, true)] {
+            let road = feature(6, "highway=service", Geometry::Line(vec![(id, P::ZERO), (7, P::X * 10.)]));
+            inputs.features = vec![point.clone(), path.clone(), road];
+            recognize_plazas(&mut inputs);
+            assert_eq!(inputs.features[0].toll_stop(), keep);
+        }
+        inputs.features = vec![point, path];
+        inputs.features[0].tags.insert("motor_vehicle".into(), "yes".into());
+        recognize_plazas(&mut inputs);
+        assert!(inputs.features[0].toll_stop());
     }
 
     #[test]
