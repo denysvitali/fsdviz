@@ -23,7 +23,7 @@ fn candidate(f: &Feature) -> bool {
         && matches!(f.tag("service"), None | Some("parking_aisle"))
         && matches!(f.tag("tunnel"), None | Some("yes" | "no"))
         && matches!(f.tag("bridge"), None | Some("yes" | "no"))
-        && !["name", "ref", "junction", "cutting", "covered", "location"].iter().any(|k| tags::set(&f.tags, k))
+        && !["name", "ref", "cutting", "covered", "location"].iter().any(|k| tags::set(&f.tags, k))
         && !["access", "vehicle", "motor_vehicle", "motorcar"].iter().any(|k| matches!(f.tag(k), Some("yes" | "designated" | "permissive")))
         && !f.is("indoor", "no") && !(f.is("bridge", "yes") && f.is("tunnel", "yes"))
 }
@@ -134,6 +134,39 @@ fn basement(f: &Feature, nodes: &[(u64, P)], areas: &[([P; 2], Shape)]) -> bool 
     })
 }
 
+/// A parking point can identify the room inside a closed roundabout,
+/// but says nothing about how far the garage extends along its arms.
+/// Keep those tunnels: the same way can also serve a surface lot.
+fn basement_circle(inputs: &Inputs, f: &Feature, nodes: &[(u64, P)]) -> bool {
+    if !f.is("junction", "roundabout") || nodes.len() < 4 || nodes.first() != nodes.last() { return false; }
+    let Some(layer) = f.tag("layer").filter(|s| s.parse::<i32>().is_ok_and(|l| l < 0)) else { return false };
+    let headroom = |g: &Feature| g.tag("maxheight").and_then(|h| tags::metres(h, 1.5, 2.6));
+    let Some(height) = headroom(f) else { return false };
+    let same = |g: &Feature| g.is("layer", layer) && headroom(g) == Some(height);
+    let aisle = |g: &Feature| g.is("service", "parking_aisle") && g.is("tunnel", "yes") && same(g);
+    if !aisle(f) { return false; }
+    let ring: Vec<_> = nodes.iter().map(|n| n.1).collect();
+    if geom::length(&ring) > super::WHOLE * inputs.frame.metre(ring[0]) { return false; }
+    if !inputs.features.iter().any(|g| matches!(g.geometry, Geometry::Point(p)
+        if g.is("amenity", "parking") && g.is("parking", "underground") && same(g) && geom::ring_contains(&ring, p))) {
+        return false;
+    }
+
+    // A street passing underneath the point can have its own roundabout.
+    // Require separate connections, all to aisles on this same floor.
+    let circle: HashSet<_> = nodes.iter().map(|n| n.0).collect();
+    let mut arms = HashSet::new();
+    for g in &inputs.features {
+        let Geometry::Line(line) = &g.geometry else { continue };
+        if g.id == f.id || !tags::drivable(&g.tags) { continue; }
+        for (node, _) in line.iter().filter(|n| circle.contains(&n.0)) {
+            if !candidate(g) || tags::set(&g.tags, "junction") || !aisle(g) { return false; }
+            arms.insert(*node);
+        }
+    }
+    arms.len() >= 2
+}
+
 pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
     let mut indoor = HashSet::new();
     let garages: Vec<_> = inputs.features.iter().filter_map(garage).collect();
@@ -149,7 +182,9 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
         if nodes.len() < 2 || nodes.iter().any(|n| !n.1.is_finite()) { continue; }
         for &(id, _) in nodes { *usage.entry(id).or_default() += 1; }
         if candidate(f) {
-            if basement(f, nodes, &basements) { indoor.insert(f.id); }
+            if tags::set(&f.tags, "junction") {
+                if basement_circle(inputs, f, nodes) { indoor.insert(f.id); }
+            } else if basement(f, nodes, &basements) { indoor.insert(f.id); }
             else if !garages.is_empty() { services.push((f, nodes)); }
         }
     }
@@ -277,6 +312,47 @@ mod tests {
         way(&mut inputs, "highway=service service=driveway tunnel=yes", &[[-6., 2.], [6., 2.]]);
         way(&mut inputs, "highway=service service=parking_aisle", &[[-6., 3.], [6., 3.]]);
         assert_eq!(indoor(&inputs), HashSet::from([inside, below]));
+    }
+
+    #[test]
+    fn only_the_roundabout_inside_the_basement_is_indoor() {
+        let mut inputs = place("building=retail", Polygon::rectangle([P::splat(-40.), P::splat(40.)]));
+        let aisle = "highway=service service=parking_aisle tunnel=yes layer=-1 maxheight=2.2";
+        let circle = way(&mut inputs, &format!("{aisle} junction=roundabout"),
+            &[[0., 5.], [5., 10.], [0., 15.], [-5., 10.], [0., 5.]]);
+        let south = way(&mut inputs, aisle, &[[0., -30.], [0., 5.]]);
+        let north = way(&mut inputs, aisle, &[[0., 15.], [0., 50.], [0., 65.]]);
+        let gate = way(&mut inputs, aisle, &[[-30., 50.], [0., 50.]]);
+        let lot = way(&mut inputs, "highway=service service=parking_aisle", &[[0., 65.], [0., 90.]]);
+        let motorway = way(&mut inputs, "highway=motorway tunnel=yes layer=-2", &[[-60., 25.], [60., 25.]]);
+        assert!(indoor(&inputs).is_empty());
+        let parking = "amenity=parking parking=underground layer=-1 maxheight=2.2";
+        add(&mut inputs, parking, Geometry::Point(P::new(0., 10.)));
+        for seen in across_edge(&inputs) {
+            assert_eq!(indoor(&seen), HashSet::from([circle]));
+            let net = graph::build(&seen);
+            let ids = |structure| net.roads.iter().filter(|r| r.structure == structure).map(|r| r.id).collect::<Vec<_>>();
+            assert_eq!(ids(Structure::Tunnel), [south, north, north, gate, motorway]);
+            assert_eq!(ids(Structure::Ground), [lot]);
+            let fork = net.roads.iter().find(|r| r.id == gate).unwrap().to;
+            assert_eq!(net.arms[&fork].len(), 3);
+        }
+
+        // An entrance near a circle, or a garage on another floor, does not own it.
+        inputs.features.pop();
+        add(&mut inputs, parking, Geometry::Point(P::new(4., 14.)));
+        add(&mut inputs, "amenity=parking_entrance parking=underground layer=-1 maxheight=2.2", Geometry::Point(P::new(0., 10.)));
+        add(&mut inputs, "amenity=parking parking=underground layer=-2 maxheight=2.2", Geometry::Point(P::new(0., 10.)));
+        assert!(indoor(&inputs).is_empty());
+        add(&mut inputs, parking, Geometry::Point(P::new(0., 10.)));
+        for arm in ["highway=motorway_link tunnel=yes layer=-1", "highway=service tunnel=yes name=Durchfahrt",
+            "highway=service service=parking_aisle", &format!("{aisle} access=yes")] {
+            way(&mut inputs, arm, &[[5., 10.], [40., 10.]]);
+            assert!(indoor(&inputs).is_empty(), "{arm}");
+            inputs.features.pop();
+        }
+        inputs.features.retain(|f| f.id != south);
+        assert!(indoor(&inputs).is_empty());
     }
 
     const UPPER: &str = "highway=service service=parking_aisle level=2 oneway=yes";
@@ -419,7 +495,7 @@ mod tests {
                 match &mut f.geometry {
                     Geometry::Area(a) => a.rings.iter_mut().flatten().for_each(there),
                     Geometry::Line(nodes) => nodes.iter_mut().for_each(|n| there(&mut n.1)),
-                    Geometry::Point(_) => unreachable!(),
+                    Geometry::Point(p) => there(p),
                 }
             }
             seen
