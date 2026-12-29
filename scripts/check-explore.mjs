@@ -62,6 +62,22 @@ async function drawn(page, name) {
   assert(ground.entropy > 2, `${name} is nearly empty: entropy ${ground.entropy.toFixed(2)}`);
 }
 
+// A published snapshot can combine several regions' survey credits.
+async function checkAttribution(page) {
+  await page.locator("#credits").evaluate((credits) => {
+    const extra = document.createTextNode(" · Regional survey and aerial photography".repeat(14));
+    credits.append(extra);
+    try {
+      const top = credits.getBoundingClientRect().top;
+      for (const item of document.querySelectorAll("#where, #help, #forward, .zoom")) {
+        if (item.getBoundingClientRect().bottom > top) throw Error("Map controls cover attribution");
+      }
+    } finally {
+      extra.remove();
+    }
+  });
+}
+
 const place = (page) => page.locator("#where").textContent();
 
 /** Metres above the ground, as shown. */
@@ -92,6 +108,7 @@ try {
     published = true;
     await page.locator("#absent").waitFor({ state: "hidden", timeout: 45_000 });
     await drawn(page, "town");
+    await checkAttribution(page);
     // It began above and came down by itself.
     await rests(page, 1.4, 1.8);
     assert.equal(page.workers().length, 1, "Tiles are decoded in a worker");
@@ -157,6 +174,7 @@ try {
     const phone = await open(`${explore}&quality=low&light=sunset`, { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
     await phone.getByText("Loading the map…").waitFor();
     await drawn(phone, "phone");
+    await checkAttribution(phone);
     assert.equal(await phone.getByLabel("Lighting").inputValue(), "sunset");
     await rests(phone, 1.4, 1.8);
     const was = await place(phone);
