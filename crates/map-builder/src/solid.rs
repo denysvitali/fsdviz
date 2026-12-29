@@ -674,12 +674,11 @@ fn quay(out: &mut Builder, local: &Local, edge: [P; 2], level: f64, high: [f64; 
 /// Edges of a deck's outline, and whether one closes an end of it.
 fn rim(deck: &Deck) -> impl Iterator<Item = ([P; 2], bool)> + '_ {
     let total = length(&deck.line);
-    // Dividing a surveyed bridge between roads can leave metre-long
-    // slivers on the neighbouring span. Extruding one by the full slab
-    // depth makes a second fascia at that span's height. Check whole
-    // rings before clipping, so a real edge can still cross a tile seam.
+    // Sharing pavement between decks can leave long slivers under
+    // a millimetre wide. Extruding one makes a second bridge fascia
+    // or a full-height wall across a joining tunnel. Check whole rings
+    // before clipping, so a real edge can still cross a tile seam.
     let rings = deck.outline.0.iter().flat_map(|p| &p.rings).filter(move |r| {
-        if deck.structure != Structure::Bridge { return true; }
         if r.len() < 3 { return false; }
         let perimeter = length(r) + r[0].distance(r[r.len() - 1]);
         geom::ring_area(r).abs() > 0.001 * perimeter
@@ -1139,6 +1138,23 @@ mod tests {
             ends += usize::from(end);
         }
         assert_eq!(ends, 4);
+    }
+
+    #[test]
+    fn a_shared_tunnel_floor_does_not_extrude_a_rounding_sliver_across_the_lane() {
+        let line = vec![P::new(4., 22.), P::new(60., 22.)];
+        let mut deck = Deck {
+            structure: Structure::Tunnel, layer: -1, heights: vec![395.; 2],
+            asphalt: geom::stroke(&line, 4., geom::Cap::Butt), outline: geom::stroke(&line, 6., geom::Cap::Butt),
+            line, roads: vec![0], bore: Bore::STREET,
+        };
+        let before: Vec<_> = rim(&deck).collect();
+        // The outline cut at a skew service spur closes almost exactly
+        // on itself. The leftover triangle crosses the entire ramp.
+        deck.outline.0[0].rings.push(vec![P::new(32., 20.), P::new(33., 24.), P::new(32.001, 20.)]);
+        assert_eq!(rim(&deck).collect::<Vec<_>>(), before);
+        deck.outline.0[0].rings.push(Polygon::rectangle([P::new(35., 19.25), P::new(38., 19.5)]).rings.remove(0));
+        assert_eq!(rim(&deck).count(), before.len() + 4, "retain the walls of a real recess");
     }
 
     #[test]
