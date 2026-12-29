@@ -611,6 +611,29 @@ fn a_ramp_leaves_the_street_beside_it_alone() {
 }
 
 #[test]
+fn a_ramp_cut_ends_before_its_wall_reaches_a_motorway_lane() {
+    // A diagonal motorway, a merging lane and a higher parallel street.
+    // The two pavements meet well before the centreline junction.
+    let along = P::from_angle(0.5);
+    let point = |x: f64, y: f64| (along * x + along.perp() * y).to_array();
+    let mut place = Place::new(|p| if P::from_angle(0.5).perp().dot(p) > 12. { 406. } else { 400. });
+    place.way("highway=motorway lanes=3", &[point(-180., 0.), point(0., 0.)])
+        .way("highway=motorway lanes=4", &[point(0., 0.), point(170., 0.)])
+        .way("highway=tertiary width=6 sidewalk=no", &[point(-200., 16.), point(170., 16.)])
+        .way("highway=motorway_link oneway=yes lanes=1", &[point(-160., 6.2), point(-20., 6.2), point(-9., 6.2), point(0., 0.)]);
+    let (_, ground) = place.build();
+    for cut in &ground.cuts {
+        for &p in cut.shape.0.iter().flat_map(|s| &s.rings[0]) {
+            if (-80. ..0.).contains(&p.dot(along)) && p.dot(along.perp()).abs() < 4.7 {
+                let step = (cut.at(&ground, p) - ground.at(p)).abs();
+                assert!(step < 0.05, "{p} has a {step:.2} m step across a lane");
+            }
+        }
+    }
+    assert!(ground.floor(P::from(point(-25., 16.))) > 405.);
+}
+
+#[test]
 fn a_ramp_across_an_edge_is_the_same_in_both_units() {
     fn there(p: P) -> f64 { trench(P::new(p.x - frame().side / 2. - 20., p.y)) }
     let a = frame();

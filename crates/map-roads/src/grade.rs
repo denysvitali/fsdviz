@@ -311,6 +311,26 @@ impl Profile {
                 }
             }
         }
+        // A slip road can share the outer lane for a long way before the
+        // two centrelines meet. End the wall where their pavements touch.
+        // Keep the separate levels beside a genuinely raised or sunken road.
+        let widest = self.samples.iter().map(|s| s.half).fold(0., f64::max);
+        for &i in reach.keys() {
+            let s = &self.samples[i];
+            let Some(id) = sunk.cut[i] else { continue };
+            for side in [-1., 1.] {
+                let edge = s.at + s.along.perp() * side * (s.half + EDGE * s.metre);
+                let shared = index.within(edge, widest).any(|j| {
+                    let other = &self.samples[j];
+                    sunk.cut[j].is_none() && (levels[i] - levels[j]).abs() < LEVEL
+                        && edge.distance(other.at) < other.half
+                });
+                if shared {
+                    sunk.ends[id].push(edge);
+                    last.push((i, 0.));
+                }
+            }
+        }
         for i in self.spread(&last, SHARED + STEP).into_keys() { sunk.apart[i] = false; }
         let mut banks = vec![];
         for i in (0..n).filter(|&i| sunk.apart[i]) {
@@ -407,11 +427,9 @@ impl Profile {
             self.press(&mut sheet, &floor, &levels, mine);
             sheet.lay(&mut floor);
             self.settle(&mut floor, &sheet, &levels, mine, &[], &[]);
-            let heights = sheet.touched.iter().filter_map(|&k| {
-                let p = ground.node(k);
-                // The same samples shape both near an end.
-                ends.iter().all(|e| e.distance(p) > SHARED * self.frame.metre(*e)).then(|| (k, floor.heights[k]))
-            }).collect::<HashMap<_, _>>();
+            let mut heights: HashMap<_, _> = sheet.touched.iter().map(|&k| (k, floor.heights[k])).collect();
+            // The same samples shape both near an end.
+            for &end in ends { ground.around(end, SHARED * self.frame.metre(end), |k, _| { heights.remove(&k); }); }
             let mut cut = Cut::new(id, self.outline(mine), heights);
             // Where two overlap the lower one has it. The order they come in is
             // another in the next unit.
