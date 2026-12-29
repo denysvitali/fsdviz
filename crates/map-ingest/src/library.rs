@@ -25,7 +25,7 @@ const CONNECTIONS: usize = 6;
 
 /// Of all that decides which files a region needs.
 fn config(region: &Region) -> String {
-    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan, neighbour, part, corridor: _ } = region;
+    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, plaza_photo_bbox, survey, scan, neighbour, part, corridor: _ } = region;
     // A local file is locked under its name. The path from the process
     // to the checkout can differ between fetch and the offline build.
     let mut photo = photo.clone();
@@ -36,7 +36,8 @@ fn config(region: &Region) -> String {
     for source in &mut survey {
         if let SurveySource::File(f) = source { f.path = f.cached("survey").into(); }
     }
-    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?} {neighbour:?} {part:?}")))
+    let scope = plaza_photo_bbox.map_or_else(String::new, |area| format!(" plazas {area:?}"));
+    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?} {neighbour:?} {part:?}{scope}")))
 }
 
 /// Restoring the cached copy alone would ignore edits to a local survey.
@@ -127,6 +128,18 @@ fn settled(region: &Region, items: &[Item]) -> Region {
     Region { units, ..region.clone() }
 }
 
+/// Plan with the pinned road extract alone. The same decision is
+/// reproducible offline, including parts without a single plaza.
+fn photo_plan(region: &Region, items: &[Item]) -> Vec<photo::Targets> {
+    if region.photo.is_empty() { return vec![]; }
+    region.units.iter().filter_map(|&u| {
+        let frame = Frame::new(u);
+        let features: Vec<_> = items.iter().filter_map(|i| i.feature(&frame, 0, Evidence::Mapped)).collect();
+        let wanted = photo::roads(&frame, &features, region.plaza_photo_bbox);
+        (region.plaza_photo_bbox.is_none() || !wanted.is_empty()).then_some((frame, wanted))
+    }).collect()
+}
+
 fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue) -> Result<Lock, Error> {
     let mut index = crate::stac::Index::new(&mut catalogue);
     let store = Store::new(cache);
@@ -162,11 +175,7 @@ fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue)
     near.extend(spans::runs(&items).into_iter().flat_map(|r| r.ends.into_iter().flatten()).flat_map(dem::point_tiles));
     Layer::Terrain.fetch(&store, &near.union(&far).copied().collect())?;
     sources.extend(optional("imagery", Layer::Imagery.fetch(&store, &far).map(|()| mapterhorn("imagery", "https://mapterhorn.com/attribution"))));
-    let units: Vec<_> = region.units.iter().map(|&u| {
-        let frame = Frame::new(u);
-        let features: Vec<_> = items.iter().filter_map(|i| i.feature(&frame, 0, Evidence::Mapped)).collect();
-        (frame, photo::roads(&frame, &features))
-    }).collect();
+    let units = photo_plan(region, &items);
     // Kerbs and paint must survive a refresh. A failed download leaves the
     // previous lock in place and lets the caller retry. Secondary providers
     // only fetch where earlier ones left road points uncovered.
@@ -181,7 +190,7 @@ fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue)
             }).collect::<Result<Vec<_>, Error>>()?
                 .into_iter().filter(|(_, roads)| !roads.is_empty()).collect()
         };
-        if i > 0 && wanted.is_empty() { continue; }
+        if (i > 0 || region.plaza_photo_bbox.is_some()) && wanted.is_empty() { continue; }
         let (info, provider) = match source {
             crate::PhotoSource::Named(id) => {
                 let provider = Provider::named(id)?;
@@ -325,6 +334,16 @@ impl Library {
         let deck_heights = spans::profiles(&found, cache, &lock)?;
         if broken > 0 { eprintln!("{}: {broken} multipolygons aren't closed or reach beyond the extract", region.id); }
         let region = &settled(region, &found);
+        let mut photos = vec![];
+        for (i, photo) in region.photo.iter().enumerate() {
+            let id = match photo { PhotoSource::Named(id) => id.clone(), PhotoSource::File(f) => f.id()? };
+            let Some(source) = source(&id) else {
+                let unused = i > 0 || (region.plaza_photo_bbox.is_some() && photo_plan(region, &found).is_empty());
+                if unused && !lock.missing.contains(&id) { continue; }
+                return Err(Error(format!("{}: missing aerial photos {id}", region.id)));
+            };
+            photos.push((source, Provider::read(cache, photo)?));
+        }
         let mut items: Vec<_> = found.into_iter().map(|i| (0, Evidence::Mapped, i)).collect();
         for survey in &region.survey {
             let id = match survey { crate::SurveySource::Named(id) => id.clone(), crate::SurveySource::File(f) => f.id()? };
@@ -346,15 +365,6 @@ impl Library {
             let areas::Shape::Line(line) = &item.shape else { continue };
             if *source != 0 || spans::structure(&item.tags).is_none() { continue; }
             for &(node, _) in line { spans.entry(node).or_default().push(i); }
-        }
-        let mut photos = vec![];
-        for (i, photo) in region.photo.iter().enumerate() {
-            let id = match photo { crate::PhotoSource::Named(id) => id.clone(), crate::PhotoSource::File(f) => f.id()? };
-            let Some(source) = source(&id) else {
-                if i > 0 && !lock.missing.contains(&id) { continue; }
-                return Err(Error(format!("{}: missing aerial photos {id}", region.id)));
-            };
-            photos.push((source, Provider::read(cache, photo)?));
         }
         Ok(Self { region: region.clone(), cache: cache.into(), lock, items, spans, deck_heights, photos, backdrop: backdrop(region), distant: distant(region) })
     }
@@ -422,7 +432,10 @@ impl Library {
 
     pub fn inputs(&self, unit: TileId) -> Result<Inputs, Error> {
         let (frame, features) = self.features(unit)?;
-        let photo = photo::load(&self.cache, &self.lock.files, &frame, &photo::roads(&frame, &features), &self.photos)?;
+        let photo = if self.photos.is_empty() { None } else {
+            let wanted = photo::roads(&frame, &features, self.region.plaza_photo_bbox);
+            photo::load(&self.cache, &self.lock.files, &frame, &wanted, &self.photos)?
+        };
         let borders = self.region.neighbour.map(|n| {
             (n, if self.region.country == map_core::Country::CH { border::outside(&frame) } else { border::inside(&frame) })
         }).into_iter().collect();
@@ -462,9 +475,11 @@ impl Library {
             }
         }
         for sha in dem::hashes(&self.lock.files, Layer::Terrain, dem::terrain_tiles(unit)) { all.update(sha); }
-        let roads = photo::roads(&frame, &features);
-        for (_, provider) in &self.photos {
-            for sha in provider.hashes(&self.lock.files, &frame, &roads) { all.update(sha); }
+        if !self.photos.is_empty() {
+            let roads = photo::roads(&frame, &features, self.region.plaza_photo_bbox);
+            for (_, provider) in &self.photos {
+                for sha in provider.hashes(&self.lock.files, &frame, &roads) { all.update(sha); }
+            }
         }
         Ok(all.finalize().into())
     }
@@ -530,6 +545,26 @@ mod tests {
         let sources = vec![SourceInfo { id: "osm".into(), version: String::new(), credit: String::new(), license: String::new(), url: String::new() }];
         Lock { config: config(&region), sources, files: store.files(), ..Default::default() }.write(&Lock::path(&temp.0, "town")).unwrap();
         region
+    }
+
+    #[test]
+    fn a_part_without_plazas_needs_no_aerial_files() {
+        let temp = Temp::new("plaza-scope");
+        let mut region = stage(&temp);
+        let path = Lock::path(&temp.0, "town");
+        let mut lock = Lock::read(&path).unwrap();
+        region.photo.push(PhotoSource::Named("swissimage".into()));
+        let all = config(&region);
+        region.plaza_photo_bbox = Some([8.53, 47.36, 8.55, 47.38]);
+        lock.config = config(&region);
+        assert_ne!(lock.config, all);
+        lock.write(&path).unwrap();
+        let library = Library::open(&region, &temp.0).unwrap();
+        assert!(library.photos.is_empty());
+        assert!(library.inputs(library.units()[0]).unwrap().photo.is_none());
+        lock.missing.push("swissimage".into());
+        lock.write(&path).unwrap();
+        assert!(Library::open(&region, &temp.0).is_err());
     }
 
     #[test]

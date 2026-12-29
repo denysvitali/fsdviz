@@ -52,6 +52,9 @@ pub struct Provider {
 
 const CC_BY: &str = "https://creativecommons.org/licenses/by/4.0/";
 
+/// Points to cover in one tile frame, with their search radii in metres.
+pub type Targets = (Frame, Vec<(P, f64)>);
+
 fn provider(id: &str) -> Option<Provider> {
     let of = |epsg, step, side, service: Service, credit: &str, license: &str| {
         let url = match service {
@@ -195,7 +198,7 @@ impl Provider {
     }
 
     /// Stages what these units need. Each is given with its roads.
-    pub fn fetch(&self, store: &Store, units: &[(Frame, Vec<(P, f64)>)], catalogue: &mut stac::Index<'_>) -> Result<SourceInfo, Error> {
+    pub fn fetch(&self, store: &Store, units: &[Targets], catalogue: &mut stac::Index<'_>) -> Result<SourceInfo, Error> {
         let mut version = String::new();
         let cells: BTreeSet<Cell> = units.iter().flat_map(|(frame, roads)| self.cells(&self.blocks(frame, roads))).collect();
         match self.service {
@@ -293,7 +296,7 @@ fn placed(provider: &Provider, frame: &Frame) -> Sheet {
 /// Points along the roads that vehicles use, a few metres apart, and how far
 /// beside them there may be paint: half a carriageway, a stop or parked cars,
 /// and some metres of error.
-pub fn roads(frame: &Frame, features: &[Feature]) -> Vec<(P, f64)> {
+pub fn roads(frame: &Frame, features: &[Feature], plaza_bbox: Option<[f64; 4]>) -> Vec<(P, f64)> {
     const APART: f64 = 8.;
     let reach = frame.side / 2. + BEYOND;
     let mut out: Vec<_> = crate::plazas::photo_points(frame, features).into_iter()
@@ -307,6 +310,7 @@ pub fn roads(frame: &Frame, features: &[Feature]) -> Vec<(P, f64)> {
             }
             continue;
         }
+        if plaza_bbox.is_some() { continue; }
         let Geometry::Line(line) = &f.geometry else { continue };
         let class = f.tag("highway").unwrap_or_default();
         let near = match class.trim_end_matches("_link") {
@@ -329,6 +333,14 @@ pub fn roads(frame: &Frame, features: &[Feature]) -> Vec<(P, f64)> {
             let n = (w[0].1.distance(w[1].1) / APART).ceil().max(1.);
             out.extend((0..=n as usize).map(|i| w[0].1.lerp(w[1].1, i as f64 / n)).filter(|p| p.abs().max_element() <= reach).map(|p| (p, near)));
         }
+    }
+    if let Some([west, south, east, north]) = plaza_bbox {
+        // Test the bank centre, not the tile or the photo sheet. The
+        // same spot must get the same photo from either side of a seam.
+        out.retain(|&(p, _)| {
+            let (lat, lon) = frame.unproject(p);
+            (west..=east).contains(&lon) && (south..=north).contains(&lat)
+        });
     }
     out
 }
@@ -575,7 +587,7 @@ mod tests {
             tags: map_core::Tags::from([("highway".into(), "motorway_link".into())]),
             geometry: Geometry::Line(vec![(1, -100. * P::X), (2, 100. * P::X)]),
         };
-        let coverage = |f| roads(&frame, &[f]);
+        let coverage = |f| roads(&frame, &[f], None);
         assert!(coverage(way.clone()).iter().all(|&(_, r)| r == 16.));
         way.tags.insert("lanes".into(), "22".into());
         assert!(coverage(way.clone()).iter().all(|&(_, r)| r >= 60.));
@@ -585,6 +597,26 @@ mod tests {
         way.tags = map_core::Tags::from([("barrier".into(), "toll_booth".into())]);
         let corner = P::new(66., 55.);
         assert!(coverage(way).iter().any(|&(p, r)| p.distance(corner) <= r));
+    }
+
+    #[test]
+    fn plaza_requests_keep_both_approaches_and_skip_unrelated_roads() {
+        let frame = Frame::new(UNIT);
+        let mut gate = Feature {
+            id: Default::default(), source: 0, evidence: map_core::Evidence::Mapped,
+            tags: map_core::Tags::from([("barrier".into(), "toll_booth".into())]),
+            geometry: Geometry::Point(P::ZERO),
+        };
+        let (lat, lon) = frame.unproject(P::ZERO);
+        let area = Some([lon - 0.001, lat - 0.001, lon + 0.001, lat + 0.001]);
+        let mut features = map_core::fixture::town().features;
+        features.push(gate.clone());
+        gate.geometry = Geometry::Point(P::X * 120.);
+        features.push(gate.clone());
+        gate.geometry = Geometry::Point(P::Y * 40.);
+        gate.tags.insert("location".into(), "underground".into());
+        features.push(gate);
+        assert_eq!(roads(&frame, &features, area), [(P::ZERO, 96.)]);
     }
 
     #[test]

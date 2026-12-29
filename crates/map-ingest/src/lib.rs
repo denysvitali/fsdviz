@@ -90,6 +90,8 @@ pub struct Region {
     backdrop: f64,
     osm: Vec<OsmSource>,
     photo: Vec<PhotoSource>,
+    /// When set, only fetch imagery around toll plazas in these bounds.
+    plaza_photo_bbox: Option<[f64; 4]>,
     survey: Vec<SurveySource>,
     scan: Vec<String>,
     neighbour: Option<Country>,
@@ -147,6 +149,8 @@ struct RegionFile {
     osm: Vec<OsmSource>,
     #[serde(default)]
     photo: Vec<PhotoSource>,
+    /// When set, only fetch imagery around toll plazas in these bounds.
+    plaza_photo_bbox: Option<[f64; 4]>,
     #[serde(default)]
     survey: Vec<SurveySource>,
     /// Laser scans to find trees in.
@@ -244,9 +248,16 @@ impl Region {
         if !(0. ..=60.).contains(&file.backdrop) { return bad("backdrop: 0 to 60 km"); }
         let tile = |lat: f64, lon: f64| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT);
         let corridor = file.columns.is_some();
+        let valid = |[west, south, east, north]: [f64; 4]| {
+            -180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.
+        };
+        if let Some(area) = file.plaza_photo_bbox {
+            if !valid(area) { return bad("plaza_photo_bbox: west, south, east, north in degrees"); }
+            if file.photo.is_empty() { return bad("plaza_photo_bbox needs an aerial photo provider"); }
+        }
         let columns = match (file.bbox, file.columns) {
             (Some([west, south, east, north]), None) => {
-                if !(-180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.) {
+                if !valid([west, south, east, north]) {
                     return bad("bbox: west, south, east, north in degrees");
                 }
                 let (nw, se) = (tile(north, west), tile(south, east));
@@ -277,7 +288,8 @@ impl Region {
         if let Some(id) = file.scan.iter().find(|id| !scan::known(id)) { return bad(&format!("Unknown scan {id}")); }
         Ok(Self {
             id: file.id, name: file.name, country, start: file.start, units, corridor,
-            backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey, scan: file.scan, neighbour, part: None,
+            backdrop: file.backdrop, osm: file.osm, photo: file.photo, plaza_photo_bbox: file.plaza_photo_bbox,
+            survey: file.survey, scan: file.scan, neighbour, part: None,
         })
     }
 }
@@ -306,6 +318,15 @@ mod tests {
         survey = ["av-zh"]
         osm = { url = "https://example.org/x.osm.pbf", md5 = "00" }
     "#;
+
+    #[test]
+    fn plaza_photo_coverage_is_independent_of_the_region_bounds() {
+        let region = |area: &str| Region::parse(&format!("{REGION}\nplaza_photo_bbox = [{area}]"), Path::new(""));
+        assert!(region("8.535, 47.375, 8.56, 47.38").is_ok());
+        assert!(region("8.56, 47.375, 8.535, 47.38").is_err());
+        assert!(region("8.55, 47.4, 8.56, 47.4").is_err());
+        assert!(region("8.55, 47.4, 8.56, 91.0").is_err());
+    }
 
     #[test]
     fn reads_regions() {
