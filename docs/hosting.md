@@ -59,6 +59,16 @@ GitHub Pages caps the site at 1 GB (and `maps-release.sh` caps `site.tar` at 700
 - Set repository variable `MAPS_URL` (wired to `VITE_MAPS_URL` in [site.yml](../.github/workflows/site.yml)) to the public map URL (either a loose store root or a `<channel>.fsdmap` URL). When `MAPS_URL` is set, the site uses it as the default store instead of `./maps/` (still overridable with `?maps=`) and skips bundling `site.tar` into Pages.
 - Optionally set secrets `MAPS_S3_BUCKET`, `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` (and optional variable `MAPS_AWS_REGION`, default `auto`) so [maps.yml](../.github/workflows/maps.yml) uploads each published snapshot to object storage with `map-builder upload`.
 
+### Serving GitHub Releases to browsers with a free Cloudflare Worker
+
+GitHub Releases (`release-assets.githubusercontent.com`) supports HTTP byte ranges but omits CORS headers. To serve the release packs directly to browsers with zero external storage, deploy the included Worker ([scripts/maps-proxy/worker.js](../scripts/maps-proxy/worker.js)) on Cloudflare's Free plan ($0 hard ceiling):
+
+```sh
+npx wrangler deploy -c scripts/maps-proxy/wrangler.toml
+```
+
+Then set repository variable `MAPS_URL` to `https://fsdviz-maps.<your-subdomain>.workers.dev/rolling.fsdmap` and re-run `site.yml`. The Worker only proxies valid map pack filenames, restricts CORS to `ALLOWED_ORIGINS` (plus `localhost`), caches signed GitHub redirects in memory for immutable packs, forwards byte ranges without content encoding, and enforces a soft per-isolate `DAILY_LIMIT` (default `10000`) inside Cloudflare Free's $0 hard daily cap.
+
 ## Fill a car at home
 
 ```sh
