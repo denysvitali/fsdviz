@@ -154,20 +154,25 @@ fn dataset(regions: &[&str]) -> BTreeMap<Id, Example> {
 struct Evaluation {
     raw: [usize; 4],
     accepted: [usize; 4],
+    squared_error: f64,
 }
 
 impl Evaluation {
     fn measure(&mut self, e: &Example, weights: Features) {
-        let positive = predict(weights, e.x) >= THRESHOLD;
+        let score = predict(weights, e.x);
+        self.squared_error += (score - f64::from(e.actual)).powi(2);
+        let positive = score >= THRESHOLD;
         let class = |v| 2 * usize::from(e.actual) + usize::from(v);
         self.raw[class(positive)] += 1;
         self.accepted[class(positive && e.eligible)] += 1;
     }
 
     fn check(self, name: &str, recall: usize) {
-        let Self { raw, accepted } = self;
-        println!("{name} [TN, FP, FN, TP] classifier {raw:?}, after placement rules {accepted:?}");
+        let Self { raw, accepted, squared_error } = self;
+        let brier = squared_error / raw.iter().sum::<usize>() as f64;
+        println!("{name} [TN, FP, FN, TP] classifier {raw:?}, Brier {brier:.4}, after placement rules {accepted:?}");
         assert!(accepted[0] > 0 && accepted[3] > 0, "missing positive or negative examples");
+        assert!(brier < 0.05, "poor canopy probability estimates");
         assert_eq!(accepted[1], 0, "placing booths at negative sites");
         assert!(accepted[3] * 100 >= recall * (accepted[2] + accepted[3]), "lost too many mapped canopies");
     }
@@ -184,7 +189,7 @@ fn train_plazas() {
     }
     let weights = fit(&rows, -1);
     println!("weights {weights:?}");
-    results.check("Geographic folds", 55);
+    results.check("Geographic folds", 60);
     assert_eq!(weights, WEIGHTS, "update the fitted model and review held-out rates");
 }
 
@@ -203,5 +208,5 @@ fn evaluate_plazas() {
         if trained.contains_key(&id) || seen.iter().any(|p| t.x.abs_diff(p.x) <= 1 && t.y.abs_diff(p.y) <= 1) { continue; }
         results.measure(&e, WEIGHTS);
     }
-    results.check("Separate Italian extracts", 45);
+    results.check("Separate Italian extracts", 49);
 }

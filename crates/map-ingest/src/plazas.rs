@@ -56,7 +56,7 @@ struct Site<'a> {
     other_use: bool,
 }
 
-type Features = [f64; 10];
+type Features = [f64; 14];
 
 impl Site<'_> {
     /// Distance from the actual footprint, including the closing edge.
@@ -94,6 +94,12 @@ impl Site<'_> {
             (b.len().min(4) as f64 - 1.) / 3.,
             (span.x / span.y.max(1.)).ln().clamp(-2., 2.),
             (span.y / 20.).min(2.),
+            // A short roof crossing aligned banks differs from a long
+            // road covering or a building above a crossing of two roads.
+            flag(b.len() > 1 && b.iter().all(|r| r.along.dot(b[0].along).abs() > 0.965)),
+            1. - (span.y.max(1.) / 12.).ln().abs().min(1.),
+            flag(b.iter().any(|r| r.way.is("bridge", "yes") || r.way.is("tunnel", "yes"))),
+            flag(b.iter().any(|r| r.lanes >= 3)),
         ]
     }
 
@@ -232,7 +238,10 @@ fn candidates<'a>(frame: &Frame, features: &'a [Feature]) -> Vec<Site<'a>> {
 }
 
 // L2-regularized logistic regression. See training::train_plazas.
-const WEIGHTS: Features = [0.462493, 1.491028, -1.320796, 1.066449, -1.854779, 0.239223, 1.740662, 0.136096, 0.716438, -2.396835];
+const WEIGHTS: Features = [
+    -1.306786, 1.503879, -1.133097, 0.637057, -1.134769, 0.279711, 1.024353,
+    -0.449625, 0.042085, -1.711908, 1.298310, 2.336723, -1.597782, 1.137089,
+];
 const THRESHOLD: f64 = 0.8;
 
 fn predict(weights: Features, x: Features) -> f64 {

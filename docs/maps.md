@@ -183,7 +183,8 @@ Use the following sites to check both approaches and the merge.
 | `si-hrusica` | Three broad warning bars, four through lanes widening to seven channels and a separate service lane (GURS DOF 2023) |
 
 The [canopy classifier](../crates/map-ingest/src/plazas.rs) looks for missing
-booth nodes using roof and road geometry. A toll fee alone is insufficient.
+booth nodes using roof depth, road alignment, lane counts and structural
+tags. A toll fee alone is insufficient.
 The [paint classifier](../crates/map-core/src/toll_photo.rs) checks lines in
 open aerial imagery. Inferring extra channels requires repeated island
 positions and independent paint evidence. When the lane count is known
@@ -248,10 +249,11 @@ mise exec -- cargo test --locked -p map-ingest evaluate_plazas -- --ignored --no
 ```
 
 Of the 331 held-out Italian roofs, 317 had a nearby mapped booth. The
-classifier identified 277 of those and flagged three of the other 14.
-Requiring suitable roads and roof geometry kept 157 positives and
-excluded all 14 negatives. This measures canopy recognition before
-photo analysis. It does not measure the accuracy of individual lanes.
+classifier identified 283 of those and flagged one of the other 14.
+The mean squared error of its probabilities (Brier score) was 0.0348.
+Requiring suitable roads and roof geometry kept 158 positives and
+excluded all 14 negatives. These figures measure canopy recognition
+before photo analysis. The map builder tests individual channels separately.
 
 The [paint training script](../scripts/maps-train-toll.rs) describes how
 to refit that model. Normal builds use the checked-in weights. Run
