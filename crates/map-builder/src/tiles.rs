@@ -358,9 +358,13 @@ impl<'a> World<'a> {
         drape(&rest, &|p| surface.at(p));
     }
 
+    fn overview_surface(&self) -> Surface<'_> {
+        Surface { ground: self.ground, stride: 4 }
+    }
+
     /// A unit seen from some hundred metres and farther.
     pub fn overview(&self) -> RenderTile {
-        let surface = Surface { ground: self.ground, stride: 4 };
+        let surface = self.overview_surface();
         // 0.2 m and 5 cm.
         let local = Local { grain: [8., 50.], ..self.local(self.inputs.frame.tile, &surface) };
         let mut meshes = Meshes::new();
@@ -602,7 +606,7 @@ impl<'a> World<'a> {
 
     fn finish<'p>(&self, local: &Local, mut meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface, shrubs: Vec<Copy>) -> RenderTile {
         self.grounds.furnish(&mut meshes, local);
-        solid::gantries::draw(&mut meshes, local, surface, &self.gantries);
+        solid::gantries::draw(&mut meshes, local, &self.overview_surface(), &self.gantries);
         let mut copies: BTreeMap<i32, Vec<Copy>> = BTreeMap::new();
         if !shrubs.is_empty() { copies.insert(Model::Shrub as i32, shrubs); }
         let cover = self.covers.get(&local.tile);

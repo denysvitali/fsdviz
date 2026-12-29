@@ -8,21 +8,20 @@ const ZINC: u32 = 0xaab4ba;
 const CASE: u32 = 0xd5dbda;
 const GLASS: u32 = 0x24323b;
 
-pub fn draw(meshes: &mut Meshes, local: &Local, surface: &Surface, spans: &[TollGantry]) {
+pub fn draw(meshes: &mut Meshes, local: &Local, overview: &Surface, spans: &[TollGantry]) {
     // Snapping to the overview's 20 cm grid can move a leg off its seat.
     let local = Local { grain: [1.; 2], ..*local };
     for span in spans {
         let centre = (span.left + span.right) / 2.;
         if !local.owns(centre) { continue; }
-        let out = mesh(meshes, Material::Metal);
-        out.part(local.part(centre));
-        portal(out, &local, surface, span, centre);
-        out.part(0);
+        portal(mesh(meshes, Material::Metal), &local, overview, span, centre);
     }
 }
 
-fn portal(out: &mut Builder, local: &Local, surface: &Surface, span: &TollGantry, centre: P) {
-    let close = surface.stride == 1;
+fn portal(out: &mut Builder, local: &Local, overview: &Surface, span: &TollGantry, centre: P) {
+    let part = local.part(centre);
+    out.part(part);
+    let close = part == 0;
     let across = (span.left - span.right).normalize();
     let along = -across.perp();
     // Closed steel sections with a hard edge at each fold. Half widths
@@ -49,13 +48,13 @@ fn portal(out: &mut Builder, local: &Local, surface: &Surface, span: &TollGantry
     let h = span.underside;
     let half = span.left.distance(span.right) / 2.;
     for (p, foot) in [span.left, span.right].into_iter().zip(span.foot) {
-        // The overview can smooth away a verge. Reach down to it without
-        // moving the beam when the neighbouring tile changes resolution.
-        let bed = if close { foot } else { foot.min(surface.at(p)) };
+        // Either post can stand on a neighbouring tile still showing the
+        // overview. Meet both verges without moving the beam or cabinet.
+        let bed = foot.min(overview.at(p));
         piece(p, 0.16, [0.18; 2], [bed - 0.14, h + 0.6], ZINC);
         if close {
             // Base plate and a control cabinet around the upright.
-            piece(p, 0.24, [0.24; 2], [foot - 0.16, foot + 0.22], STEEL);
+            piece(p, 0.24, [0.24; 2], [bed - 0.16, foot + 0.22], STEEL);
             piece(p, 0.22, [0.23; 2], [foot + 0.64, foot + 1.53], CASE);
             piece(p, 0.24, [0.24; 2], [foot + 1.5, foot + 1.59], STEEL);
         }
@@ -72,6 +71,7 @@ fn portal(out: &mut Builder, local: &Local, surface: &Surface, span: &TollGantry
         }
         piece(p, 0.33, [0.39, 0.54], [h, h + if close { 0.27 } else { 0.53 }], GLASS);
     }
+    out.part(0);
 }
 
 #[cfg(test)]
@@ -99,8 +99,8 @@ mod tests {
             let grain = if tile == frame.tile { [8., 50.] } else { [1.; 2] };
             let local = Local { tile, bounds, rim: bounds, base: 408., grain };
             let mut meshes = Meshes::new();
-            let surface = Surface { ground: &ground, stride: if tile == frame.tile { 4 } else { 1 } };
-            draw(&mut meshes, &local, &surface, std::slice::from_ref(&span));
+            let overview = Surface { ground: &ground, stride: 4 };
+            draw(&mut meshes, &local, &overview, std::slice::from_ref(&span));
             let metal = meshes.remove(&(Material::Metal as i32))?.finish();
             Some((local, metal.encode(Material::Metal).decode().unwrap()))
         };
@@ -126,8 +126,8 @@ mod tests {
                     feet[i] = feet[i].min(z);
                 }
             }
-            let beds = if local.tile == frame.tile { [410.2, span.foot[1]] } else { span.foot };
-            for (z, bed) in feet.into_iter().zip(beds) { assert!((bed - 0.2..=bed).contains(&z)); }
+            // The overview is lower under one foot, detail under the other.
+            for (z, bed) in feet.into_iter().zip([410.2, span.foot[1]]) { assert!((bed - 0.2..=bed).contains(&z)); }
             let faces = || t.indices.chunks_exact(3).map(|f| [f[0], f[1], f[2]].map(|i| t.vertices[i as usize].at));
             for &reader in &span.readers {
                 let p = local.at(reader, local.base);
