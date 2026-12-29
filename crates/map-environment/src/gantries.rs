@@ -2,7 +2,7 @@
 //! A pair across a median shares a span, with both feet on the outer verges.
 use crate::tags::{hidden, length, one_of, yes};
 use map_core::geom::{self, Rows};
-use map_core::{Environment, Evidence, Feature, Geometry, Ground, Id, Inputs, Kind, Polygon, Road, Roads, Structure, P};
+use map_core::{Environment, Evidence, Feature, Frame, Geometry, Ground, Id, Inputs, Kind, Polygon, Road, Roads, Structure, P};
 
 /// In the unit's frame, looking along the direction of the first mapped
 /// approach. Elevations are absolute metres above sea level.
@@ -25,6 +25,8 @@ pub struct TollGantry {
 // the axis covers even the outside corners.
 const POST: f64 = 0.46;
 const BEAM: f64 = 0.9;
+/// A central reservation may be grass, with no mapped or raised island.
+const MEDIAN: f64 = 14.;
 
 #[derive(Clone, Copy)]
 struct Approach<'a> {
@@ -97,12 +99,25 @@ fn approach<'a>(inputs: &Inputs, roads: &'a Roads, f: &Feature) -> Option<Approa
 
 impl Approach<'_> {
     /// The other carriageway must be directly opposite and on our left.
-    fn paired(self, other: Self, m: f64) -> bool {
-        if !self.road.oneway || !other.road.oneway || self.along.dot(other.along) > -0.996 { return false; }
+    fn paired(self, other: Self, frame: &Frame) -> bool {
+        if !self.road.oneway || !other.road.oneway || self.road.class != other.road.class || self.along.dot(other.along) > -0.996 { return false; }
+        let m = frame.metre((self.at + other.at) / 2.);
         let along = (self.along - other.along).normalize();
         let offset = other.at - self.at;
         let gap = along.perp_dot(offset) - (self.road.width + other.road.width) / 2.;
-        offset.dot(along).abs() <= 2. * m && (0. ..=10. * m).contains(&gap)
+        offset.dot(along).abs() <= 2. * m && (0. ..=MEDIAN * m).contains(&gap)
+    }
+
+    /// If only one direction is tagged or the points are staggered, don't
+    /// plant a post between two parallel carriageways.
+    fn divided(self, road: &Road, m: f64) -> bool {
+        if !self.road.oneway || !road.oneway || self.road.class != road.class { return false; }
+        let far = self.at + self.along.perp() * (self.road.width / 2. + MEDIAN * m);
+        let median = Zone([self.at, far], road.width / 2. + BEAM);
+        road.line.windows(2).any(|w| {
+            let direction = w[1] - w[0];
+            direction.dot(self.along) < -0.99 * direction.length() && median.edge(w[0], w[1])
+        })
     }
 }
 
@@ -256,8 +271,8 @@ fn fit(inputs: &Inputs, roads: &Roads, ground: &Ground, pavement: &Rows, a: Appr
         || ground.cuts.iter().any(|c| c.shape.0.iter().any(|p| beam.area(p))) { return None; }
     for (i, road) in roads.roads.iter().enumerate() {
         if a.parts.contains(&i) || b.is_some_and(|b| b.parts.contains(&i)) { continue; }
-        // No third carriageway, nor a post in a narrow median next to
-        // an opposite carriageway with no matching node.
+        if b.is_none() && a.divided(road, m) { return None; }
+        // No third carriageway. Leave extra room around a single span.
         let gap = road.width / 2. + if b.is_none() { 3. * m } else { 0. };
         if road.line.windows(2).any(|w| span.beam(gap).edge(w[0], w[1])) { return None; }
     }
@@ -280,9 +295,13 @@ pub fn toll_gantries(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Tol
     let mut out = vec![];
     for &a in &approaches {
         let m = inputs.frame.metre(a.at);
-        let mut opposite = approaches.iter().copied().filter(|&b| a.paired(b, m));
+        let mut opposite = approaches.iter().copied().filter(|&b| a.paired(b, &inputs.frame));
         let b = opposite.next();
-        if b.is_some_and(|b| b.id < a.id) || opposite.next().is_some() { continue; }
+        // Both nodes must agree on a unique partner.
+        if let Some(b) = b {
+            if b.id <= a.id || opposite.next().is_some()
+                || approaches.iter().any(|&c| c.id != a.id && b.paired(c, &inputs.frame)) { continue; }
+        }
         let Some(span) = fit(inputs, roads, ground, &pavement, a, b) else { continue };
         if out.iter().any(|other: &TollGantry| other.beam(2. * m).edge(span.left, span.right)) { continue; }
         out.push(span);
@@ -406,6 +425,25 @@ mod tests {
         assert!(place(&inputs).is_empty());
         inputs.features.pop();
         inputs.features.remove(1);
+        assert!(place(&inputs).is_empty());
+    }
+
+    #[test]
+    fn a_wide_grass_median_must_have_one_unambiguous_pair() {
+        let mut inputs = motorway(true);
+        inputs.features[1].geometry = Geometry::Point(at(1.6, 20.));
+        inputs.features[3].geometry = Geometry::Line(vec![(12, at(120., 20.)), (2, at(1.6, 20.)), (13, at(-120., 20.))]);
+        let spans = place(&inputs);
+        let [span] = spans.as_slice() else { panic!("{spans:?}") };
+        assert_eq!(span.readers.len(), 5);
+        assert!((span.left - span.right).length() > 35.);
+        let mut single = inputs.clone();
+        single.features.remove(1);
+        assert!(place(&single).is_empty());
+        // The far node could belong to either of two nearby nodes.
+        let Geometry::Line(way) = &mut inputs.features[2].geometry else { unreachable!() };
+        way.insert(2, (8, at(2., 0.)));
+        inputs.features.push(feature(8, "highway=toll_gantry", Geometry::Point(at(2., 0.))));
         assert!(place(&inputs).is_empty());
     }
 
