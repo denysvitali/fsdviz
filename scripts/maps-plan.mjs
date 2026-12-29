@@ -35,7 +35,12 @@ export function plan({ messages = [], regions = [], publish = false, rollback = 
     return parts === 1 ? [name] : Array.from({ length: parts }, (_, i) => `${name}@${i + 1}/${parts}`);
   });
   if (jobs.length > 256) throw Error("More than 256 jobs");
-  return { jobs, drop: [...new Set(out.drop)], publish: Boolean(out.publish || out.rollback), rollback: out.rollback };
+  const regions_sorted = [...new Set(out.regions)].sort();
+  const drop = [...new Set(out.drop)].sort();
+  const key = out.rollback ? `rollback-${out.rollback}`
+    : regions_sorted.length || drop.length ? [...regions_sorted, ...drop.map((d) => `drop-${d}`)].join("+")
+    : out.publish ? "pack" : "";
+  return { jobs, drop, publish: Boolean(out.publish || out.rollback), rollback: out.rollback, key };
 }
 
 const read = (name) => {
@@ -87,5 +92,5 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     : event === "push" && ref === "refs/heads/main" ? { messages: payload.commits.map((c) => c.message) } : {};
   const result = buildPlan(wish);
   console.log(result);
-  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${result.extracts.join(";")}\n`);
+  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${result.extracts.join(";")}\nkey=${result.key}\n`);
 }

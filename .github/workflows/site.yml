@@ -19,8 +19,7 @@ jobs:
   build:
     concurrency:
       group: site-build-${{ github.ref }}
-      # On main a run finishes: quick pushes would keep the site from deploying.
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -84,7 +83,7 @@ jobs:
     needs: build
     concurrency:
       group: site-browser-${{ github.ref }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -120,7 +119,7 @@ jobs:
     needs: build
     concurrency:
       group: site-explore-${{ github.ref }}-${{ matrix.part }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     # Software drawing is slow, so each part gets a machine.
     strategy:
       fail-fast: false
@@ -146,7 +145,7 @@ jobs:
   test:
     concurrency:
       group: site-test-${{ github.ref }}-${{ matrix.name }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30

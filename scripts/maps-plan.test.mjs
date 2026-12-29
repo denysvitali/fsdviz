@@ -7,7 +7,7 @@ const says = (...messages) => plan({ messages }, parts);
 describe("maps-plan", () => {
   it("publishes what a commit asks for, big regions in parts", () => {
     expect(says("Build the south\n\nMaps: publish ch-big ch-lugano\n\nCo-Authored-By: X <x@y>", "Other")).toEqual({
-      jobs: ["ch-big@1/3", "ch-big@2/3", "ch-big@3/3", "ch-lugano"], drop: [], publish: true, rollback: "",
+      jobs: ["ch-big@1/3", "ch-big@2/3", "ch-big@3/3", "ch-lugano"], drop: [], publish: true, rollback: "", key: "ch-big+ch-lugano",
     });
     expect(says("a\n\nMaps: publish ch-lugano", "b\n\nMaps: publish ch-lugano\nMaps: drop ch-big")).toMatchObject({ jobs: ["ch-lugano"], drop: ["ch-big"], publish: true });
   });
@@ -63,13 +63,21 @@ md5 = "35fdf8e83aa80095dc4f67c4da026759"
   });
 
   it("packs an existing release without rebuilding a region", () => {
-    expect(says("Repackage the current snapshot\n\nMaps: pack")).toEqual({ jobs: [], drop: [], publish: true, rollback: "" });
+    expect(says("Repackage the current snapshot\n\nMaps: pack")).toEqual({ jobs: [], drop: [], publish: true, rollback: "", key: "pack" });
     expect(() => says("Maps: pack ch-test")).toThrow();
   });
 
   it("rolls back alone", () => {
-    expect(says("Maps: rollback 2a80fc209963c844e354")).toEqual({ jobs: [], drop: [], publish: true, rollback: "2a80fc209963c844e354" });
+    expect(says("Maps: rollback 2a80fc209963c844e354")).toEqual({ jobs: [], drop: [], publish: true, rollback: "2a80fc209963c844e354", key: "rollback-2a80fc209963c844e354" });
     expect(() => says("Maps: rollback 2a80fc209963c844e354\nMaps: publish ch-lugano")).toThrow();
+  });
+
+  it("produces stable concurrency keys for identical region sets and empty key for checks", () => {
+    const a = says("Maps: publish ch-lugano ch-big\nMaps: drop ch-big");
+    const b = says("Maps: publish ch-big ch-lugano\nMaps: drop ch-big");
+    expect(a.key).toBe("ch-big+ch-lugano+drop-ch-big");
+    expect(b.key).toBe(a.key);
+    expect(says("Regular commit").key).toBe("");
   });
 
   it("refuses what could end up in a shell or doesn't exist", () => {
