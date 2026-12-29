@@ -1052,7 +1052,8 @@ mod tests {
     fn free_it_stays_at_any_height_and_pans_there() {
         let p = Place3::new();
         for over in [3.5, 12., 60.] {
-            let mut c = free(above(0.3, 0.55, over));
+            // East of the bridge.
+            let mut c = free(above(0.45, 0.55, over));
             c.grab();
             let (start, held) = (c.clone(), c.pick([0., -0.5], p.world()).0);
             c.pinch([0., -0.5], [0.3, -0.4], 0., 0.2, p.world());
