@@ -35,8 +35,12 @@ impl Volume {
 
     fn usage(&self) -> &str {
         let known = |v: &&str| !matches!(*v, "yes" | "no" | "");
-        self.tag("building:part").filter(known).or_else(|| self.tag("building").filter(known))
-            .or_else(|| self.tag("man_made")).unwrap_or("yes")
+        let usage = self.tag("building:part").filter(known).or_else(|| self.tag("building").filter(known))
+            .or_else(|| self.tag("man_made")).unwrap_or("yes");
+        match usage {
+            "yes" | "garage" | "garages" if self.tag("parking") == Some("multi-storey") => "parking",
+            _ => usage,
+        }
     }
 
     fn base(&self) -> f64 {
@@ -124,6 +128,7 @@ fn volumes(inputs: &Inputs) -> Vec<Volume> {
         };
         let reach = polygon.bounds();
         if !overlaps(reach, [-half, half]) { continue; }
+        if crate::garages::below_ground(f) { continue; }
         if f.tag("building:part").is_some_and(|p| p != "no") {
             if !hidden(f) { parts.push((f, Shape::union([polygon]).0)); }
         } else if standing(f) {
@@ -174,7 +179,7 @@ fn volumes(inputs: &Inputs) -> Vec<Volume> {
         let mut tags = f.tags.clone();
         // Looks carry over from the building, sizes don't.
         for (key, value) in parent.iter().flat_map(|p| &p.tags) {
-            if matches!(key.as_str(), "building" | "building:colour" | "building:material" | "roof:colour" | "roof:material" | "amenity") {
+            if matches!(key.as_str(), "building" | "building:colour" | "building:material" | "roof:colour" | "roof:material" | "amenity" | "parking") {
                 tags.entry(key.clone()).or_insert_with(|| value.clone());
             }
         }
@@ -301,7 +306,8 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
             "supermarket" => return 6., "retail" if area > 1200. => return 7.,
             _ if small => return between(seed, 2, 2.5, 3.),
             _ if is_house(usage) => 2.,
-            "retail" | "kindergarten" | "public" | "civic" => 2., "school" | "commercial" | "parking" | "parking_garage" => 3.,
+            "retail" | "kindergarten" | "public" | "civic" => 2., "school" | "commercial" => 3.,
+            "parking" | "parking_garage" => crate::garages::guess(inputs, &v.polygon, &v.tags),
             "apartments" | "residential" | "dormitory" => if area < 150. { 3. } else if chance(seed, 3) < 0.6 { 4. } else { 5. },
             "hotel" | "hospital" | "office" | "university" | "government" => if area < 250. { 3. } else { 5. },
             _ if area < 60. => 1., _ if area < 200. => 2., _ if area < 420. => 3., _ => 4.,
@@ -324,6 +330,7 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
         "tower" | "bell_tower" | "campanile" if church && size.y < 9. => Roof::Pyramidal,
         _ if church && boxy => Roof::Gabled,
         _ if church && compact => Roof::Hipped,
+        "parking" | "parking_garage" => Roof::Flat,
         _ if v.under.is_some() || canopy || small || tall > 19. || base > 0. => Roof::Flat,
         "barn" | "stable" | "farm_auxiliary" | "farm" if boxy && size.y <= 18. => Roof::Gabled,
         _ if tiled && compact && size.y <= 22. => if boxy && size.y <= 14. && chance(seed, 5) < 0.4 { Roof::Gabled } else { Roof::Hipped },

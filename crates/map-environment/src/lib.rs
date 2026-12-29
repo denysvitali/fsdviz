@@ -10,6 +10,7 @@ mod crowd;
 mod edges;
 mod fixtures;
 mod forecourt;
+mod garages;
 mod index;
 mod lamps;
 mod land;
