@@ -4,7 +4,7 @@ country = "SI"
 # A2 westbound, approaching the tunnel toll plaza from the interchange.
 start = [46.4490148, 13.9986611, 299.0]
 bbox = [13.989, 46.444, 14.014, 46.455]
-photo = []
+photo = ["slovenia-2023"]
 survey = []
 
 [osm]

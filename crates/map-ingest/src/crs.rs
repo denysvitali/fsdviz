@@ -14,6 +14,8 @@ pub enum Crs {
     Lv95,
     /// The northern UTM zones on GRS80.
     Utm(u8),
+    /// Slovenia's national grid, D96/TM, EPSG:3794.
+    D96,
     /// France, EPSG:2154.
     Lambert93,
     /// EPSG:3857.
@@ -25,6 +27,7 @@ impl Crs {
         Some(match code {
             2056 => Self::Lv95,
             2154 => Self::Lambert93,
+            3794 => Self::D96,
             3857 => Self::Mercator,
             25828..=25838 => Self::Utm((code - 25800) as u8),
             32601..=32660 => Self::Utm((code - 32600) as u8),
@@ -39,7 +42,8 @@ impl Crs {
         let (lat, lon) = (latitude.to_radians(), longitude.to_radians());
         match self {
             Self::Lv95 => lv95(lat, lon),
-            Self::Utm(zone) => utm(lat, lon - (f64::from(zone) * 6. - 183.).to_radians()),
+            Self::Utm(zone) => transverse(lat, lon - (f64::from(zone) * 6. - 183.).to_radians(), 0.9996, 0.),
+            Self::D96 => transverse(lat, lon - 15_f64.to_radians(), 0.9999, -5_000_000.),
             Self::Lambert93 => lambert93(lat, lon),
             Self::Mercator => [A * lon, A * lat.tan().asinh()],
         }
@@ -96,9 +100,9 @@ fn lv95(lat: f64, lon: f64) -> [f64; 2] {
 }
 
 /// Krüger's series, good to a millimetre within a zone.
-fn utm(lat: f64, dlon: f64) -> [f64; 2] {
+fn transverse(lat: f64, dlon: f64, k0: f64, false_northing: f64) -> [f64; 2] {
     let n = F / (2. - F);
-    let scale = 0.9996 * A / (1. + n) * (1. + n * n / 4. + n.powi(4) / 64.);
+    let scale = k0 * A / (1. + n) * (1. + n * n / 4. + n.powi(4) / 64.);
     let series = [
         n / 2. - 2. / 3. * n * n + 5. / 16. * n.powi(3),
         13. / 48. * n * n - 3. / 5. * n.powi(3),
@@ -112,7 +116,7 @@ fn utm(lat: f64, dlon: f64) -> [f64; 2] {
         e += a * (k * xi).cos() * (k * eta).sinh();
         north += a * (k * xi).sin() * (k * eta).cosh();
     }
-    [500_000. + scale * e, scale * north]
+    [500_000. + scale * e, false_northing + scale * north]
 }
 
 /// Conic with two standard parallels, 44° and 49°.
@@ -164,8 +168,15 @@ mod tests {
     }
 
     #[test]
+    fn national_grid_agrees_with_proj() {
+        let grid = Crs::epsg(3794).unwrap();
+        close(grid.project(46., 15.), [500_000., 95_576.317_74], 0.001);
+        close(grid.project(46., 14.5), [461_272.240_00, 95_697.874_55], 0.001);
+    }
+
+    #[test]
     fn round_trips() {
-        for crs in [Crs::Lv95, Crs::Utm(32), Crs::Lambert93, Crs::Mercator] {
+        for crs in [Crs::Lv95, Crs::Utm(32), Crs::D96, Crs::Lambert93, Crs::Mercator] {
             let (lat, lon) = crs.unproject(crs.project(47.1, 8.2), (46.9, 8.));
             assert!((lat - 47.1).abs() < 1e-9 && (lon - 8.2).abs() < 1e-9, "{crs:?} {lat} {lon}");
         }

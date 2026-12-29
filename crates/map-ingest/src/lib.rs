@@ -21,7 +21,7 @@
 //! | `lake` | | the official shore, cut at parcels |
 //!
 //! Photos: `swissimage`, `lombardy`, `berlin`, `stuttgart`, `france`,
-//! `austria`, `slovenia`. Photos (projected GeoTIFF) and surveys (GeoJSON in
+//! `austria`, `slovenia`, `slovenia-2023`. Photos (projected GeoTIFF) and surveys (GeoJSON in
 //! degrees with a `surface`) can also be local files.
 mod areas;
 mod border;

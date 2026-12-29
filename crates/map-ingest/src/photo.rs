@@ -75,6 +75,9 @@ fn provider(id: &str) -> Option<Provider> {
             "IGN – BD ORTHO", "https://www.etalab.gouv.fr/licence-ouverte-open-licence/"),
         "slovenia" => of(3857, 0.25, 2000, Service::Wms { url: "https://ipi.eprostor.gov.si/wms-si-gurs-dts/wms", layer: "SI.GURS.ZPDZ:DOF025_3857" },
             "Geodetska uprava Republike Slovenije – DOF025", CC_BY),
+        "slovenia-2023" => of(3794, 0.25, 2000, Service::Wms {
+            url: "https://geohub.gov.si/ags/services/TEMELJNE_KARTE/DOF2023_SI/MapServer/WMSServer", layer: "0",
+        }, "Geodetska uprava Republike Slovenije – DOF 2023 (2021–2023)", CC_BY),
         "austria" => of(3857, web_pixel(19), 256, Service::Tiles {
             url: "https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/{z}/{y}/{x}.jpeg", z: 19,
         }, "Datenquelle: basemap.at", CC_BY),
@@ -602,7 +605,7 @@ mod tests {
     #[test]
     fn places_pixels_to_a_centimetre() {
         let frame = Frame::new(UNIT);
-        for id in ["swissimage", "lombardy", "france", "slovenia"] {
+        for id in ["swissimage", "lombardy", "france", "slovenia", "slovenia-2023"] {
             let provider = Provider::named(id).unwrap();
             let placed = placed(&provider, &frame);
             let reach = frame.side / 2. + MARGIN;
