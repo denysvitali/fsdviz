@@ -67,14 +67,20 @@ To add a region write its TOML file and check each provider's coverage and licen
 
 ## Motorway coverage
 
-`ch-transit` follows Swiss A1, A2, A4 and A14 mainlines, common stretches such as
-`A1;A4`, and connected motorway and trunk ramps. The region lists inclusive
+The transit regions follow motorway mainlines, common stretches such as
+`A1;A4`, and connected motorway and trunk ramps. Each region lists inclusive
 z14 columns `[x, first_y, last_y]` so it can cross the country without
 importing the entire rectangle. Both the route audit and the importer trace
 segments between nodes, including tiles crossed by a long tunnel or bridge.
 The importer splits the corridor into local groups **before** extracting OSM.
 For a local build pick a part, for example `map fetch ch-transit@1/48`
 followed by `map build ch-transit@1/48` and `map validate`.
+
+| Region | Extract | Route numbers for the audit |
+| --- | --- | --- |
+| `ch-transit` | Switzerland | A1 A2 A4 A14 |
+| `at-transit` | Austria | A1 A2 A9 A10 A11 A13 A14 |
+| `si-transit` | Slovenia | A1 A2 A3 A4 A5 |
 
 Check the columns against the pinned country extract after updating its
 URL and checksum. Add `--emit` to print replacement columns for review.
