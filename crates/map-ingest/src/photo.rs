@@ -73,6 +73,10 @@ fn provider(id: &str) -> Option<Provider> {
         "lazio-2020" => of(25833, 0.2, 2000, Service::Wms {
             url: "https://geoportale.regione.lazio.it/geoserver/ows", layer: "geonode:2020_AGEA_25833_COG",
         }, "Ortofoto AGEA 2020 © Regione Lazio", CC_BY),
+        "campania-2020" => of(25833, 0.2, 2000, Service::Wms {
+            url: "https://geomaps.regione.campania.it/server/services/AGEA/sinfonia_ambiente_sde_agea_2020/ImageServer/WMSServer",
+            layer: "sinfonia_ambiente_sde_agea_2020",
+        }, "Ortofoto AGEA 2020 © Regione Campania", CC_BY),
         "berlin" => of(25833, 0.2, 2500, Service::Wms { url: "https://gdi.berlin.de/services/wms/truedop_2026", layer: "truedop_2026" },
             "Geoportal Berlin, TrueDOP20RGBI 2026", "https://www.govdata.de/dl-de/zero-2-0"),
         "stuttgart" => of(25832, 0.2, 2500, Service::Wms {
@@ -586,7 +590,7 @@ mod tests {
     #[test]
     fn places_pixels_to_a_centimetre() {
         let frame = Frame::new(UNIT);
-        for id in ["swissimage", "lombardy", "bolzano-2023", "lazio-2020", "france", "slovenia", "slovenia-2023"] {
+        for id in ["swissimage", "lombardy", "bolzano-2023", "lazio-2020", "campania-2020", "france", "slovenia", "slovenia-2023"] {
             let provider = Provider::named(id).unwrap();
             let placed = placed(&provider, &frame);
             let reach = frame.side / 2. + MARGIN;

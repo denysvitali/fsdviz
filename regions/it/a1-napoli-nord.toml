@@ -1,0 +1,11 @@
+id = "it-a1-napoli-nord"
+name = "A1 · Napoli Nord"
+country = "IT"
+start = [41.0267892, 14.3222911, 1.2]
+bbox = [14.319, 41.024, 14.325, 41.029]
+photo = ["campania-2020"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/sud-261226.osm.pbf"
+md5 = "3c9a90f2990f4e7792e709be094295f0"

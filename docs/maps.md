@@ -175,6 +175,7 @@ Use the following sites to check both approaches and the merge.
 | --- | --- |
 | `it-a1-milano-sud` | 22 and 9 lanes, two groups of transverse bars, coloured guides and the median |
 | `it-a1-roma-sud` | The two angled roofs on the A1dir, 15 and 7 payment lanes ([Regione Lazio, AGEA 2020](https://geoportale.regione.lazio.it/catalogue/csw_to_extra_format/r_lazio%3A92b0f7e3-3b75-4feb-ac5e-2382/ortofoto-agea-v-2020.html)) |
+| `it-a1-napoli-nord` | The A1 and its links share a single long canopy ([Regione Campania, AGEA 2020](https://geomaps.regione.campania.it/server/rest/services/AGEA/sinfonia_ambiente_sde_agea_2020/ImageServer)) |
 | `it-a9-grandate` | 11 lanes opposite two through lanes that fan into nine payment channels |
 | `it-a22-brennero` | 13 and 6 motorway lanes, a five-lane link and a change in speed limit at the gate ([Provincia Autonoma di Bolzano, 2023](https://data.civis.bz.it/it/dataset/ortofoto-2023)) |
 | `it-a58-paullo` | Two single-lane links, three and five payment channels, nine islands including one shared in the middle |
