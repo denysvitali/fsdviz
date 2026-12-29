@@ -1834,6 +1834,68 @@ mod tests {
     }
 
     #[test]
+    fn a_railway_contact_wire_clears_the_motorway_shoulder_across_a_tile_edge() {
+        // The track crosses on a skew. The tile edge x = 0 runs down the
+        // right shoulder, outside the two traffic lanes.
+        let mut town = gallery_town(&[("bridge=yes layer=1 width=7 shoulder:right=yes", [[-5, 100], [-5, 200]])]);
+        let track = |x| P::new(x, 150. - 3. * x);
+        let rail = [track(-28.), track(32.)];
+        town.features.push(map_core::Feature {
+            id: map_core::Id::new(map_core::Kind::OsmWay, 2), source: 0, evidence: Evidence::Mapped,
+            tags: [("railway".into(), "rail".into()), ("electrified".into(), "contact_line".into())].into(),
+            geometry: Geometry::Line(vec![(1, rail[0]), (2, rail[1])]),
+        });
+        let (mut roads, mut ground) = map_roads::build(&town);
+        // Terrain samples pick up the bridge. A straight span from the high
+        // sample at x = -4 to the low one at x = 2 would pierce the asphalt
+        // west of the seam and the underside east of it. Both ends miss.
+        for i in 0..ground.heights.len() {
+            if (156. ..188.).contains(&ground.node(i).y) { ground.heights[i] = 405.4; }
+        }
+        let marks = Markings::default();
+        let cuts = |[a, b, c]: [DVec3; 3], face| hit(a, b, face) || hit(b, c, face) || hit(c, a, face);
+        for (height, clear) in [(407.75, false), (415., true)] {
+            roads.decks[0].heights.fill(height);
+            roads.roads[0].heights.fill(height);
+            let mut ground = ground.clone();
+            let mut env = map_environment::build(&town, &roads, &mut ground);
+            // Isolate the contact wire from its carrier and support arms.
+            env.wires.retain(|w| w.kind == map_core::WireKind::Contact);
+            let world = World::new(&town, &roads, &ground, &marks, &mut env);
+            let mut seam = None;
+            for side in [-1., 1.] {
+                let shoulder = track(side * 0.3);
+                let id = town.frame.tile.descendants(16).find(|&id| world.frame_of(id).owns(shoulder)).unwrap();
+                let triangles = faces(&world, id);
+                // Exclude metal guardrails. Allow for the wire's 13 mm radius
+                // and the rounding of each vertex to tile coordinates.
+                let contact: Vec<_> = triangles.iter().filter(|(m, t)| *m == Material::Metal
+                    && t.iter().all(|p| map_core::geom::project(&rail, p.truncate()).1 < 0.025)).map(|t| t.1).collect();
+                let slab: Vec<_> = triangles.into_iter().filter(|(m, _)| matches!(m, Material::Asphalt | Material::Concrete)).collect();
+                for material in [Material::Asphalt, Material::Concrete] {
+                    assert!(slab.iter().any(|(m, t)| *m == material && hit(shoulder.extend(height - 1.), shoulder.extend(height + 0.1), *t)),
+                        "missing {material:?} on the shoulder in {id}");
+                }
+                for &wire in &contact {
+                    if let Some((material, panel)) = slab.iter().find(|(_, t)| cuts(wire, *t) || cuts(*t, wire)) {
+                        panic!("contact wire {wire:.3?} hits {material:?} {panel:.3?} in {id}");
+                    }
+                }
+                // There is room below the shoulder even on the low bridge.
+                let wired = |p: P| contact.iter().any(|&t| hit(p.extend(404.), p.extend(height - solid::SLAB), t));
+                assert!(wired(track(side * 21.)), "missing approach wire in {id}");
+                assert!(wired(shoulder), "missing wire below the shoulder in {id}");
+                if clear && side < 0. {
+                    assert!(wired(track(-4.5)), "missing wire above the rise under the high bridge in {id}");
+                }
+                // The top vertex of the wire prism lies on the cut.
+                let tip = contact.iter().flatten().find(|p| p.x.abs() < 0.001).expect("wire ends before the seam");
+                if let Some(other) = seam.replace(*tip) { assert!(tip.distance(other) < 0.01, "wire steps at {tip}"); }
+            }
+        }
+    }
+
+    #[test]
     fn nothing_stands_across_a_lane() {
         let mut town = map_core::fixture::town();
         // Under the main street, between walls.
