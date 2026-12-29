@@ -67,6 +67,34 @@ fn clear_islands(env: &Environment, id: Id, line: &[P], width: f64) {
 }
 
 #[test]
+fn measured_width_continues_when_the_speed_limit_changes_at_the_gate() {
+    let mut inputs = synthetic(true, true);
+    let way = &mut inputs.features[1];
+    way.tags.insert("lanes".into(), "8".into());
+    way.geometry = Geometry::Line(vec![(1, -P::X * 110.), (2, P::ZERO)]);
+    let mut exit = way.clone();
+    exit.id = Id::new(Kind::OsmWay, 5);
+    exit.geometry = Geometry::Line(vec![(2, P::ZERO), (3, P::X * 110.)]);
+    exit.tags.insert("maxspeed".into(), "110".into());
+    inputs.features.push(exit);
+
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert_eq!(roads.roads.len(), 2);
+    for road in &roads.roads {
+        assert_eq!(road.lanes, 8);
+        assert_eq!(road.width_evidence, Evidence::Detected);
+        assert!((road.width - 40.).abs() < 0.5);
+    }
+    let env = map_environment::build(&inputs, &roads, &mut ground);
+    assert!(env.platforms.iter().filter(|p| p.bottom < 410.).count() >= 7);
+    clear(&env, &ground, P::ZERO, P::X, 8, 5., 3.);
+
+    inputs.features[1].tags.insert("maxspeed".into(), "110".into());
+    let (roads, _) = map_roads::build(&inputs);
+    assert!(roads.roads.iter().all(|r| r.width_evidence != Evidence::Detected));
+}
+
+#[test]
 fn measured_channels_share_the_apron_with_two_through_lanes() {
     let inputs = synthetic(true, true);
     let (roads, mut ground) = map_roads::build(&inputs);

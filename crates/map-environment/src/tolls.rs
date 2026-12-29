@@ -128,7 +128,7 @@ fn bank(inputs: &Inputs, road: &Road) -> bool {
     let separate = road.class == "service" && road.oneway && road.lanes == 1
         && feature(inputs, road.id).is_some_and(|w| w.is("toll", "yes"));
     if !separate && !matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
-        || road.roundabout || road.unpaved || road.speed > 80
+        || road.roundabout || road.unpaved
         || road.carriageway() != [road.width / 2., -road.width / 2.] { return false; }
     let Some(f) = feature(inputs, road.id) else { return true };
     // Two lanes can be just the road compiler's default for a two-way
@@ -163,6 +163,11 @@ impl Passage {
     fn new(site: &Site, i: u32, station: f64, axis: Axis, width: f64) -> Option<Self> {
         let metre = axis.unit.length();
         let road = site.road(i);
+        // A motorway can resume its normal speed at the booth node.
+        // Either way may be nearest. Only accept a fast exit if a
+        // matching slow approach reaches the very same stop.
+        let at_stop = 0.6 * metre;
+        if road.speed > 80 && station > at_stop { return None; }
         let known = |i| feature(site.inputs, site.road(i).id).is_some_and(|w| w.is("covered", "yes"));
         let mut covered = known(i);
         let mut ways = vec![i];
@@ -179,12 +184,15 @@ impl Passage {
             let next = adjacent.next().filter(|&j| {
                 let r = site.road(j);
                 let same = (if start { r.to } else { r.from }) == node;
-                adjacent.next().is_none() && bank(site.inputs, r) && r.oneway == road.oneway
+                let entry = if start { r } else { road };
+                let slow = road.speed.max(r.speed) <= 80
+                    || same && road.oneway && road.lanes >= 3 && dist <= at_stop && entry.speed <= 80;
+                slow && adjacent.next().is_none() && bank(site.inputs, r) && r.oneway == road.oneway
                     && r.lanes == road.lanes && (if same { r.forward } else { r.lanes - r.forward }) == road.forward
                     && (r.width - road.width).abs() <= 0.15 * metre
             });
             if let Some(j) = next {
-                covered |= dist < 0.6 * metre && known(j);
+                covered |= dist <= at_stop && known(j);
                 ways.push(j);
             }
             let end = dist + next.map_or(0., |j| geom::length(&site.road(j).line));

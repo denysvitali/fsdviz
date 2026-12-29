@@ -90,10 +90,12 @@ fn fit(rows: &[Row], count: Option<u32>, width: Option<f64>, limit: f64) -> Opti
     best.filter(|b| b.score > 1.4 && b.score > second * 1.25)
 }
 
-fn valid(r: &Road) -> bool {
-    r.structure == Structure::Ground && !r.unpaved && !r.roundabout && r.speed <= 80
+fn paved(r: &Road) -> bool {
+    r.structure == Structure::Ground && !r.unpaved && !r.roundabout
         && matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
 }
+
+fn valid(r: &Road) -> bool { paved(r) && r.speed <= 80 }
 
 fn pieces(net: &Network, origin: usize, at: f64) -> Vec<(usize, f64)> {
     let mut out = vec![(origin, at)];
@@ -108,7 +110,12 @@ fn pieces(net: &Network, origin: usize, at: f64) -> Vec<(usize, f64)> {
             if arms.len() != 2 { break; }
             let Some(next) = arms.iter().find(|a| a.road != i && a.start == (sign > 0.)) else { break };
             let o = &net.roads[next.road];
-            if out.iter().any(|p| p.0 == next.road) || !valid(o) || o.oneway != r.oneway || o.lanes != r.lanes
+            // Where the speed limit changes at the booth, the exit is
+            // still the other half of this row. Treating it as a parallel
+            // carriageway leaves zero room for the measured islands.
+            let exit = sign > 0. && i == origin && distance <= 0.6 && r.oneway && r.lanes >= 3 && r.speed <= 80;
+            if out.iter().any(|p| p.0 == next.road) || !paved(o) || o.speed > 80 && !exit
+                || o.oneway != r.oneway || o.lanes != r.lanes
                 || o.forward != r.forward || o.layer != r.layer || o.width_evidence != r.width_evidence
                 || (r.width - o.width).abs() > 0.25 || arms[0].away.dot(arms[1].away) > -0.96 { break; }
             i = next.road;

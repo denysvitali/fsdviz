@@ -139,6 +139,29 @@ fn a_bank_needs_a_cover_and_continuous_lanes_through_the_booth() {
 }
 
 #[test]
+fn a_speed_limit_change_at_the_booth_keeps_the_slow_approach() {
+    let mut inputs = plaza();
+    for way in &mut inputs.features[1..] {
+        way.tags.insert("highway".into(), "motorway".into());
+        way.tags.insert("lanes".into(), "13".into());
+    }
+    roof(&mut inputs, &[], 38.);
+    inputs.features[2].tags.insert("maxspeed".into(), "110".into());
+    for _ in 0..2 {
+        let (_, env) = compile(&inputs);
+        assert_eq!(islands(&env).len(), 13);
+        clear_lanes(&env, 13, 13. * 3.75);
+        // Either way can win the nearest-road tie at a shared node.
+        inputs.features.swap(1, 2);
+        (inputs.features[1].id, inputs.features[2].id) = (Id::new(Kind::OsmWay, 4), Id::new(Kind::OsmWay, 5));
+    }
+    inputs.features[1].tags.insert("maxspeed".into(), "110".into());
+    assert!(islands(&compile(&inputs).1).len() <= 1);
+    inputs.features[2].tags.insert("maxspeed".into(), "50".into());
+    assert!(islands(&compile(&inputs).1).len() <= 1);
+}
+
+#[test]
 fn the_road_stage_can_supply_a_bank_over_a_hundred_metres_wide() {
     let mut inputs = plaza();
     for way in &mut inputs.features[1..] {
