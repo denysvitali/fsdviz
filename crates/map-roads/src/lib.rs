@@ -19,6 +19,7 @@ pub fn build(inputs: &Inputs) -> (Roads, Ground) {
     let mut out = Roads::default();
     tolls::measure(inputs, &mut net, &mut out);
     let mut profile = grade::Profile::new(&net, inputs, &bare);
+    profile.toll_banks(&net, &out);
     out.shared_bores = decks::shared_bores(inputs, &net);
     let (decks, mut ground) = decks::build(inputs, &mut net, &mut profile, &bare, &out.shared_bores, &mut out.notes);
     out.decks = decks;

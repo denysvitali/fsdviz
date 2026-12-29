@@ -7,7 +7,7 @@ mod registered;
 mod rumble;
 
 use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure, Track};
-use map_core::{Divider, Feature, Road, Shape};
+use map_core::{geom, Divider, Feature, Road, Shape};
 
 const REACH: f64 = 66.;
 
@@ -73,11 +73,18 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 continue;
             }
         }
+        let width = road.toll_width(at, scene.roads.toll_tapers.get(&start));
+        let widened;
+        let road = if width > road.width {
+            widened = Road { width, ..road.clone() };
+            &widened
+        } else { road };
         // Classify the approach in one pass. A row of chevrons or an
         // island tip may straddle the join of two collinear OSM ways.
         let Some(first) = &scene.tracks[start] else { continue };
         for side in [-1., 1.] {
             let (mut i, mut gate, mut sign) = (start, at, side);
+            let mut limit = REACH;
             let mut line = road.line.clone();
             if side < 0. { line.reverse(); }
             let mut seen = vec![];
@@ -87,18 +94,26 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                 let r = &roads[i];
                 let end = if sign > 0. { track.length() } else { 0. };
                 let distance = sign * (end - gate);
-                if distance >= REACH { break; }
+                if let Some(t) = scene.roads.toll_tapers.get(&i) {
+                    let flat = t.flat_end(sign > 0.) * track.length();
+                    if (flat - end).abs() > 0.01 {
+                        limit = limit.min(sign * (flat - gate));
+                        break;
+                    }
+                }
+                if distance >= limit { break; }
                 let node = if sign > 0. { r.to } else { r.from };
                 let mut next = roads.iter().enumerate().filter(|&(j, o)| j != i && (o.from == node || o.to == node) && o.layer == r.layer);
                 let Some((j, other)) = next.next() else { break };
-                let bank = scene.roads.toll_tapers.get(&j).and_then(|t| t.bank).unwrap_or(0.);
+                let join = if other.from == node { 0. } else { geom::length(&other.line) };
+                let other_width = other.toll_width(join, scene.roads.toll_tapers.get(&j));
                 let fast = other.speed > 80 && !(sign > 0. && i == start && departure(r, other, distance));
                 if fast || next.next().is_some() || !approach(other) || other.oneway != r.oneway || other.lanes != r.lanes
-                    || (other.width + 2. * bank - road.width).abs() > 0.25 { break; }
+                    || (other_width - road.width).abs() > 0.25 { break; }
                 let Some(t) = &scene.tracks[j] else { break };
                 // A two-way approach can be mapped in the opposite order
                 // after a cut. Keep the traffic split in the same place.
-                let (join, direction) = if other.from == node { (0., 1.) } else { (t.length(), -1.) };
+                let direction = if other.from == node { 1. } else { -1. };
                 let forward = if direction == sign { other.forward } else { other.lanes - other.forward };
                 if r.forward != forward || track.along(end).dot(t.along(join)) * sign * direction < 0.9 { break; }
                 if seen.contains(&j) { break; }
@@ -112,7 +127,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             let Some(track) = Track::new(&line) else { continue };
             let gate = if side < 0. { at + track.length() - first.length() } else { at };
             let reach = if side < 0. { gate } else { track.length() - gate };
-            if reach > 0. { guides(scene, canvas, &track, road, gate, side, [0., reach.min(REACH)]); }
+            if reach > 0. && limit > 0. { guides(scene, canvas, &track, road, gate, side, [0., reach.min(limit)]); }
         }
     }
 }

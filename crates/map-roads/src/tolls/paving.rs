@@ -84,17 +84,18 @@ pub(super) fn forecourts(inputs: &Inputs, net: &Network, roads: &mut Roads) -> V
         if !f.toll_stop() { continue; }
         let p = roads.toll_point(f.id, p);
         let m = net.frame.metre(p);
-        let Some((r, s, _)) = net.roads.iter().filter_map(|r| {
+        let Some((i, s, _)) = net.roads.iter().enumerate().filter_map(|(i, r)| {
             if r.structure != Structure::Ground || r.unpaved || r.roundabout || !r.oneway || r.speed > 80
                 || !matches!(tags::kind(&r.class), "motorway" | "trunk" | "service") { return None; }
             let (s, d) = geom::project(&r.line, p);
-            (d <= 0.6 * m).then_some((r, s, d))
+            (d <= 0.6 * m).then_some((i, s, d))
         }).min_by(|a, b| a.2.total_cmp(&b.2)) else { continue };
+        let r = &net.roads[i];
         let Some((centre, along)) = geom::at(&r.line, s) else { continue };
         if let Some(fan) = roads.toll_fans.iter().find(|fan| fan.booth == f.id) {
             banks.push(Bank { centre: fan.centre, along: fan.along, half: fan.pitch * f64::from(fan.channels) / 2., lanes: fan.channels });
         } else {
-            banks.push(Bank { centre, along, half: r.width / 2., lanes: if r.class == "service" { 1 } else { r.lanes } });
+            banks.push(Bank { centre, along, half: r.toll_width(s, roads.toll_tapers.get(&i)) / 2., lanes: if r.class == "service" { 1 } else { r.lanes } });
         }
     }
     if banks.len() < 2 { return vec![]; }

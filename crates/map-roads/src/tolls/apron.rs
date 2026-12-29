@@ -2,7 +2,7 @@
 //! more physical payment channels alongside. Look for repeated painted
 //! island noses on the open apron, then require independent longitudinal
 //! paint in the aerial image. Keep the through lanes in the road graph.
-use super::{bands, banks::Bank, compact};
+use super::{bands, banks::Bank, compact, spacing};
 use crate::graph::Network;
 use map_core::toll_photo::Channels;
 use map_core::{geom, Geometry, Id, Inputs, Photo, Polygon, Shape, TollFan, P};
@@ -115,6 +115,7 @@ fn confirmed(photo: &Photo, centre: P, along: P, grid: Grid, lanes: u32) -> bool
 
 pub(super) enum Measurement {
     Width(f64),
+    Bank(Bank),
     Fan(Box<TollFan>, Option<Bank>),
 }
 
@@ -122,7 +123,7 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     let (i, station) = parts[0];
     let road = &net.roads[i];
     let photo = inputs.photo.as_ref()?;
-    if !road.oneway || road.speed > 60 || reach[0] + reach[1] < 24. { return None; }
+    if road.speed > 60 || reach[0] + reach[1] < 24. { return None; }
     let (centre, along) = geom::at(&road.line, station)?;
     let roof = inputs.features.iter().find_map(|w| match &w.geometry {
         Geometry::Area(a) if w.is("building", "roof") && a.contains(centre) => Some(a),
@@ -135,27 +136,53 @@ pub(super) fn detect(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
     let normal = edge.perp() * edge.perp().dot(along).signum();
     if normal.dot(along) < 0.98 { return None; }
     let peaks = noses(photo, centre, normal, reach);
-    let Some(grid) = fit(&peaks, reach, road.lanes) else {
-        if !(3..=5).contains(&road.lanes) { return None; }
-        let near = ring.iter().map(|p| (centre - p).dot(normal)).fold(0., f64::max);
-        if !(2. ..=22.).contains(&near) { return None; }
-        let (shift, count, pitch) = compact::row(photo, centre - normal * near, normal, reach, road.lanes)?;
-        let row = Channels { centre: centre + normal.perp() * shift, along: normal, count, pitch };
-        let mut fan = spread(inputs, net, parts, id, row, true)?;
-        let bank = Bank::compact(inputs, net, (i, station, id), &fan)?;
-        bands::extend(inputs, net, road, &mut fan);
-        return Some(Measurement::Fan(Box::new(fan), Some(bank)));
-    };
-    if !confirmed(photo, centre, normal, grid, road.lanes) { return None; }
-    let channels = grid.channels(road.lanes);
-    let width = grid.pitch * f64::from(channels);
-    if channels == road.lanes { return Some(Measurement::Width(width)); }
+    let marked = || {
+        if !road.oneway { return None; }
+        let Some(grid) = fit(&peaks, reach, road.lanes) else {
+            if !(3..=5).contains(&road.lanes) { return None; }
+            let near = ring.iter().map(|p| (centre - p).dot(normal)).fold(0., f64::max);
+            if !(2. ..=22.).contains(&near) { return None; }
+            let (shift, count, pitch) = compact::row(photo, centre - normal * near, normal, reach, road.lanes)?;
+            let row = Channels { centre: centre + normal.perp() * shift, along: normal, count, pitch };
+            let mut fan = spread(inputs, net, parts, id, row, true)?;
+            let bank = Bank::compact(inputs, net, (i, station, id), &fan)?;
+            bands::extend(inputs, net, road, &mut fan);
+            return Some(Measurement::Fan(Box::new(fan), Some(bank)));
+        };
+        if !confirmed(photo, centre, normal, grid, road.lanes) { return None; }
+        let channels = grid.channels(road.lanes);
+        let width = grid.pitch * f64::from(channels);
+        if channels == road.lanes { return Some(Measurement::Width(width)); }
 
-    // Additional payment channels are possible only at a single stop,
-    // with an unbranched approach on each side. Never spread them across
-    // individually mapped gates or an unrelated building.
-    let mid = centre + along.perp() * (f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5);
-    fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(|fan| Measurement::Fan(Box::new(fan), None))
+        // Additional payment channels are possible only at a single stop,
+        // with an unbranched approach on each side. Never spread them across
+        // individually mapped gates or an unrelated building.
+        let mid = centre + along.perp() * (f64::from(grid.extra[0] - grid.extra[1]) * grid.pitch * 0.5);
+        fan(inputs, net, parts, id, (mid, along), channels, grid.pitch).map(|fan| Measurement::Fan(Box::new(fan), None))
+    };
+    marked().or_else(|| {
+        // On pale concrete the thin longitudinal stripes can disappear.
+        // The repeated equipment on both sides still gives a spacing for
+        // a known lane count. Never infer more lanes from texture alone.
+        let row = spacing::measure(photo, centre, normal, reach, &peaks, road.lanes)?;
+        let shift = row.centre.distance(centre);
+        if shift > row.pitch * 0.55 && !confirms_lanes(photo, row.centre, normal, row.pitch, row.count) { return None; }
+        if !road.oneway {
+            if shift > 0.8 || road.forward == 0 || road.forward >= road.lanes { return None; }
+            // A count on a two-way link alone doesn't place the divide.
+            let way = inputs.features.iter().find(|f| f.id == road.id)?;
+            let known = |key, count| way.tag(key).and_then(|s| s.trim().parse::<u32>().ok()) == Some(count);
+            if !known("lanes:forward", road.forward) && !known("lanes:backward", road.lanes - road.forward) { return None; }
+        }
+        // A second independent stop on this stretch fixes its own
+        // alignment. Do not move its lanes to suit the current roof.
+        if inputs.features.iter().any(|f| {
+            let Geometry::Point(p) = f.geometry else { return false };
+            f.id != id && f.toll_stop() && parts.iter().any(|&(j, _)| geom::project(&net.roads[j].line, p).1 < 0.6)
+        }) { return None; }
+        let bank = Bank::measured(inputs, net, (i, station, id), row)?;
+        Some(Measurement::Bank(bank))
+    })
 }
 
 pub(super) fn fan(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id: Id, (mid, along): (P, P), channels: u32, pitch: f64) -> Option<TollFan> {

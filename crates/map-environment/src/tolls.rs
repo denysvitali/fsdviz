@@ -167,6 +167,8 @@ impl Passage {
         // Either way may be nearest. Only accept a fast exit if a
         // matching slow approach reaches the very same stop.
         let at_stop = 0.6 * metre;
+        let bank_width = |j: u32, s| site.road(j).toll_width(s, site.roads.toll_tapers.get(&(j as usize)));
+        let through = bank_width(i, station);
         if road.speed > 80 && station > at_stop { return None; }
         let known = |i| feature(site.inputs, site.road(i).id).is_some_and(|w| w.is("covered", "yes"));
         let mut covered = known(i);
@@ -189,7 +191,7 @@ impl Passage {
                     || same && road.oneway && road.lanes >= 3 && dist <= at_stop && entry.speed <= 80;
                 slow && adjacent.next().is_none() && bank(site.inputs, r) && r.oneway == road.oneway
                     && r.lanes == road.lanes && (if same { r.forward } else { r.lanes - r.forward }) == road.forward
-                    && (r.width - road.width).abs() <= 0.15 * metre
+                    && (bank_width(j, if r.from == node { 0. } else { geom::length(&r.line) }) - through).abs() <= 0.15 * metre
             });
             if let Some(j) = next {
                 covered |= dist <= at_stop && known(j);
@@ -209,15 +211,17 @@ impl Passage {
         let mut paths = vec![];
         for j in site.lines.around(bounds) {
             let r = site.road(j);
-            if project(&r.line, axis.centre).1 > (width + r.width) / 2. + tips::LIMIT * metre { continue; }
+            let (s, distance) = project(&r.line, axis.centre);
+            let w = bank_width(j, s);
+            if distance > (width + w) / 2. + tips::LIMIT * metre { continue; }
             for line in window.clip(&r.line, true) {
                 if ways.contains(&j) {
                     for k in 0..r.lanes {
-                        let by = r.width * (0.5 - (f64::from(k) + 0.5) / f64::from(r.lanes));
+                        let by = w * (0.5 - (f64::from(k) + 0.5) / f64::from(r.lanes));
                         paths.extend(geom::stroke(&geom::offset(&line, by), 3.02 * metre, geom::Cap::Butt).0);
                     }
                 } else {
-                    paths.extend(geom::stroke(&line, r.width, geom::Cap::Butt).0);
+                    paths.extend(geom::stroke(&line, w, geom::Cap::Butt).0);
                 }
             }
         }
@@ -592,7 +596,7 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
         let fan = site.roads.toll_fans.iter().find(|fan| fan.booth == f.id);
         let (axis, channels, width) = match fan {
             Some(fan) => (Axis { centre: fan.centre, unit: fan.along * metre }, fan.channels, fan.pitch * f64::from(fan.channels)),
-            None => (Axis { centre, unit: direction * metre }, road.lanes, road.width),
+            None => (Axis { centre, unit: direction * metre }, road.lanes, road.toll_width(station, site.roads.toll_tapers.get(&(i as usize)))),
         };
         let half = width / (2. * metre);
         let roof = Canopy::at(site, centre);

@@ -185,7 +185,14 @@ The [canopy classifier](../crates/map-ingest/src/plazas.rs) looks for missing
 booth nodes using roof and road geometry. A toll fee alone is insufficient.
 The [paint classifier](../crates/map-core/src/toll_photo.rs) checks lines in
 open aerial imagery. Inferring extra channels requires repeated island
-positions and independent paint evidence. Three narrowing transverse bars
+positions and independent paint evidence. When the lane count is known
+but the stripes have faded, the road builder also checks the spacing of
+the island tips and the contrast of the equipment on **both** sides of
+the roof. This can align a bank and measure its width. It cannot add
+lanes or replace an explicit width. The asphalt, terrain, divider lines
+and clearance checks follow the same taper on each approach.
+
+Three narrowing transverse bars
 can establish the paved width of an approach without adding lanes. Inferred
 white guides stop at ambiguous forks. Repeated coloured chevrons can colour the overhead
 panels. The tiles carry no live lane availability or payment information.

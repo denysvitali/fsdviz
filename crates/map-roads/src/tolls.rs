@@ -7,7 +7,9 @@ mod banks;
 mod compact;
 mod paving;
 mod register;
+mod spacing;
 mod tapers;
+pub(crate) use tapers::strip;
 
 pub(crate) use tapers::build as tapers;
 
@@ -262,6 +264,10 @@ fn measure_banks(inputs: &Inputs, net: &mut Network, out: &mut Roads, mut gates:
             if sides[0].min(sides[1]) < r.width / 2. { continue; }
             if let Some(measured) = apron::detect(inputs, net, &parts, id, sides) {
                 match measured {
+                    apron::Measurement::Bank(bank) => {
+                        bank.apply(net, out);
+                        continue;
+                    }
                     apron::Measurement::Fan(fan, bank) => {
                         let text = format!("{} payment channels around {} through lanes", fan.channels, r.lanes);
                         if let Some(bank) = bank { bank.apply(net, out); }

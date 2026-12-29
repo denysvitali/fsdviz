@@ -156,7 +156,7 @@ impl Profile {
         if ground.cuts.is_empty() { return; }
         let layers: BTreeSet<_> = self.samples.iter().enumerate().filter(|(_, s)| s.highway)
             .map(|(i, _)| sunk.cut[i]).collect();
-        let width = |s: &super::Sample| s.half * TRACK;
+        let width = |s: &super::Sample| if s.bank { s.half } else { s.half * TRACK };
         let paths = vec![std::cell::OnceCell::new(); sunk.ends.len()];
         for layer in layers {
             let owner = ground.cuts.iter().position(|c| Some(c.id) == layer);
@@ -199,11 +199,18 @@ impl Profile {
         for &Run { a, b, .. } in &self.runs {
             let (start, end) = (&self.samples[a], &self.samples[b]);
             let Some(along) = (end.at - start.at).try_normalize() else { continue };
-            let across = along.perp() * start.half.min(end.half) * TRACK;
+            // A 15-lane plaza can put an outside lane 40 m from the
+            // centre. Follow its changing width and bound the spacing
+            // across the apron so the intervening lanes stay level too.
+            let bank = start.bank && end.bank;
+            let half = start.half.min(end.half);
+            let tracks = if bank { (start.half.max(end.half) / (4. * start.metre)).ceil() as i32 } else { 1 };
+            let reach = if bank { 0.96 } else { TRACK };
             let n = (start.at.distance(end.at) / (0.5 * start.metre)).ceil().max(1.) as usize;
-            for side in [0., -1., 1.] {
+            for side in std::iter::once(0).chain((1..=tracks).flat_map(|i| [-i, i])) {
                 let mut last = None;
-                let line = [start.at, end.at].map(|p| p + across * side);
+                let across = along.perp() * (reach * f64::from(side) / f64::from(tracks));
+                let line = [start, end].map(|s| s.at + across * if bank { s.half } else { half });
                 for t in probes(ground, line, n) {
                     let p = line[0].lerp(line[1], t);
                     let triangle = ground.corners(p);
@@ -216,7 +223,7 @@ impl Profile {
                     }
                     if t != 1. && before == Some(key) { continue; }
                     let ids = triangle.map(|(i, _)| mesh.vertex(ground, cut, i));
-                    if side == 0. && (t == 0. || t == 1.) {
+                    if side == 0 && (t == 0. || t == 1.) {
                         let i = if t == 0. { a } else { b };
                         let anchor = Constraint::new(ids, triangle.map(|(_, w)| w), levels[i]);
                         if self.hold_down(i) { mesh.ceilings.push(mesh.anchors.len()); }

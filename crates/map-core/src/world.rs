@@ -112,6 +112,14 @@ pub struct Road {
 }
 
 impl Road {
+    /// Width occupied by this road's lanes at a toll gate. A measured
+    /// bank may span both sides of a way boundary. A plain merge taper
+    /// adds pavement outside the lanes and does not change their pitch.
+    pub fn toll_width(&self, station: f64, taper: Option<&TollTaper>) -> f64 {
+        let Some(t) = taper.filter(|t| t.bank.is_some()) else { return self.width };
+        self.width + 2. * t.extra(station / crate::geom::length(&self.line).max(0.01))
+    }
+
     /// Offsets of the part for moving traffic, to the left. Left edge first.
     pub fn carriageway(&self) -> [f64; 2] {
         [self.width / 2. - self.left.parking - self.left.cycle, self.right.parking + self.right.cycle - self.width / 2.]
@@ -257,14 +265,43 @@ impl TollFan {
 /// they reach the measured bank width.
 #[derive(Clone, Copy, Debug)]
 pub struct TollTaper {
-    pub offsets: [f64; 2],
+    offsets: [f64; 2],
+    opposite: Option<[f64; 2]>,
     pub bank: Option<f64>,
 }
 
 impl TollTaper {
+    pub fn new(offsets: [f64; 2], bank: Option<f64>) -> Self {
+        Self { offsets, opposite: None, bank }
+    }
+
+    /// A single way can contain both approaches. Keep the full width
+    /// between the two taper starts, including at the stop itself.
+    pub fn both(length: f64, station: f64, flat: f64, extra: f64) -> Option<Self> {
+        if station <= flat || length - station <= flat || extra <= 0. { return None; }
+        let before = extra * length / (station - flat);
+        let after = extra * length / (length - station - flat);
+        Some(Self { offsets: [0., before], opposite: Some([after, 0.]), bank: Some(extra) })
+    }
+
     pub fn extra(&self, fraction: f64) -> f64 {
-        let [a, b] = self.offsets;
-        (a + (b - a) * fraction).clamp(0., self.bank.unwrap_or(f64::INFINITY))
+        let at = |[a, b]: [f64; 2]| a + (b - a) * fraction;
+        let value = at(self.offsets);
+        self.opposite.map_or(value, |other| value.min(at(other))).clamp(0., self.bank.unwrap_or(f64::INFINITY))
+    }
+
+    /// Fraction along the way up to which straight toll guides fit
+    /// when travelling toward the indicated end.
+    pub fn flat_end(&self, forward: bool) -> f64 {
+        let end = if forward { 1. } else { 0. };
+        let Some(limit) = self.bank else { return end };
+        for [a, b] in [Some(self.offsets), self.opposite].into_iter().flatten() {
+            let (near, far) = if forward { (a, b) } else { (b, a) };
+            if far < near && far < limit {
+                return ((limit - a) / (b - a)).clamp(0., 1.);
+            }
+        }
+        end
     }
 }
 

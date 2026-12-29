@@ -66,6 +66,115 @@ fn clear_islands(env: &Environment, id: Id, line: &[P], width: f64) {
     }
 }
 
+/// The eave is broader than the nominal motorway. Bright island tips
+/// and a dark cabinet on either side of the roof survive a worn apron,
+/// even where the thin white lines have disappeared.
+fn pale_apron(lanes: u32, shift: f64, both_sides: bool) -> Inputs {
+    let mut inputs = synthetic(false, false);
+    let way = &mut inputs.features[1];
+    way.tags.insert("lanes".into(), lanes.to_string());
+    way.geometry = Geometry::Line(vec![(1, -P::X * 186.), (2, P::ZERO)]);
+    let mut exit = way.clone();
+    exit.id = Id::new(Kind::OsmWay, 5);
+    exit.geometry = Geometry::Line(vec![(2, P::ZERO), (3, P::X * 140.)]);
+    inputs.features.push(exit);
+    let pixels: Vec<_> = (0..700 * 500).map(|i| {
+        let x = f64::from(i % 700 - 350) / 10.;
+        let y = f64::from(250 - i / 700) / 10. - shift;
+        let dy = (y - (y / 5.).round() * 5.).abs();
+        if (both_sides || x < 0.) && y.abs() < f64::from(lanes) * 2.5 - 4. && dy <= 0.6 && (8. ..28.).contains(&x.abs()) {
+            if x.abs() >= 17. { [238; 3] } else { [50; 3] }
+        } else { [156; 3] }
+    }).collect();
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    inputs.photo = Some(Photo::new(700, &pixels, P::new(350., 250.), matrix, 0.1, 0));
+    inputs
+}
+
+#[test]
+fn an_offset_row_aligns_the_paint_and_islands_and_tapers_both_approaches() {
+    let inputs = pale_apron(6, 2., true);
+    let (roads, mut ground) = map_roads::build(&inputs);
+    assert_eq!(roads.toll_tapers.len(), 2);
+    let centre = roads.toll_point(inputs.features[0].id, P::ZERO);
+    assert!(centre.distance(P::Y * 2.) < 0.3);
+    for (i, r) in roads.roads.iter().enumerate() {
+        assert_eq!(r.lanes, 6);
+        let length = geom::length(&r.line);
+        let gate = geom::project(&r.line, centre).0;
+        let width = |s| r.toll_width(s, roads.toll_tapers.get(&i));
+        assert!((width(gate) - 30.).abs() < 0.6);
+        assert_eq!(width(length - gate), r.width);
+        assert!(r.line[0].y.abs() < 0.01 || r.line.last().unwrap().y.abs() < 0.01);
+    }
+    let paint = map_markings::build(&inputs, &roads);
+    let env = map_environment::build_with_paint(&inputs, &roads, &mut ground, &paint.paint);
+    assert!(env.platforms.iter().filter(|p| p.bottom < 410.).count() >= 5);
+    clear(&env, &ground, centre, P::X, 6, 5., 2.96);
+    for x in [-38., 38.] {
+        let outer = centre + P::new(x, 10.);
+        assert!(paint.paint.iter().any(|p| p.kind == Marking::Lane
+            && p.polygon.rings[0].iter().any(|q| (q.x - x).abs() < 6. && (q.y - outer.y).abs() < 0.4)),
+            "no outer guide at {outer:?}");
+    }
+}
+
+#[test]
+fn a_bank_on_one_way_flares_and_recovers_on_both_sides_of_the_stop() {
+    let mut inputs = pale_apron(8, 1., true);
+    inputs.features.pop();
+    inputs.features[1].geometry = Geometry::Line(vec![(1, -P::X * 76.), (2, P::ZERO), (3, P::X * 54.)]);
+    // A bank of earth on the nominal shoulder must stay out of the
+    // outer payment lane as the carriageway spreads under the canopy.
+    let terrain = &mut inputs.terrain;
+    for (i, z) in terrain.heights.iter_mut().enumerate() {
+        let y = terrain.origin.y + terrain.step * (i / terrain.columns) as f64;
+        if y >= 16. { *z += 4.; }
+    }
+    let (roads, ground) = map_roads::build(&inputs);
+    let [r] = roads.roads.as_slice() else { panic!("split a continuous way"); };
+    let centre = roads.toll_point(inputs.features[0].id, P::ZERO);
+    let station = geom::project(&r.line, centre).0;
+    let length = geom::length(&r.line);
+    let t = roads.toll_tapers.get(&0).expect("missing measured bank");
+    let width = |s| r.toll_width(s, Some(t));
+    assert_eq!([width(0.), width(length)], [r.width; 2]);
+    assert!((width(station) - 40.).abs() < 0.8);
+    for side in [-1., 1.] {
+        let start = t.flat_end(side > 0.) * length;
+        assert!((start - station - side * 22.).abs() < 0.1);
+        assert!((width(start) - width(station)).abs() < 0.01);
+        assert!(width(start + side * 15.) < width(station) - 1.);
+        for s in [station, start, start + side * 12.] {
+            let (p, dir) = geom::at(&r.line, s).unwrap();
+            let outer = p + dir.perp() * (width(s) * 7. / 16.);
+            assert!((ground.floor(outer) - ground.floor(p)).abs() < 1., "step at {outer}");
+        }
+    }
+}
+
+#[test]
+fn sparse_equipment_or_explicit_widths_cannot_move_the_road() {
+    let mut mapped = pale_apron(6, 2., true);
+    for w in mapped.features.iter_mut().filter(|f| f.is("highway", "motorway")) {
+        w.tags.insert("width".into(), "23".into());
+    }
+    let mut undivided = pale_apron(6, 0., true);
+    for f in undivided.features.iter_mut().filter(|f| f.tag("highway").is_some()) {
+        f.tags.insert("oneway".into(), "no".into());
+    }
+    let mut repeated = pale_apron(6, 2., true);
+    repeated.features.push(Feature {
+        id: Id::new(Kind::OsmNode, 9), geometry: Geometry::Point(P::X * 58.), ..repeated.features[0].clone()
+    });
+    for inputs in [mapped, undivided, repeated, pale_apron(6, 2., false), pale_apron(6, 5., true)] {
+        let (roads, _) = map_roads::build(&inputs);
+        assert!(roads.toll_tapers.is_empty());
+        assert!(roads.toll_centres.is_empty());
+        assert!(roads.roads.iter().all(|r| r.width < 24. && r.lanes == 6));
+    }
+}
+
 #[test]
 fn measured_width_continues_when_the_speed_limit_changes_at_the_gate() {
     let mut inputs = synthetic(true, true);
@@ -599,13 +708,30 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     }
     for &(id, p) in gates {
         let p = roads.toll_point(id, p);
-        let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
-        let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
+        let (i, road) = roads.roads.iter().enumerate().filter(|(_, r)| geom::project(&r.line, p).1 < 0.6).max_by_key(|(_, r)| r.lanes).unwrap();
+        let station = geom::project(&road.line, p).0;
+        let width = road.toll_width(station, roads.toll_tapers.get(&i));
+        let (q, dir) = geom::at(&road.line, station).unwrap();
         assert_eq!(road.structure, map_core::Structure::Ground);
-        if name == "it/a22-brennero" && road.lanes == 13 {
-            assert!((70. ..73.).contains(&road.width), "lost the measured width at the speed change");
-            let islands = env.platforms.iter().filter(|p| p.id == id && p.bottom < ground.floor(p.polygon.centroid())).count();
-            assert!(islands >= 12, "missing islands between the payment lanes");
+        let measured = match (name, road.lanes) {
+            ("it/a22-brennero", 13) => Some(70. ..73.),
+            ("it/a22-brennero", 6) => Some(31. ..35.),
+            ("it/a22-brennero", 5) => Some(26. ..29.),
+            ("it/a1-roma-sud", 15) => Some(84. ..88.),
+            ("it/a1-roma-sud", 7) => Some(37. ..40.),
+            _ => None,
+        };
+        if let Some(range) = measured {
+            assert!(range.contains(&width), "{name} lost measured width for {} lanes ({width:.1} m)", road.lanes);
+            // A verge island must never make up for a missing divider.
+            for k in 1..road.lanes {
+                let side = width * (0.5 - f64::from(k) / f64::from(road.lanes));
+                assert!(env.platforms.iter().any(|p| {
+                    let c = p.polygon.centroid();
+                    p.id == id && p.material == Material::Concrete && p.bottom < ground.floor(c)
+                        && ((c - q).dot(dir.perp()) - side).abs() < 0.5
+                }), "{name} missing island {k} of {} payment lanes", road.lanes);
+            }
         }
         if name == "si/hrusica" && road.lanes == 4 {
             let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing short payment apron");
@@ -697,18 +823,28 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
             assert!((5.5..6.).contains(&fan.pitch));
         }
         assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");
-        clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes), 2.96);
-        for r in roads.roads.iter().filter(|r| r.structure == road.structure && r.lanes == road.lanes
-            && (r.width - road.width).abs() < 0.15 && geom::project(&r.line, q).1 < 28.) {
+        clear(&env, &ground, q, dir, road.lanes, width / f64::from(road.lanes), 2.96);
+        for (j, r) in roads.roads.iter().enumerate().filter(|(_, r)| r.structure == road.structure && r.lanes == road.lanes) {
+            let (station, distance) = geom::project(&r.line, q);
+            let taper = roads.toll_tapers.get(&j);
+            if distance >= 28. || (r.toll_width(station, taper) - width).abs() >= 0.15 { continue; }
+            // Follow the actual lane as the paved bank narrows on either arm.
+            let offsets = geom::offset(&r.line, 1.);
+            let mut s = 0.;
+            let normals: Vec<_> = r.line.iter().enumerate().map(|(k, &p)| {
+                if k > 0 { s += p.distance(r.line[k - 1]); }
+                (offsets[k] - p) * r.toll_width(s, taper)
+            }).collect();
             for lane in 0..r.lanes {
-                let offset = (0.5 - (f64::from(lane) + 0.5) / f64::from(r.lanes)) * r.width;
-                clear_islands(&env, id, &geom::offset(&r.line, offset), 2.96);
+                let share = 0.5 - (f64::from(lane) + 0.5) / f64::from(r.lanes);
+                let line: Vec<_> = r.line.iter().zip(&normals).map(|(&p, &v)| p + v * share).collect();
+                clear_islands(&env, id, &line, 2.96);
             }
         }
         let nearby = paint.paint.iter().filter(|m| matches!(m.kind, Marking::Edge | Marking::Lane)
             && m.polygon.centroid().distance(q) < 60.).count();
         assert!(nearby >= road.lanes as usize, "{name} missing toll paint");
-        println!("{name} {} lanes, {nearby} nearby guides", road.lanes);
+        println!("{name} {} lanes over {width:.1} m, {nearby} nearby guides", road.lanes);
     }
     for fan in &roads.toll_fans {
         // One centimetre on either side for geometry rounding at the kerb.

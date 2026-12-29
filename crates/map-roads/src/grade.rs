@@ -49,6 +49,8 @@ struct Sample {
     /// Half the pavement, and half the carriageway.
     reach: f64,
     half: f64,
+    /// At a flared toll plaza the lane widths vary along a single way.
+    bank: bool,
     /// Metres of road it stands for.
     weight: f64,
     /// Who keeps its level where the grid can't do justice to two roads.
@@ -96,6 +98,29 @@ struct Sunk {
 }
 
 impl Profile {
+    /// The motorway centreline still carries its original width when
+    /// only part of a long approach flares under a toll roof. Shape the
+    /// ground all the way to the outer channels, including the spread
+    /// at a shared gate node. Leave the remote end of the way unchanged.
+    pub fn toll_banks(&mut self, net: &Network, roads: &map_core::Roads) {
+        for (&i, taper) in &roads.toll_tapers {
+            if taper.bank.is_none() { continue; }
+            let road = &net.roads[i];
+            let length = geom::length(&road.line).max(0.01);
+            let mut station = 0.;
+            let mut last = road.line[0];
+            for &index in &self.roads[i] {
+                let sample = &mut self.samples[index];
+                station += last.distance(sample.at);
+                last = sample.at;
+                let half = road.width * 0.5 + taper.extra(station / length);
+                sample.bank = true;
+                sample.half = sample.half.max(half);
+                sample.reach = sample.reach.max(half);
+            }
+        }
+    }
+
     pub fn new(net: &Network, inputs: &Inputs, bare: &Ground) -> Self {
         let height = |p: P| inputs.terrain.at(p).unwrap_or_else(|| bare.at(p));
         let mut it = Self { samples: vec![], links: vec![], runs: vec![], spans: vec![], roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![], terrain: inputs.terrain.clone(), frame: inputs.frame };
@@ -121,7 +146,7 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, pair: None, head: None, portal: false });
+                    it.samples.push(Sample { bank: false, at, metre: it.frame.metre(at), along, terrain, reach, half, weight: 0., priority, highway, mainline, underneath: false, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -675,10 +700,14 @@ impl Profile {
         let mut bands = vec![];
         for road in &self.roads {
             for run in road.split(|&i| !mine(i)).filter(|r| r.len() > 1) {
-                // Junctions are as wide as their widest road.
-                let reach = run.iter().map(|&i| half(&self.samples[i])).fold(f64::INFINITY, f64::min);
                 let line: Vec<P> = run.iter().map(|&i| self.samples[i].at).collect();
-                bands.extend(geom::stroke(&line, 2. * reach, geom::Cap::Butt).0);
+                if run.iter().all(|&i| self.samples[i].bank) {
+                    bands.push(crate::tolls::strip(&line, |k, _| half(&self.samples[run[k]])));
+                } else {
+                    // Junctions are as wide as their widest road.
+                    let reach = run.iter().map(|&i| half(&self.samples[i])).fold(f64::INFINITY, f64::min);
+                    bands.extend(geom::stroke(&line, 2. * reach, geom::Cap::Butt).0);
+                }
             }
         }
         Shape::union(bands)

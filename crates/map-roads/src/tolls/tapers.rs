@@ -44,15 +44,27 @@ pub(super) fn obstructed(inputs: &Inputs, apron: &Polygon, line: &[P], width: f6
 /// measured paint. Fold back to the original carriageway before the
 /// next junction. The obstruction check and the mesh use the same edge.
 pub(super) fn bank(line: &[P], width: f64, taper: TollTaper) -> Polygon {
-    let length = geom::length(line);
+    let length = geom::length(line).max(0.01);
+    strip(line, |_, at| width / 2. + taper.extra(at / length))
+}
+
+/// Both the cut and the asphalt must follow the varying width, even
+/// when a single OSM way spans the approach and the stop.
+pub(crate) fn strip(line: &[P], half: impl Fn(usize, f64) -> f64) -> Polygon {
     let mut at = 0.;
     let mut left = vec![];
     let mut right = vec![];
-    for (i, p) in geom::offset(line, 1.).into_iter().enumerate() {
-        if i > 0 { at += line[i].distance(line[i - 1]); }
-        let side = (p - line[i]) * (width / 2. + taper.extra(at / length));
-        left.push(line[i] + side);
-        right.push(line[i] - side);
+    let mut offsets = geom::offset(line, 1.).into_iter();
+    let mut last = line[0];
+    for (i, &p) in line.iter().enumerate() {
+        let step = p.distance(last);
+        if i > 0 && step <= 1e-6 { continue; }
+        at += step;
+        last = p;
+        let Some(offset) = offsets.next() else { break };
+        let side = (offset - p) * half(i, at);
+        left.push(p + side);
+        right.push(p - side);
     }
     Polygon::new(vec![left.into_iter().chain(right.into_iter().rev()).collect()])
 }
@@ -104,7 +116,7 @@ pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Poly
                     if out.toll_tapers.contains_key(&a.road) || delta < 2.5 * m || reach < 20. * m { continue; }
                     let line = geom::slice(&line, 0., reach);
                     if line.windows(2).any(|w| (w[1] - w[0]).normalize_or_zero().dot(a.away) < 0.96) { break; }
-                    let apron = bank(&line, narrow.width, TollTaper { offsets: [delta, 0.], bank: None });
+                    let apron = bank(&line, narrow.width, TollTaper::new([delta, 0.], None));
                     if obstructed(inputs, &apron, &line, narrow.width) { continue; }
                     let mut travelled = 0.;
                     for j in run {
@@ -113,7 +125,7 @@ pub(crate) fn build(inputs: &Inputs, net: &Network, out: &mut Roads) -> Vec<Poly
                         travelled += geom::length(&net.roads[j].line);
                         let b = extra(travelled);
                         let offsets = if forward { [a, b] } else { [b, a] };
-                        out.toll_tapers.insert(j, TollTaper { offsets, bank: None });
+                        out.toll_tapers.insert(j, TollTaper::new(offsets, None));
                     }
                     aprons.push(apron);
                 }

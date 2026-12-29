@@ -17,7 +17,7 @@ pub(super) struct Bank {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Fit { Full, Compact, Registered }
+enum Fit { Full, Compact, Registered, Measured }
 
 struct Part {
     index: usize,
@@ -196,15 +196,24 @@ impl Bank {
         Self::layout(inputs, net, gate, through, row.along, row.pitch * f64::from(r.lanes), fit)
     }
 
+    pub(super) fn measured(inputs: &Inputs, net: &Network, gate: Gate, row: map_core::toll_photo::Channels) -> Option<Self> {
+        let road = &net.roads[gate.0];
+        let width = f64::from(row.count) * row.pitch;
+        if road.width_evidence != Evidence::Inferred || width < road.width + 0.5 || width > crate::tags::width_limit(&road.class, road.lanes) { return None; }
+        Self::layout(inputs, net, gate, row.centre, row.along, width, Fit::Measured)
+    }
+
     fn layout(inputs: &Inputs, net: &Network, (i, at, id): Gate, centre: P, along: P, width: f64, fit: Fit) -> Option<Self> {
         let main = &net.roads[i];
-        let short = fit != Fit::Full;
+        let short = matches!(fit, Fit::Compact | Fit::Registered);
+        let measured = fit == Fit::Measured;
+        let displaced = measured && centre.distance(geom::at(&main.line, at)?.0) > 3.;
         let registered = fit == Fit::Registered;
         if width < main.width - 0.01 || main.width_evidence == Evidence::Mapped && (width - main.width).abs() > 0.01 { return None; }
         let mut indices: Vec<_> = pieces(net, i, at).into_iter().map(|(j, _)| j).collect();
         let n = indices.len();
         let station = |p: P| (p - centre).dot(along);
-        let minimum = if short { apron::SHORT } else if main.lanes == 1 { apron::COMPACT } else { 80. };
+        let minimum = if displaced { 62. } else if measured || short { apron::SHORT } else if main.lanes == 1 { apron::COMPACT } else { 80. };
         // Carry the transition through one adjacent lane reduction if
         // necessary. Stop before a fork or a different traffic direction.
         let mut reach = [0_f64; 2];
@@ -216,14 +225,14 @@ impl Bank {
             let (mut d, node) = indices[..n].iter().map(|&j| far(j)).max_by(|a, b| a.0.total_cmp(&b.0))?;
             if d < minimum {
                 let arms = net.arms.get(&node)?;
-                if arms.len() != 2 { return None; }
+                if arms.len() != 2 || !main.oneway { return None; }
                 let next = arms.iter().find(|a| !indices.contains(&a.road) && a.start == (sign > 0.))?;
                 let r = &net.roads[next.road];
                 if r.structure != Structure::Ground || r.roundabout || r.unpaved || !r.oneway || r.class != main.class || r.layer != main.layer || r.lanes > main.lanes { return None; }
                 indices.push(next.road);
                 d = far(next.road).0;
             }
-            if d < minimum || d > 175. && (main.lanes > 3 && !registered || far(i).0 > 175.) { return None; }
+            if d < minimum || d > 175. && !measured && (main.lanes > 3 && !registered || far(i).0 > 175.) { return None; }
             *end = d.min(if main.lanes > 3 && !registered { 160. } else { apron::MERGE });
         }
         let shift = |p: P| {
@@ -232,7 +241,11 @@ impl Bank {
             if d.abs() >= limit { return p; }
             // A compact bank can be only 60 m from the split. Keep the
             // through road straight past the islands and leave room to turn.
-            let straight = if short { 18. } else if main.lanes == 1 { 28. } else { (limit - 52.).min(52.) };
+            let straight = if measured {
+                // A curved approach needs most of its length to leave
+                // the normal to the eave and recover its original bend.
+                (limit / 3.).clamp(18., 48.)
+            } else if short { 18. } else if main.lanes == 1 { 28. } else { (limit - 52.).min(52.) };
             let t = ((d.abs() - straight) / (limit - straight)).max(0.);
             (centre + along * d).lerp(p, t * t * (3. - 2. * t))
         };
@@ -260,16 +273,34 @@ impl Bank {
             let near = ends[0].min(ends[1]);
             let far = ends[0].max(ends[1]);
             let extra = (width - road.width) / 2.;
-            let taper = if short && widen && index != i && far > 30. && extra > 0. {
+            // A long bank can be split exactly at the gate. In that case
+            // both arms, including the one owning the node, must taper.
+            let taper = if measured && widen && index == i && near >= 44. && extra >= 4. {
+                // An unsplit road with room on both approaches. Return
+                // the outside lanes to their own width before each fork.
+                let gate = geom::project(&line, centre).0;
+                TollTaper::both(geom::length(&line), gate, 22., extra)
+            } else if measured && widen && near <= 0.6 && far >= 98. && extra > 0. {
+                // Keep very wide channels away from parallel roads
+                // that turn back in toward the original centreline.
+                let (start, end) = if extra > 6. {
+                    (26., (far - 5.).min(26. + (extra * 4.).max(40.)))
+                } else {
+                    (66., (far - 5.).min(66. + (extra * 10.).max(44.)).min(160.))
+                };
+                let offsets = ends.map(|d| extra * (end - d) / (end - start));
+                Some(TollTaper::new(offsets, Some(extra)))
+            } else if short && widen && index != i && far > 30. && extra > 0. {
                 // Restore the original approach width at the fork.
                 let end = far.min(apron::MERGE);
                 let offsets = ends.map(|d| extra * (end - d) / (end - 18.));
-                Some(TollTaper { offsets, bank: Some(extra) })
+                Some(TollTaper::new(offsets, Some(extra)))
             } else if widen && index != i && near < 66. && far >= 120. && extra > 0. {
                 let end = (far - 10.).min(66. + (extra * 10.).max(44.));
                 let offsets = ends.map(|d| extra * (end - d) / (end - 66.));
-                Some(TollTaper { offsets, bank: Some(extra) })
+                Some(TollTaper::new(offsets, Some(extra)))
             } else { None };
+            if measured && widen && far > 175. && taper.is_none() { return None; }
             let pavement = match taper {
                 Some(t) => Shape::from(tapers::bank(&line, road.width, t)),
                 None => geom::stroke(&line, if widen { width } else { road.width }, geom::Cap::Butt),
