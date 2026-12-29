@@ -41,20 +41,21 @@ pub(super) fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Vec<Shel
             Some((paved, rim)) => (paved, Some(rim)),
             None => (&scene.asphalt, None),
         };
-        let site = Site { scene, i, road, asphalt, outline, opening, headroom: headroom(f) };
+        let signed = signed_height(f);
+        let usual = Bore::STREET.inside;
+        let headroom = signed.map_or(usual, |h| (h + 0.2).max(usual.min(h + 0.8)));
+        let site = Site { scene, i, road, asphalt, outline, opening, headroom, signed };
         site.runs(&mut out, inputs, limit);
     }
     out
 }
 
-fn headroom(f: &Feature) -> f64 {
-    let usual = Bore::STREET.inside;
+fn signed_height(f: &Feature) -> Option<f64> {
     // One slab has to serve the highest permitted lane in either direction.
-    let signed = ["maxheight", "maxheight:forward", "maxheight:backward", "maxheight:physical",
+    ["maxheight", "maxheight:forward", "maxheight:backward", "maxheight:physical",
         "maxheight:lanes", "maxheight:lanes:forward", "maxheight:lanes:backward"]
         .into_iter().filter_map(|key| f.tag(key)).flat_map(|v| v.split('|'))
-        .filter_map(|v| tags::metres(v, 1.6, 9.)).reduce(f64::max);
-    signed.map_or(usual, |h| (h + 0.2).max(usual.min(h + 0.8)))
+        .filter_map(|v| tags::metres(v, 1.6, 9.)).reduce(f64::max)
 }
 
 /// Only built for units with a candidate.
@@ -95,6 +96,7 @@ struct Site<'a> {
     outline: Option<&'a Rows>,
     opening: Opening,
     headroom: f64,
+    signed: Option<f64>,
 }
 
 impl Site<'_> {
@@ -130,14 +132,13 @@ impl Site<'_> {
                 continue;
             }
             let normal = (q - p).normalize_or_zero();
-            let Some((left, s)) = self.section(inputs, station, p, normal) else {
+            let Some((left, mut s)) = self.section(inputs, station, p, normal) else {
                 flush(&mut run, out);
                 continue;
             };
             if let Some(&a) = run.sections.last() {
-                if run.open_left == left && self.clear(&a, &s) {
-                    self.follow(&mut run.sections, a, s);
-                } else { flush(&mut run, out); }
+                if run.open_left != left || !self.clear(&a, &s)
+                    || !self.follow(&mut run.sections, a, &mut s, [points[i - 1], p]) { flush(&mut run, out); }
             }
             run.open_left = left;
             run.sections.push(s);
@@ -176,17 +177,24 @@ impl Site<'_> {
         let (open, wall) = if sign > 0. { (left, right) } else { (right, left) };
         inputs.terrain.at(open)?;
         inputs.terrain.at(wall)?;
-        let (z, open_z, wall_z) = (h(p), h(open), h(wall));
-        // The solid side may stand on a high cut bank. The open side
-        // needs daylight and neither side may drop to a road below.
-        if (open_z - z).abs() > 1.5 || wall_z < z - 1.5 || wall_z > z + self.headroom - 0.5 { return None; }
+        let z = h(p);
         let half = self.road.width / 2.;
         let floor = [-half, -half / 2., 0., half / 2., half].map(|d| h(p + normal * d));
         let ceiling = floor.into_iter().fold(z, f64::max) + self.headroom;
-        if [2., 4.].iter().all(|d| scene.ground.floor(open + normal * (sign * d)) > ceiling - 1.5) { return None; }
+        let s = ShelterSection { station, open, wall, open_z: h(open), wall_z: h(wall), ceiling };
+        if !self.seated(s, z) { return None; }
         if self.conflict(inputs, p, normal, open, wall, z) { return None; }
         if scene.roads.sites.iter().any(|s| s.road == self.i && (s.station - station).abs() < 5.) { return None; }
-        Some((sign > 0., ShelterSection { station, open, wall, open_z, wall_z, ceiling }))
+        Some((sign > 0., s))
+    }
+
+    /// The wall may stand on a high bank. The open side needs daylight
+    /// and neither side may drop to a road below, even between stations.
+    fn seated(&self, s: ShelterSection, z: f64) -> bool {
+        let outward = (s.open - s.wall).normalize_or_zero();
+        (s.open_z - z).abs() <= 1.5 && s.wall_z >= z - 1.5 && s.wall_z <= z + self.headroom - 0.5
+            && s.wall_z <= s.ceiling - 0.5
+            && [2., 4.].into_iter().any(|d| self.scene.ground.floor(s.open + outward * d) <= s.ceiling - 1.5)
     }
 
     /// Leave intersections open. A lower road can pass beneath a bridge.
@@ -251,42 +259,81 @@ impl Site<'_> {
                 // another sheet, even if both ends happen to be level.
                 let ground = self.scene.ground;
                 for cut in ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, bounds)) {
-                    if cut.rows.edges(bounds).any(|e| (0..4).any(|k| {
-                        let Some((_, t)) = cross([corners[k], corners[(k + 1) % 4]], e) else { return false };
-                        let p = e[0].lerp(e[1], t);
-                        (cut.at(ground, p) - ground.at(p)).abs() > 0.1
-                    })) { return false; }
+                    let step = |p| (cut.at(ground, p) - ground.at(p)).abs() > 0.1;
+                    if cut.rows.edges(bounds).any(|e| geom::ring_contains(&corners, e[0]) && step(e[0])
+                        || (0..4).any(|k| cross([corners[k], corners[(k + 1) % 4]], e)
+                            .is_some_and(|(_, t)| step(e[0].lerp(e[1], t))))) { return false; }
                 }
             }
         }
         true
     }
 
+    /// On a signed road even a crest between two stations must fit. The
+    /// highest point of each ground triangle lies at one of its corners.
+    fn crest(&self, a: ShelterSection, b: ShelterSection, line: [P; 2]) -> f64 {
+        let [p, q] = line;
+        let [u, v] = [a, b].map(|s| {
+            let d = (s.open - s.wall).normalize_or_zero() * (self.road.width / 2.);
+            if (q - p).perp_dot(d) > 0. { d } else { -d }
+        });
+        let ground = self.scene.ground;
+        let mut high = f64::NEG_INFINITY;
+        for triangle in [[p - u, q - v, q + v], [q + v, p + u, p - u]] {
+            ground.cut(triangle, |piece| {
+                for &point in piece { high = high.max(ground.floor(point)); }
+            });
+        }
+        high
+    }
+
     /// Between crossings of the three families of terrain grid lines
     /// each base is straight. Carry the roof across them without kinks.
-    fn follow(&self, sections: &mut Vec<ShelterSection>, a: ShelterSection, b: ShelterSection) {
-        if self.outline.is_some() { return; }
+    fn follow(&self, sections: &mut Vec<ShelterSection>, mut a: ShelterSection, b: &mut ShelterSection, line: [P; 2]) -> bool {
+        if self.outline.is_some() { return true; }
         let ground = self.scene.ground;
+        let mut ceiling = b.ceiling;
+        if let Some(height) = self.signed {
+            let low = self.crest(a, *b, line) + height + 0.05;
+            if low > a.ceiling.min(ceiling) + 1.5 { return false; }
+            a.ceiling = a.ceiling.max(low);
+            ceiling = ceiling.max(low);
+        }
+        // A break in the centreline height matters to the support test
+        // but only a break under a footing needs another mesh section.
         let mut cuts = vec![];
-        for edge in [[a.open, b.open], [a.wall, b.wall]] {
+        for (edge, split) in [([a.open, b.open], true), ([a.wall, b.wall], true), (line, false)] {
             let [p, q] = edge.map(|p| (p - ground.origin) / ground.step);
             for axis in [P::X, P::Y, P::ONE] {
                 let (s, t) = (p.dot(axis), q.dot(axis));
                 for k in s.min(t).ceil() as i64..=s.max(t).floor() as i64 {
                     let f = (k as f64 - s) / (t - s);
-                    if f > 1e-6 && f < 1. - 1e-6 { cuts.push(f); }
+                    if f > 1e-6 && f < 1. - 1e-6 { cuts.push((f, split)); }
                 }
             }
         }
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
-        for f in cuts {
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let start = sections.len();
+        let mut last = 0.;
+        for (f, split) in cuts {
+            if f - last < 1e-6 { continue; }
             let (open, wall) = (a.open.lerp(b.open, f), a.wall.lerp(b.wall, f));
-            sections.push(ShelterSection {
+            let s = ShelterSection {
                 station: a.station + f * (b.station - a.station),
                 open, wall, open_z: ground.floor(open), wall_z: ground.floor(wall),
-                ceiling: a.ceiling + f * (b.ceiling - a.ceiling),
-            });
+                ceiling: a.ceiling + f * (ceiling - a.ceiling),
+            };
+            if !self.seated(s, ground.floor(line[0].lerp(line[1], f))) {
+                sections.truncate(start);
+                return false;
+            }
+            if split {
+                sections.push(s);
+                last = f;
+            }
         }
+        sections[start - 1] = a;
+        b.ceiling = ceiling;
+        true
     }
 }

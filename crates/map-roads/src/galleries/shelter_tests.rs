@@ -117,6 +117,43 @@ fn ground_supports_follow_each_triangle_and_stop_at_a_drop() {
 }
 
 #[test]
+fn a_crest_between_stations_clears_the_sign_and_a_low_footing_breaks_the_wall() {
+    let tags = format!("{OPEN} width=7.5 shoulder=both maxheight=5.6");
+    // Odd number of spans. Neither end of the central one sees the crest.
+    let (inputs, roads, mut ground) = site(&[(&tags, -59, 59, 0)], 0.);
+    for i in 0..ground.heights.len() {
+        if ground.node(i).x.abs() < 0.1 { ground.heights[i] += 1.4; }
+    }
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [run] = g.shelters() else { panic!("a continuous signed roof") };
+    let top = run.sections.iter().find(|s| s.open.x.abs() < 1e-5).unwrap();
+    assert!(top.ceiling >= ground.floor(P::ZERO) + 5.6);
+    for i in 0..ground.heights.len() {
+        let p = ground.node(i);
+        ground.heights[i] = if p.distance(-P::Y * ground.step) < 0.1 { 398.2 } else { 400. };
+    }
+    let g = Galleries::new(&inputs, &roads, &ground);
+    let [a, b] = g.shelters() else { panic!("keep the wall off the low corner") };
+    assert!(a.sections.last().unwrap().wall.x < -1. && b.sections[0].wall.x > 1.);
+}
+
+#[test]
+fn even_a_small_patch_wholly_inside_a_support_interrupts_the_wall() {
+    let tags = format!("{OPEN} width=7.5 shoulder=both");
+    for lowered in [false, true] {
+        let (inputs, mut roads, mut ground) = site(&[(&tags, -59, 59, 0)], 0.);
+        let patch = Polygon::rectangle([P::new(0.5, -6.59), P::new(0.9, -6.41)]);
+        if lowered {
+            let low = (0..ground.heights.len()).map(|i| (i, 392.)).collect();
+            ground.cuts.push(map_core::Cut::new(0, patch.into(), low));
+        } else { roads.asphalt.0.push(patch); }
+        let g = Galleries::new(&inputs, &roads, &ground);
+        let [a, b] = g.shelters() else { panic!("leave the patch free") };
+        assert!(a.sections.last().unwrap().wall.x < 0.5 && b.sections[0].wall.x > 0.9);
+    }
+}
+
+#[test]
 fn merged_asphalt_does_not_put_columns_in_the_next_carriageway() {
     let (inputs, roads, ground) = site(&[(OPEN, -60, 60, 0), ("", 60, -60, 8)], 0.);
     assert!(Galleries::new(&inputs, &roads, &ground).shelters().is_empty());
