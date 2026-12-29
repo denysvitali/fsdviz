@@ -13,9 +13,10 @@ enum Opening {
 }
 
 fn opening(inputs: &Inputs, road: &Road) -> Option<Opening> {
-    if road.structure != Structure::Tunnel { return None; }
+
     let features = &inputs.features;
     let f = &features[features.binary_search_by_key(&road.id, |f| f.id).ok()?];
+    if f.is("location", "underground") { return None; }
     // Some galleries use tunnel=yes with the explicit open side. A
     // negative layer, covered=yes or a name on its own says nothing.
     let gallery = f.is("tunnel", "avalanche_protector");
@@ -29,6 +30,39 @@ fn opening(inputs: &Inputs, road: &Road) -> Option<Opening> {
     // The tags refer to the OSM way, before the graph turned one-way roads.
     let reverse = tags::section(&f.tags, inputs.country)?.reverse;
     Some(Opening::Mapped(if reverse { -side } else { side }))
+}
+
+/// A gallery can continue over a local street on a bridge. A mapped
+/// opening describes the roof. Require the opposite carriageway to be a
+/// matching bridge crossing the very same street before raising the road.
+pub(crate) fn bridges(inputs: &Inputs, roads: &mut [Road]) {
+    fn crosses(a: &Road, b: &Road) -> bool {
+        a.line.windows(2).any(|u| b.line.windows(2).any(|v| cross([u[0], u[1]], [v[0], v[1]]).is_some()))
+    }
+    let mut changes = vec![];
+    for (i, road) in roads.iter().enumerate() {
+        if !road.oneway || !matches!(road.class.as_str(), "motorway" | "trunk")
+            || !matches!(road.structure, Structure::Ground | Structure::Tunnel)
+            || !matches!(opening(inputs, road), Some(Opening::Mapped(_))) { continue; }
+        let m = inputs.frame.metre(road.line[0]);
+        if geom::length(&road.line) > 60. * m { continue; }
+        let last = |r: &Road| r.line[r.line.len() - 1];
+        let along = (last(road) - road.line[0]).normalize_or_zero();
+        for peer in roads.iter().filter(|r| r.structure == Structure::Bridge && r.oneway && r.class == road.class) {
+            let opposite = (last(peer) - peer.line[0]).normalize_or_zero();
+            if along.dot(opposite) > -0.97 || road.line[0].distance(last(peer)) > 22. * m
+                || last(road).distance(peer.line[0]) > 22. * m { continue; }
+            if roads.iter().any(|r| r.structure == Structure::Ground && r.class != road.class
+                && r.layer < peer.layer && crosses(road, r) && crosses(peer, r)) {
+                changes.push((i, peer.layer));
+                break;
+            }
+        }
+    }
+    for (i, layer) in changes {
+        roads[i].structure = Structure::Bridge;
+        roads[i].layer = layer;
+    }
 }
 
 /// A deck's first road identifies it within its unit. Only index decks

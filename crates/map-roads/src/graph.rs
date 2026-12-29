@@ -152,6 +152,7 @@ pub fn build(inputs: &Inputs) -> Network {
         net.refresh_arms(net.roads.len() - 1);
         assumed.push(!cut.walks_known);
     }
+    crate::galleries::bridges(inputs, &mut net.roads);
     crossovers(inputs, &mut net);
     recesses(inputs, &mut net);
     bores(&mut net, &known);

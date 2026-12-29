@@ -1807,3 +1807,30 @@ fn a_named_viaduct_and_the_nearest_lane_count_agree_across_a_long_tunnel() {
     });
     assert_eq!(lanes, [(2, 2), (2, 2)]);
 }
+
+#[test]
+fn only_a_roofed_carriageway_paired_with_a_bridge_crossing_the_same_street_is_raised() {
+    for (open, other, crosses, expected) in [
+        ("avalanche_protector:left=open", true, true, Structure::Bridge),
+        ("avalanche_protector:left=open", false, true, Structure::Tunnel),
+        ("avalanche_protector:left=open", true, false, Structure::Tunnel),
+        ("", true, true, Structure::Tunnel),
+        ("avalanche_protector:left=open location=underground", true, true, Structure::Tunnel),
+    ] {
+        let mut place = Place::new(|p| 400. + ((p.x.abs() - 3.) * 0.75).clamp(0., 6.));
+        place.way("highway=motorway lanes=2", &[[-120., 0.], [-10., 0.]])
+            .way(&format!("highway=motorway lanes=2 tunnel=yes layer=-1 name=Roof {open}"), &[[-10., 0.], [10., 0.]])
+            .way("highway=motorway lanes=2", &[[10., 0.], [120., 0.]])
+            .way("highway=tertiary", &[[0., -125.], [0., if crosses { 125. } else { 6. }]]);
+        if other {
+            place.way("highway=motorway lanes=2 bridge=yes layer=1", &[[10., 13.], [-10., 13.]]);
+        }
+        let (roads, ground) = place.build();
+        let roof = named(&roads, "Roof")[0];
+        assert_eq!(roof.structure, expected, "tags={open} bridge={other} crosses={crosses}");
+        if expected == Structure::Bridge {
+            assert_eq!(roof.layer, 1);
+            assert!(geom::value(&roof.line, &roof.heights, P::ZERO) - ground.floor(P::ZERO) > 4.7);
+        }
+    }
+}
