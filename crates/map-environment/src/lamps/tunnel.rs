@@ -31,19 +31,28 @@ pub(super) fn build(site: &Site, out: &mut Vec<Prop>) {
 /// know the same local centre line, but perhaps neither knows both portals.
 /// Fit whole spacings between grid lines well inside the input margin.
 fn grid(line: &[P], step: f64) -> (Vec<f64>, Vec<f64>) {
-    let mut cuts = vec![0.];
+    let mut crossings = vec![];
     let mut stations = vec![0.];
     for (i, w) in line.windows(2).enumerate() {
         let len = w[0].distance(w[1]);
         let (from, to) = (w[0] / step, w[1] / step);
         for (a, b) in [(from.x, to.x), (from.y, to.y)] {
             for k in a.min(b).floor() as i32 + 1..=a.max(b).floor() as i32 {
-                cuts.push(stations[i] + len * ((f64::from(k) - a) / (b - a)));
+                crossings.push(stations[i] + len * ((f64::from(k) - a) / (b - a)));
             }
         }
         stations.push(stations[i] + len);
     }
-    cuts.push(stations[line.len() - 1]);
+    // Clipping a grid corner can leave a span too short for even one lamp.
+    // Take the middle of nearby crossings, the same in either direction.
+    crossings.sort_unstable_by(f64::total_cmp);
+    let last = stations[line.len() - 1];
+    let mut cuts = vec![0.];
+    for group in crossings.chunk_by(|a, b| b - a < step / 3.) {
+        let s = (group[0] + group[group.len() - 1]) / 2.;
+        if s.min(last - s) >= step / 3. { cuts.push(s); }
+    }
+    cuts.push(last);
     (stations, cuts)
 }
 

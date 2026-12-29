@@ -49,6 +49,19 @@ fn a_motorway_lights_the_same_centre_line_through_short_and_reversed_ways() {
 }
 
 #[test]
+fn a_diagonal_bore_keeps_its_pitch_past_grid_corners() {
+    let mut inputs = town();
+    let at = |x| P::new(x, x + 2.5);
+    bore(&mut inputs, "motorway", at(-450.), at(450.), None);
+    let row = lamps(&inputs, 0.);
+    assert!(row.len() > 120, "{} lights", row.len());
+    for w in row.windows(2) {
+        let gap = w[0].at.distance(w[1].at);
+        assert!((7. ..9.).contains(&gap), "{gap} m at {:?}", w[0].at);
+    }
+}
+
+#[test]
 fn each_direction_has_one_row_and_short_underpasses_have_none() {
     let mut inputs = town();
     bore(&mut inputs, "motorway", P::new(-650., -8.), P::new(650., -8.), None);
