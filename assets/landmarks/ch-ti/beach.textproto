@@ -1,0 +1,84 @@
+# Seasonal furniture on the Lido beach. Metres east and north of the site centre.
+props { obj: "shared/cabana.obj" surface: SAND
+  at { x: -19.89 y: 2.25 degrees: 13.0 }
+  at { x: -14.30 y: 4.64 degrees: 9.5 }
+  at { x: -8.02 y: 4.22 degrees: 9.5 }
+}
+props { obj: "shared/sunshade.obj" surface: SAND
+  at { x: -29.40 y: -18.82 degrees: 2.0 }
+  at { x: -38.40 y: -13.42 degrees: 35.0 scale: 0.99 }
+  at { x: -25.40 y: -12.72 degrees: -4.0 scale: 0.98 }
+  at { x: -24.20 y: -5.62 degrees: 4.0 scale: 1.02 }
+  at { x: 3.60 y: 2.58 degrees: 17.0 scale: 1.04 }
+  at { x: 15.30 y: 10.98 degrees: 2.0 }
+  at { x: 21.00 y: 15.58 degrees: 43.0 scale: 1.02 }
+  at { x: 26.20 y: 16.08 degrees: -5.0 scale: 1.03 }
+  at { x: 41.30 y: 23.31 degrees: 22.0 }
+  at { x: 46.60 y: 26.46 degrees: 43.0 scale: 1.01 }
+  at { x: 55.10 y: 27.38 degrees: 39.0 scale: 0.94 }
+  at { x: 40.96 y: 32.22 degrees: 21.0 scale: 0.95 }
+  at { x: -46.06 y: -2.22 degrees: 13.0 scale: 0.98 }
+  at { x: -34.40 y: 1.58 degrees: 24.0 scale: 1.01 }
+  at { x: -25.23 y: 5.63 degrees: 41.0 scale: 0.97 }
+  at { x: 26.60 y: 21.72 degrees: -17.0 scale: 1.02 }
+}
+props { obj: "shared/sunshade.obj" surface: SAND
+  paint { source: 0x08a796 rgb: 0xe58d82 }
+  at { x: -33.40 y: -21.42 degrees: 53.0 scale: 0.98 }
+  at { x: -20.15 y: -5.52 degrees: 28.0 scale: 0.98 }
+  at { x: -6.15 y: -2.42 degrees: 36.0 scale: 1.04 }
+  at { x: 33.80 y: 18.82 degrees: 5.0 scale: 0.98 }
+  at { x: 21.30 y: 25.67 degrees: 28.0 scale: 1.03 }
+  at { x: 50.72 y: 34.58 degrees: 28.0 scale: 0.96 }
+  at { x: -41.40 y: -7.42 degrees: 15.0 scale: 1.05 }
+}
+props { obj: "shared/sunshade.obj" surface: SAND
+  paint { source: 0x08a796 rgb: 0xe0ab43 }
+  at { x: -13.70 y: -7.22 degrees: 21.0 scale: 1.02 }
+  at { x: -41.56 y: 2.48 degrees: 43.0 }
+  at { x: 30.60 y: 28.58 degrees: -2.0 }
+}
+props { obj: "shared/sunbed.obj" surface: SAND
+  at { x: -29.86 y: -19.69 degrees: 17.9 }
+  at { x: -38.76 y: -14.41 degrees: 34.8 }
+  at { x: -37.34 y: -13.41 degrees: 51.0 }
+  at { x: -26.07 y: -13.41 degrees: 2.6 }
+  at { x: -24.40 y: -13.07 degrees: 22.9 }
+  at { x: -24.79 y: -6.59 degrees: 5.3 }
+  at { x: 3.03 y: 1.63 degrees: 10.8 }
+  at { x: 4.67 y: 2.21 degrees: 31.4 }
+  at { x: 14.77 y: 10.01 degrees: 20.3 }
+  at { x: 20.57 y: 14.58 degrees: 22.5 }
+  at { x: 25.58 y: 15.31 degrees: -1.8 }
+  at { x: 40.55 y: 22.58 degrees: 3.6 }
+  at { x: 46.04 y: 25.53 degrees: 14.2 }
+  at { x: 47.60 y: 26.17 degrees: 31.7 }
+  at { x: 54.44 y: 26.62 degrees: -0.6 }
+  at { x: 40.29 y: 31.55 degrees: -10.9 }
+  at { x: -46.63 y: -2.94 degrees: 11.7 }
+  at { x: -34.94 y: 0.73 degrees: -0.2 }
+  at { x: -33.41 y: 1.44 degrees: 36.4 }
+  at { x: -25.63 y: 4.68 degrees: 20.4 }
+  at { x: 25.87 y: 20.94 degrees: -8.8 }
+  at { x: 27.48 y: 21.21 degrees: 23.0 }
+}
+props { obj: "shared/sunbed.obj" surface: SAND
+  paint { source: 0x08a796 rgb: 0xe58d82 }
+  at { x: -33.69 y: -22.49 degrees: 29.0 }
+  at { x: -20.46 y: -6.53 degrees: 27.9 }
+  at { x: -6.48 y: -3.35 degrees: 30.7 }
+  at { x: -5.15 y: -2.30 degrees: 48.0 }
+  at { x: 33.32 y: 17.97 degrees: 15.4 }
+  at { x: 20.69 y: 24.96 degrees: 13.7 }
+  at { x: 50.02 y: 33.77 degrees: 4.3 }
+  at { x: -42.15 y: -8.15 degrees: 6.6 }
+  at { x: -40.45 y: -7.79 degrees: 14.5 }
+}
+props { obj: "shared/sunbed.obj" surface: SAND
+  paint { source: 0x08a796 rgb: 0xe0ab43 }
+  at { x: -14.09 y: -8.12 degrees: 23.5 }
+  at { x: -12.79 y: -7.26 degrees: 30.5 }
+  at { x: -42.00 y: 1.69 degrees: 29.1 }
+  at { x: -40.66 y: 2.44 degrees: 40.3 }
+  at { x: 29.86 y: 28.09 degrees: -9.7 }
+}

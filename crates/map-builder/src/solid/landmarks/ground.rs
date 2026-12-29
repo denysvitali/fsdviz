@@ -34,7 +34,7 @@ impl Grounds {
             let mut models = site.furniture().into_iter();
             let furniture = g.furniture.iter().map(|f| f.model()).zip(&mut models).collect();
             Some(Enclosure { name: &site.poi.name, area: area.clone(), centre: site.centre(&inputs.frame),
-                groups: &g.props, props: models.collect(), furniture })
+                groups: site.groups(), props: models.collect(), furniture })
         }).collect())
     }
 
@@ -268,7 +268,8 @@ mod tests {
                 evidence: Evidence::Mapped, tags: Default::default() }];
             let grounds = Grounds::place(&inputs);
             let placed = &grounds.0[0];
-            assert_eq!(placed.props.len(), g.props.len());
+            assert_eq!(placed.props.len(), site.groups().len());
+            assert_eq!(placed.props.is_empty(), site.poi.layout.is_empty());
             assert_eq!(placed.furniture.len(), g.furniture.len());
             for f in &g.furniture {
                 assert!(grounds.replacement(f.model(), c).is_some());

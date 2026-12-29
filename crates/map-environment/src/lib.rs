@@ -27,7 +27,7 @@ pub use street::is_noise_screen;
 
 use crowd::Crowd;
 use index::{Blocks, Segments};
-use map_core::{Environment, Frame, Ground, Inputs, Paint, Polygon, Prop, Road, Roads, Shape, Structure, P};
+use map_core::{Environment, Frame, Ground, Id, Inputs, Paint, Polygon, Prop, Road, Roads, Shape, Structure, P};
 
 /// Between anything upright and the asphalt.
 const CLEAR: f64 = 0.62;
@@ -36,19 +36,25 @@ const CLEAR: f64 = 0.62;
 /// are whole or cut a little beyond its edge.
 /// Shapes the ground at the water's edge.
 pub fn build(inputs: &Inputs, roads: &Roads, ground: &mut Ground) -> Environment {
-    compile(inputs, roads, ground, 0., &[])
+    build_with_paint(inputs, roads, ground, &[])
 }
 
 /// As [`build`], with lane paint available to match the trim of toll
 /// canopies to repeated colour markings on the approach.
 pub fn build_with_paint(inputs: &Inputs, roads: &Roads, ground: &mut Ground, paint: &[Paint]) -> Environment {
-    compile(inputs, roads, ground, 0., paint)
+    build_with_anchors(inputs, roads, ground, paint, &[])
 }
 
-fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, paint: &[Paint]) -> Environment {
+/// Keep these building outlines in the margin too. A neighbouring building
+/// can own objects in this unit even when none of its walls crosses the edge.
+pub fn build_with_anchors(inputs: &Inputs, roads: &Roads, ground: &mut Ground, paint: &[Paint], anchors: &[Id]) -> Environment {
+    compile(inputs, roads, ground, 0., paint, anchors)
+}
+
+fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, paint: &[Paint], anchors: &[Id]) -> Environment {
     let frame = &inputs.frame;
     let asphalt = Segments::of(frame, &roads.asphalt);
-    let (buildings, mut notes) = buildings::build(inputs, roads, ground, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
+    let (buildings, mut notes) = buildings::build(inputs, roads, ground, &asphalt, &Blocks::new(frame, &roads.asphalt), reach, anchors);
     let (water, shore) = land::water(inputs, ground);
     edges::banks(inputs, &shore, &asphalt, ground);
     let land = land::land(inputs, roads);

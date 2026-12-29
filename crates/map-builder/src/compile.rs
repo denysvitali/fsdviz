@@ -67,7 +67,8 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
     let t_roads = lap();
     let markings = map_markings::build(inputs, &roads);
     let t_paint = lap();
-    let mut environment = map_environment::build_with_paint(inputs, &roads, &mut ground, &markings.paint);
+    let anchors = crate::solid::landmarks::Landmarks::anchors(&inputs.frame);
+    let mut environment = map_environment::build_with_anchors(inputs, &roads, &mut ground, &markings.paint, &anchors);
     let t_env = lap();
     // A barrier node lies in a lane, the cabin beside it. Count the
     // source id just once even though the cabin consists of several solids.

@@ -11,7 +11,7 @@ const STEEL: Paint = (Metal, 0xc3cbcc, Plain);
 
 struct Basin {
     index: usize,
-    name: &'static str,
+    site: &'static Site,
     pool: &'static catalog::Pool,
     shape: Option<catalog::Shape>,
     props: Vec<obj::Geometry>,
@@ -123,7 +123,7 @@ impl Pools {
             super::plant(&mut environment.props, &pool.planting, centre, d, *foot);
             found.push(Basin {
                 course: pool.lanes.and_then(|l| Course::fit(&p.rings[0], l)),
-                index, name: &site.poi.name, pool, shape: (!pool.shape.is_empty()).then(|| site.shape(&pool.shape)),
+                index, site, pool, shape: (!pool.shape.is_empty()).then(|| site.shape(&pool.shape)),
                 props: site.furniture(), deck: Layer::deck(deck, pool.deck_rgb, &basin.0[0].rings[0], *foot + pool.rim_height.unwrap_or(0.16), pool.deck_finish()),
             });
         }
@@ -131,7 +131,7 @@ impl Pools {
     }
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().map(|b| b.name)
+        self.0.iter().map(|b| b.site.poi.name.as_str())
     }
 
     pub fn tint(&self, index: usize) -> u32 {
@@ -179,7 +179,7 @@ impl Pools {
             let (centre, along, half) = axes(ring);
             let part = local.part(centre);
             let mut m = Model { meshes, local, centre, along, part, height: None, foot: *foot };
-            m.furnish(&b.pool.props, &b.props, None);
+            m.furnish(b.site.groups(), &b.props, None);
             if !local.owns(centre) { continue; }
             let rim = b.pool.rim_height.unwrap_or(0.16);
             m.coping(basin, b.pool.rim_width.unwrap_or(0.55), rim);

@@ -1,0 +1,41 @@
+# Olympic pool. Metres in the basin frame from the water surface.
+props { obj: "shared/starting-grid.obj" at { x: -24.96 } }
+props { obj: "shared/pool-ladder.obj"
+  at { x: -21.8 y: 12.25 degrees: 90 }
+  at { x: 21.8 y: 12.25 degrees: 90 }
+  at { x: -21.8 y: -12.25 degrees: -90 }
+  at { x: 21.8 y: -12.25 degrees: -90 }
+}
+props { obj: "shared/slab-bench.obj" surface: PAVING
+  at { x: -22.5 y: 16.38 degrees: 180 }
+  at { x: -12.6 y: 16.38 degrees: 180 }
+  at { x: -9.3 y: 16.38 degrees: 180 }
+  at { x: -6 y: 16.38 degrees: 180 }
+  at { x: -2.7 y: 16.38 degrees: 180 }
+  at { x: 2.7 y: 16.38 degrees: 180 }
+  at { x: 6 y: 16.38 degrees: 180 }
+  at { x: 9.3 y: 16.38 degrees: 180 }
+  at { x: 12.6 y: 16.38 degrees: 180 }
+  at { x: 19.2 y: 16.38 degrees: 180 }
+  at { x: 22.5 y: 16.38 degrees: 180 }
+}
+# Three 16.4 m mast heads in the scan. Western grass-side
+# position inferred from the pool panorama and the opposite bank.
+props { obj: "shared/floodlight.obj"
+  at { x: -15.54 y: -17.56 }
+  at { x: 15.65 y: -17.43 }
+  at { x: -15.54 y: 17.01 degrees: 180 }
+  at { x: 15.64 y: 17.01 degrees: 180 }
+}
+props {
+  obj: "ch-ti/planter.obj"
+  at { x: -5.8 y: -21.7 z: 3.32 }
+  at { x: 0 y: -21.7 z: 3.32 degrees: 70 }
+  at { x: 5.8 y: -21.7 z: 3.32 degrees: 145 }
+}
+props {
+  obj: "ch-ti/lifeguard.obj"
+  at { x: -17.5 y: 14.86 degrees: 180 }
+  at { x: 17.6 y: 14.87 degrees: 180 }
+  at { x: 17.1 y: -15.35 }
+}

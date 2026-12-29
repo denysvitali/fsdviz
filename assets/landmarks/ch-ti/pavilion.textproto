@@ -1,0 +1,54 @@
+# Via Lido pavilion. Metres east, north and up from the building origin.
+props { obj: "ch-ti/entry-ramp.obj"
+  at { x: -0.125 y: -0.019 z: 0.000 degrees: 8.48 }
+}
+props { obj: "ch-ti/flower-box.obj"
+  at { x: -1.143 y: 16.411 z: -0.061 degrees: 98.48 }
+  at { x: -1.327 y: 17.647 z: -0.061 degrees: 98.48 }
+  at { x: -1.513 y: 18.893 z: -0.061 degrees: 98.48 }
+  at { x: -1.697 y: 20.130 z: -0.061 degrees: 98.48 }
+  at { x: -3.944 y: 15.993 z: -0.061 degrees: 98.48 }
+  at { x: -4.128 y: 17.230 z: -0.061 degrees: 98.48 }
+  at { x: -4.314 y: 18.476 z: -0.061 degrees: 98.48 }
+  at { x: -4.498 y: 19.712 z: -0.061 degrees: 98.48 }
+  at { x: -7.619 y: 13.039 z: -0.105 degrees: 8.48 scale: 1.240 }
+  at { x: 3.235 y: 14.657 z: -0.105 degrees: 8.48 scale: 1.240 }
+}
+props { obj: "ch-ti/fan-palm.obj"
+  at { x: -3.928 y: 14.930 z: 0.010 degrees: -9.52 scale: 1.185 }
+  at { x: -0.848 y: 15.389 z: 0.010 degrees: 26.48 scale: 1.185 }
+  at { x: -7.479 y: -14.637 z: 0.053 degrees: -8.52 scale: 1.510 }
+  at { x: 11.174 y: -11.856 z: 0.053 degrees: 25.48 scale: 1.510 }
+}
+props { obj: "shared/table-tennis.obj" surface: LAND
+  at { x: 14.308 y: 0.665 degrees: 3.5 }
+  at { x: 17.721 y: 0.665 degrees: 3.5 }
+  at { x: 21.237 y: 0.665 degrees: 3.5 }
+}
+props { obj: "ch-ti/terrace.obj"
+  at { x: -0.125 y: -0.019 z: 0.000 degrees: 8.48 }
+}
+props { obj: "ch-ti/parasol.obj"
+  at { x: -7.732 y: -16.743 z: 0.053 degrees: 12.48 scale: 0.940 }
+  at { x: 0.503 y: -19.893 z: 0.053 degrees: 10.88 scale: 1.050 }
+  at { x: 8.052 y: -18.262 z: 0.053 degrees: 10.38 scale: 1.004 }
+  at { x: 14.252 y: -14.036 z: 0.053 degrees: 1.48 scale: 0.893 }
+}
+props { obj: "ch-ti/cafe-table.obj"
+  at { x: -8.967 y: -18.139 z: 0.054 degrees: 25.48 scale: 0.916 }
+  at { x: -6.029 y: -17.743 z: 0.054 degrees: 2.48 scale: 0.898 }
+  at { x: -9.282 y: -15.584 z: 0.054 degrees: 27.48 scale: 0.890 }
+  at { x: -6.566 y: -15.228 z: 0.054 degrees: -2.52 scale: 0.980 }
+  at { x: -0.733 y: -21.289 z: 0.054 degrees: 25.48 scale: 0.939 }
+  at { x: 2.205 y: -20.893 z: 0.054 degrees: 2.48 scale: 0.953 }
+  at { x: -1.048 y: -18.734 z: 0.054 degrees: 27.48 scale: 0.936 }
+  at { x: 1.668 y: -18.378 z: 0.054 degrees: -2.52 scale: 0.916 }
+  at { x: 6.816 y: -19.658 z: 0.054 degrees: 25.48 scale: 0.958 }
+  at { x: 9.754 y: -19.262 z: 0.054 degrees: 2.48 scale: 0.939 }
+  at { x: 6.501 y: -17.103 z: 0.054 degrees: 27.48 scale: 0.964 }
+  at { x: 9.217 y: -16.747 z: 0.054 degrees: -2.52 scale: 0.949 }
+  at { x: 13.016 y: -15.431 z: 0.054 degrees: 25.48 scale: 0.971 }
+  at { x: 15.954 y: -15.036 z: 0.054 degrees: 2.48 scale: 0.923 }
+  at { x: 12.701 y: -12.877 z: 0.054 degrees: 27.48 scale: 0.889 }
+  at { x: 15.417 y: -12.520 z: 0.054 degrees: -2.52 scale: 0.888 }
+}

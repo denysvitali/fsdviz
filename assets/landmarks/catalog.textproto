@@ -30,153 +30,17 @@ poi {
     ceiling_lamp { x: -2.127 y: 13.409 z: 3.54 degrees: -8.48 }
     ceiling_lamp { x: -1.619 y: 10.005 z: 3.54 degrees: -8.48 }
     ceiling_lamp { x: -1.111 y: 6.600 z: 3.54 degrees: -8.48 }
-    props { obj: "ch-ti/entry-ramp.obj"
-      at { x: -0.125 y: -0.019 z: 0.000 degrees: 8.48 }
-    }
-    props { obj: "ch-ti/flower-box.obj"
-      at { x: -1.143 y: 16.411 z: -0.061 degrees: 98.48 }
-      at { x: -1.327 y: 17.647 z: -0.061 degrees: 98.48 }
-      at { x: -1.513 y: 18.893 z: -0.061 degrees: 98.48 }
-      at { x: -1.697 y: 20.130 z: -0.061 degrees: 98.48 }
-      at { x: -3.944 y: 15.993 z: -0.061 degrees: 98.48 }
-      at { x: -4.128 y: 17.230 z: -0.061 degrees: 98.48 }
-      at { x: -4.314 y: 18.476 z: -0.061 degrees: 98.48 }
-      at { x: -4.498 y: 19.712 z: -0.061 degrees: 98.48 }
-      at { x: -7.619 y: 13.039 z: -0.105 degrees: 8.48 scale: 1.240 }
-      at { x: 3.235 y: 14.657 z: -0.105 degrees: 8.48 scale: 1.240 }
-    }
-    props { obj: "ch-ti/fan-palm.obj"
-      at { x: -3.928 y: 14.930 z: 0.010 degrees: -9.52 scale: 1.185 }
-      at { x: -0.848 y: 15.389 z: 0.010 degrees: 26.48 scale: 1.185 }
-      at { x: -7.479 y: -14.637 z: 0.053 degrees: -8.52 scale: 1.510 }
-      at { x: 11.174 y: -11.856 z: 0.053 degrees: 25.48 scale: 1.510 }
-    }
-    props { obj: "shared/table-tennis.obj" surface: LAND
-      at { x: 14.308 y: 0.665 degrees: 3.5 }
-      at { x: 17.721 y: 0.665 degrees: 3.5 }
-      at { x: 21.237 y: 0.665 degrees: 3.5 }
-    }
-    props { obj: "ch-ti/terrace.obj"
-      at { x: -0.125 y: -0.019 z: 0.000 degrees: 8.48 }
-    }
-    props { obj: "ch-ti/parasol.obj"
-      at { x: -7.732 y: -16.743 z: 0.053 degrees: 12.48 scale: 0.940 }
-      at { x: 0.503 y: -19.893 z: 0.053 degrees: 10.88 scale: 1.050 }
-      at { x: 8.052 y: -18.262 z: 0.053 degrees: 10.38 scale: 1.004 }
-      at { x: 14.252 y: -14.036 z: 0.053 degrees: 1.48 scale: 0.893 }
-    }
-    props { obj: "ch-ti/cafe-table.obj"
-      at { x: -8.967 y: -18.139 z: 0.054 degrees: 25.48 scale: 0.916 }
-      at { x: -6.029 y: -17.743 z: 0.054 degrees: 2.48 scale: 0.898 }
-      at { x: -9.282 y: -15.584 z: 0.054 degrees: 27.48 scale: 0.890 }
-      at { x: -6.566 y: -15.228 z: 0.054 degrees: -2.52 scale: 0.980 }
-      at { x: -0.733 y: -21.289 z: 0.054 degrees: 25.48 scale: 0.939 }
-      at { x: 2.205 y: -20.893 z: 0.054 degrees: 2.48 scale: 0.953 }
-      at { x: -1.048 y: -18.734 z: 0.054 degrees: 27.48 scale: 0.936 }
-      at { x: 1.668 y: -18.378 z: 0.054 degrees: -2.52 scale: 0.916 }
-      at { x: 6.816 y: -19.658 z: 0.054 degrees: 25.48 scale: 0.958 }
-      at { x: 9.754 y: -19.262 z: 0.054 degrees: 2.48 scale: 0.939 }
-      at { x: 6.501 y: -17.103 z: 0.054 degrees: 27.48 scale: 0.964 }
-      at { x: 9.217 y: -16.747 z: 0.054 degrees: -2.52 scale: 0.949 }
-      at { x: 13.016 y: -15.431 z: 0.054 degrees: 25.48 scale: 0.971 }
-      at { x: 15.954 y: -15.036 z: 0.054 degrees: 2.48 scale: 0.923 }
-      at { x: 12.701 y: -12.877 z: 0.054 degrees: 27.48 scale: 0.889 }
-      at { x: 15.417 y: -12.520 z: 0.054 degrees: -2.52 scale: 0.888 }
-    }
     planting { model: TREE_PALM height: 6.15 width: 4.35
       at { x: -12.462 y: -19.240 z: 0.057 degrees: 50.48 scale: 1.170 }
       at { x: 18.094 y: -14.325 z: 0.054 degrees: -2.52 scale: 1.210 }
     }
   }
+  layout: "ch-ti/pavilion.textproto"
 }
 poi {
   name: "Lido di Lugano · beach" lat: 46.0047166 lon: 8.9636435 way: 39165395
-  grounds {
-    area: 3172
-    props { obj: "shared/cabana.obj" surface: SAND
-      at { x: -19.89 y: 2.25 degrees: 13.0 }
-      at { x: -14.30 y: 4.64 degrees: 9.5 }
-      at { x: -8.02 y: 4.22 degrees: 9.5 }
-    }
-    props { obj: "shared/sunshade.obj" surface: SAND
-      at { x: -29.40 y: -18.82 degrees: 2.0 }
-      at { x: -38.40 y: -13.42 degrees: 35.0 scale: 0.99 }
-      at { x: -25.40 y: -12.72 degrees: -4.0 scale: 0.98 }
-      at { x: -24.20 y: -5.62 degrees: 4.0 scale: 1.02 }
-      at { x: 3.60 y: 2.58 degrees: 17.0 scale: 1.04 }
-      at { x: 15.30 y: 10.98 degrees: 2.0 }
-      at { x: 21.00 y: 15.58 degrees: 43.0 scale: 1.02 }
-      at { x: 26.20 y: 16.08 degrees: -5.0 scale: 1.03 }
-      at { x: 41.30 y: 23.31 degrees: 22.0 }
-      at { x: 46.60 y: 26.46 degrees: 43.0 scale: 1.01 }
-      at { x: 55.10 y: 27.38 degrees: 39.0 scale: 0.94 }
-      at { x: 40.96 y: 32.22 degrees: 21.0 scale: 0.95 }
-      at { x: -46.06 y: -2.22 degrees: 13.0 scale: 0.98 }
-      at { x: -34.40 y: 1.58 degrees: 24.0 scale: 1.01 }
-      at { x: -25.23 y: 5.63 degrees: 41.0 scale: 0.97 }
-      at { x: 26.60 y: 21.72 degrees: -17.0 scale: 1.02 }
-    }
-    props { obj: "shared/sunshade.obj" surface: SAND
-      paint { source: 0x08a796 rgb: 0xe58d82 }
-      at { x: -33.40 y: -21.42 degrees: 53.0 scale: 0.98 }
-      at { x: -20.15 y: -5.52 degrees: 28.0 scale: 0.98 }
-      at { x: -6.15 y: -2.42 degrees: 36.0 scale: 1.04 }
-      at { x: 33.80 y: 18.82 degrees: 5.0 scale: 0.98 }
-      at { x: 21.30 y: 25.67 degrees: 28.0 scale: 1.03 }
-      at { x: 50.72 y: 34.58 degrees: 28.0 scale: 0.96 }
-      at { x: -41.40 y: -7.42 degrees: 15.0 scale: 1.05 }
-    }
-    props { obj: "shared/sunshade.obj" surface: SAND
-      paint { source: 0x08a796 rgb: 0xe0ab43 }
-      at { x: -13.70 y: -7.22 degrees: 21.0 scale: 1.02 }
-      at { x: -41.56 y: 2.48 degrees: 43.0 }
-      at { x: 30.60 y: 28.58 degrees: -2.0 }
-    }
-    props { obj: "shared/sunbed.obj" surface: SAND
-      at { x: -29.86 y: -19.69 degrees: 17.9 }
-      at { x: -38.76 y: -14.41 degrees: 34.8 }
-      at { x: -37.34 y: -13.41 degrees: 51.0 }
-      at { x: -26.07 y: -13.41 degrees: 2.6 }
-      at { x: -24.40 y: -13.07 degrees: 22.9 }
-      at { x: -24.79 y: -6.59 degrees: 5.3 }
-      at { x: 3.03 y: 1.63 degrees: 10.8 }
-      at { x: 4.67 y: 2.21 degrees: 31.4 }
-      at { x: 14.77 y: 10.01 degrees: 20.3 }
-      at { x: 20.57 y: 14.58 degrees: 22.5 }
-      at { x: 25.58 y: 15.31 degrees: -1.8 }
-      at { x: 40.55 y: 22.58 degrees: 3.6 }
-      at { x: 46.04 y: 25.53 degrees: 14.2 }
-      at { x: 47.60 y: 26.17 degrees: 31.7 }
-      at { x: 54.44 y: 26.62 degrees: -0.6 }
-      at { x: 40.29 y: 31.55 degrees: -10.9 }
-      at { x: -46.63 y: -2.94 degrees: 11.7 }
-      at { x: -34.94 y: 0.73 degrees: -0.2 }
-      at { x: -33.41 y: 1.44 degrees: 36.4 }
-      at { x: -25.63 y: 4.68 degrees: 20.4 }
-      at { x: 25.87 y: 20.94 degrees: -8.8 }
-      at { x: 27.48 y: 21.21 degrees: 23.0 }
-    }
-    props { obj: "shared/sunbed.obj" surface: SAND
-      paint { source: 0x08a796 rgb: 0xe58d82 }
-      at { x: -33.69 y: -22.49 degrees: 29.0 }
-      at { x: -20.46 y: -6.53 degrees: 27.9 }
-      at { x: -6.48 y: -3.35 degrees: 30.7 }
-      at { x: -5.15 y: -2.30 degrees: 48.0 }
-      at { x: 33.32 y: 17.97 degrees: 15.4 }
-      at { x: 20.69 y: 24.96 degrees: 13.7 }
-      at { x: 50.02 y: 33.77 degrees: 4.3 }
-      at { x: -42.15 y: -8.15 degrees: 6.6 }
-      at { x: -40.45 y: -7.79 degrees: 14.5 }
-    }
-    props { obj: "shared/sunbed.obj" surface: SAND
-      paint { source: 0x08a796 rgb: 0xe0ab43 }
-      at { x: -14.09 y: -8.12 degrees: 23.5 }
-      at { x: -12.79 y: -7.26 degrees: 30.5 }
-      at { x: -42.00 y: 1.69 degrees: 29.1 }
-      at { x: -40.66 y: 2.44 degrees: 40.3 }
-      at { x: 29.86 y: 28.09 degrees: -9.7 }
-    }
-  }
+  grounds { area: 3172 }
+  layout: "ch-ti/beach.textproto"
 }
 poi {
   name: "Lugano · courts on Viale Castagnola" lat: 46.00565 lon: 8.963442
@@ -197,11 +61,64 @@ poi {
 }
 poi {
   name: "Lido di Lugano · hangar" lat: 46.00377590 lon: 8.96220135 way: 39165320
-  building { obj: "ch-ti/boathouse.obj" altitude: 274.1 credit: "swissbuildings3d" }
+  building {
+    obj: "ch-ti/boathouse.obj" altitude: 274.1 credit: "swissbuildings3d"
+    walk { rgb: 0x93918a width: 10.8 xy: [-26.6, -48.12, 26.83, -30.18, 39.67, -17.28, 32.05, -9.60] }
+    walk { rgb: 0xa7a49f width: 18.25 xy: [-24.61, -45.82, -16.64, -67.76] }
+    walk { rgb: 0xa4a4a0 width: 18.87 xy: [-9.02, -39.46, 0.81, -62.19] }
+    walk { rgb: 0x989893 width: 14.86 xy: [8.49, -36.79, 16.07, -59.68] }
+  }
+  layout: "ch-ti/boathouse.textproto"
 }
 poi {
   name: "Club Canottieri Lugano" lat: 46.00404189 lon: 8.96277722 way: 1085895072
   building { obj: "ch-ti/clubhouse.obj" altitude: 274 credit: "swissbuildings3d" }
+}
+poi {
+  name: "Circolo Velico · boatyard" lat: 46.00297675 lon: 8.9620904 way: 39165348
+  building {
+    obj: "ch-ti/sailing-club.obj" altitude: 272.48 credit: "swissbuildings3d"
+    walk { rgb: 0xa29f98 width: 19.75 xy: [-10.42, 35.49, 3.52, -18.85, -5.06, -59.46, -2.93, -105.26] }
+    walk { rgb: 0x9f9d97 width: 19.76 xy: [8.52, 39.42, 20.23, -16.22, 13.51, -51.55, 14.65, -103.21] }
+    walk { rgb: 0x95928c width: 13.13 xy: [21.80, 44.75, 28.07, 1.62, 31.82, -50.89] }
+    walk { rgb: 0xaaa79e width: 18.54 xy: [-17.46, -9.44, -15.45, -44.65, -8.48, -102.45] }
+    walk { rgb: 0xa19f99 width: 11.57 xy: [9.57, 24.64, 16.23, -1.14, 8.28, -47.95] }
+    walk { rgb: 0x9d9b96 width: 12.84 xy: [20.72, -38.14, 21.91, -80.26, 25.18, -92.29, 21.19, -102.76] }
+    walk { rgb: 0x939290 width: 8.63 xy: [22.14, 15.43, 30.38, -42.12, 22.36, -52.31] }
+    ceiling_lamp { x: 4.86 y: -32.5 z: 2.82 }
+    ceiling_lamp { x: 13.50 y: -30.08 z: 2.82 }
+  }
+  layout: "ch-ti/boatyard.textproto"
+}
+poi {
+  name: "Circolo Velico Lago di Lugano" lat: 46.0024454 lon: 8.9628748 way: 339011844
+  grounds { area: 11341 }
+  layout: "ch-ti/foce.textproto"
+}
+poi {
+  name: "Cassarate · shipyard" lat: 46.0056526 lon: 8.96522775 way: 370353140
+  building {
+    obj: "ch-ti/shipyard.obj" altitude: 272 credit: "swissbuildings3d"
+    props { obj: "ch-ti/lake-ferry.obj" surface: WATER
+      at { x: -15.07 y: -68.98 degrees: -1.1 }
+    }
+    props { obj: "ch-ti/lake-launch.obj" surface: WATER
+      at { x: -52.44 y: -100.76 degrees: -1.1 }
+    }
+  }
+}
+poi {
+  name: "Cassarate · covered slip" lat: 46.00501495 lon: 8.9646994 way: 1426700804
+  building {
+    obj: "ch-ti/slip.obj" altitude: 272 credit: "swissbuildings3d"
+    ceiling_lamp { x: -4.97 y: -7.30 z: 4.48 }
+    ceiling_lamp { x: 4.59 y: 4.4 z: 4.48 }
+  }
+}
+poi {
+  name: "Cassarate · marina" lat: 46.0051869 lon: 8.9665917 way: 339011843
+  grounds { area: 5210 }
+  layout: "ch-ti/cassarate.textproto"
 }
 poi {
   name: "Lido di Lugano · changing cabins" lat: 46.00498448 lon: 8.96281265 way: 1420101422
@@ -215,55 +132,15 @@ poi {
     apron: [-35,-28,31,18.8] replace_apron_vegetation: true
     lanes { count: 8 width: 2.5 ropes: true rope_rgb: 0xe22b42 end_rgb: 0xe22b42 band: 1.5 outer_rgb: 0xf5f0e6 }
     shape: "ch-ti/stands.textproto"
-    props { obj: "shared/starting-grid.obj" at { x: -24.96 } }
-    props { obj: "shared/pool-ladder.obj"
-      at { x: -21.8 y: 12.25 degrees: 90 }
-      at { x: 21.8 y: 12.25 degrees: 90 }
-      at { x: -21.8 y: -12.25 degrees: -90 }
-      at { x: 21.8 y: -12.25 degrees: -90 }
-    }
-    props { obj: "shared/slab-bench.obj" surface: PAVING
-      at { x: -22.5 y: 16.38 degrees: 180 }
-      at { x: -12.6 y: 16.38 degrees: 180 }
-      at { x: -9.3 y: 16.38 degrees: 180 }
-      at { x: -6 y: 16.38 degrees: 180 }
-      at { x: -2.7 y: 16.38 degrees: 180 }
-      at { x: 2.7 y: 16.38 degrees: 180 }
-      at { x: 6 y: 16.38 degrees: 180 }
-      at { x: 9.3 y: 16.38 degrees: 180 }
-      at { x: 12.6 y: 16.38 degrees: 180 }
-      at { x: 19.2 y: 16.38 degrees: 180 }
-      at { x: 22.5 y: 16.38 degrees: 180 }
-    }
     planting { model: SHRUB height: 1.68 width: 1.74
       at { x: -5.8 y: -21.7 z: 4.93 }
       at { x: 0 y: -21.7 z: 4.93 degrees: 70 }
       at { x: 5.8 y: -21.7 z: 4.93 degrees: 145 }
     }
-    # Three 16.4 m mast heads in the scan. Western grass-side
-    # position inferred from the pool panorama and the opposite bank.
-    props { obj: "shared/floodlight.obj"
-      at { x: -15.54 y: -17.56 }
-      at { x: 15.65 y: -17.43 }
-      at { x: -15.54 y: 17.01 degrees: 180 }
-      at { x: 15.64 y: 17.01 degrees: 180 }
-    }
     lamp { x: -15.54 y: -17.21 z: 16.16 }
     lamp { x: 15.65 y: -17.08 z: 16.16 }
     lamp { x: -15.54 y: 16.66 z: 16.16 degrees: 180 }
     lamp { x: 15.64 y: 16.66 z: 16.16 degrees: 180 }
-    props {
-      obj: "ch-ti/planter.obj"
-      at { x: -5.8 y: -21.7 z: 3.32 }
-      at { x: 0 y: -21.7 z: 3.32 degrees: 70 }
-      at { x: 5.8 y: -21.7 z: 3.32 degrees: 145 }
-    }
-    props {
-      obj: "ch-ti/lifeguard.obj"
-      at { x: -17.5 y: 14.86 degrees: 180 }
-      at { x: 17.6 y: 14.87 degrees: 180 }
-      at { x: 17.1 y: -15.35 }
-    }
     planting { model: TREE_PALM height: 6.15 width: 4.35
       at { x: -23.5 y: 19.5 degrees: 10 scale: 1.1 }
       at { x: -16.5 y: 19.3 degrees: 50 scale: 0.89 }
@@ -275,6 +152,7 @@ poi {
       at { x: 25.5 y: 19.1 degrees: 142 }
     }
   }
+  layout: "ch-ti/olympic.textproto"
 }
 poi {
   name: "Lido di Lugano · teaching" lat: 46.004374 lon: 8.962547 way: 216460335
@@ -299,31 +177,12 @@ poi {
   name: "Lido Comunale Bissone · entrance and café" lat: 45.95145518 lon: 8.96433774 way: 975425302
   building {
     obj: "ch-ti/bissone.obj" altitude: 273.12 paved: true credit: "swissbuildings3d"
-    props { obj: "ch-ti/bissone-cafe.obj" at {} }
-    props { obj: "ch-ti/breakwater.obj" at { x: -53.25 y: 36.10 z: -2.62 } }
-    props { obj: "ch-ti/swimming-area.obj" at { x: -53.25 y: 36.10 z: -2.62 } }
     walk { rgb: 0xe1d4b3 width: 3.02 xy: [-24.26, 9.57, -9.12, 9.24] }
     walk { rgb: 0xe1d4b3 width: 1.95 xy: [-17.34, 9.64, -17.35, 5.38] }
     walk { rgb: 0xe1d4b3 width: 1.64 xy: [-22.55, 9.23, -22.43, -4.56] }
     walk { rgb: 0xbdbcb6 width: 6.42 xy: [4.06, 13.86, 11.25, 14.12, 13.75, 8.35] }
     walk { rgb: 0xbdbcb6 width: 8.18 xy: [5.03, 7.24, 12.91, 8.43, 16.40, -7.48, 17.53, -17.75] }
     walk { rgb: 0xc4b593 width: 1.86 xy: [-16.28, 29.45, -22.09, 35.72, -38.56, 54.23] }
-    props { obj: "ch-ti/paddling.obj" at { x: -17.39 y: 2.16 } }
-    props { obj: "ch-ti/cafe-table.obj"
-      at { x: -15.01 y: 16.38 z: 0.314 degrees: 11 scale: 0.90 }
-      at { x: -12.43 y: 17.33 z: 0.314 degrees: 7 scale: 0.88 }
-      at { x: -14.94 y: 19.28 z: 0.314 degrees: 12 scale: 0.89 }
-      at { x: -13.12 y: 22.03 z: 0.314 degrees: 3 scale: 0.94 }
-      at { x: -9.61 y: 23.40 z: 0.314 degrees: 20 scale: 0.88 }
-      at { x: -11.69 y: 25.61 z: 0.314 degrees: 8 scale: 0.88 }
-      at { x: -9.99 y: 28.10 z: 0.314 degrees: 9 scale: 0.86 }
-      at { x: -8.27 y: 26.01 z: 0.314 degrees: 16 scale: 0.91 }
-    }
-    props { obj: "ch-ti/parasol.obj"
-      at { x: -15.60 y: 18.01 z: 0.315 degrees: 9 scale: 0.704 }
-      at { x: -14.18 y: 22.86 z: 0.314 degrees: 9 scale: 0.706 }
-      at { x: -12.81 y: 27.93 z: 0.314 degrees: 9 scale: 0.72 }
-    }
     planting { model: TREE_BROADLEAF height: 11.8 width: 11.3
       at { x: -18.48 y: -9.05 z: -0.12 }
       at { x: -16.73 y: 31.12 z: -0.05 scale: 0.91 }
@@ -337,6 +196,7 @@ poi {
     ceiling_lamp { x: -10.85 y: 15.87 z: 2.89 degrees: 270 }
     ceiling_lamp { x: -6.06 y: 26.92 z: 2.89 degrees: 270 }
   }
+  layout: "ch-ti/bissone.textproto"
 }
 poi {
   name: "Lido Comunale Bissone · swimming" lat: 45.951780 lon: 8.963651 way: 102491296
@@ -348,32 +208,13 @@ poi {
       13.14, 10.76, -18.92, 10.76
     ]
     lanes { count: 7 }
-    props { obj: "ch-ti/race-start.obj" at { x: 16.94 } }
-    props { obj: "shared/pool-ladder.obj"
-      at { x: 15.64 y: 9.04 degrees: 90 }
-      at { x: 15.64 y: -9.04 degrees: -90 }
-      at { x: -12.63 y: 9.04 degrees: 90 }
-      at { x: -10.19 y: -9.04 degrees: -90 }
-    }
-    props { obj: "ch-ti/lifeguard.obj" at { x: -15.38 y: -10.89 degrees: -88 } }
-    props { obj: "shared/sail-flag.obj"
-      at { x: -17.9 y: 12.7 degrees: 74 }
-      at { x: -10.02 y: -15.32 degrees: 98 }
-      at { x: 1.21 y: -14.33 degrees: 66 }
-      at { x: 16.29 y: -15.24 degrees: 85 }
-      at { x: 11.95 y: 12.81 degrees: 106 }
-    }
-    props { obj: "shared/planter.obj"
-      at { x: -3.32 y: -12.83 }
-      at { x: 6.46 y: -12.87 }
-      at { x: 11.96 y: -12.84 }
-    }
     planting { model: SHRUB height: 1.87 width: 0.97
       at { x: -3.32 y: -12.83 z: 0.37 }
       at { x: 6.46 y: -12.87 z: 0.37 scale: 0.94 }
       at { x: 11.96 y: -12.84 z: 0.37 scale: 1.12 }
     }
   }
+  layout: "ch-ti/bissone-pool.textproto"
 }
 poi {
   name: "Lido Comunale Bissone · teaching" lat: 45.952010 lon: 8.963627 way: 102491297

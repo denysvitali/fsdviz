@@ -1,0 +1,20 @@
+# Bissone café and waterfront. Metres east, north and up from the building origin.
+props { obj: "ch-ti/bissone-cafe.obj" at {} }
+props { obj: "ch-ti/breakwater.obj" at { x: -53.25 y: 36.10 z: -2.62 } }
+props { obj: "ch-ti/swimming-area.obj" at { x: -53.25 y: 36.10 z: -2.62 } }
+props { obj: "ch-ti/paddling.obj" at { x: -17.39 y: 2.16 } }
+props { obj: "ch-ti/cafe-table.obj"
+  at { x: -15.01 y: 16.38 z: 0.314 degrees: 11 scale: 0.90 }
+  at { x: -12.43 y: 17.33 z: 0.314 degrees: 7 scale: 0.88 }
+  at { x: -14.94 y: 19.28 z: 0.314 degrees: 12 scale: 0.89 }
+  at { x: -13.12 y: 22.03 z: 0.314 degrees: 3 scale: 0.94 }
+  at { x: -9.61 y: 23.40 z: 0.314 degrees: 20 scale: 0.88 }
+  at { x: -11.69 y: 25.61 z: 0.314 degrees: 8 scale: 0.88 }
+  at { x: -9.99 y: 28.10 z: 0.314 degrees: 9 scale: 0.86 }
+  at { x: -8.27 y: 26.01 z: 0.314 degrees: 16 scale: 0.91 }
+}
+props { obj: "ch-ti/parasol.obj"
+  at { x: -15.60 y: 18.01 z: 0.315 degrees: 9 scale: 0.704 }
+  at { x: -14.18 y: 22.86 z: 0.314 degrees: 9 scale: 0.706 }
+  at { x: -12.81 y: 27.93 z: 0.314 degrees: 9 scale: 0.72 }
+}

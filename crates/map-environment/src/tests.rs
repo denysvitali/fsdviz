@@ -39,7 +39,7 @@ fn roads(inputs: &Inputs) -> Roads {
 fn build_town(inputs: &Inputs, reach: f64) -> (Roads, Environment) {
     let roads = roads(inputs);
     let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
-    let env = compile(inputs, &roads, &mut ground, reach, &[]);
+    let env = compile(inputs, &roads, &mut ground, reach, &[], &[]);
     (roads, env)
 }
 
@@ -74,6 +74,20 @@ fn add(inputs: &mut Inputs, id: u64, tags: &[(&str, &str)], geometry: Geometry) 
 
 fn area(x: f64, y: f64, w: f64, d: f64) -> Geometry {
     Geometry::Area(Polygon::rectangle([P::new(x, y), P::new(x + w, y + d)]))
+}
+
+#[test]
+fn a_selected_building_can_anchor_objects_across_the_unit_edge() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let x = inputs.frame.side / 2. + 15.;
+    for (i, y) in [(1, 30.), (2, -30.)] {
+        add(&mut inputs, i, &[("building", "yes")], area(x, y, 10., 10.));
+    }
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let anchor = Id::new(Kind::OsmWay, 2);
+    let env = build_with_anchors(&inputs, &Roads::default(), &mut ground, &[], &[anchor]);
+    assert_eq!(env.buildings.iter().map(|b| b.id).collect::<Vec<_>>(), [anchor]);
 }
 
 #[test]

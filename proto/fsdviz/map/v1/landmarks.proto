@@ -29,6 +29,9 @@ message Poi {
     Pitch pitch = 8;
     Grounds grounds = 9;
   }
+  // Optional Layout textproto, loaded near the site. Use this or inline
+  // props on a building or pool. A pitch has its own shape.
+  string layout = 10;
 }
 
 // Reuse mapped locations and headings within one surveyed site.
@@ -40,9 +43,14 @@ message Grounds {
   }
   double area = 1;
   repeated Furniture furniture = 2;
+  reserved 3;
+  reserved "props";
+}
 
-  // Metres east and north of the POI. Every group needs a surface.
-  repeated Instances props = 3;
+// Uses the same axes as inline props. Grounds use metres east and north
+// from the POI and require a surface for every group.
+message Layout {
+  repeated Instances props = 1;
 }
 
 message Building {

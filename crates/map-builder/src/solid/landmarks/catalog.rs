@@ -33,6 +33,7 @@ pub struct Site {
     pub poi: Poi,
     pub parts: Vec<Id>,
     data: OnceLock<String>,
+    layout: OnceLock<Layout>,
     props: OnceLock<BTreeMap<String, String>>,
 }
 
@@ -75,7 +76,8 @@ fn valid_props(groups: &[Instances], plants: &[Planting]) -> bool {
         let mut seen = std::collections::BTreeSet::new();
         use super::Material;
         !g.obj.is_empty() && placements(&g.at)
-            && matches!(g.surface(), Material::Unspecified | Material::Land | Material::Sand | Material::Gravel | Material::Grass | Material::Paving | Material::Asphalt)
+            && matches!(g.surface(), Material::Unspecified | Material::Land | Material::Sand | Material::Gravel
+                | Material::Grass | Material::Paving | Material::Asphalt | Material::Water)
             && g.paint.iter().all(|p| seen.insert(p.source) && (1..=0xffffff).contains(&p.source) && (1..=0xffffff).contains(&p.rgb))
     })
         && plants.iter().all(|g| matches!(g.model(), Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub)
@@ -98,7 +100,7 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 building::Anchor::GroundHeight(h) => (0.1..=250.).contains(&h),
                 building::Anchor::Canopy(c) => c.height > c.clearance && c.clearance > 0. && c.min_area < c.max_area,
             })
-                && valid_props(&b.props, &b.planting)
+                && (poi.layout.is_empty() || b.props.is_empty()) && valid_props(&b.props, &b.planting)
                 && b.walk.iter().all(|w| (0.05..=20.).contains(&w.width) && w.rgb.is_none_or(|rgb| (1..=0xffffff).contains(&rgb))
                     && w.xy.len() >= 4 && w.xy.len() % 2 == 0 && w.xy.iter().all(|v| v.abs() <= 125.)
                     && w.xy.windows(4).step_by(2).all(|edge| edge[..2] != edge[2..]))
@@ -117,21 +119,19 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 && p.rim_height.is_none_or(|v| (0.02..=0.50).contains(&v))
                 && (p.deck_finish == 0 || (p.deck_finish() == map_format::proto::Finish::Herringbone && p.deck_material() != super::Material::Gravel))
                 && p.valid_apron() && (!p.replace_apron_vegetation || !p.apron.is_empty())
-                && valid_props(&p.props, &p.planting) && p.lamp.iter().all(|l| l.valid(20.))
+                && (poi.layout.is_empty() || p.props.is_empty()) && valid_props(&p.props, &p.planting) && p.lamp.iter().all(|l| l.valid(20.))
                 && (1..=0xffffff).contains(&p.rgb) && p.lanes.is_none_or(|l| (1..=20).contains(&l.count)
                     && (!l.ropes || ((1..=0xffffff).contains(&l.rope_rgb) && (1..=0xffffff).contains(&l.end_rgb)
                         && l.outer_rgb <= 0xffffff && (l.band == 0. || (0.2..=10.).contains(&l.band))))
                     && ((l.width == 0. && l.edge_inset.is_none()) || (1.8..=3.2).contains(&l.width))
                     && l.edge_inset.is_none_or(|d| (0. ..=5.).contains(&d))),
-            Some(poi::Feature::Pitch(p)) => !p.sport.is_empty() && !p.shape.is_empty()
+            Some(poi::Feature::Pitch(p)) => poi.layout.is_empty() && !p.sport.is_empty() && !p.shape.is_empty()
                 && (1. ..=200.).contains(&p.length) && (1. ..=p.length).contains(&p.width),
             Some(poi::Feature::Grounds(g)) => {
                 use map_core::Model;
                 let mut seen = std::collections::BTreeSet::new();
-                use map_core::Material;
                 parts.len() == 1 && g.area.is_finite() && g.area > 0.
-                    && (!g.props.is_empty() || !g.furniture.is_empty())
-                    && valid_props(&g.props, &[]) && g.props.iter().all(|p| p.surface() != Material::Unspecified)
+                    && (!poi.layout.is_empty() || !g.furniture.is_empty())
                     && g.furniture.iter().all(|f| seen.insert(f.model) && !f.obj.is_empty()
                         && matches!(f.model(), Model::Bench | Model::CafeTable | Model::CafeSet
                             | Model::WasteBasket | Model::BicycleRack | Model::Bicycle))
@@ -140,7 +140,7 @@ pub static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
         };
         assert!(valid && !poi.name.is_empty() && poi.lat.abs() < 86. && poi.lon.abs() <= 180.
             && !parts.is_empty() && parts.iter().all(|&id| ids.insert(id)), "invalid or duplicate POI {}", poi.name);
-        Site { poi, parts, data: OnceLock::new(), props: OnceLock::new() }
+        Site { poi, parts, data: OnceLock::new(), layout: OnceLock::new(), props: OnceLock::new() }
     }).collect();
     Library { sites, credits: catalog.credit }
 });
@@ -161,18 +161,34 @@ impl Site {
         })
     }
 
+    fn external_layout(&self) -> Option<&Layout> {
+        let file = &self.poi.layout;
+        if file.is_empty() { return None; }
+        Some(self.layout.get_or_init(|| {
+            let layout: Layout = parse("Layout", file, &read(file));
+            let grounds = matches!(self.poi.feature, Some(poi::Feature::Grounds(_)));
+            assert!(!layout.props.is_empty() && valid_props(&layout.props, &[])
+                && (!grounds || layout.props.iter().all(|p| p.surface() != super::Material::Unspecified)),
+                "invalid placements in {file}");
+            layout
+        }))
+    }
+
+    pub fn groups(&self) -> &[Instances] {
+        if let Some(layout) = self.external_layout() { return &layout.props; }
+        match &self.poi.feature {
+            Some(poi::Feature::Building(b)) => &b.props,
+            Some(poi::Feature::Pool(p)) => &p.props,
+            _ => &[],
+        }
+    }
+
     fn models(&self) -> Vec<(&str, &[Repaint])> {
         let mut files = vec![];
-        let groups = match self.poi.feature.as_ref().unwrap() {
-            poi::Feature::Building(b) => &b.props,
-            poi::Feature::Pool(p) => &p.props,
-            poi::Feature::Pitch(_) => return files,
-            poi::Feature::Grounds(g) => {
-                files.extend(g.furniture.iter().map(|p| (p.obj.as_str(), [].as_slice())));
-                &g.props
-            }
-        };
-        files.extend(groups.iter().map(|g| (g.obj.as_str(), g.paint.as_slice())));
+        if let Some(poi::Feature::Grounds(g)) = &self.poi.feature {
+            files.extend(g.furniture.iter().map(|p| (p.obj.as_str(), [].as_slice())));
+        }
+        files.extend(self.groups().iter().map(|g| (g.obj.as_str(), g.paint.as_slice())));
         files
     }
 
@@ -227,6 +243,7 @@ pub fn digest(frame: &Frame, key: &mut Sha256) {
     for site in LIBRARY.sites.iter().filter(|s| s.nearby(frame)) {
         key.update(site.poi.encode_length_delimited_to_vec());
         key.update(Sha256::digest(site.data()));
+        if let Some(layout) = site.external_layout() { key.update(layout.encode_length_delimited_to_vec()); }
         for data in site.props().values() { key.update(Sha256::digest(data)); }
     }
 }

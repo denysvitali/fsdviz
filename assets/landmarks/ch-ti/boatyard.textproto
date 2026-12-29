@@ -1,0 +1,109 @@
+# Foce. Quay layout interpreted from SWISSIMAGE 2024 © swisstopo.
+# Terrace measured from the building, other objects seated on the finished apron.
+props { obj: "ch-ti/portobello.obj"
+  at { x: 4.20 y: -36.90 degrees: 15.5 }
+}
+props { obj: "ch-ti/cafe-table.obj"
+  at { x: 5.34 y: -34.47 z: 0.116 degrees: 10.6 scale: 0.93 }
+  at { x: 4.38 y: -30.99 z: 0.116 degrees: 1.7 scale: 0.93 }
+  at { x: 8.27 y: -33.66 z: 0.116 degrees: 30.1 scale: 0.93 }
+  at { x: 7.31 y: -30.18 z: 0.116 degrees: 4.7 scale: 0.93 }
+  at { x: 11.29 y: -32.82 z: 0.116 degrees: 6.2 scale: 0.93 }
+  at { x: 10.33 y: -29.34 z: 0.116 degrees: 2.3 scale: 0.93 }
+  at { x: 14.18 y: -32.02 z: 0.116 degrees: 43.6 scale: 0.93 }
+  at { x: 13.22 y: -28.54 z: 0.116 degrees: 28.0 scale: 0.93 }
+}
+props { obj: "ch-ti/cafe-table.obj" surface: PAVING
+  at { x: 4.87 y: -38.84 degrees: 2.0 scale: 0.89 }
+  at { x: 8.18 y: -37.93 degrees: 22.8 scale: 0.89 }
+  at { x: 11.48 y: -37.01 degrees: 28.6 scale: 0.89 }
+  at { x: 14.94 y: -36.05 degrees: 39.9 scale: 0.89 }
+  at { x: 17.97 y: -35.22 degrees: 44.5 scale: 0.89 }
+}
+props { obj: "ch-ti/parasol.obj" surface: PAVING
+  paint { source: 0xece9df rgb: 0xb0222a }
+  paint { source: 0xeee5d5 rgb: 0xc8332d }
+  paint { source: 0xf4f0e5 rgb: 0xbd3928 }
+  at { x: 4.87 y: -38.84 degrees: 77.1 scale: 0.58 }
+  at { x: 14.94 y: -36.05 degrees: 30.9 scale: 0.58 }
+}
+props { obj: "shared/planter.obj" surface: PAVING
+  at { x: 3.97 y: -36.82 degrees: 15.4 scale: 0.81 }
+  at { x: 10.31 y: -35.07 degrees: 15.4 scale: 0.81 }
+  at { x: 16.56 y: -33.34 degrees: 15.4 scale: 0.81 }
+}
+props { obj: "shared/dinghy.obj" surface: PAVING
+  paint { source: 0xc7cdd4 rgb: 0xdcdeda }
+  at { x: -3.22 y: -45.62 degrees: 11.8 scale: 0.96 }
+  at { x: 3.91 y: -52.14 degrees: 9.6 scale: 0.95 }
+  at { x: 5.75 y: -51.92 degrees: 8.6 scale: 0.90 }
+  at { x: 7.35 y: -51.60 degrees: 9.9 scale: 0.91 }
+  at { x: 14.84 y: -50.10 degrees: 8.6 scale: 0.87 }
+  at { x: 0.90 y: -60.83 degrees: 10.2 scale: 0.89 }
+  at { x: 4.68 y: -59.94 degrees: 12.8 scale: 0.90 }
+  at { x: -1.26 y: -67.07 degrees: 8.5 scale: 0.89 }
+  at { x: 3.40 y: -66.33 degrees: 10.6 scale: 0.89 }
+  at { x: 5.44 y: -65.89 degrees: 10.7 scale: 0.93 }
+  at { x: 9.51 y: -73.94 degrees: 4.3 scale: 0.99 }
+  at { x: 19.17 y: -57.13 degrees: 99.5 scale: 0.85 }
+  at { x: 18.95 y: -55.31 degrees: 96.1 scale: 0.85 }
+  at { x: 18.55 y: -53.51 degrees: 97.8 scale: 0.89 }
+  at { x: 18.24 y: -50.06 degrees: 99.3 scale: 0.83 }
+  at { x: 17.89 y: -19.30 degrees: 12.5 scale: 0.90 }
+  at { x: 19.86 y: -18.71 degrees: 13.6 scale: 0.90 }
+  at { x: 23.84 y: -17.69 degrees: 12.2 scale: 0.92 }
+  at { x: 15.81 y: -3.25 degrees: 11.9 scale: 0.90 }
+  at { x: 17.78 y: -2.86 degrees: 10.2 scale: 0.94 }
+  at { x: 19.71 y: -2.34 degrees: 13.1 scale: 0.91 }
+  at { x: 16.13 y: 4.51 degrees: 14.0 scale: 1.00 }
+  at { x: 20.26 y: 5.64 degrees: 16.3 scale: 1.00 }
+  at { x: 22.32 y: 6.03 degrees: 13.2 scale: 0.98 }
+}
+props { obj: "shared/dinghy.obj" surface: PAVING
+  paint { source: 0xc7cdd4 rgb: 0xb3b9bd }
+  at { x: -1.15 y: -45.21 degrees: 11.5 scale: 1.01 }
+  at { x: 12.88 y: -50.50 degrees: 9.0 scale: 0.87 }
+  at { x: -1.16 y: -61.18 degrees: 10.8 scale: 0.90 }
+  at { x: 10.50 y: -58.75 degrees: 10.4 scale: 0.95 }
+  at { x: 11.39 y: -73.61 degrees: 5.2 scale: 0.98 }
+  at { x: 13.41 y: -73.52 degrees: 6.2 scale: 1.03 }
+  at { x: 14.86 y: -83.71 degrees: 13.0 scale: 0.87 }
+  at { x: 18.40 y: -51.72 degrees: 96.0 scale: 0.85 }
+  at { x: 25.85 y: -17.24 degrees: 15.0 scale: 0.91 }
+  at { x: 12.09 y: 3.39 degrees: 16.2 scale: 1.03 }
+  at { x: 18.12 y: 5.07 degrees: 12.9 scale: 0.99 }
+  at { x: 14.59 y: 23.28 degrees: 11.8 scale: 1.00 }
+  at { x: 16.75 y: 23.72 degrees: 11.2 scale: 1.07 }
+}
+props { obj: "shared/dinghy.obj" surface: PAVING
+  paint { source: 0xc7cdd4 rgb: 0x697c9b }
+  at { x: -7.19 y: -46.43 degrees: 9.9 scale: 1.05 }
+  at { x: 9.16 y: -51.28 degrees: 8.4 scale: 0.94 }
+  at { x: 1.34 y: -53.18 degrees: 11.4 scale: 0.89 }
+  at { x: 8.68 y: -59.24 degrees: 9.4 scale: 0.93 }
+  at { x: 1.19 y: -66.71 degrees: 11.0 scale: 0.91 }
+  at { x: 9.90 y: -65.18 degrees: 11.4 scale: 0.93 }
+  at { x: 5.23 y: -74.36 degrees: 7.9 scale: 0.98 }
+  at { x: 7.45 y: -74.05 degrees: 5.9 scale: 0.94 }
+  at { x: 12.90 y: -84.23 degrees: 11.6 scale: 0.93 }
+  at { x: 21.64 y: -1.94 degrees: 14.2 scale: 0.90 }
+  at { x: 23.67 y: -1.66 degrees: 10.7 scale: 0.95 }
+}
+props { obj: "shared/dinghy.obj" surface: PAVING
+  paint { source: 0xc7cdd4 rgb: 0x4668a4 }
+  at { x: -5.19 y: -46.00 degrees: 12.2 scale: 1.04 }
+  at { x: 1.12 y: -44.69 degrees: 11.3 scale: 0.99 }
+  at { x: 2.98 y: -44.31 degrees: 10.9 scale: 0.98 }
+  at { x: 11.05 y: -50.90 degrees: 8.5 scale: 0.91 }
+  at { x: 2.70 y: -60.39 degrees: 9.6 scale: 0.92 }
+  at { x: 6.57 y: -59.68 degrees: 12.6 scale: 0.94 }
+  at { x: 7.64 y: -65.53 degrees: 8.6 scale: 0.90 }
+  at { x: 6.60 y: -85.62 degrees: 11.3 scale: 0.86 }
+  at { x: 8.51 y: -85.03 degrees: 12.8 scale: 0.93 }
+  at { x: 10.67 y: -84.54 degrees: 10.7 scale: 0.94 }
+  at { x: 21.90 y: -18.18 degrees: 13.7 scale: 0.97 }
+  at { x: 27.83 y: -16.66 degrees: 14.5 scale: 0.94 }
+  at { x: 14.24 y: 4.11 degrees: 16.7 scale: 0.98 }
+  at { x: 12.46 y: 22.76 degrees: 10.7 scale: 1.08 }
+  at { x: 19.03 y: 24.27 degrees: 12.6 scale: 1.02 }
+}

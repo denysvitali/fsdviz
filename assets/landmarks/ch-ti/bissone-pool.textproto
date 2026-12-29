@@ -1,0 +1,21 @@
+# Bissone main basin. Metres in the basin frame from the water surface.
+props { obj: "ch-ti/race-start.obj" at { x: 16.94 } }
+props { obj: "shared/pool-ladder.obj"
+  at { x: 15.64 y: 9.04 degrees: 90 }
+  at { x: 15.64 y: -9.04 degrees: -90 }
+  at { x: -12.63 y: 9.04 degrees: 90 }
+  at { x: -10.19 y: -9.04 degrees: -90 }
+}
+props { obj: "ch-ti/lifeguard.obj" at { x: -15.38 y: -10.89 degrees: -88 } }
+props { obj: "shared/sail-flag.obj"
+  at { x: -17.9 y: 12.7 degrees: 74 }
+  at { x: -10.02 y: -15.32 degrees: 98 }
+  at { x: 1.21 y: -14.33 degrees: 66 }
+  at { x: 16.29 y: -15.24 degrees: 85 }
+  at { x: 11.95 y: 12.81 degrees: 106 }
+}
+props { obj: "shared/planter.obj"
+  at { x: -3.32 y: -12.83 }
+  at { x: 6.46 y: -12.87 }
+  at { x: 11.96 y: -12.84 }
+}

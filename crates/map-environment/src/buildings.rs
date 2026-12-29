@@ -57,7 +57,7 @@ impl Volume {
     }
 }
 
-pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, asphalt: &Segments, blocks: &Blocks, reach: f64) -> (Vec<Building>, Vec<Note>) {
+pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, asphalt: &Segments, blocks: &Blocks, reach: f64, anchors: &[Id]) -> (Vec<Building>, Vec<Note>) {
     let half = P::splat(inputs.frame.side / 2. + reach);
     let mut volumes = volumes(inputs);
     register(inputs, &mut volumes);
@@ -73,7 +73,7 @@ pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, asphalt: &Segments
     let passages = passages(inputs, roads);
     let (mut out, mut notes) = (vec![], vec![]);
     for (i, v) in volumes.iter().enumerate() {
-        if !overlaps(v.polygon.bounds(), [-half, half]) { continue; }
+        if !overlaps(v.polygon.bounds(), [-half, half]) && !anchors.contains(&v.id) { continue; }
         let area = heights[i].1;
         let mut near: Vec<f64> = known.within(v.polygon.centroid(), 70.).map(|(_, j)| heights[j as usize])
             .filter(|h| h.2 == heights[i].2 && (area / 3.5..area * 3.5).contains(&h.1)).map(|h| h.0).collect();
@@ -584,7 +584,7 @@ mod tests {
         let inputs = Inputs { features, ..fixture::town() };
         let (edges, blocks) = (Segments::of(&inputs.frame, &asphalt), Blocks::new(&inputs.frame, &asphalt));
         let ground = Ground::new(&inputs.frame, &inputs.terrain);
-        build(&inputs, &Roads { asphalt, ..Default::default() }, &ground, &edges, &blocks, 0.).0
+        build(&inputs, &Roads { asphalt, ..Default::default() }, &ground, &edges, &blocks, 0., &[]).0
     }
 
     #[test]

@@ -81,6 +81,17 @@ fn fixtures(local: &Local, lamps: &[catalog::CeilingLamp], centre: P, along: P, 
 }
 
 impl Landmarks {
+    /// A surface placement samples the receiving unit's mesh. Retain its
+    /// parent for the usual footprint checks even on the far side of a seam.
+    pub fn anchors(frame: &Frame) -> Vec<Id> {
+        buildings().filter(|(site, _)| {
+            if !site.nearby(frame) { return false; }
+            let centre = site.centre(frame);
+            site.groups().iter().filter(|g| g.surface != 0).flat_map(|g| &g.at)
+                .any(|at| (centre + P::new(at.x, at.y)).abs().max_element() <= frame.side / 2.)
+        }).flat_map(|(site, _)| site.parts.iter().copied()).collect()
+    }
+
     pub fn sources(units: &[TileId]) -> impl Iterator<Item = proto::Source> + '_ {
         LIBRARY.credits.iter().filter(|c| buildings().any(|(s, b)| b.credit == c.id
             && units.contains(&TileId::containing(s.poi.lat.to_radians(), s.poi.lon.to_radians(), UNIT))))
@@ -177,7 +188,7 @@ impl Landmarks {
 
     pub fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, buildings: &[Building]) {
         for l in &self.0 {
-            if !local.owns(l.centre) && !l.building.props.iter().any(|g| g.surface != 0) { continue; }
+            if !local.owns(l.centre) && !l.site.groups().iter().any(|g| g.surface != 0) { continue; }
             let foot = l.foot(surface, buildings);
             let height = match l.building.anchor {
                 Some(Anchor::GroundHeight(h)) => Some(h),
@@ -185,7 +196,7 @@ impl Landmarks {
             };
             let mut model = Model { meshes, height, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot };
             if local.owns(l.centre) { l.geometry.draw(&mut model); }
-            model.furnish(&l.building.props, &l.props, None);
+            model.furnish(l.site.groups(), &l.props, None);
         }
     }
 }
@@ -300,6 +311,33 @@ mod tests {
     use map_core::{Ground, Polygon, Terrain};
     use std::collections::BTreeSet;
 
+    #[test]
+    fn a_floating_prop_belongs_to_its_water_tile_and_follows_the_waterline() {
+        let tile = map_core::fixture::town().frame.tile;
+        let area = Polygon::rectangle([P::splat(-6.), P::splat(6.)]);
+        let surface = Material::Water as i32;
+        let group = catalog::Instances {
+            surface,
+            // The second point is on dry land and the third is beyond the site.
+            at: [(3., 0.), (3., 5.), (8., -4.)].map(|(x, y)| catalog::Placement { x, y, z: 0.25, ..Default::default() }).into(),
+            ..Default::default()
+        };
+        let model = obj::Geometry::read("v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl wall_ffffff\nf 1 2 3").unwrap();
+        for west in [-20., 0.] {
+            let bounds = [P::new(west, -10.), P::new(west + 20., 10.)];
+            let local = Local { tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+            let mut meshes = Meshes::new();
+            // Let the water overlap the tile edge. The site origin lies in the western tile.
+            let water = [P::new(-15., -8.), P::new(15., -8.), P::new(0., 4.)];
+            mesh(&mut meshes, Material::Water).face(water.map(|p| local.at(p, 405.5)), 0);
+            Model { meshes: &mut meshes, local: &local, part: 0, centre: -P::X, along: P::X, foot: 420., height: None }
+                .furnish(std::slice::from_ref(&group), std::slice::from_ref(&model), Some(&area));
+            let wall = meshes.remove(&(Material::Wall as i32)).unwrap_or_default().finish();
+            assert_eq!(wall.indices.len(), if west < 0. { 0 } else { 3 });
+            assert!(wall.vertices.iter().all(|v| v.at[2] == 5750));
+        }
+    }
+
     fn footprints(site: &Site, centre: P) -> Vec<Building> {
         let [lo, hi] = obj::Geometry::read(site.data()).unwrap().bounds();
         let polygon = match &site.poi.feature {
@@ -324,6 +362,14 @@ mod tests {
             let ground = Ground::new(&frame, &Terrain::default());
             let surface = Surface { ground: &ground, stride: 1 };
             let centre = frame.project(lat, lon);
+            // Each unit that samples a surface must be able to fit the
+            // parent before it can draw the object, including remote parts.
+            for at in site.groups().iter().filter(|g| g.surface != 0).flat_map(|g| &g.at) {
+                let (lat, lon) = frame.unproject(centre + P::new(at.x, at.y));
+                let owner = Frame::new(TileId::containing(lat.to_radians(), lon.to_radians(), UNIT));
+                let anchors = Landmarks::anchors(&owner);
+                assert!(site.parts.iter().all(|id| anchors.contains(id)), "missing anchor for {}", site.poi.name);
+            }
             let mut buildings = footprints(site, centre);
             for b in &buildings { assert!(ids.insert(b.id), "duplicate at {}", site.poi.name.as_str()); }
             let placed = Landmarks::place(&frame, &mut buildings);
