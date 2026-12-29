@@ -180,12 +180,16 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     // Centimetres.
     let grain = if part > 0 { 10. } else { 1. };
     let looks = Run { rgb: b.wall_rgb, ..Default::default() };
-    walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
-    let rings = if parking && part == 0 && planes.len() == 1 {
-        garages::walls(walls, local, surface, around, b, [floor, eaves]);
-        &[][..]
-    } else { b.polygon.rings.as_slice() };
+    // Decks fill the wall to the eaves. Keep any mapped gables above.
+    let decks = parking && part == 0;
+    if decks {
+        garages::walls(walls, local, surface, around, b, [floor, foot + b.min_height, eaves]);
+    } else {
+        walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
+    }
+    let rings = if decks && planes.len() == 1 { &[][..] } else { b.polygon.rings.as_slice() };
     for ring in rings {
+        let floor = if decks { eaves } else { floor };
         let mut along = 0.;
         for i in 0..ring.len() {
             let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);

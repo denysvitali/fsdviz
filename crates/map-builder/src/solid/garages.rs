@@ -37,6 +37,14 @@ impl Door {
         doors
     }
 
+    /// Recess the threshold along the direction of approach. A narrow
+    /// strip in front of a well can only carry a flush shadow.
+    fn reveal(&self, home: &Shape, [a, b]: [P; 2]) -> Option<[P; 4]> {
+        let step = self.into * 3.;
+        let corners = [a, b, b + step, a + step];
+        (self.faces([a, b]) && fits(home, corners)).then_some(corners)
+    }
+
     fn faces(&self, [a, b]: [P; 2]) -> bool {
         let wall = b - a;
         let v = (a + b) / 2. - self.at;
@@ -201,18 +209,31 @@ impl Front<'_> {
         }
     }
 
+    fn entrance(&mut self, home: &Shape, ring: &[P], i: usize, door: &Door) -> f64 {
+        let n = ring.len();
+        let segment = |j| [ring[j % n], ring[(j + 1) % n]];
+        let (foot, head) = (door.floor.max(self.bottom), door.floor + 2.4);
+        self.face(segment(i), self.bottom, foot, self.colour);
+        if let Some(corners @ [a, b, c, d]) = door.reveal(home, segment(i)) {
+            self.ledge(&corners, foot, true);
+            self.ledge(&corners, head, false);
+            self.face([d, c], foot, head, SHADOW);
+            // A rounded driveway end has several facets. Only close
+            // the two outside jambs so the whole mouth stays open.
+            if door.reveal(home, segment(i + n - 1)).is_none() { self.face([a, d], foot, head, SOFFIT); }
+            if door.reveal(home, segment(i + 1)).is_none() { self.face([c, b], foot, head, SOFFIT); }
+        } else {
+            self.face(segment(i), foot, head, SHADOW);
+        }
+        head
+    }
+
     fn ring(&mut self, home: &Shape, ring: &[P], ramps: &[Ramp], doors: &[Door], base: f64, levels: u32) {
         let (bottom, top, colour) = (self.bottom, self.top, self.colour);
         for (i, &a) in ring.iter().enumerate() {
             let ends = [a, ring[(i + 1) % ring.len()]];
-            let mut low = bottom;
             let door = doors.iter().find(|d| d.faces(ends));
-            if let Some(d) = door {
-                let foot = d.floor.max(bottom);
-                low = d.floor + 2.4;
-                self.face(ends, bottom, foot, colour);
-                self.face(ends, foot, low, SHADOW);
-            }
+            let mut low = door.map_or(bottom, |d| self.entrance(home, ring, i, d));
             if levels == 0 || a.distance(ends[1]) < 0.75 {
                 self.face(ends, low, top, colour);
                 continue;
@@ -247,9 +268,8 @@ impl Front<'_> {
 
 /// The close mesh only. Short facets around curves keep the same bands
 /// without paying for posts and reveals on every little edge.
-pub(super) fn walls(out: &mut Builder, local: &Local, surface: &Surface, around: &Around, building: &Building, [bottom, top]: [f64; 2]) {
+pub(super) fn walls(out: &mut Builder, local: &Local, surface: &Surface, around: &Around, building: &Building, [bottom, base, top]: [f64; 3]) {
     let home = Shape::from(building.polygon.clone());
-    let base = top - (building.height - building.min_height);
     let levels = building.levels.min(((top - base) / 2.3) as u32).min(16);
     let mut front = Front { out, local, bottom, top, colour: building.wall_rgb };
     let doors = Door::entrances(around, surface, &home, [bottom, top]);
@@ -277,14 +297,17 @@ mod tests {
         scene(b, part, fixture::town())
     }
 
+    fn local(inputs: &Inputs) -> Local {
+        let bounds = [P::ZERO, P::splat(655.36)];
+        Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] }
+    }
+
     fn scene(b: &Building, part: u32, mut inputs: Inputs) -> Meshes {
         inputs.terrain.heights.fill(400.);
         let ground = Ground::new(&inputs.frame, &inputs.terrain);
         let surface = Surface { ground: &ground, stride: 1 };
-        let bounds = [P::ZERO, P::splat(655.36)];
-        let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
         let mut meshes = Meshes::new();
-        building(&mut meshes, &local, &surface, &Around::new(&inputs, &[], [&Shape::default(); 2]), b, part);
+        building(&mut meshes, &local(&inputs), &surface, &Around::new(&inputs, &[], [&Shape::default(); 2]), b, part);
         assert!(!meshes.contains_key(&(Material::Facade as i32)));
         meshes
     }
@@ -312,6 +335,19 @@ mod tests {
         assert!(t.vertices.iter().any(|v| 65536 - v.at[1] == 1135));
         let far = draw(&b, 9);
         assert!(far.into_values().map(Builder::finish).all(|m| m.indices.len() <= 24 && m.runs.iter().all(|r| r.part == 9)));
+    }
+
+    #[test]
+    fn a_gable_starts_above_the_decks_and_keeps_its_ridge() {
+        let b = Building { usage: "parking".into(), ..house(Roof::Gabled) };
+        let mut meshes = draw(&b, 0);
+        let t = meshes.remove(&(Material::Wall as i32)).unwrap().finish();
+        assert!(t.runs.iter().all(|r| r.vertices > 0));
+        let heights: Vec<_> = t.vertices.iter().map(|v| v.at[2]).collect();
+        // The three decks fit below 8 m. The 4 m gable still closes
+        // the ends all the way to the original 12 m ridge.
+        for h in [760, 3427, 6093, 8000, 12000] { assert!(heights.contains(&h)); }
+        assert!(meshes.remove(&(Material::RoofTile as i32)).unwrap().finish().vertices.iter().any(|v| v.at[2] == 12000));
     }
 
     #[test]
@@ -347,9 +383,23 @@ mod tests {
         let opening = doors(&street);
         assert_eq!(opening.len(), 1);
         assert!((opening[0].floor - 405.).abs() < 0.01);
-        assert!(opening[0].faces([P::new(18., 10.6), P::new(22., 10.6)]));
+        let mouth = [P::new(18., 10.6), P::new(22., 10.6)];
+        let [_, _, a, b] = opening[0].reveal(&home, mouth).unwrap();
+        assert_eq!([a, b], [P::new(22., 13.6), P::new(18., 13.6)]);
+        let narrow = Polygon::rectangle([P::splat(10.), P::new(30., 11.)]);
+        assert!(opening[0].reveal(&narrow.into(), mouth).is_none());
         assert!(!opening[0].faces([P::new(18., 10.6), P::new(18., 11.6)]));
         assert!(doors(&empty).is_empty());
+
+        // Two facets around a driveway tip share a single opening.
+        let mut builder = Builder::default();
+        let mut front = Front { out: &mut builder, local: &local(&inputs), bottom: 399.7, top: 409.4, colour: 0xbcbab0 };
+        let ring = [mouth[0], P::new(20., 10.8), mouth[1], P::new(28., 12.)];
+        for i in 0..2 { front.entrance(&home, &ring, i, &opening[0]); }
+        let t = builder.finish();
+        // Floor, soffit, back and footing per facet. Only two jambs.
+        assert_eq!(t.indices.len() / 3, 20);
+        assert!(t.vertices.iter().any(|v| v.at == [2000, 65536 - 1380, 7400]));
     }
 
     #[test]
