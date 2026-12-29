@@ -4,6 +4,8 @@
 //! extrapolate through a gap, a vehicle or a canopy.
 
 mod rows;
+mod shared;
+pub use shared::shared;
 pub use rows::{islands, paired, Channels};
 
 use crate::{Photo, P};
