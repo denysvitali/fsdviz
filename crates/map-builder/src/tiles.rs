@@ -118,14 +118,17 @@ fn raised_walks(mut walks: Shape) -> Shape {
     walks
 }
 
-/// The survey gives a traffic island its height and kerb. Only an explicit
-/// planting footprint can replace its paving, even in the middle of a park.
+/// Keep the survey's island height and kerb. A mapped bed or a narrow
+/// planted median seen in the aerial can replace just the inner paving.
+/// A surrounding park alone says nothing about a traffic island.
 fn planted(inputs: &Inputs, roads: &Roads) -> Shape {
     if roads.island.is_empty() { return Shape::default(); }
-    let beds = Shape::union(inputs.features.iter().filter_map(|f| {
+    let mapped = inputs.features.iter().filter_map(|f| {
         let Geometry::Area(p) = &f.geometry else { return None };
         (f.evidence == Evidence::Mapped && matches!(f.tag("landuse"), Some("grass" | "flowerbed" | "greenery"))).then(|| p.clone())
-    }));
+    });
+    let medians = roads.island.0.iter().filter(|p| inputs.photo.as_ref().is_some_and(|photo| map_environment::planted_median(photo, p)));
+    let beds = Shape::union(mapped.chain(medians.cloned()));
     if beds.is_empty() { return beds; }
     roads.island.buffer(-KERB).and(&beds)
 }

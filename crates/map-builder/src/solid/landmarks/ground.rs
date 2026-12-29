@@ -7,11 +7,16 @@ use map_format::{mesh::Vertex, proto::Finish};
 
 /// Furniture in a mapped garden or enclosure retains its position,
 /// orientation, height above grade and semantic identity.
-pub struct Grounds(Vec<Enclosure>);
+pub struct Grounds(Vec<Setting>);
 
-struct Enclosure {
+enum Scope {
+    Node(P),
+    Area(Polygon),
+}
+
+struct Setting {
     name: &'static str,
-    area: Polygon,
+    scope: Scope,
     centre: P,
     groups: &'static [catalog::Instances],
     props: Vec<super::obj::Geometry>,
@@ -21,20 +26,23 @@ struct Enclosure {
 impl Grounds {
     pub fn place(inputs: &Inputs) -> Self {
         Self(LIBRARY.sites.iter().filter_map(|site| {
-            let Some(Feature::Grounds(g)) = &site.poi.feature else { return None };
-            if !site.nearby(&inputs.frame) { return None; }
+            if !matches!(site.poi.feature, Some(Feature::Point(_) | Feature::Grounds(_))) || !site.nearby(&inputs.frame) { return None; }
             let i = inputs.features.binary_search_by_key(&site.parts[0], |f| f.id).ok()?;
             let f = &inputs.features[i];
-            let Geometry::Area(area) = &f.geometry else { return None };
-            let [a, b] = area.bounds();
-            if (area.area() / g.area - 1.).abs() > 0.12 || a.midpoint(b).distance(site.centre(&inputs.frame)) > 5.
-                || f.is("indoor", "yes") || matches!(f.tag("location"), Some("roof" | "indoor" | "underground")) {
-                return None;
-            }
+            if f.is("indoor", "yes") || matches!(f.tag("location"), Some("roof" | "indoor" | "underground")) { return None; }
+            let centre = site.centre(&inputs.frame);
+            let (scope, types) = match (&site.poi.feature, &f.geometry) {
+                (Some(Feature::Grounds(g)), Geometry::Area(area)) => {
+                    let [a, b] = area.bounds();
+                    if (area.area() / g.area - 1.).abs() > 0.12 || a.midpoint(b).distance(centre) > 5. { return None; }
+                    (Scope::Area(area.clone()), g.furniture.iter().map(|f| f.model()).collect())
+                }
+                (Some(Feature::Point(point)), Geometry::Point(at)) if at.distance(centre) <= 2. => (Scope::Node(*at), vec![point.model()]),
+                _ => return None,
+            };
             let mut models = site.furniture().into_iter();
-            let furniture = g.furniture.iter().map(|f| f.model()).zip(&mut models).collect();
-            Some(Enclosure { name: &site.poi.name, area: area.clone(), centre: site.centre(&inputs.frame),
-                groups: site.groups(), props: models.collect(), furniture })
+            let furniture = types.into_iter().zip(&mut models).collect();
+            Some(Setting { name: &site.poi.name, scope, centre, groups: site.groups(), props: models.collect(), furniture })
         }).collect())
     }
 
@@ -46,16 +54,20 @@ impl Grounds {
     /// tile boundary. A path or pool cut into the site takes precedence.
     pub fn furnish(&self, meshes: &mut Meshes, local: &Local) {
         for g in &self.0 {
-            if g.props.is_empty() || !overlaps(g.area.bounds(), local.bounds) { continue; }
+            let Scope::Area(area) = &g.scope else { continue };
+            if g.props.is_empty() || !overlaps(area.bounds(), local.bounds) { continue; }
             Model { meshes, local, centre: g.centre, along: P::X, part: 0, height: None, foot: 0. }
-                .furnish(g.groups, &g.props, Some(&g.area));
+                .furnish(g.groups, &g.props, Some(area));
         }
     }
 
     fn replacement(&self, model: map_core::Model, at: P) -> Option<&super::obj::Geometry> {
         self.0.iter().find_map(|g| {
             let (_, geometry) = g.furniture.iter().find(|(m, _)| *m == model)?;
-            g.area.contains(at).then_some(geometry)
+            match &g.scope {
+                Scope::Area(area) => area.contains(at),
+                Scope::Node(p) => p.distance(at) < 0.01,
+            }.then_some(geometry)
         })
     }
 
@@ -255,6 +267,27 @@ mod tests {
     use map_format::{TileId, UNIT};
 
     #[test]
+    fn an_individual_replacement_follows_only_the_matching_mapped_point() {
+        for site in &LIBRARY.sites {
+            let Some(super::Feature::Point(point)) = &site.poi.feature else { continue };
+            let mut inputs = fixture::town();
+            inputs.frame = Frame::new(TileId::containing(site.poi.lat.to_radians(), site.poi.lon.to_radians(), UNIT));
+            let c = site.centre(&inputs.frame);
+            let at = c + P::X;
+            inputs.features = vec![Feature { id: site.parts[0], source: 0, evidence: Evidence::Mapped, tags: Default::default(), geometry: Geometry::Point(at) }];
+            let grounds = Grounds::place(&inputs);
+            assert!(grounds.replacement(point.model(), at).is_some());
+            assert!(grounds.replacement(point.model(), c).is_none());
+            assert!(grounds.replacement(map_core::Model::Lamp, at).is_none());
+            inputs.features[0].geometry = Geometry::Point(c + 7. * P::X);
+            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+            inputs.features[0].geometry = Geometry::Point(c);
+            inputs.features[0].id = map_core::Id::new(map_core::Kind::OsmWay, point.node);
+            assert_eq!(Grounds::place(&inputs).names().count(), 0);
+        }
+    }
+
+    #[test]
     fn furniture_is_local_to_a_recognised_site_and_model() {
         for site in &LIBRARY.sites {
             let Some(super::Feature::Grounds(g)) = &site.poi.feature else { continue };
@@ -269,7 +302,7 @@ mod tests {
             let grounds = Grounds::place(&inputs);
             let placed = &grounds.0[0];
             assert_eq!(placed.props.len(), site.groups().len());
-            assert_eq!(placed.props.is_empty(), site.poi.layout.is_empty());
+            assert_eq!(placed.props.is_empty(), site.poi.plan.is_none());
             assert_eq!(placed.furniture.len(), g.furniture.len());
             for f in &g.furniture {
                 assert!(grounds.replacement(f.model(), c).is_some());

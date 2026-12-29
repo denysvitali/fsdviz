@@ -18,3 +18,22 @@ props { obj: "ch-ti/parasol.obj"
   at { x: -14.18 y: 22.86 z: 0.314 degrees: 9 scale: 0.706 }
   at { x: -12.81 y: 27.93 z: 0.314 degrees: 9 scale: 0.72 }
 }
+
+walk { rgb: 0xe1d4b3 width: 3.02 xy: [-24.26, 9.57, -9.12, 9.24] }
+walk { rgb: 0xe1d4b3 width: 1.95 xy: [-17.34, 9.64, -17.35, 5.38] }
+walk { rgb: 0xe1d4b3 width: 1.64 xy: [-22.55, 9.23, -22.43, -4.56] }
+walk { rgb: 0xbdbcb6 width: 6.42 xy: [4.06, 13.86, 11.25, 14.12, 13.75, 8.35] }
+walk { rgb: 0xbdbcb6 width: 8.18 xy: [5.03, 7.24, 12.91, 8.43, 16.40, -7.48, 17.53, -17.75] }
+walk { rgb: 0xc4b593 width: 1.86 xy: [-16.28, 29.45, -22.09, 35.72, -38.56, 54.23] }
+planting { model: TREE_BROADLEAF height: 11.8 width: 11.3
+  at { x: -18.48 y: -9.05 z: -0.12 }
+  at { x: -16.73 y: 31.12 z: -0.05 scale: 0.91 }
+  at { x: -7.2 y: 34.1 z: -0.12 scale: 1.03 }
+}
+lamp { x: 1.27 y: 14.09 z: 3.05 degrees: 270 }
+lamp { x: 1.63 y: 9 z: 3.05 degrees: 270 }
+lamp { x: -2.21 y: 3.37 z: 3.05 degrees: 270 }
+lamp { x: -6.38 y: 2.27 z: 3.05 degrees: 270 }
+lamp { x: -12.15 y: 19.8 z: 2.89 degrees: 270 }
+lamp { x: -10.85 y: 15.87 z: 2.89 degrees: 270 }
+lamp { x: -6.06 y: 26.92 z: 2.89 degrees: 270 }

@@ -23,6 +23,7 @@ mod tolls;
 mod wires;
 
 pub use gantries::{toll_gantries, TollGantry};
+pub use land::planted_median;
 pub use street::is_noise_screen;
 
 use crowd::Crowd;

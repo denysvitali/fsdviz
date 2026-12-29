@@ -117,17 +117,25 @@ fn furniture(site: &Site, out: &mut Vec<Prop>) {
     let mut shelters = Points::default();
     let features = &site.inputs.features;
     // Mapped shelters first: a stop next to one means the same.
-    let shelter = |f: &Feature| f.is("amenity", "shelter") && f.is("shelter_type", "public_transport") && f.tag("building").is_none();
+    let shelter = |f: &Feature| f.is("amenity", "shelter") && f.is("shelter_type", "public_transport");
     let stop = |f: &Feature| yes(f, "shelter") && (f.is("highway", "bus_stop") || f.is("public_transport", "platform"));
     for f in features.iter().filter(|f| shelter(f)).chain(features.iter().filter(|f| stop(f))) {
         let Some(p) = place(f).filter(|_| !hidden(f)) else { continue };
-        // A covered platform already has its shelter. Do not put a
-        // second, freestanding one underneath the mapped roof.
-        if shelters.any(p, 14.) || site.solids.containing(p).into_iter().any(|i| site.buildings[i as usize].usage == "roof") { continue; }
+        // A drawn shelter roof can be several metres along the platform
+        // from the stop sign. Count it even though it needs no prop.
+        if site.solids.containing(p).into_iter().any(|i| {
+            let b = &site.buildings[i as usize];
+            b.usage == "roof" || b.id == f.id
+        }) {
+            if shelter(f) { shelters.push(p, 0); }
+            continue;
+        }
         let Some(q) = site.beside(p, 1.6, 3.5) else { continue };
+        // A shelter across the carriageway serves the opposite direction.
+        if shelters.within(q, 14.).any(|(other, _)| !site.asphalt.contains(q.midpoint(other))) { continue; }
         let d = f.tag("direction").and_then(direction).map(|a| P::new(a.sin(), a.cos())).or_else(|| site.to_road(q, 25.));
         let Some(d) = d.filter(|&d| fits(site, q, d, 3.2, 1.4, 2.5)) else { continue };
-        shelters.push(p, 0);
+        shelters.push(q, 0);
         out.push(prop(Model::BusShelter, q, yaw(d), [2.5, 3.2], f.evidence));
     }
     for f in features {

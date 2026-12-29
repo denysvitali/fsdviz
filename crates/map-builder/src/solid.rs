@@ -281,7 +281,7 @@ pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrie
         let foot = |p: P| { let h = surface.at(p); on.map_or(h, |d| h.max(d.ceiling(p, h) + Bore::COVER)) };
         if hedge {
             let length = length(&part);
-            let spacing = (b.thickness * 0.73).clamp(0.5, 1.15);
+            let spacing = (b.thickness * 0.64).clamp(0.5, 1.15);
             let count = (length / spacing).ceil() as u32;
             for i in 0..count {
                 let Some((p, _)) = geom::at(&part, length * (f64::from(i) + 0.5) / f64::from(count)) else { continue };
@@ -301,8 +301,10 @@ pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrie
                 let low = [s[0], s[1]].map(|p| foot(p) - 0.1);
                 let high = if b.tops.is_empty() { low.map(|h| h + 0.1 + b.height) } else { [0, 1].map(|k| geom::value(&b.line, &b.tops, s[k]).max(low[k])) };
                 if hedge {
-                    let core = [0, 1].map(|k| low[k] + 0.78 * (high[k] - low[k]));
-                    block(out, local, [s[0], s[1]], side * 0.57, low, core, 0x394c22);
+                    // Hide the solid spine inside the widest part of the
+                    // shrubs. Above it the crowns narrow and gaps show sky.
+                    let core = [0, 1].map(|k| low[k] + 0.49 * (high[k] - low[k]));
+                    block(out, local, [s[0], s[1]], side * 0.29, low, core, 0x25361a);
                 } else {
                     block(out, local, [s[0], s[1]], side, low, high, 0);
                 }
@@ -996,6 +998,8 @@ mod tests {
         assert!(m.contains_key(&(Material::Wall as i32)) && !m.contains_key(&(Material::Woodland as i32)));
         assert!((24..=32).contains(&shrubs.len()));
         assert!(shrubs.iter().all(|c| c.at[0] > 0 && c.at[0] < 65536 && c.at[2] == 0 && (1260..1550).contains(&c.height)));
+        let spine = m.remove(&(Material::Wall as i32)).unwrap().finish();
+        assert!(spine.vertices.iter().all(|v| v.at[2] <= 700));
         b.material = Material::Concrete;
         shrubs.clear();
         barrier(&mut m, &local, &surface, &b, &[], &mut shrubs);

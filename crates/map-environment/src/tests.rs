@@ -77,6 +77,25 @@ fn area(x: f64, y: f64, w: f64, d: f64) -> Geometry {
 }
 
 #[test]
+fn a_planted_median_needs_leaf_colour_along_its_length_and_clear_sides() {
+    let strip = |length: f64| Polygon::rectangle([P::new(-length, -1.), P::new(length, 1.)]);
+    let photo = |green: fn(f64, f64) -> bool| {
+        let rgb: Vec<_> = (0..64).flat_map(|y| (0..480).map(move |x| {
+            let (x, y) = ((f64::from(x) - 239.5) * 0.1, (f64::from(y) - 31.5) * 0.1);
+            if green(x, y) { [74, 101, 52] } else { [110, 115, 119] }
+        })).collect();
+        map_core::Photo::new(480, &rgb, P::new(240., 32.), glam::DMat2::from_diagonal(P::splat(10.)), 0.1, 0)
+    };
+    let bed = photo(|x, y| y.abs() < 0.8 && x.abs() > 3.);
+    assert!(planted_median(&bed, &strip(20.)));
+    assert!(!planted_median(&bed, &strip(30.))); // beyond the image
+    assert!(!planted_median(&bed, &strip(8.))); // a short refuge
+    assert!(!planted_median(&photo(|x, y| x.abs() < 4. && y.abs() < 1.), &strip(20.)));
+    assert!(!planted_median(&photo(|_, _| true), &strip(20.)));
+    assert!(!planted_median(&photo(|_, _| false), &strip(20.)));
+}
+
+#[test]
 fn a_selected_building_can_anchor_objects_across_the_unit_edge() {
     let mut inputs = fixture::town();
     inputs.features.clear();
@@ -367,6 +386,24 @@ fn a_promenade_ends_in_a_quay_with_a_railing() {
     let [fixed, floating] = &env.platforms[..] else { panic!("{:?}", env.platforms) };
     assert!((fixed.top - 401.6).abs() < 0.1 && (floating.top - 400.45).abs() < 0.1);
     assert!(env.barriers.iter().any(|b| b.height < 0.2 && map_core::geom::length(&b.line) > 190.));
+}
+
+#[test]
+fn a_shelter_roof_serves_a_stop_further_along_the_same_platform() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    add(&mut inputs, 1, &[("highway", "residential")],
+        Geometry::Line(vec![(1, P::new(-50., 0.)), (2, P::new(50., 0.))]));
+    let stop = &[("highway", "bus_stop"), ("shelter", "yes")];
+    add(&mut inputs, 2, stop, Geometry::Point(P::new(9., 6.)));
+    add(&mut inputs, 3, stop, Geometry::Point(P::new(0., -6.)));
+    add(&mut inputs, 4, &[("amenity", "shelter"), ("shelter_type", "public_transport"), ("building", "roof")],
+        area(-2., 5.1, 4., 1.8));
+    let (_, env) = build_town(&inputs, 100.);
+    assert!(env.buildings.iter().any(|b| b.usage == "roof"));
+    let stops: Vec<_> = env.props.iter().filter(|p| p.model == Model::BusShelter).collect();
+    assert_eq!(stops.len(), 1);
+    assert!(stops[0].at.y < 0.);
 }
 
 #[test]

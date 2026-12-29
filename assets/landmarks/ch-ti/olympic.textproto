@@ -39,3 +39,23 @@ props {
   at { x: 17.6 y: 14.87 degrees: 180 }
   at { x: 17.1 y: -15.35 }
 }
+
+planting { model: SHRUB height: 1.68 width: 1.74
+  at { x: -5.8 y: -21.7 z: 4.93 }
+  at { x: 0 y: -21.7 z: 4.93 degrees: 70 }
+  at { x: 5.8 y: -21.7 z: 4.93 degrees: 145 }
+}
+lamp { x: -15.54 y: -17.21 z: 16.16 }
+lamp { x: 15.65 y: -17.08 z: 16.16 }
+lamp { x: -15.54 y: 16.66 z: 16.16 degrees: 180 }
+lamp { x: 15.64 y: 16.66 z: 16.16 degrees: 180 }
+planting { model: TREE_PALM height: 6.15 width: 4.35
+  at { x: -23.5 y: 19.5 degrees: 10 scale: 1.1 }
+  at { x: -16.5 y: 19.3 degrees: 50 scale: 0.89 }
+  at { x: -9.5 y: 19.7 degrees: 130 scale: 1.15 }
+  at { x: -2.5 y: 19.3 degrees: 84 scale: 1.06 }
+  at { x: 4.5 y: 19.6 degrees: 45 scale: 0.94 }
+  at { x: 11.5 y: 19.3 degrees: 125 scale: 1.08 }
+  at { x: 18.5 y: 19.2 degrees: 77 scale: 0.87 }
+  at { x: 25.5 y: 19.1 degrees: 142 }
+}

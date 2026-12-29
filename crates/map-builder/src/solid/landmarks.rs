@@ -100,9 +100,9 @@ impl Landmarks {
 
     pub fn plant(&self, surface: &Surface, environment: &mut map_core::Environment) {
         for l in &self.0 {
-            if l.building.planting.is_empty() { continue; }
+            if l.site.layout().planting.is_empty() { continue; }
             let foot = l.foot(surface, &environment.buildings);
-            plant(&mut environment.props, &l.building.planting, l.centre, P::X, foot);
+            plant(&mut environment.props, &l.site.layout().planting, l.centre, P::X, foot);
         }
     }
 
@@ -143,7 +143,7 @@ impl Landmarks {
             }
             let mut sidewalk = Shape::default();
             let mut walks = vec![];
-            for walk in &building.walk {
+            for walk in &site.layout().walk {
                 let line: Vec<_> = walk.xy.chunks_exact(2).map(|xy| centre + P::from_slice(xy)).collect();
                 let path = map_core::geom::stroke(&line, walk.width, map_core::geom::Cap::Butt);
                 if let Some(rgb) = walk.rgb {
@@ -180,8 +180,8 @@ impl Landmarks {
     pub fn lamps(&self, local: &Local, surface: &Surface, buildings: &[Building]) -> Vec<map_format::mesh::Copy> {
         let mut copies = vec![];
         for l in &self.0 {
-            if l.building.ceiling_lamp.is_empty() { continue; }
-            fixtures(local, &l.building.ceiling_lamp, l.centre, P::X, l.foot(surface, buildings), &mut copies);
+            if l.site.layout().lamp.is_empty() { continue; }
+            fixtures(local, &l.site.layout().lamp, l.centre, P::X, l.foot(surface, buildings), &mut copies);
         }
         copies
     }
@@ -377,9 +377,9 @@ mod tests {
             assert!(buildings.iter().all(|b| placed.replaces(b)));
             assert!(!placed.replaces(&house(Roof::Flat)));
             let paving = placed.paving(Shape::default(), &buildings);
-            let coloured = model.walk.iter().filter(|w| w.rgb.is_some()).count();
+            let coloured = site.layout().walk.iter().filter(|w| w.rgb.is_some()).count();
             assert_eq!(placed.0[0].walks.len(), coloured);
-            for w in model.walk.iter().filter(|w| w.rgb.is_none()) {
+            for w in site.layout().walk.iter().filter(|w| w.rgb.is_none()) {
                 let a = P::from_slice(&w.xy[..2]);
                 let b = P::from_slice(&w.xy[2..]);
                 assert!(paving.contains(centre + a.midpoint(b)));
@@ -402,7 +402,7 @@ mod tests {
             };
             let overview = render(frame.tile);
             let detail: Vec<_> = frame.tile.descendants(16).map(render).filter(|&n| n > 0).collect();
-            assert_eq!(count, model.ceiling_lamp.len());
+            assert_eq!(count, site.layout().lamp.len());
             assert_eq!(detail.len(), 1);
             assert!(overview > 0 && detail[0] >= overview);
             if matches!(model.anchor, Some(Anchor::Canopy(_))) {

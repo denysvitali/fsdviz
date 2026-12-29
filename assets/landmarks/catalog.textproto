@@ -24,17 +24,19 @@ poi {
   building { obj: "ch-ti/lac.obj" altitude: 273 credit: "swissbuildings3d" paved: true }
 }
 poi {
+  name: "Centro Esposizioni Lugano" lat: 46.00676245 lon: 8.96334599
+  way: [39213122,1417665697,1417665698,1417665699,1417665700]
+  building { obj: "ch-ti/conza.obj" altitude: 275 credit: "swissbuildings3d" }
+  layout: "ch-ti/conza.textproto"
+}
+poi {
+  name: "Piscina coperta di Lugano" lat: 46.00556689 lon: 8.96196403 way: 38303494
+  building { obj: "ch-ti/indoor-pool.obj" altitude: 275 credit: "swissbuildings3d" }
+  layout: "ch-ti/indoor-pool.textproto"
+}
+poi {
   name: "Lido di Lugano · Via Lido entrance and pavilion" lat: 46.00504513 lon: 8.96357361 way: 38301818
-  building {
-    obj: "ch-ti/pavilion.obj" altitude: 273.04 paved: true credit: "swissbuildings3d"
-    ceiling_lamp { x: -2.127 y: 13.409 z: 3.54 degrees: -8.48 }
-    ceiling_lamp { x: -1.619 y: 10.005 z: 3.54 degrees: -8.48 }
-    ceiling_lamp { x: -1.111 y: 6.600 z: 3.54 degrees: -8.48 }
-    planting { model: TREE_PALM height: 6.15 width: 4.35
-      at { x: -12.462 y: -19.240 z: 0.057 degrees: 50.48 scale: 1.170 }
-      at { x: 18.094 y: -14.325 z: 0.054 degrees: -2.52 scale: 1.210 }
-    }
-  }
+  building { obj: "ch-ti/pavilion.obj" altitude: 273.04 paved: true credit: "swissbuildings3d" }
   layout: "ch-ti/pavilion.textproto"
 }
 poi {
@@ -49,25 +51,19 @@ poi {
 }
 poi {
   name: "Lido di Lugano · Via Foce pool entrance" lat: 46.00411824 lon: 8.96158963 way: 1417665702
-  building {
-    obj: "ch-ti/pool-house.obj" ground_height: 6.7
+  building { obj: "ch-ti/pool-house.obj" ground_height: 6.7 }
+  inline {
     props { obj: "shared/city-bike.obj" surface: ASPHALT
       at { x: -2.76 y: -8.153 degrees: 108.23 }
     }
-    ceiling_lamp { x: -0.60 y: -11.76 z: 3.32 degrees: -18 }
-    ceiling_lamp { x: 2.16 y: -10.86 z: 3.32 degrees: -18 }
-    ceiling_lamp { x: 4.92 y: -9.97 z: 3.32 degrees: -18 }
+    lamp { x: -0.60 y: -11.76 z: 3.32 degrees: -18 }
+    lamp { x: 2.16 y: -10.86 z: 3.32 degrees: -18 }
+    lamp { x: 4.92 y: -9.97 z: 3.32 degrees: -18 }
   }
 }
 poi {
   name: "Lido di Lugano · hangar" lat: 46.00377590 lon: 8.96220135 way: 39165320
-  building {
-    obj: "ch-ti/boathouse.obj" altitude: 274.1 credit: "swissbuildings3d"
-    walk { rgb: 0x93918a width: 10.8 xy: [-26.6, -48.12, 26.83, -30.18, 39.67, -17.28, 32.05, -9.60] }
-    walk { rgb: 0xa7a49f width: 18.25 xy: [-24.61, -45.82, -16.64, -67.76] }
-    walk { rgb: 0xa4a4a0 width: 18.87 xy: [-9.02, -39.46, 0.81, -62.19] }
-    walk { rgb: 0x989893 width: 14.86 xy: [8.49, -36.79, 16.07, -59.68] }
-  }
+  building { obj: "ch-ti/boathouse.obj" altitude: 274.1 credit: "swissbuildings3d" }
   layout: "ch-ti/boathouse.textproto"
 }
 poi {
@@ -76,18 +72,7 @@ poi {
 }
 poi {
   name: "Circolo Velico · boatyard" lat: 46.00297675 lon: 8.9620904 way: 39165348
-  building {
-    obj: "ch-ti/sailing-club.obj" altitude: 272.48 credit: "swissbuildings3d"
-    walk { rgb: 0xa29f98 width: 19.75 xy: [-10.42, 35.49, 3.52, -18.85, -5.06, -59.46, -2.93, -105.26] }
-    walk { rgb: 0x9f9d97 width: 19.76 xy: [8.52, 39.42, 20.23, -16.22, 13.51, -51.55, 14.65, -103.21] }
-    walk { rgb: 0x95928c width: 13.13 xy: [21.80, 44.75, 28.07, 1.62, 31.82, -50.89] }
-    walk { rgb: 0xaaa79e width: 18.54 xy: [-17.46, -9.44, -15.45, -44.65, -8.48, -102.45] }
-    walk { rgb: 0xa19f99 width: 11.57 xy: [9.57, 24.64, 16.23, -1.14, 8.28, -47.95] }
-    walk { rgb: 0x9d9b96 width: 12.84 xy: [20.72, -38.14, 21.91, -80.26, 25.18, -92.29, 21.19, -102.76] }
-    walk { rgb: 0x939290 width: 8.63 xy: [22.14, 15.43, 30.38, -42.12, 22.36, -52.31] }
-    ceiling_lamp { x: 4.86 y: -32.5 z: 2.82 }
-    ceiling_lamp { x: 13.50 y: -30.08 z: 2.82 }
-  }
+  building { obj: "ch-ti/sailing-club.obj" altitude: 272.48 credit: "swissbuildings3d" }
   layout: "ch-ti/boatyard.textproto"
 }
 poi {
@@ -97,8 +82,8 @@ poi {
 }
 poi {
   name: "Cassarate · shipyard" lat: 46.0056526 lon: 8.96522775 way: 370353140
-  building {
-    obj: "ch-ti/shipyard.obj" altitude: 272 credit: "swissbuildings3d"
+  building { obj: "ch-ti/shipyard.obj" altitude: 272 credit: "swissbuildings3d" }
+  inline {
     props { obj: "ch-ti/lake-ferry.obj" surface: WATER
       at { x: -15.07 y: -68.98 degrees: -1.1 }
     }
@@ -109,10 +94,10 @@ poi {
 }
 poi {
   name: "Cassarate · covered slip" lat: 46.00501495 lon: 8.9646994 way: 1426700804
-  building {
-    obj: "ch-ti/slip.obj" altitude: 272 credit: "swissbuildings3d"
-    ceiling_lamp { x: -4.97 y: -7.30 z: 4.48 }
-    ceiling_lamp { x: 4.59 y: 4.4 z: 4.48 }
+  building { obj: "ch-ti/slip.obj" altitude: 272 credit: "swissbuildings3d" }
+  inline {
+    lamp { x: -4.97 y: -7.30 z: 4.48 }
+    lamp { x: 4.59 y: 4.4 z: 4.48 }
   }
 }
 poi {
@@ -132,25 +117,6 @@ poi {
     apron: [-35,-28,31,18.8] replace_apron_vegetation: true
     lanes { count: 8 width: 2.5 ropes: true rope_rgb: 0xe22b42 end_rgb: 0xe22b42 band: 1.5 outer_rgb: 0xf5f0e6 }
     shape: "ch-ti/stands.textproto"
-    planting { model: SHRUB height: 1.68 width: 1.74
-      at { x: -5.8 y: -21.7 z: 4.93 }
-      at { x: 0 y: -21.7 z: 4.93 degrees: 70 }
-      at { x: 5.8 y: -21.7 z: 4.93 degrees: 145 }
-    }
-    lamp { x: -15.54 y: -17.21 z: 16.16 }
-    lamp { x: 15.65 y: -17.08 z: 16.16 }
-    lamp { x: -15.54 y: 16.66 z: 16.16 degrees: 180 }
-    lamp { x: 15.64 y: 16.66 z: 16.16 degrees: 180 }
-    planting { model: TREE_PALM height: 6.15 width: 4.35
-      at { x: -23.5 y: 19.5 degrees: 10 scale: 1.1 }
-      at { x: -16.5 y: 19.3 degrees: 50 scale: 0.89 }
-      at { x: -9.5 y: 19.7 degrees: 130 scale: 1.15 }
-      at { x: -2.5 y: 19.3 degrees: 84 scale: 1.06 }
-      at { x: 4.5 y: 19.6 degrees: 45 scale: 0.94 }
-      at { x: 11.5 y: 19.3 degrees: 125 scale: 1.08 }
-      at { x: 18.5 y: 19.2 degrees: 77 scale: 0.87 }
-      at { x: 25.5 y: 19.1 degrees: 142 }
-    }
   }
   layout: "ch-ti/olympic.textproto"
 }
@@ -158,8 +124,11 @@ poi {
   name: "Lido di Lugano · teaching" lat: 46.004374 lon: 8.962547 way: 216460335
   pool { area: 346 rgb: 0x459bbc apron: [-27,-14,18.7,10]
     shape: "ch-ti/teaching.textproto"
+  }
+  inline {
     props { obj: "ch-ti/lifeguard.obj" at { x: 15 y: 7 degrees: 90 } at { x: -15 y: -9 degrees: -90 } }
-    planting { model: TREE_PALM height: 6.15 width: 4.35 at { x: 19.2 y: 6 } at { x: 19.2 y: -1 scale: 0.91 } at { x: 19.2 y: -8 degrees: 125 } } }
+    planting { model: TREE_PALM height: 6.15 width: 4.35 at { x: 19.2 y: 6 } at { x: 19.2 y: -1 scale: 0.91 } at { x: 19.2 y: -8 degrees: 125 } }
+  }
 }
 poi {
   name: "Lido di Lugano · diving" lat: 46.004449 lon: 8.962768 way: 39165367
@@ -175,27 +144,7 @@ poi {
 }
 poi {
   name: "Lido Comunale Bissone · entrance and café" lat: 45.95145518 lon: 8.96433774 way: 975425302
-  building {
-    obj: "ch-ti/bissone.obj" altitude: 273.12 paved: true credit: "swissbuildings3d"
-    walk { rgb: 0xe1d4b3 width: 3.02 xy: [-24.26, 9.57, -9.12, 9.24] }
-    walk { rgb: 0xe1d4b3 width: 1.95 xy: [-17.34, 9.64, -17.35, 5.38] }
-    walk { rgb: 0xe1d4b3 width: 1.64 xy: [-22.55, 9.23, -22.43, -4.56] }
-    walk { rgb: 0xbdbcb6 width: 6.42 xy: [4.06, 13.86, 11.25, 14.12, 13.75, 8.35] }
-    walk { rgb: 0xbdbcb6 width: 8.18 xy: [5.03, 7.24, 12.91, 8.43, 16.40, -7.48, 17.53, -17.75] }
-    walk { rgb: 0xc4b593 width: 1.86 xy: [-16.28, 29.45, -22.09, 35.72, -38.56, 54.23] }
-    planting { model: TREE_BROADLEAF height: 11.8 width: 11.3
-      at { x: -18.48 y: -9.05 z: -0.12 }
-      at { x: -16.73 y: 31.12 z: -0.05 scale: 0.91 }
-      at { x: -7.2 y: 34.1 z: -0.12 scale: 1.03 }
-    }
-    ceiling_lamp { x: 1.27 y: 14.09 z: 3.05 degrees: 270 }
-    ceiling_lamp { x: 1.63 y: 9 z: 3.05 degrees: 270 }
-    ceiling_lamp { x: -2.21 y: 3.37 z: 3.05 degrees: 270 }
-    ceiling_lamp { x: -6.38 y: 2.27 z: 3.05 degrees: 270 }
-    ceiling_lamp { x: -12.15 y: 19.8 z: 2.89 degrees: 270 }
-    ceiling_lamp { x: -10.85 y: 15.87 z: 2.89 degrees: 270 }
-    ceiling_lamp { x: -6.06 y: 26.92 z: 2.89 degrees: 270 }
-  }
+  building { obj: "ch-ti/bissone.obj" altitude: 273.12 paved: true credit: "swissbuildings3d" }
   layout: "ch-ti/bissone.textproto"
 }
 poi {
@@ -208,11 +157,6 @@ poi {
       13.14, 10.76, -18.92, 10.76
     ]
     lanes { count: 7 }
-    planting { model: SHRUB height: 1.87 width: 0.97
-      at { x: -3.32 y: -12.83 z: 0.37 }
-      at { x: 6.46 y: -12.87 z: 0.37 scale: 0.94 }
-      at { x: 11.96 y: -12.84 z: 0.37 scale: 1.12 }
-    }
   }
   layout: "ch-ti/bissone-pool.textproto"
 }
@@ -220,6 +164,8 @@ poi {
   name: "Lido Comunale Bissone · teaching" lat: 45.952010 lon: 8.963627 way: 102491297
   pool { area: 77 rgb: 0x52cad6 deck: 0.36 deck_rgb: 0xc3a574 deck_material: GRAVEL
     rim_width: 0.145 rim_height: 0.135
+  }
+  inline {
     props { obj: "shared/pool-ladder.obj"
       at { x: 0.79 y: -3.95 degrees: -90 }
       at { x: 0.52 y: 3.95 degrees: 90 }
@@ -231,61 +177,8 @@ poi {
 # Zürich
 poi {
   name: "Jelmoli" lat: 47.37422091 lon: 8.53723808 way: 37037045
-  building {
-    obj: "ch-zh/jelmoli.obj" altitude: 410 credit: "swissbuildings3d" paved: true
-    # Continue the public paving from Seidengasse to the recessed doors.
-    walk { width: 11 xy: [40, -34, 49, -33, 52, -28, 43, 14] }
-    ceiling_lamp { x: -1.42 y: 39.40 z: 3.76 degrees: -159.97 }
-    ceiling_lamp { x: -7.26 y: 37.20 z: 3.76 degrees: -158.73 }
-    ceiling_lamp { x: -13.87 y: 34.15 z: 3.76 degrees: -152.59 }
-    ceiling_lamp { x: -20.97 y: 30.04 z: 3.76 degrees: -147.23 }
-    ceiling_lamp { x: -26.34 y: 26.30 z: 3.76 degrees: -141.50 }
-    ceiling_lamp { x: -30.13 y: 23.28 z: 3.76 degrees: -141.50 }
-    ceiling_lamp { x: -33.95 y: 19.83 z: 3.76 degrees: -134.69 }
-    ceiling_lamp { x: -37.64 y: 16.10 z: 3.76 degrees: -134.69 }
-    ceiling_lamp { x: -41.05 y: 12.24 z: 3.76 degrees: -127.83 }
-    ceiling_lamp { x: -44.02 y: 8.42 z: 3.76 degrees: -127.83 }
-    ceiling_lamp { x: -47.68 y: 3.20 z: 3.76 degrees: -123.38 }
-    ceiling_lamp { x: -49.45 y: -20.00 z: 3.76 degrees: -36.50 }
-    ceiling_lamp { x: -44.31 y: -23.81 z: 3.76 degrees: -36.50 }
-    ceiling_lamp { x: -39.16 y: -27.61 z: 3.76 degrees: -36.50 }
-    ceiling_lamp { x: -34.01 y: -31.42 z: 3.76 degrees: -36.50 }
-    ceiling_lamp { x: -28.87 y: -35.23 z: 3.76 degrees: -36.50 }
-    ceiling_lamp { x: -23.17 y: -38.66 z: 3.52 degrees: -25.71 }
-    ceiling_lamp { x: -17.70 y: -40.77 z: 3.52 degrees: -14.90 }
-    ceiling_lamp { x: -13.15 y: -41.65 z: 3.52 degrees: -6.42 }
-    ceiling_lamp { x: -8.82 y: -41.83 z: 3.52 degrees: 1.63 }
-    ceiling_lamp { x: -3.64 y: -41.42 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 2.33 y: -40.73 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 8.31 y: -40.04 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 14.29 y: -39.35 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 20.26 y: -38.66 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 26.24 y: -37.97 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 32.22 y: -37.29 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 38.19 y: -36.60 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 44.17 y: -35.91 z: 3.52 degrees: 6.58 }
-    ceiling_lamp { x: 50.22 y: -31.86 z: 4.35 degrees: 54.19 }
-    ceiling_lamp { x: 46.57 y: -31.65 z: 4.35 degrees: 54.19 }
-    ceiling_lamp { x: 48.87 y: -28.46 z: 4.35 degrees: 54.19 }
-    ceiling_lamp { x: 52.09 y: -24.73 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 50.75 y: -18.65 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 49.40 y: -12.56 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 48.06 y: -6.47 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 46.71 y: -0.39 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 45.37 y: 5.70 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 44.02 y: 11.78 z: 3.52 degrees: 102.47 }
-    ceiling_lamp { x: 42.78 y: 18.22 z: 3.76 degrees: 102.56 }
-    ceiling_lamp { x: 41.47 y: 24.12 z: 3.76 degrees: 102.56 }
-    ceiling_lamp { x: 40.15 y: 30.02 z: 3.76 degrees: 102.56 }
-    ceiling_lamp { x: 38.84 y: 35.92 z: 3.76 degrees: 102.56 }
-    ceiling_lamp { x: 37.52 y: 41.82 z: 3.76 degrees: 102.56 }
-    ceiling_lamp { x: 33.11 y: 45.29 z: 3.76 degrees: -175.54 }
-    ceiling_lamp { x: 27.59 y: 44.86 z: 3.76 degrees: -175.54 }
-    ceiling_lamp { x: 22.08 y: 44.43 z: 3.76 degrees: -175.54 }
-    ceiling_lamp { x: 16.56 y: 44.00 z: 3.76 degrees: -175.54 }
-    ceiling_lamp { x: 11.04 y: 43.57 z: 3.76 degrees: -175.54 }
-    ceiling_lamp { x: 4.81 y: 41.74 z: 3.76 degrees: -167.06 }
-  }
+  building { obj: "ch-zh/jelmoli.obj" altitude: 410 credit: "swissbuildings3d" paved: true }
+  layout: "ch-zh/jelmoli.textproto"
 }
 poi {
   name: "Landesmuseum Zürich" lat: 47.37925678 lon: 8.54016103 relation: 4281153
@@ -295,19 +188,67 @@ poi {
   name: "Zürich HB" lat: 47.37786205 lon: 8.54021166 relation: 5708936 way: [492505576, 492505591, 492505593, 492505606]
   building { obj: "ch-zh/zuerich-hb.obj" altitude: 408 credit: "swissbuildings3d" }
 }
+# Freibad Letzigraben
 poi {
   name: "Letzigraben · swimming" lat: 47.379368 lon: 8.499614 way: 14390292
-  pool { area: 1322 rgb: 0x389dc4 deck: 3.6 lanes { count: 4 edge_inset: 0.7 width: 2.5 } }
+  pool {
+    area: 1322 rgb: 0x38b1d4 deck: 2.35 deck_rgb: 0xc6c1b5 rim_width: 0.38
+    apron: [-26.9,-19.7, 27.68,-19.7, 27.68,18.2, -5.53,18.2, -5.53,10.63, -10.3,10.63, -10.3,22.44, -25.7,22.44]
+    lanes { count: 5 edge_inset: 0.7 width: 2.5 ropes: true rope_rgb: 0xcf3942 end_rgb: 0xcb2930 band: 1.55 }
+  }
+  layout: "ch-zh/letzi-swimmers.textproto"
 }
 poi {
   name: "Letzigraben · waves" lat: 47.378678 lon: 8.498531 way: 14390255
-  pool { area: 924 rgb: 0x3dbdc9 deck: 3.6 }
+  pool {
+    area: 924 rgb: 0x28b3d9 deck: 2.15 deck_rgb: 0xb6b2aa rim_width: 0.49
+    apron: [-28.17,-14.6, -25.69,-18.72, 25.56,-18.72, 31.43,-13.46, 31.43,19.61, -28.17,19.61]
+    shape: "ch-zh/letzi-wave.textproto"
+  }
+  layout: "ch-zh/letzi-poolside.textproto"
+}
+poi {
+  name: "Letzigraben · wave pool shelters" lat: 47.37851368 lon: 8.49837062 way: 835507790
+  building { obj: "ch-zh/letzi-bays.obj" altitude: 410 credit: "swissbuildings3d" }
 }
 poi {
   name: "Letzigraben · learners" lat: 47.379487 lon: 8.498226 way: 14390320
-  pool { area: 1331 rgb: 0x67bdcd deck: 1.8 }
+  pool {
+    area: 1331 rgb: 0x60c9d3 deck: 1.95 deck_rgb: 0xc9bda9 rim_width: 0.28 rim_height: 0.12
+    apron: [-27.76,-9.63, -22.82,14.12]
+  }
+  inline {
+    props { obj: "ch-zh/letzi-channel.obj" at {} }
+    props { obj: "shared/slab-bench.obj" surface: PAVING
+      at { x: -27.18 y: -2.07 degrees: -90 } at { x: -27.18 y: 6.73 degrees: -90 }
+    }
+  }
 }
 poi {
   name: "Letzigraben · children" lat: 47.380251 lon: 8.498950 way: 89809339
-  pool { area: 100 rgb: 0x67bdcd deck: 1.8 }
+  pool {
+    area: 100 rgb: 0x74cad4 deck: 1.9 deck_rgb: 0xddcdb7 rim_width: 0.24 rim_height: 0.07
+  }
+  inline {
+    props { obj: "shared/sunshade.obj" surface: PAVING paint { source: 0x08a796 rgb: 0xbb3441 }
+      at { x: 6.44 y: -3.57 scale: 1.24 } at { x: -4.81 y: 5.21 scale: 1.14 }
+    }
+    props { obj: "shared/slab-bench.obj" surface: PAVING
+      at { x: -7.43 y: -2.42 degrees: -90 } at { x: 5.3 y: 3.28 degrees: 75 }
+    }
+  }
+}
+poi {
+  name: "Letzigraben · entrance and changing rooms" lat: 47.37993716 lon: 8.50071808 way: [89809930, 89809932, 508441558, 89809919, 89809776]
+  building { obj: "ch-zh/letzi-entry.obj" altitude: 410 credit: "swissbuildings3d" }
+  layout: "ch-zh/letzi-entry.textproto"
+}
+poi {
+  name: "Letzigraben · drinking fountain" lat: 47.3800007 lon: 8.5013213
+  point { node: 4975615746 model: DRINKING_FOUNTAIN obj: "ch-zh/letzi-fountain.obj" }
+}
+poi {
+  name: "Letzigraben · pavilion" lat: 47.38000335 lon: 8.49887219 way: [89809396, 762649757]
+  building { obj: "ch-zh/letzi-cafe.obj" altitude: 410 credit: "swissbuildings3d" }
+  layout: "ch-zh/letzi-cafe.textproto"
 }

@@ -52,3 +52,11 @@ props { obj: "ch-ti/cafe-table.obj"
   at { x: 12.701 y: -12.877 z: 0.054 degrees: 27.48 scale: 0.889 }
   at { x: 15.417 y: -12.520 z: 0.054 degrees: -2.52 scale: 0.888 }
 }
+
+lamp { x: -2.127 y: 13.409 z: 3.54 degrees: -8.48 }
+lamp { x: -1.619 y: 10.005 z: 3.54 degrees: -8.48 }
+lamp { x: -1.111 y: 6.600 z: 3.54 degrees: -8.48 }
+planting { model: TREE_PALM height: 6.15 width: 4.35
+  at { x: -12.462 y: -19.240 z: 0.057 degrees: 50.48 scale: 1.170 }
+  at { x: 18.094 y: -14.325 z: 0.054 degrees: -2.52 scale: 1.210 }
+}

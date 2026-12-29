@@ -241,6 +241,36 @@ pub fn leafy([r, g, b]: [f32; 3]) -> bool {
     g > r * 1.03 && g > b * 1.06 && g > 28.
 }
 
+/// A continuous strip of planting between two grey carriageways. Check
+/// whole straight medians so that a single tree, shadow, or short patch of
+/// missing photography cannot turn a paved pedestrian refuge into grass.
+pub fn planted_median(photo: &Photo, island: &Polygon) -> bool {
+    let [ring] = &island.rings[..] else { return false };
+    // Bound the cost of the oriented box and reject winding strips.
+    if photo.resolution > 0.3 || ring.len() > 256 || island.area() < 22. { return false; }
+    let (centre, axis, half) = map_core::geom::oriented_box(ring);
+    if half.x < 10. || half.x < 5. * half.y || !(0.65..=3.).contains(&half.y) || island.area() < 0.7 * 4. * half.x * half.y { return false; }
+
+    // Three samples across the bed every 1.25 m. Also look beyond both
+    // kerbs: a row of large overhanging crowns would colour those too.
+    let steps = (half.x * 1.6).ceil().min(256.) as i32;
+    let (mut seen, mut rows, mut leaves, mut outside) = (0, 0, 0, 0);
+    let edge = half.y + 1.7;
+    let offset = half.y * 0.4;
+    for i in 0..steps {
+        let p = centre + axis * (1.9 * half.x * ((f64::from(i) + 0.5) / f64::from(steps) - 0.5));
+        if !island.contains(p) { continue; }
+        let sample = |x: f64| photo.at(p + axis.perp() * x);
+        let [Some(left), Some(a), Some(b), Some(c), Some(right)] = [-edge, -offset, 0., offset, edge].map(sample) else { continue };
+        let green = [a, b, c].into_iter().filter(|&v| leafy(v) && v[1] - v[2] > 8.).count() as i32;
+        seen += 1;
+        rows += i32::from(green >= 2);
+        leaves += green;
+        outside += i32::from(leafy(left)) + i32::from(leafy(right));
+    }
+    seen * 10 >= steps * 9 && rows * 2 > seen && leaves * 2 > 3 * seen && outside * 3 < seen
+}
+
 pub fn tone(photo: &Photo, p: P) -> Option<[f32; 3]> {
     let mut sum = [0f32; 3];
     let mut n = 0.;

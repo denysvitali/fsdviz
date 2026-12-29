@@ -1,0 +1,14 @@
+# Letzigraben · swimming. Metres along and across the basin, Z up from the waterline.
+props { obj: "ch-zh/letzi-swimmers.obj" at {} }
+props { obj: "shared/pool-ladder.obj"
+  at { x: 18.92 y: -16.8 degrees: -90 } at { x: -17.3 y: -16.8 degrees: -90 }
+  at { x: -0.4 y: 8.57 degrees: 90 } at { x: 18.6 y: 8.6 degrees: 90 }
+}
+props { obj: "shared/sunshade.obj"
+  paint { source: 0x08a796 rgb: 0xe99133 }
+  at { x: 1.9 y: 14.62 z: 1.32 } at { x: 15.66 y: 13.2 z: 0.96 }
+}
+props { obj: "shared/sunshade.obj" paint { source: 0x08a796 rgb: 0xd02836 }
+  at { x: -3.1 y: 17.26 z: 2.07 } at { x: 4.36 y: 17.24 z: 2.07 degrees: 35 }
+  at { x: 22.8 y: 17.37 z: 2.07 degrees: 45 }
+}

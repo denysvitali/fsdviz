@@ -20,3 +20,8 @@ props { obj: "shared/tarpaulin.obj" surface: WATER
   at { x: 9.83 y: -28.07 degrees: 19.3 scale: 0.68 }
   at { x: 14.36 y: -26.65 degrees: 20.3 scale: 0.72 }
 }
+
+walk { rgb: 0x93918a width: 10.8 xy: [-26.6, -48.12, 26.83, -30.18, 39.67, -17.28, 32.05, -9.60] }
+walk { rgb: 0xa7a49f width: 18.25 xy: [-24.61, -45.82, -16.64, -67.76] }
+walk { rgb: 0xa4a4a0 width: 18.87 xy: [-9.02, -39.46, 0.81, -62.19] }
+walk { rgb: 0x989893 width: 14.86 xy: [8.49, -36.79, 16.07, -59.68] }

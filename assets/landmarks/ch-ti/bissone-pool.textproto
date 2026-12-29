@@ -19,3 +19,9 @@ props { obj: "shared/planter.obj"
   at { x: 6.46 y: -12.87 }
   at { x: 11.96 y: -12.84 }
 }
+
+planting { model: SHRUB height: 1.87 width: 0.97
+  at { x: -3.32 y: -12.83 z: 0.37 }
+  at { x: 6.46 y: -12.87 z: 0.37 scale: 0.94 }
+  at { x: 11.96 y: -12.84 z: 0.37 scale: 1.12 }
+}

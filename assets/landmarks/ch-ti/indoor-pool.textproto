@@ -1,0 +1,44 @@
+# Piscina coperta di Lugano. Metres east, north and up from the building origin.
+lamp { x: 18.232 y: 4.174 z: 3.398 degrees: -10 }
+lamp { x: 17.954 y: 5.749 z: 3.398 degrees: -10 }
+walk { xy: [26.2, -22.18, 16.93, 30.31] width: 3.3 rgb: 0xa3a19b }
+walk { xy: [-25.08, 23.75, 15.49, 30.92] width: 9.9 }
+planting { model: SHRUB height: 0.43 width: 0.85
+  at { x: 21.417 y: -7.043 z: 1.49 degrees: 299 scale: 0.97 }
+  at { x: 21.277 y: -6.307 z: 1.49 degrees: 47 scale: 1.17 }
+  at { x: 21.243 y: -5.552 z: 1.49 degrees: 290 scale: 0.96 }
+  at { x: 21.112 y: -4.815 z: 1.49 degrees: 279 scale: 1.02 }
+  at { x: 20.977 y: -4.078 z: 1.49 degrees: 356 scale: 1.13 }
+  at { x: 20.888 y: -3.333 z: 1.49 degrees: 51 scale: 1.15 }
+  at { x: 20.650 y: -2.614 z: 1.49 degrees: 9 scale: 1.12 }
+  at { x: 20.572 y: -1.867 z: 1.49 degrees: 345 scale: 1.10 }
+  at { x: 20.475 y: -1.123 z: 1.49 degrees: 66 scale: 0.95 }
+  at { x: 20.407 y: -0.374 z: 1.49 degrees: 301 scale: 0.98 }
+  at { x: 20.170 y: 0.345 z: 1.49 degrees: 157 scale: 1.01 }
+  at { x: 20.049 y: 1.084 z: 1.49 degrees: 88 scale: 1.06 }
+  at { x: 19.938 y: 1.825 z: 1.49 degrees: 203 scale: 1.08 }
+  at { x: 19.900 y: 2.579 z: 1.49 degrees: 134 scale: 0.98 }
+  at { x: 18.890 y: 7.986 z: 1.56 degrees: 168 scale: 1.15 }
+  at { x: 18.801 y: 8.737 z: 1.56 degrees: 207 scale: 1.03 }
+  at { x: 18.597 y: 9.468 z: 1.56 degrees: 231 scale: 1.14 }
+  at { x: 17.636 y: 14.375 z: 1.39 degrees: 350 scale: 1.05 }
+  at { x: 17.500 y: 15.114 z: 1.39 degrees: 248 scale: 0.96 }
+  at { x: 17.377 y: 15.855 z: 1.39 degrees: 62 scale: 1.16 }
+  at { x: 17.421 y: 16.626 z: 1.39 degrees: 232 scale: 1.01 }
+  at { x: 17.166 y: 17.343 z: 1.39 degrees: 267 scale: 1.03 }
+  at { x: 16.987 y: 18.074 z: 1.39 degrees: 48 scale: 0.99 }
+  at { x: 16.842 y: 18.811 z: 1.39 degrees: 308 scale: 1.14 }
+  at { x: 16.812 y: 19.569 z: 1.39 degrees: 304 scale: 1.03 }
+  at { x: 16.721 y: 20.315 z: 1.39 degrees: 114 scale: 1.11 }
+  at { x: 16.510 y: 21.041 z: 1.39 degrees: 106 scale: 1.15 }
+  at { x: 16.459 y: 21.794 z: 1.39 degrees: 234 scale: 0.99 }
+  at { x: 16.213 y: 22.514 z: 1.39 degrees: 355 scale: 1.09 }
+  at { x: 16.168 y: 23.268 z: 1.39 degrees: 317 scale: 1.01 }
+  at { x: 15.941 y: 23.991 z: 1.39 degrees: 215 scale: 1.07 }
+  at { x: 15.860 y: 24.739 z: 1.39 degrees: 226 scale: 1.01 }
+  at { x: 15.834 y: 25.497 z: 1.39 degrees: 68 scale: 1.07 }
+  at { x: 15.567 y: 26.213 z: 1.39 degrees: 33 scale: 1.12 }
+  at { x: 15.454 y: 26.956 z: 1.39 degrees: 48 scale: 1.09 }
+  at { x: 15.370 y: 27.703 z: 1.39 degrees: 161 scale: 1.01 }
+  at { x: 15.139 y: 28.425 z: 1.39 degrees: 104 scale: 1.14 }
+}

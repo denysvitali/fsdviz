@@ -28,10 +28,22 @@ message Poi {
     Pool pool = 7;
     Pitch pitch = 8;
     Grounds grounds = 9;
+    Point point = 12;
   }
-  // Optional Layout textproto, loaded near the site. Use this or inline
-  // props on a building or pool. A pitch has its own shape.
-  string layout = 10;
+  // A separate Layout textproto opens only near the site. Keep small
+  // arrangements here. A pitch has its own shape.
+  oneof plan {
+    string layout = 10;
+    Layout inline = 11;
+  }
+}
+
+// One existing piece of street furniture. The node must still produce
+// the same model at its mapped location. Only its appearance changes.
+message Point {
+  uint64 node = 1;
+  fsdviz.map.v1.Model model = 2;
+  string obj = 3;
 }
 
 // Reuse mapped locations and headings within one surveyed site.
@@ -47,10 +59,13 @@ message Grounds {
   reserved "props";
 }
 
-// Uses the same axes as inline props. Grounds use metres east and north
-// from the POI and require a surface for every group.
+// Local metres, Z up. Buildings share the OBJ frame, pools the basin frame.
+// Grounds take only props with a surface, east and north from the POI.
 message Layout {
   repeated Instances props = 1;
+  repeated Planting planting = 2;
+  repeated CeilingLamp lamp = 3;
+  repeated Walk walk = 4; // buildings only
 }
 
 message Building {
@@ -63,11 +78,8 @@ message Building {
     // Height of a ground-based model above its footprint.
     double ground_height = 6;
   }
-  repeated CeilingLamp ceiling_lamp = 7;
-  // Furniture lives in the same frame as the OBJ, with Z up.
-  repeated Instances props = 8;
-  repeated Planting planting = 9;
-  repeated Walk walk = 10;
+  reserved 7 to 10;
+  reserved "ceiling_lamp", "props", "planting", "walk";
 }
 
 // A paved walk follows the existing ground in the building's frame.
@@ -117,16 +129,15 @@ message Pool {
   // Pairs of x,y in basin coordinates. Two opposite corners define
   // a rectangle, three or more trace the apron perimeter in order.
   repeated double apron = 7;
-  repeated Instances props = 8;
-  repeated Planting planting = 9;
+  reserved 8, 9, 14;
+  reserved "props", "planting", "lamp";
   uint32 deck_rgb = 10;
   // Paving by default. For exposed aggregate use GRAVEL.
   fsdviz.map.v1.Material deck_material = 11;
   optional double rim_width = 12;
   optional double rim_height = 13; // above water
-  repeated CeilingLamp lamp = 14;
   // Replace vegetation inferred from imagery or laser returns inside
-  // the apron with the planting above. Keep individually mapped trees.
+  // the apron with the layout planting. Keep individually mapped trees.
   bool replace_apron_vegetation = 15;
   fsdviz.map.v1.Finish deck_finish = 16;
 }

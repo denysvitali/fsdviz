@@ -120,7 +120,7 @@ impl Pools {
                 if pool.replace_apron_vegetation { clear_apron(&mut environment.props, &apron); }
                 deck = deck.or(&apron.into());
             }
-            super::plant(&mut environment.props, &pool.planting, centre, d, *foot);
+            super::plant(&mut environment.props, &site.layout().planting, centre, d, *foot);
             found.push(Basin {
                 course: pool.lanes.and_then(|l| Course::fit(&p.rings[0], l)),
                 index, site, pool, shape: (!pool.shape.is_empty()).then(|| site.shape(&pool.shape)),
@@ -165,10 +165,10 @@ impl Pools {
 
     pub fn lamps(&self, local: &Local, environment: &Environment, out: &mut Vec<map_format::mesh::Copy>) {
         for b in &self.0 {
-            if b.pool.lamp.is_empty() { continue; }
+            if b.site.layout().lamp.is_empty() { continue; }
             let (basin, foot) = &environment.water[b.index];
             let (centre, along, _) = axes(&basin.0[0].rings[0]);
-            super::fixtures(local, &b.pool.lamp, centre, along, *foot, out);
+            super::fixtures(local, &b.site.layout().lamp, centre, along, *foot, out);
         }
     }
 
@@ -352,7 +352,7 @@ mod tests {
             assert_eq!(detail.len(), 1);
             let overview = render(frame.tile);
             assert!(overview > 0 && detail[0] >= overview);
-            assert_eq!(lamps.len(), pool.lamp.len());
+            assert_eq!(lamps.len(), site.layout().lamp.len());
             assert!(lamps.iter().all(|l| l.at[..2].iter().all(|v| (0..=65536).contains(v)) && l.width == 700));
             if pool.lanes.is_some_and(|l| l.blocks) { assert!(detail[0] > overview); }
             env.water[0].0 = env.water[0].0.buffer(2.);
