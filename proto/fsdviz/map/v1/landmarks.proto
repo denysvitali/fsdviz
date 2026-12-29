@@ -1,6 +1,8 @@
 syntax = "proto3";
 package fsdviz.landmarks;
 
+import "fsdviz/map/v1/map.proto";
+
 // Compiler resources only. Coordinates in WGS84 degrees, distances in metres.
 message Catalog {
   repeated Poi poi = 1;
@@ -24,7 +26,23 @@ message Poi {
   oneof feature {
     Building building = 6;
     Pool pool = 7;
+    Pitch pitch = 8;
+    Grounds grounds = 9;
   }
+}
+
+// Reuse mapped locations and headings within one surveyed site.
+// Replacement geometry uses local +Y as the front, with the foot at Z=0.
+message Grounds {
+  message Furniture {
+    fsdviz.map.v1.Model model = 1;
+    string obj = 2;
+  }
+  double area = 1;
+  repeated Furniture furniture = 2;
+
+  // Metres east and north of the POI. Every group needs a surface.
+  repeated Instances props = 3;
 }
 
 message Building {
@@ -38,9 +56,23 @@ message Building {
     double ground_height = 6;
   }
   repeated CeilingLamp ceiling_lamp = 7;
+  // Furniture lives in the same frame as the OBJ, with Z up.
+  repeated Instances props = 8;
+  repeated Planting planting = 9;
+  repeated Walk walk = 10;
 }
 
-// Local east, north, mounting height (metres) and clockwise from north.
+// A paved walk follows the existing ground in the building's frame.
+// Alternating x,y coordinates trace its centre, with square ends.
+message Walk {
+  repeated double xy = 1;
+  double width = 2;
+  // By default this is a continuation of the public sidewalk, at kerb
+  // height. Set a colour for a separate path at the level of the grounds.
+  optional uint32 rgb = 3;
+}
+
+// Local x, y, mounting height (metres) and clockwise from local +Y.
 message CeilingLamp {
   double x = 1;
   double y = 2;
@@ -58,6 +90,15 @@ message Canopy {
   uint32 min_vertices = 7;
 }
 
+// Each listed way must be a single rectangular playing area matching
+// these dimensions. The shape includes the surround and raised fittings.
+message Pitch {
+  string sport = 1;
+  double length = 2;
+  double width = 3;
+  string shape = 4;
+}
+
 message Pool {
   double area = 1;
   uint32 rgb = 2;
@@ -65,9 +106,21 @@ message Pool {
   bool seasonal_cover = 4;
   Lanes lanes = 5;
   string shape = 6;
-  // Optional rectangular apron in basin coordinates, xmin ymin xmax ymax.
+  // Pairs of x,y in basin coordinates. Two opposite corners define
+  // a rectangle, three or more trace the apron perimeter in order.
   repeated double apron = 7;
   repeated Instances props = 8;
+  repeated Planting planting = 9;
+  uint32 deck_rgb = 10;
+  // Paving by default. For exposed aggregate use GRAVEL.
+  fsdviz.map.v1.Material deck_material = 11;
+  optional double rim_width = 12;
+  optional double rim_height = 13; // above water
+  repeated CeilingLamp lamp = 14;
+  // Replace vegetation inferred from imagery or laser returns inside
+  // the apron with the planting above. Keep individually mapped trees.
+  bool replace_apron_vegetation = 15;
+  fsdviz.map.v1.Finish deck_finish = 16;
 }
 
 message Lanes {
@@ -76,16 +129,43 @@ message Lanes {
   bool blocks = 3;
   // When specified, align to the longest edge instead of the bounding box.
   optional double edge_inset = 4;
+  // Metres per lane. Centred unless edge_inset is present. Leave at
+  // zero to divide the full width of a rectangular basin.
   double width = 5;
   uint32 rope_rgb = 6;
   uint32 end_rgb = 7;
+  // Length in metres of each alternating colour band. If outer_rgb
+  // is set, both outside dividers have a solid middle of that colour.
+  double band = 8;
+  uint32 outer_rgb = 9;
+}
+
+// Instance a plant from the shared model library. Height and crown
+// diameter are in metres before applying each placement's scale.
+message Planting {
+  fsdviz.map.v1.Model model = 1;
+  double height = 2;
+  double width = 3;
+  repeated Placement at = 4;
 }
 
 message Instances {
   string obj = 1;
   repeated Placement at = 2;
+  // Replace one original sRGB colour per entry. Preserve the finish.
+  repeated Repaint paint = 3;
+  // By default Z is relative to the building or pool. Set a ground
+  // material to stand each item on its own patch of finished terrain.
+  // If that surface is missing at a placement, skip the item.
+  fsdviz.map.v1.Material surface = 4;
 }
 
+message Repaint {
+  uint32 source = 1;
+  uint32 rgb = 2;
+}
+
+// Rotate counterclockwise around local Z, then translate in metres.
 message Placement {
   double x = 1;
   double y = 2;
@@ -100,6 +180,35 @@ message Shape {
   enum Origin { CENTRE = 0; END = 1; }
   Origin origin = 1;
   repeated Beam beam = 2;
+  // On pitches, coloured ground in order from markings to base layer.
+  repeated Coating coating = 3;
+  repeated Net net = 4;
+}
+
+// Vertical mesh suspended along a broken line. Height is local z.
+message Net {
+  message Knot {
+    double x = 1;
+    double y = 2;
+    double bottom = 3;
+    double top = 4;
+  }
+  double pitch = 1;
+  uint32 rgb = 2;
+  repeated Knot knot = 3;
+}
+
+message Coating {
+  uint32 rgb = 1;
+  repeated Rectangle rect = 2;
+}
+
+// Centre followed by dimensions along local x and y.
+message Rectangle {
+  double x = 1;
+  double y = 2;
+  double length = 3;
+  double width = 4;
 }
 
 message Beam {

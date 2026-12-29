@@ -88,7 +88,9 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
         }
     }
     let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
-    for name in world.landmarks.names().chain(world.pools.names()) { eprintln!("{}: {name}", inputs.frame.tile); }
+    for name in world.landmarks.names().chain(world.pools.names()).chain(world.pitches.names()).chain(world.grounds.names()) {
+        eprintln!("{}: {name}", inputs.frame.tile);
+    }
     let entry = |tile: RenderTile| -> Result<TileEntry> {
         let [min_cm, max_cm] = tiles::range(&tile);
         Ok(TileEntry { z: tile.z, x: tile.x, y: tile.y, render: Some(store.put(&tile)?), min_cm, max_cm, ..Default::default() })

@@ -391,7 +391,7 @@ mod tests {
                 let roads = Roads { decks: decks.into(), ..Default::default() };
                 let tile = local(town.frame, P::splat(80.));
                 let mut meshes = Meshes::new();
-                deck(&mut meshes, &tile, &surface, &roads.decks[1], &roofs[1], &roads, &frames[1]);
+                deck(&mut meshes, &tile, &surface, &roads.decks[1], (&roofs[1], &frames[1]), &roads, (&roads.asphalt, &[]));
                 let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
                 let at = |y| tile.at(P::new(80., y), 400.)[1];
                 // A tall face outside the gallery still reaches the soil.
@@ -517,7 +517,7 @@ mod tests {
         for y in [-1., 1.] {
             let tile = local(town.frame, P::new(80., y));
             let mut meshes = Meshes::new();
-            deck(&mut meshes, &tile, &surface, d, &roof, &roads, &gallery);
+            deck(&mut meshes, &tile, &surface, d, (&roof, &gallery), &roads, (&roads.asphalt, &[]));
             let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap_or_default().finish();
             let edge = tile.at(P::new(80., 0.), 400.)[1];
             for height in [3850, 6700] {

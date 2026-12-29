@@ -61,7 +61,6 @@ modules! {
         Body: "body";
         Mip: "mip";
         Orthophoto: "orthophoto";
-        Post: "post";
     }
 }
 

@@ -8,6 +8,7 @@
 //! |---|---|---|
 //! | OpenStreetMap | nodes, ways, multipolygons | as mapped. Closed ways are areas or lines by the usual rules |
 //! | `av-ti`, `av-zh`, `av-be` | areas of the official land survey | below |
+//! | `swisssurface3d` | trees and measurements on existing footprints | `scan:foot`, `scan:shine`, `scan:roof`, `scan:height`, `scan:rise` |
 //! | `gwr-ti` and other cantons | a point in each building | `survey:register=building`, `building:levels`, `start_date` |
 //!
 //! | `survey:surface` | `area:highway` | |

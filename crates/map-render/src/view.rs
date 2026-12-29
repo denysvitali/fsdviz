@@ -74,6 +74,19 @@ impl View {
         (0.12 + (self.above - 90.).max(0.) * 0.25).min(200.)
     }
 
+    /// Whether the same close-up depth image still covers these streets.
+    pub(crate) fn serves(&self, want: &Self) -> bool {
+        self.forward().dot(want.forward()) > 0.998 && self.right().dot(want.right()) > 0.998 && (self.fov - want.fov).abs() < 0.05
+            && self.size == want.size && self.pose.origin.distance(want.pose.origin) < 0.85
+    }
+
+    /// As for a shadow, with zero nearest the light.
+    pub(crate) fn depth_clip(&self) -> Mat4 {
+        let mut clip = self.clip().transpose();
+        clip.z_axis = clip.w_axis - clip.z_axis;
+        clip.transpose()
+    }
+
     /// From places relative to the eye to clip space. Depth is 1 at the near
     /// plane and 0 at infinity, which spreads f32's precision evenly.
     pub fn clip(&self) -> Mat4 {
@@ -96,6 +109,10 @@ impl Frustum {
         Self([w + x, w - x, w + y, w - y].map(|p| p / p.truncate().length()))
     }
 
+    pub fn bounds(&self, centre: Vec3, half: Vec3) -> bool {
+        self.0.iter().all(|p| p.dot(centre.extend(1.)) > -p.truncate().abs().dot(half))
+    }
+
     pub fn sphere(&self, centre: Vec3, radius: f32) -> bool {
         self.0.iter().all(|p| p.dot(centre.extend(1.)) > -radius)
     }
@@ -112,6 +129,19 @@ mod tests {
 
     fn view() -> View {
         View { pose: Pose::new(0.8, 0.15, 400.), heading: 0.7, pitch: -0.2, fov: 1., size: [1600, 900], above: 1.6 }
+    }
+
+    #[test]
+    fn depth_matches_the_contact_filter_and_turning_overhead_updates_it() {
+        let v = View { pitch: -std::f32::consts::FRAC_PI_2, ..view() };
+        let clip = v.depth_clip();
+        for distance in [0.14, 2., 20., 60.] {
+            let q = clip * (v.forward() * distance).extend(1.);
+            let metres = v.near() / (1. - q.z / q.w);
+            assert!((metres - distance).abs() < 0.002);
+        }
+        assert!(v.serves(&View { heading: v.heading + 0.01, ..v }));
+        assert!(!v.serves(&View { heading: v.heading + 1., ..v }));
     }
 
     #[test]

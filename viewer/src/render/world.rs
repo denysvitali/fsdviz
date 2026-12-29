@@ -414,10 +414,8 @@ impl World {
         self.samples == r.target().samples
     }
 
-    /// Fewer details, for slow devices.
-    pub fn lean(&mut self, lean: bool) {
-        use map_render::Quality;
-        self.renderer.quality = if lean { Quality::LOW } else { Quality::HIGH };
+    pub fn set_quality(&mut self, quality: map_render::Quality) {
+        self.renderer.quality = quality;
     }
 
     /// Loads along the way too.
@@ -854,7 +852,7 @@ impl World {
         let view = View::toward(pose, toward(scene.forward), scene.fov, scene.size, above);
         // A still has no later frame to bring the rest.
         #[cfg(feature = "capture")]
-        while { self.renderer.approach(&view, &self.draw); !self.renderer.settled() } {}
+        self.renderer.settle(&view, &self.draw);
         self.renderer.prepare(encoder, &view, &self.draw);
         uniform.world = [[0.; 4]; 9];
         if let Some((squares, texels)) = self.renderer.sunlight(&pose) {
@@ -862,10 +860,11 @@ impl World {
             uniform.world[8] = [texels[0], texels[1], 0., self.renderer.exposure()];
         }
         // The cars stand in the light of the map's lamps, not of the guessed ones.
-        uniform.world[8][2] = 1.;
+        let (power, bore) = self.renderer.lamplight_level(&place.from(Vec3::ZERO).0);
+        uniform.world[8][2] = if bore { 2. } else { 1. };
         uniform.street = self.renderer.lamplight(&pose).map_or([[0.; 4]; 2], |rows| {
             let [u, v] = rows.map(|r| back.transpose() * r);
-            [[u.x, u.z, u.w, self.renderer.light.lamps], [v.x, v.z, v.w, 1. / u.truncate().length()]]
+            [[u.x, u.z, u.w, power], [v.x, v.z, v.w, 1. / u.truncate().length()]]
         });
     }
 
@@ -936,9 +935,17 @@ fn light(u: &FrameUniform, toward: Vec3) -> Light {
     let eased = |day: Vec3, dark: Vec3| if recorded { day.lerp(calm(dark), night) } else { day };
     let filled = noon.fill_intensity / std::f32::consts::PI;
     let sky = part(v(u.sky), noon.sky * filled, 0.25 + 0.6 * dusk);
+    // The map has a larger direct component than the replay's fill rig.
+    // Compress the extra irradiance on level roads under a high sun,
+    // preserving the recorded hue and the light in open shade.
+    let mut sun = Light::DAY.sun * part(v(u.sun), noon.sun_color * noon.sun_intensity, 0.25 + 0.5 * dusk);
+    if recorded {
+        let reference = bright(Light::DAY.sun) * Light::DAY.toward.y;
+        sun /= 1. + 0.5 * (bright(sun) * u.to_sun[1] - reference).max(0.);
+    }
     Light {
         toward,
-        sun: eased(Light::DAY.sun * part(v(u.sun), noon.sun_color * noon.sun_intensity, 0.25 + 0.5 * dusk), v(u.sun) / std::f32::consts::PI),
+        sun: eased(sun, v(u.sun) / std::f32::consts::PI),
         sky: eased(Light::DAY.sky * sky, v(u.sky) + mirrored),
         ground: eased(Light::DAY.ground * part(v(u.ground), noon.ground * filled, 0.25 + 0.6 * dusk), v(u.ground) + mirrored * 0.6),
         bounce: eased(Light::DAY.bounce * sky, (v(u.sky) + mirrored) * 0.8),

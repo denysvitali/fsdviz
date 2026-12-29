@@ -5,14 +5,17 @@ import { Gesture, type Point } from "./gesture";
 import { storeUrl } from "./store";
 import leaves from "../../assets/landscape/leaves.webp?url";
 import bark from "../../assets/landscape/bark.webp?url";
+import ground from "../../assets/landscape/ground.webp?url";
 import rooms from "../../assets/landscape/facades.webp?url";
-import turf from "../../assets/landscape/turf.webp?url";
+import turf from "../../assets/landscape/lawn.webp?url";
+import relief from "../../assets/landscape/relief.webp?url";
+import shops from "../../assets/landscape/shops.webp?url";
 import sky from "../../assets/landscape/hills.webp?url";
 import "./explore.css";
 
 type Bindings = typeof import("../../crates/map-explorer/pkg/map_explorer");
 /** In the order of PICTURES in crates/map-render. */
-const pictures = Promise.all([leaves, bark, "./riva/asphalt.webp", rooms, turf, sky].map(async (url) => {
+const pictures = Promise.all([leaves, bark, ground, rooms, turf, sky, relief, shops].map(async (url) => {
   const r = await fetch(url);
   if (!r.ok) throw Error(`${url}: ${r.status}`);
   return new Uint8Array(await r.arrayBuffer());
@@ -33,6 +36,18 @@ root.innerHTML = `
     <button id="ride" title="Ride along the street, from any height (1 or Space)">Ride</button>
     <button id="street" title="Down to the street (2)">Street</button>
     <button id="bird" title="The city from above (4)">Bird's eye</button>
+    <label class="light" title="Lighting">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <g class="day"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g>
+        <path class="sunset" d="M2 16h20M5 20h14M7 16a5 5 0 0 1 10 0M12 4v3M3.5 8l2 2m13 0 2-2"/>
+        <path class="night" d="M20.6 14.2A9 9 0 0 1 9.8 3.4a9 9 0 1 0 10.8 10.8Z"/>
+      </svg>
+      <select aria-label="Lighting">
+        <option value="day">Daylight</option>
+        <option value="sunset">Sunset</option>
+        <option value="night">Night</option>
+      </select>
+    </label>
   </nav>
   <form class="bar go">
     <select aria-label="Region" hidden></select>
@@ -83,8 +98,14 @@ let requested = 0;
 /** Device pixels per CSS pixel. Falls when frames take too long. */
 const chosen = params.get("quality");
 let sharp = Math.min(devicePixelRatio, 2);
+let slowSince = 0;
 
-const wake = () => (requested ||= requestAnimationFrame(tick));
+// Keep the canvas busy until the last frame has actually been submitted.
+// On slower GPUs the same intermediate view can stay on screen for seconds.
+function wake() {
+  if (stage.ariaBusy !== "true") stage.ariaBusy = "true";
+  requested ||= requestAnimationFrame(tick);
+}
 
 function size() {
   if (!canvas) return;
@@ -260,6 +281,18 @@ for (const [id, i] of [["#ride", 0], ["#street", 1], ["#bird", 3]] as const) {
   const button = find(id);
   button.onclick = () => (shortcuts[i](), button.blur(), describe(performance.now(), true), wake());
 }
+const light = find<HTMLSelectElement>(".light select");
+const initial = params.get("light");
+if (initial === "sunset" || initial === "night") light.value = initial;
+light.onchange = () => {
+  if (light.value === "day") params.delete("light");
+  else params.set("light", light.value);
+  history.replaceState(null, "", `?${params}${location.hash}`.replace("explore=", "explore"));
+  explorer?.setLight(light.value);
+  light.blur();
+  wake();
+};
+
 function go(link: string) {
   if (!explorer?.go(link)) return say("Enter latitude and longitude, like 46.0008, 8.9525");
   coordinates.blur();
@@ -341,11 +374,16 @@ function describe(now: number, always = false) {
   else if (message.textContent && /^(The map|There is)/.test(message.textContent)) say("");
   root.classList.toggle("loading", s.loading);
   stage.dataset.tiles = s.tiles;
-  // Slow while everything is there: fewer pixels first, then no shadows.
-  if (!chosen && !s.loading && s.pace > 30) {
-    if (sharp > 1) { sharp = Math.max(1, sharp * 0.75); size(); }
-    else if (s.high) explorer.setQuality(false);
-  }
+  // One heavy tile or the first frame after a pause shouldn't permanently
+  // turn off the shadows. Give each step a second of motion to settle.
+  if (!chosen && requested && !s.loading && s.high && s.pace > 30) {
+    slowSince ||= now;
+    if (now - slowSince > 1000) {
+      if (sharp > 1) { sharp = Math.max(1, sharp * 0.75); size(); }
+      else explorer.lowerQuality();
+      slowSince = 0;
+    }
+  } else slowSince = 0;
   inspector?.show();
 }
 
@@ -364,6 +402,7 @@ function tick(now: number) {
   if (busy) wake();
   else shownAt = 0;
   describe(now);
+  if (!requested) stage.ariaBusy = "false";
   remember();
 }
 
@@ -377,6 +416,7 @@ async function open(link: string) {
   stage.replaceChildren(canvas);
   size();
   explorer = await bindings.Explorer.open(canvas, storeUrl(params.get("maps"), location.href), link, chosen === "low", new Worker(new URL("./decoder.ts", import.meta.url), { type: "module" }), await pictures);
+  explorer.setLight(light.value);
   if (chosen === "high") explorer.setQuality(true);
   if (explorer.status().software && !chosen) sharp = Math.min(sharp, 0.75);
   informed = false;

@@ -28,6 +28,7 @@ fn area_cover(f: &Feature) -> Option<(u8, Material)> {
             "track" if f.is("area", "yes") => return Some((3, Pitch)),
             "park" | "garden" | "golf_course" | "dog_park" | "common" | "miniature_golf" => return Some((2, Grass)),
             "playground" => return Some((3, surface.unwrap_or(Sand))),
+            "sports_centre" if f.is("sport", "swimming") => return Some((1, surface.unwrap_or(Grass))),
             "beach_resort" => return Some((1, surface.unwrap_or(Grass))),
             _ => {}
         }

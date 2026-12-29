@@ -23,6 +23,11 @@ header.bar { top:12px; left:12px; display:flex; align-items:center; gap:14px; pa
 header.bar h1 { margin:0; font-size:15px; font-weight:650; }
 header.bar a { text-decoration:none; }
 .modes { top:62px; left:12px; display:flex; gap:4px; padding:5px; }
+.light { position:relative; display:flex; }
+.light svg { position:absolute; top:calc(50% - 10px); left:9px; pointer-events:none; }
+.light :is(.day,.sunset,.night) { display:none; }
+.light:has([value=day]:checked) .day,.light:has([value=sunset]:checked) .sunset,.light:has([value=night]:checked) .night { display:block; }
+.light select { padding-left:34px; cursor:pointer; }
 .bar.modes [aria-pressed=true] { background:#2178ea; }
 .go { top:12px; right:12px; display:flex; gap:5px; padding:5px; }
 .go input { width:190px; }
@@ -74,6 +79,12 @@ header.bar a { text-decoration:none; }
   #forward { bottom:124px; }
   .zoom { top:104px; bottom:auto; right:8px; }
   #inspector { top:156px; right:8px; width:250px; max-height:45dvh; }
+}
+@media (max-width:560px) {
+  .light select { width:40px; padding:0; color:transparent; appearance:none; }
+}
+@media (max-width:360px) {
+  .modes button { padding:0 6px; }
 }
 @media (max-width:480px) {
   header.bar { max-width:calc(100vw - 110px); }

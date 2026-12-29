@@ -1,10 +1,10 @@
 //! Copies of models: which level of detail each needs, in one list per form of
 //! a model and level for the whole view.
 use crate::models::{form, grows, usual, COUNT, LODS, MODELS, PIXELS, UMBRELLA};
-use crate::lamps::{Kind, Light, REACH};
+use crate::lamps::{Kind, Light, Reach, REACH, VISIBLE};
 use crate::view::{Frustum, Pose};
 use map_format::wire::{put, take};
-use glam::{DVec3, Vec2, Vec3, Vec3Swizzles};
+use glam::{DVec3, Vec2, Vec3, Vec3Swizzles, Vec4};
 use map_format::geo::{self, TileId};
 use map_format::mesh::Copy;
 use map_format::proto::Model;
@@ -16,6 +16,7 @@ use std::ops::Range;
 pub struct Instance {
     pub foot: [f32; 3],
     /// Yaw in 1/65536 of a turn, then the height in millimetres.
+    /// Plants use the low byte for shelter towards +x, +z, -x, -z.
     pub turn: u32,
     /// The width in millimetres, then a random number.
     pub width: u32,
@@ -104,6 +105,7 @@ impl Copies {
             }
         }
         if out.all.is_empty() { return None; }
+        shelter(&mut out.all, &out.chunks);
         (out.centre, out.radius) = sphere(&out.all);
         Some(out)
     }
@@ -113,9 +115,11 @@ impl Copies {
     }
 
     /// The lamps near `at`, about it. `hidden` as in [`Lists::add`].
-    pub fn lamps(&self, at: &Pose, hidden: u16, out: &mut Vec<Light>) {
+    pub fn lamps(&self, at: &Pose, hidden: u16, scope: Reach, out: &mut Vec<Light>) {
+        let night = scope != Reach::Tunnels;
         let to = self.pose.to(at);
         for (model, chunk) in self.chunks.iter().filter(|c| hidden >> c.1.part & 1 == 0) {
+            if !night && MODELS.get(*model) != Some(&Model::LampSuspended) { continue; }
             // How far the lens is in front of the foot and below the top, as
             // models.rs builds it.
             let (kind, [metres, share], below) = match MODELS.get(*model) {
@@ -125,15 +129,19 @@ impl Copies {
                 Some(Model::Lantern) => (Kind::Lantern, [0., 0.], 0.4),
                 _ => continue,
             };
-            if to.transform_point3(chunk.centre).xz().length() - chunk.radius > REACH { continue; }
+            let radius = if scope == Reach::Horizon { VISIBLE } else { REACH };
+            if to.transform_point3(chunk.centre).xz().length() - chunk.radius > radius { continue; }
             for c in &self.all[chunk.copies.clone()] {
                 let (sin, cos) = ((c.turn & 0xffff) as f32 / 65536. * std::f32::consts::TAU).sin_cos();
                 let (toward, high) = (Vec2::new(sin, -cos), (c.turn >> 16) as f32 * 1e-3 - below);
-                // Nothing else hangs so low above a road.
-                let kind = if MODELS[*model] == Model::LampSuspended && high < 5. { Kind::Tunnel } else { kind };
+                // Same distinction as vs_model: long strips in tunnels,
+                // short pendants on wires or under a canopy.
+                let kind = if MODELS[*model] == Model::LampSuspended && c.width & 0xffff > 1000 { Kind::Tunnel } else { kind };
+                if !night && kind != Kind::Tunnel { continue; }
                 let reach = toward * (metres + share * (c.width & 0xffff) as f32 * 1e-3);
                 let lens = to.transform_point3(Vec3::from(c.foot) + Vec3::new(reach.x, high, reach.y));
-                if lens.xz().length() < REACH { out.push(Light { at: lens, high, toward: to.transform_vector3(Vec3::new(toward.x, 0., toward.y)).xz(), kind }); }
+                let limit = if kind == Kind::Tunnel { REACH } else { radius };
+                if lens.xz().length() < limit { out.push(Light { at: lens, high, toward: to.transform_vector3(Vec3::new(toward.x, 0., toward.y)).xz(), kind }); }
             }
         }
     }
@@ -162,6 +170,47 @@ fn interleave(v: i32) -> u64 {
     // From -65536 to twice the tile, coarse enough for 16 bits.
     let v = (v.saturating_add(65536).clamp(0, 262_143) >> 2) as u64;
     (0..16).fold(0, |out, i| out | (v >> i & 1) << (2 * i))
+}
+
+/// Estimate the sky blocked by neighbouring crowns in four directions. A
+/// grove still has a sunward edge beyond the range of the shadow maps. Use
+/// the height of the trees as well as the slope they stand on. Do this once
+/// in the tile worker, leaving the sun free to move.
+fn shelter(all: &mut [Instance], chunks: &[(usize, Chunk)]) {
+    const REACH: f32 = 21.;
+    let plants = || chunks.iter().filter(|(k, _)| *k == UMBRELLA || MODELS.get(*k).is_some_and(|m| grows(*m))).flat_map(|(_, c)| c.copies.clone());
+    let cell = |p: Vec3| (p.xz() / REACH).floor().to_array().map(|v| v as i32);
+    let height = |c: &Instance| (c.turn >> 16) as f32 * 0.001;
+    let mut tops: std::collections::HashMap<_, Vec<(Vec3, f32)>> = std::collections::HashMap::new();
+    for i in plants() {
+        let c = &all[i];
+        let top = Vec3::from(c.foot) + Vec3::Y * height(c);
+        let bucket = tops.entry(cell(top)).or_default();
+        // Bound cost even on tiles with coincident or duplicated points.
+        if bucket.len() < 64 { bucket.push((top, (c.width & 65535) as f32 * 0.0005)); }
+    }
+    for i in plants() {
+        let c = &mut all[i];
+        let at = Vec3::from(c.foot) + Vec3::Y * (0.67 * height(c));
+        let [x, z] = cell(at);
+        let mut horizon = Vec4::ZERO;
+        for b in z - 1..=z + 1 {
+            for a in x - 1..=x + 1 {
+                let Some(near) = tops.get(&[a, b]) else { continue };
+                for &(top, radius) in near {
+                    let d = top - at;
+                    let span = d.xz().length_squared();
+                    if d.y <= 0. || !(0.25..REACH * REACH).contains(&span) { continue; }
+                    let breadth = (radius * 2.4 / span.sqrt()).min(1.);
+                    let slope = d.y / d.length();
+                    let axes = Vec4::new(d.x, d.z, -d.x, -d.z) / span.sqrt();
+                    horizon = horizon.max(axes * (slope * breadth));
+                }
+            }
+        }
+        let sky = horizon.to_array().into_iter().rev().fold(0, |v, h| v << 2 | (h * 3.).round() as u32);
+        c.turn = c.turn & !255 | sky;
+    }
 }
 
 fn sphere(copies: &[Instance]) -> (Vec3, f32) {
@@ -228,6 +277,19 @@ mod tests {
     use crate::view::View;
 
     #[test]
+    fn a_tall_neighbour_shades_the_lower_tree_from_only_one_side() {
+        let site = Site::new(TileId::containing(0.8, 0.15, 16), 400.);
+        let tree = |x, h| Copy { at: [x, 9000, 0], yaw: 0, height: h, width: 8300, crown: 0 };
+        let copies = Copies::new(&site, &[
+            (Model::TreeBroadleaf, vec![tree(4000, 9000), tree(65000, 10000)]),
+            (Model::TreeConifer, vec![tree(4900, 18000)]),
+        ]).unwrap();
+        let sky = |i: usize| copies.all[i].turn & 255;
+        assert!((2..=3).contains(&sky(0)));
+        assert_eq!([sky(1), sky(2)], [0; 2]);
+    }
+
+    #[test]
     fn copies_stand_where_the_format_says_and_get_coarser_afar() {
         let id = TileId { z: 16, x: 34397, y: 23314 };
         let copy = |x: i32, y: i32| Copy { at: [x, y, 2500], yaw: 1571, height: 9000, width: 0, crown: 0 };
@@ -242,24 +304,31 @@ mod tests {
         let view = View { pose: Pose::new(lat, lon, 274.), heading: 0.75, pitch: 0., fov: 1., size: [800, 600], above: 1.6 };
         let mut lists = Lists::default();
         lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), 0);
-        let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..4].iter().map(|f| f[l].len()).sum::<usize>()).collect();
+        let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..form(1, 0., 0)].iter().map(|f| f[l].len()).sum::<usize>()).collect();
         assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
         // A lamp reaches over the street it looks at, west here.
         let lamp = Copies::new(&Site::new(id, 270.), &[(Model::Lamp, vec![Copy { at: [30_000, 30_000, 2500], yaw: 4712, height: 8000, width: 2000, crown: 0 }])]).unwrap();
         let pines = Copies::new(&Site::new(id, 270.), &[(Model::TreeConifer, vec![copy(0, 0), Copy { crown: 6000, ..copy(900, 0) }])]).unwrap();
         assert_eq!(pines.chunks.iter().map(|c| c.0).collect::<Vec<_>>(), [Model::TreeConifer as usize - 1, UMBRELLA]);
         let mut lit = vec![];
-        lamp.lamps(&tile.pose, 0, &mut lit);
+        lamp.lamps(&tile.pose, 0, Reach::Street, &mut lit);
         let off = lit[0].at - Vec3::from(lamp.all[0].foot);
         assert!(off.distance(Vec3::new(-1.7, 8., 0.)) < 0.02 && lit[0].toward.x < -0.99, "{off}");
-        lamp.lamps(&tile.pose, 0xffff, &mut lit);
+        lamp.lamps(&tile.pose, 0xffff, Reach::Street, &mut lit);
         assert_eq!(lit.len(), 1);
+        // A short lamp under an awning must not light up during the day.
+        let foot = Copy { at: [30_000, 30_000, 0], yaw: 0, height: 3200, width: 700, crown: 0 };
+        let strips = Copies::new(&Site::new(id, 270.), &[(Model::LampSuspended, vec![foot, Copy { height: 5500, width: 1200, ..foot }])]).unwrap();
+        lit.clear();
+        strips.lamps(&tile.pose, 0, Reach::Tunnels, &mut lit);
+        assert_eq!(lit.len(), 1);
+        assert_eq!(lit[0].kind, Kind::Tunnel);
         // Turned away, and far enough for whole chunks to be behind.
         let (lat, lon) = id.at(-0.5, 1.5);
         let behind = View { pose: Pose::new(lat, lon, 274.), heading: 0.75 + std::f32::consts::PI, ..view };
         lists.clear();
         lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()), 0);
-        assert!(lists.lists[..4].iter().flatten().all(Vec::is_empty));
+        assert!(lists.lists[..form(1, 0., 0)].iter().flatten().all(Vec::is_empty));
 
         // Those of a coarse tile go with the sixteenth they stand in.
         let coarse = Copies::new(&Site::new(id.ancestor(14), 270.), &[(Model::TreeBroadleaf, copies)]).unwrap();

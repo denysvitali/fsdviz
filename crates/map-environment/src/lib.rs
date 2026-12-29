@@ -55,6 +55,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
     let mut site = Site {
         wet: land::wet(frame, &water, &land),
         keep: keep_free(frame, roads),
+        garages: edges::underground(inputs),
         lines: road_lines(frame, roads),
         walks: Segments::of(frame, &roads.sidewalk),
         water: &water,
@@ -75,7 +76,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, pain
     let mut props = crowd.all;
     plants::props(&site, &mut props);
     let mut crowd = Crowd::new(props);
-    overhead.extend(wires::build(&site, &mut crowd));
+    overhead.extend(wires::build(&site, &mut crowd, &platforms));
     terraces::build(&site, &mut crowd);
     fixtures::bicycles(&site, &mut crowd);
     fixtures::pits(&site, &Segments::of(frame, &strips), &mut crowd);
@@ -135,6 +136,7 @@ struct Site<'a> {
     buildings: &'a [map_core::Building],
     wet: Segments,
     keep: Segments,
+    garages: index::Points,
     /// Centre lines of roads on the ground, by index.
     lines: Segments,
     land: land::Land,

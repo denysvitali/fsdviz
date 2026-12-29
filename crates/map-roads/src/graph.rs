@@ -190,11 +190,18 @@ fn under_toll_roof(inputs: &Inputs, line: &[(u64, P)]) -> bool {
 }
 
 fn ways(inputs: &Inputs) -> Vec<Cut> {
+    let indoor = garages::indoor(inputs);
+    let mut underground = HashSet::new();
+    for f in &inputs.features {
+        let Geometry::Line(line) = &f.geometry else { continue };
+        if indoor.contains(&f.id) || !f.is("tunnel", "yes") || !tags::drivable(&f.tags) { continue; }
+        let Some(layer) = f.tag("layer").and_then(|s| s.parse::<i32>().ok()).filter(|&l| l < 0) else { continue };
+        underground.extend(line.iter().map(|&(node, _)| (node, layer, f.tag("highway"))));
+    }
     // Rank coincident ways before counting shared nodes. Otherwise an
     // earlier service way can erase a motorway, or split it at every point.
     let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
     let mut ways: Vec<Cut> = vec![];
-    let indoor = garages::indoor(inputs);
     for f in inputs.features.iter().filter(|f| tags::drivable(&f.tags)) {
         if indoor.contains(&f.id) { continue; }
         let Geometry::Line(line) = &f.geometry else { continue };
@@ -204,7 +211,15 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         }
         if nodes.len() < 2 { continue; }
         let middle = nodes[nodes.len() / 2].1;
-        let Some(mut section) = tags::section(&f.tags, inputs.country_at(middle)) else { continue };
+        let local = || nodes.windows(2).map(|w| w[0].1.distance(w[1].1)).sum::<f64>() <= WHOLE * inputs.frame.metre(middle);
+        let mut structure = tags::structure(&f.tags);
+        // Most building passages are at grade. A junction continuing a
+        // tunnel on the same explicit negative layer stays below the street.
+        if structure == Structure::Ground && f.is("tunnel", "building_passage") && local()
+            && f.tag("layer").and_then(|s| s.parse().ok()).is_some_and(|l| nodes.iter().any(|n| underground.contains(&(n.0, l, f.tag("highway"))))) {
+            structure = Structure::Tunnel;
+        }
+        let Some(mut section) = tags::at_structure(&f.tags, inputs.country_at(middle), structure) else { continue };
         if section.road.layer < 0 && (f.is("covered", "yes") && !tags::set(&f.tags, "tunnel")
             || f.is("tunnel", "building_passage")) && !tags::set(&f.tags, "bridge")
             && !f.is("location", "underground") && under_toll_roof(inputs, &nodes) {

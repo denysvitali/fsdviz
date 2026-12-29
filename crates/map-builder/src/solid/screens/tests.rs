@@ -32,6 +32,29 @@ fn detail(barriers: &Barriers, ground: &Ground, tile: &Local) -> Meshes {
 }
 
 #[test]
+fn chain_link_has_an_open_weave_and_opaque_posts_only_up_close() {
+    let (mut inputs, mut b) = place("barrier=fence fence_type=chain_link", &[P::splat(20.), P::new(30., 20.)]);
+    b.material = Material::Metal;
+    b.thickness = 0.04;
+    let ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let l = local(&inputs, b.line[0]);
+    let barriers = [b];
+    let placed = Barriers::new(&inputs, &barriers, &ground, &[], &[]);
+    let mut meshes = detail(&placed, &ground, &l);
+    let wire = meshes.remove(&(Material::Translucent as i32)).unwrap().finish();
+    assert!(!wire.indices.is_empty());
+    assert!(wire.vertices.iter().any(|v| v.uv[0] > 100 && v.uv[1] < -100));
+    assert_eq!(wire.encode(Material::Translucent).decode().unwrap(), wire);
+    assert!(!meshes.remove(&(Material::Metal as i32)).unwrap().finish().indices.is_empty());
+    placed.screens(&mut meshes, &l, &Surface { ground: &ground, stride: 4 });
+    assert!(meshes.is_empty());
+    inputs.features[0].tags.insert("noise_barrier".into(), "yes".into());
+    assert!(source(&inputs, &barriers[0]).is_none());
+    inputs.features[0].tags.clear();
+    assert!(source(&inputs, &barriers[0]).is_none());
+}
+
+#[test]
 fn only_explicit_screens_get_frames() {
     let (mut inputs, mut b) = place("", &[P::ONE, P::splat(20.)]);
     for key in ["wall", "barrier"] {

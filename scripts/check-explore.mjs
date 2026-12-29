@@ -44,7 +44,7 @@ async function open(query, options) {
 
 async function shoot(page, name) {
   const path = join(shots, `${name}.png`);
-  await page.screenshot({ path });
+  await page.screenshot({ path, timeout: 90_000 });
   assert.deepEqual(errors, [], `Errors on ${name}`);
   return path;
 }
@@ -66,17 +66,15 @@ const height = async (page) => {
   return value * (unit === "km" ? 1000 : 1);
 };
 
-/** Waits until the camera rests at such a height. Software draws slowly. */
+/** Several identical readings can be just one slow frame in software. */
+async function settled(page) {
+  await page.locator('#stage[aria-busy="false"]').waitFor({ timeout: 180_000 });
+}
+
 async function rests(page, least, most) {
-  let last;
-  for (let still = 0; still < 12; ) {
-    const [now, up] = [await place(page), await height(page)];
-    still = now === last ? still + 1 : 0;
-    if (still && up >= least && up <= most) return;
-    last = now;
-    await page.waitForTimeout(500);
-  }
-  assert.fail(`The camera didn't come to ${least} to ${most} m: ${last}`);
+  await settled(page);
+  const up = await height(page);
+  assert(up >= least && up <= most, `The camera didn't come to ${least} to ${most} m: ${await place(page)}`);
 }
 
 try {
@@ -94,7 +92,22 @@ try {
     await rests(page, 1.4, 1.8);
     assert.equal(page.workers().length, 1, "Tiles are decoded in a worker");
 
+    // The first frame can still be above the town. Compare light at street level.
+    await drawn(page, "day");
     const before = await place(page);
+    const lighting = page.getByLabel("Lighting");
+    const brightness = async (name) => {
+      const capture = await sharp(join(shots, `${name}.png`)).extract({ left: 160, top: 128, width: 320, height: 168 }).greyscale().raw().toBuffer();
+      return capture.reduce((sum, x) => sum + x, 0) / capture.length;
+    };
+    await lighting.selectOption("night");
+    await settled(page);
+    await drawn(page, "night");
+    assert.equal(new URL(page.url()).searchParams.get("light"), "night");
+    assert.equal(await place(page), before);
+    assert((await brightness("night")) < (await brightness("day")) * 0.85, "Even a resting view should switch to night");
+    await lighting.selectOption("day");
+    await settled(page);
     await page.keyboard.down("w");
     await page.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, before.split(" · ")[0]);
     await page.keyboard.up("w");
@@ -110,7 +123,8 @@ try {
     await page.keyboard.press("Space");
     await page.locator("#ride[aria-pressed=true]").waitFor();
     await page.keyboard.press("3");
-    await page.waitForFunction(() => Number(/ · (\d+)[\d.]* m up/.exec(document.querySelector("#where").textContent)?.[1]) > 40);
+    // A ride never rests. Wait for the ascent even with a software GPU.
+    await page.waitForFunction(() => Number(/ · (\d+)[\d.]* m up/.exec(document.querySelector("#where").textContent)?.[1]) > 40, null, { timeout: 90_000 });
     await page.locator("#ride[aria-pressed=true]").waitFor();
     await drawn(page, "ride");
     if (await page.locator("#ride[aria-pressed=true]").count()) await page.keyboard.press("Space");
@@ -136,9 +150,10 @@ try {
 
   published = true;
   if (part("phone")) {
-    const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+    const phone = await open("?explore&quality=low&light=sunset", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
     await phone.getByText("Loading the map…").waitFor();
     await drawn(phone, "phone");
+    assert.equal(await phone.getByLabel("Lighting").inputValue(), "sunset");
     await rests(phone, 1.4, 1.8);
     const was = await place(phone);
     const { x, y } = await phone.locator("#forward").boundingBox();
@@ -159,8 +174,7 @@ try {
       await send("touchStart", ...at(from));
       for (let i = 1; i <= 8; i++) await send("touchMove", ...at(from + ((to - from) * i) / 8));
       await send("touchEnd");
-      // Until it no longer glides.
-      for (let last; last !== (last = await place(phone)); ) await phone.waitForTimeout(700);
+      await settled(phone);
     };
     await rests(phone, 1.4, 1.8);
     let up = 1.6;

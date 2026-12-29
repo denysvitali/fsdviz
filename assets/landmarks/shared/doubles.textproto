@@ -1,0 +1,33 @@
+# Dimensions from the ITF Rules of Tennis, rule 1. The red clay and margins
+# are an interpretation of outdoor courts with space for doubles.
+coating {
+  rgb: 0xf4ece0
+  rect { x: -11.835 length: 0.10 width: 10.97 }
+  rect { x:  11.835 length: 0.10 width: 10.97 }
+  rect { y: -5.46  length: 23.77 width: 0.05 }
+  rect { y:  5.46  length: 23.77 width: 0.05 }
+  rect { y: -4.09  length: 23.77 width: 0.05 }
+  rect { y:  4.09  length: 23.77 width: 0.05 }
+  rect { x: -6.375 length: 0.05 width: 8.23 }
+  rect { x:  6.375 length: 0.05 width: 8.23 }
+  rect { length: 12.8 width: 0.05 }
+  rect { x: -11.735 length: 0.10 width: 0.05 }
+  rect { x:  11.735 length: 0.10 width: 0.05 }
+}
+coating { rgb: 0xb36a48 rect { length: 36.55 width: 18.85 } }
+
+# Posts, top tape and centre strap. The netting only appears up close.
+beam { from: [0,-6.4,-0.28] to: [0,-6.4,1.09] width: 0.082 height: 0.082 rgb: 0x234537 metal: true copies: 2 step: [0,12.8,0] }
+beam { from: [0,-6.4,1.035] to: [0,-3.2,0.921] width: 0.035 height: 0.07 rgb: 0xe4dfd0 }
+beam { from: [0,-3.2,0.921] to: [0,0,0.879] width: 0.035 height: 0.07 rgb: 0xe4dfd0 }
+beam { from: [0,0,0.879] to: [0,3.2,0.921] width: 0.035 height: 0.07 rgb: 0xe4dfd0 }
+beam { from: [0,3.2,0.921] to: [0,6.4,1.035] width: 0.035 height: 0.07 rgb: 0xe4dfd0 }
+beam { from: [0,0,-0.04] to: [0,0,0.909] width: 0.05 height: 0.036 rgb: 0xefebe4 }
+net {
+  pitch: 0.045 rgb: 0x172024
+  knot { y: -6.4 bottom: 0.016 top: 1.035 }
+  knot { y: -3.2 bottom: 0.016 top: 0.921 }
+  knot {         bottom: 0.016 top: 0.879 }
+  knot { y:  3.2 bottom: 0.016 top: 0.921 }
+  knot { y:  6.4 bottom: 0.016 top: 1.035 }
+}

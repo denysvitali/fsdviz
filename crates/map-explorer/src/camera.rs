@@ -152,8 +152,15 @@ pub struct Camera {
     glide: Option<Glide>,
     /// The height is still to come from the ground below.
     drop: bool,
-    /// Waits above its street for the details of it.
-    arriving: bool,
+    arrival: Option<Arrival>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    /// Wait above a street for its details.
+    Street,
+    /// A precise link can point below a bridge or into a tunnel.
+    Altitude(f64),
 }
 
 #[derive(Clone, Debug)]
@@ -167,7 +174,7 @@ impl Camera {
     pub fn new(place: &Place, drop: bool) -> Self {
         let mut camera = Self {
             lat: 0., lon: 0., height: 0., heading: 0., pitch: 0., size: [960, 540], velocity: [0.; 2], floor: 0., owed: 0.,
-            touch: Touch::default(), home: None, ride: None, glide: None, drop: false, arriving: false,
+            touch: Touch::default(), home: None, ride: None, glide: None, drop: false, arrival: None,
         };
         camera.go(place, drop);
         camera
@@ -180,7 +187,7 @@ impl Camera {
         (self.heading, self.pitch) = (p.heading.to_radians(), p.pitch.to_radians().clamp(-FRAC_PI_2, FRAC_PI_2));
         (self.touch, self.ride, self.glide, self.home, self.owed, self.drop) = (Touch::default(), None, None, None, 0., drop);
         self.velocity = [0.; 2];
-        self.arriving = false;
+        self.arrival = (!drop).then_some(Arrival::Altitude(p.height));
         // Until the ground is known, near enough to want all it will need.
         if drop { self.height = 1500.; }
         self.floor = self.height - 50.;
@@ -190,15 +197,30 @@ impl Camera {
         self.drop
     }
 
+    /// A coarse tile can have only the upper surface. If it raised the
+    /// camera, honour the link's altitude once the lower floor arrives.
+    /// As with street arrival, any interaction cancels this adjustment.
+    pub fn detailed(&mut self, ground: &Ground) -> bool {
+        let Some(Arrival::Altitude(h)) = self.arrival else { return false };
+        self.arrival = None;
+        if self.height <= h || !ground.storeys(self.lat, self.lon) { return false; }
+        let Some(floor) = ground.below(self.lat, self.lon, h + 0.7) else { return false };
+        if h < floor + CLEARANCE { return false; }
+        self.floor = floor;
+        self.height = h;
+        self.owed = 0.;
+        true
+    }
+
     /// The street it is about to come down to.
     pub fn destination(&self) -> Option<(f64, f64)> {
         if self.drop { return Some((self.lat, self.lon)); }
-        self.home.filter(|_| self.arriving).map(|h| (h.lat, h.lon))
+        self.home.filter(|_| matches!(self.arrival, Some(Arrival::Street))).map(|h| (h.lat, h.lon))
     }
 
     /// Glides down to it.
     pub fn arrive(&mut self, world: World) {
-        if !self.arriving { return; }
+        if !matches!(self.arrival, Some(Arrival::Street)) { return; }
         self.reach(EYE, world);
         self.touch.haste = 1.6;
     }
@@ -214,7 +236,7 @@ impl Camera {
         self.floor = world.ground.top(self.lat, self.lon).unwrap_or(ground);
         self.height = (ground + OVERLOOK).max(self.floor + SKY);
         self.pitch = -((self.height - ground) / back).atan();
-        (self.drop, self.arriving) = (false, true);
+        (self.drop, self.arrival) = (false, Some(Arrival::Street));
     }
 
     pub fn riding(&self) -> bool {
@@ -322,7 +344,7 @@ impl Camera {
         self.glide = None;
         self.touch = Touch { down: true, settles: self.touch.settles, ..Default::default() };
         self.velocity = [0.; 2];
-        self.arriving = false;
+        self.arrival = None;
     }
 
     /// Fingers went from one point to another, both -1 to 1 right and up,
@@ -345,7 +367,7 @@ impl Camera {
 
     /// A wheel's turn at a point: out above 0.
     pub fn wheel(&mut self, at: [f64; 2], ln: f64) {
-        self.arriving = false;
+        self.arrival = None;
         let t = &mut self.touch;
         // The other way, or elsewhere: a new zoom.
         if t.pull * ln <= 0. || (t.at[0] - at[0]).hypot(t.at[1] - at[1]) > 0.02 { *t = Touch { at, ..Default::default() }; }
@@ -356,7 +378,7 @@ impl Camera {
     /// To a height, by the same way as fingers would.
     pub fn reach(&mut self, height: f64, world: World) {
         self.glide = None;
-        self.arriving = false;
+        self.arrival = None;
         self.velocity = [0.; 2];
         let pull = apart(self.over(world).max(EYE), height);
         self.touch = Touch { pull, target: Some(height), haste: 2.6, settles: true, ..Default::default() };
@@ -385,6 +407,7 @@ impl Camera {
         let Some([lat, lon]) = there else { return false };
         let floor = world.ground.below(lat, lon, self.height + long * 0.2).unwrap_or(self.floor);
         self.velocity = [0.; 2];
+        self.arrival = None;
         self.glide = Some(Glide { from: [self.lat, self.lon, self.height], to: [lat, lon, floor + EYE], t: 0. });
         true
     }
@@ -578,7 +601,7 @@ impl Camera {
         if on == self.riding() { return true; }
         self.touch = Touch::default();
         self.glide = None;
-        self.arriving = false;
+        self.arrival = None;
         self.velocity = [0.; 2];
         if !on {
             self.ride = None;
@@ -696,7 +719,7 @@ impl Camera {
             self.overlook(g, world);
             return true;
         }
-        if !input.idle() { self.arriving = false; }
+        if !input.idle() { self.arrival = None; }
         self.over(world);
         self.flow(dt, world);
         if input.up != 0. { self.lift(input.up * dt, world); }
@@ -984,6 +1007,24 @@ mod tests {
         c.heading = 0.1;
         p.run(&mut c, 15., AHEAD);
         assert!(TILE.fraction(c.lat, c.lon)[1] > 0.45);
+    }
+
+    #[test]
+    fn a_link_under_a_bridge_survives_a_late_lower_floor_until_the_first_input() {
+        let ground = slope();
+        let mut c = camera(0.10, 0.7, 273.);
+        c.height = 276. + CLEARANCE;
+        let mut held = c.clone();
+        assert!(c.detailed(&ground));
+        assert_eq!(c.height, 273.);
+        assert!((c.floor - 271.).abs() < 0.01);
+        assert!(!c.detailed(&ground));
+        held.grab();
+        assert!(!held.detailed(&ground));
+        assert_eq!(held.height, 276. + CLEARANCE);
+        let mut underground = camera(0.10, 0.7, 267.);
+        underground.height = 276. + CLEARANCE;
+        assert!(!underground.detailed(&ground));
     }
 
     #[test]

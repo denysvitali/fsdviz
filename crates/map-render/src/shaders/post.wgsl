@@ -1,12 +1,12 @@
-// Bloom, local contrast, grade, vignette and grain (render/renderer/post.rs).
+// Bloom, local contrast, grade, vignette and grain (post.rs).
 // Colours are display-encoded throughout: the scene has been tone mapped.
 // The blur chain carries the bloom in rgb and the scene's brightness in
 // alpha, so local contrast costs no texture read of its own.
 
 @group(0) @binding(0) var<uniform> grade: vec4f; // strength, threshold, vignette, night
 @group(0) @binding(1) var source: texture_2d<f32>;
-@group(0) @binding(2) var bloom: texture_2d<f32>;
-@group(0) @binding(3) var linear: sampler;
+@group(0) @binding(3) var bloom: texture_2d<f32>;
+@group(0) @binding(2) var linear: sampler;
 
 struct Screen {
     @builtin(position) clip: vec4f,

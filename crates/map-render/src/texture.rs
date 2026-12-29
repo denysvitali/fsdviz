@@ -10,10 +10,11 @@ pub struct Picture {
 }
 
 /// Where the pictures are in the repository, in the order [`Pictures`] takes.
-/// Together about 1.2 MB.
-pub const PICTURES: [&str; 6] = [
-    "assets/landscape/leaves.webp", "assets/landscape/bark.webp", "public/riva/asphalt.webp",
-    "assets/landscape/facades.webp", "assets/landscape/turf.webp", "assets/landscape/hills.webp",
+/// Together about 2 MB.
+pub const PICTURES: [&str; 8] = [
+    "assets/landscape/leaves.webp", "assets/landscape/bark.webp", "assets/landscape/ground.webp",
+    "assets/landscape/facades.webp", "assets/landscape/lawn.webp", "assets/landscape/hills.webp", "assets/landscape/relief.webp",
+    "assets/landscape/shops.webp",
 ];
 pub type Pictures = [Picture; PICTURES.len()];
 
@@ -52,7 +53,7 @@ impl Ready {
         if index == 5 { level = level.resized(SKY, level.size[1] / 2); }
         if index == 0 { level.bleed(); }
         // Cells of an atlas must not run into each other.
-        Self::mipped(level, true, if index == 0 { 6 } else { 12 })
+        Self::mipped(level, true, if matches!(index, 0 | 3 | 7) { 6 } else { 12 })
     }
 
     fn mipped(mut level: Level, srgb: bool, most: u32) -> Self {
@@ -94,6 +95,44 @@ impl Level {
     fn noise() -> Self {
         let mut random = Random(7);
         Self { size: [NOISE; 2], texels: (0..NOISE * NOISE).map(|_| [0; 4].map(|_: i32| random.next())).collect() }
+    }
+
+    /// A periodic height field built from waves travelling in different
+    /// directions. RG stores its slopes. B accumulates the light falling
+    /// on the bottom through those same slopes. Both filter to their means.
+    fn waves() -> Self {
+        use std::f32::consts::TAU;
+        let mut random = Random(937);
+        let mut texels = vec![[0.5, 0.5, 0., 1.]; NOISE * NOISE];
+        let sine: [f32; NOISE] = std::array::from_fn(|i| (i as f32 * TAU / NOISE as f32).sin());
+        for _ in 0..40 {
+            // Whole periods in both axes keep the repeat seamless.
+            let phase = (random.next() * NOISE as f32) as usize;
+            let (u, v) = (random.next() * TAU).sin_cos();
+            let cycles = random.range(2.5, 21.);
+            let step = |d: f32| ((d * cycles).round() + NOISE as f32) as usize;
+            let (dx, dy) = (step(u), step(v));
+            for (i, c) in texels.iter_mut().enumerate() {
+                let wave = 0.043 * sine[(phase + dx * (i % NOISE) + dy * (i / NOISE)) % NOISE];
+                c[0] += u * wave;
+                c[1] += v * wave;
+            }
+        }
+        // Splat one ray per texel. Near normal incidence a ray turns by
+        // about one quarter of the surface slope as it enters the water.
+        let landing = |i: usize, slope: f32| {
+            let p = (i + NOISE) as f32 - (slope - 0.5) * 16.;
+            [(p as usize % NOISE, 1. - p.fract()), ((p as usize + 1) % NOISE, p.fract())]
+        };
+        for i in 0..texels.len() {
+            let [u, v, ..] = texels[i];
+            for (y, wy) in landing(i / NOISE, v) {
+                for (x, wx) in landing(i % NOISE, u) {
+                    texels[y * NOISE + x][2] += 0.20 * wx * wy;
+                }
+            }
+        }
+        Self { size: [NOISE; 2], texels }
     }
 
     fn photo(p: &Picture) -> Self {
@@ -175,26 +214,33 @@ impl Textures {
     /// Each picture is let go once the GPU has it. Grey for those that lack.
     pub fn new(device: &Device, queue: &Queue, pictures: impl Iterator<Item = Ready>) -> Self {
         let mut out = Self { views: vec![], bytes: 0 };
-        out.add(device, queue, "noise", Ready::mipped(Level::noise(), false, 9), false);
-        for (picture, label) in pictures.chain(std::iter::repeat_with(|| Ready { size: [1; 2], mips: vec![vec![128; 4]] })).zip(PICTURES) { out.add(device, queue, label, picture, true); }
+        // Share a texture unit on WebGL2, including in the facade pipeline.
+        let patterns = [Level::noise(), Level::waves()].map(|level| Ready::mipped(level, false, 9));
+        out.add(device, queue, "patterns", &patterns, false);
+        for (picture, label) in pictures.chain(std::iter::repeat_with(|| Ready { size: [1; 2], mips: vec![vec![128; 4]] })).zip(PICTURES) { out.add(device, queue, label, &[picture], true); }
         out
     }
 
-    fn add(&mut self, device: &Device, queue: &Queue, label: &str, picture: Ready, srgb: bool) {
+    fn add(&mut self, device: &Device, queue: &Queue, label: &str, layers: &[Ready], srgb: bool) {
+        let picture = &layers[0];
         let extent = |i: u32| wgpu::Extent3d { width: (picture.size[0] >> i).max(1), height: (picture.size[1] >> i).max(1), depth_or_array_layers: 1 };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label), size: extent(0), mip_level_count: picture.mips.len() as u32, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            label: Some(label), size: wgpu::Extent3d { depth_or_array_layers: layers.len() as u32, ..extent(0) },
+            mip_level_count: picture.mips.len() as u32, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[], texture_binding_view_dimension: None,
         });
-        for (bytes, mip_level) in picture.mips.iter().zip(0..) {
-            self.bytes += bytes.len() as u64;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                bytes,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent(mip_level).width * 4), rows_per_image: None },
-                extent(mip_level),
-            );
+        for (layer, z) in layers.iter().zip(0..) {
+            let origin = wgpu::Origin3d { z, ..wgpu::Origin3d::ZERO };
+            for (bytes, mip_level) in layer.mips.iter().zip(0..) {
+                self.bytes += bytes.len() as u64;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &texture, mip_level, origin, aspect: wgpu::TextureAspect::All },
+                    bytes,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent(mip_level).width * 4), rows_per_image: None },
+                    extent(mip_level),
+                );
+            }
         }
         // Else the copies of all of them wait for the next frame together.
         queue.submit([]);
@@ -205,6 +251,15 @@ impl Textures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_redistributes_light_without_brightening_or_tilting_the_surface() {
+        let waves = Level::waves();
+        assert!(waves.texels.iter().any(|t| t[2] > 0.9));
+        let [r, g, b, a] = waves.resized([1, 1], NOISE).texels[0];
+        assert!((r - 0.5).abs() < 0.001 && (g - 0.5).abs() < 0.001);
+        assert!((b - 0.2).abs() < 0.001 && a == 1.);
+    }
 
     #[test]
     fn mips_average_light_and_ignore_what_is_see_through() {

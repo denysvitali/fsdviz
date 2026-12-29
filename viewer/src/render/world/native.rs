@@ -9,8 +9,9 @@ macro_rules! built_in {
 
 /// In the order of [`map_render::PICTURES`].
 const FILES: [(&str, &[u8]); map_render::PICTURES.len()] = built_in!(
-    "assets/landscape/leaves.webp", "assets/landscape/bark.webp", "public/riva/asphalt.webp",
-    "assets/landscape/facades.webp", "assets/landscape/turf.webp", "assets/landscape/hills.webp"
+    "assets/landscape/leaves.webp", "assets/landscape/bark.webp", "assets/landscape/ground.webp",
+    "assets/landscape/facades.webp", "assets/landscape/lawn.webp", "assets/landscape/hills.webp", "assets/landscape/relief.webp",
+    "assets/landscape/shops.webp"
 );
 
 fn pictures() -> impl Iterator<Item = Ready> {

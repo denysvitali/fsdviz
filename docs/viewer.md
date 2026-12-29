@@ -198,9 +198,11 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - Terrain — [DHM25/200](https://www.swisstopo.admin.ch/en/height-model-dhm25-200m) © swisstopo.
 - Road paint — [swissBOUNDARIES3D](https://www.swisstopo.admin.ch/en/landscape-model-swissboundaries3d) © swisstopo.
 - Driving side — [Natural Earth map units](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-admin-0-details/). See [scenery](scenery.md#the-live-road) for the regional defaults.
-- Façades — made with OpenAI image generation.
+- Façades and illustrative [shop interiors](../assets/landscape/shops.webp) — made with OpenAI image generation.
 - Vehicles — based on [Mint's free 3D models](https://mint.gg/free-3d-models/category/cars) (CC0). Cabin, trailer, liveries, bodywork, loader, sweeper and pedestrian — made for this project.
 - Real buildings and aerial imagery — [sources and credits](scenery.md).
 - [Poly Haven textures (CC0)](https://polyhaven.com/license): [Golden Gate Hills](https://polyhaven.com/a/golden_gate_hills) by Dimitrios Savva and Jarod Guest, [Kiara 8 Sunset](https://polyhaven.com/a/kiara_8_sunset) and [Kloppenheim 06](https://polyhaven.com/a/kloppenheim_06) by Greg Zaal, [Asphalt 02](https://polyhaven.com/a/asphalt_02) by Rob Tuytel, [Grass Ground](https://polyhaven.com/a/grass_ground) and [Leafy Grass](https://polyhaven.com/a/leafy_grass) by Charlotte Baglioni.
+- [Aerial Asphalt 01](https://polyhaven.com/a/aerial_asphalt_01) from Poly Haven, [Grass 006](https://ambientcg.com/view?id=Grass006) and [Ground 059](https://ambientcg.com/view?id=Ground059) from ambientCG (CC0).
+- [Map surface scans](maps.md#how-it-is-drawn) from Poly Haven (CC0) include [Wood Textured Concrete](https://polyhaven.com/a/wood_textured_concrete) by Dimitrios Savva, [Brushed Concrete 2](https://polyhaven.com/a/brushed_concrete_2) by Dimitrios Savva and Dario Barresi and [Painted Plaster Wall](https://polyhaven.com/a/painted_plaster_wall) by Amal Kumar.
 
 [Replay](replay.md) · [Map service](map-service.md) · [Performance](performance.md)

@@ -269,7 +269,10 @@ fn street_lamps(world: vec3f, n: vec3f) -> vec3f {
     }
     let p = vec3f(world.xz, 1.);
     let uv = vec2f(dot(p, frame.street[0].xyz), dot(p, frame.street[1].xyz));
-    let t = textureSampleLevel(light_field, light_sampler, uv, 0.);
+    // The map stacks street and tunnel light vertically in one texture.
+    // Transform the sample only. The two direction vectors stay unit scale.
+    let field = select(uv, vec2f(uv.x, 0.5 * (uv.y + frame.world[8].z - 1.)), frame.world[8].z > 0.);
+    let t = textureSampleLevel(light_field, light_sampler, field, 0.);
     let toward = (t.ba * 2. - 1.) * frame.street[1].w;
     let side = vec2f(frame.street[0].x * toward.x + frame.street[1].x * toward.y, frame.street[0].y * toward.x + frame.street[1].y * toward.y);
     let facing = 0.80 * max(n.y, 0.) + 0.95 * max(dot(n.xz, side), 0.) + 0.06;

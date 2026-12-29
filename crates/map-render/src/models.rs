@@ -55,7 +55,7 @@ pub const UMBRELLA: usize = MODELS.len();
 /// How many forms each comes in, so that neighbours differ.
 const FORMS: [usize; UMBRELLA + 1] = {
     let mut out = [1; UMBRELLA + 1];
-    out[Model::TreeBroadleaf as usize - 1] = 4;
+    out[Model::TreeBroadleaf as usize - 1] = 6;
     out[Model::TreeConifer as usize - 1] = 3;
     out[Model::Shrub as usize - 1] = 2;
     out[Model::TreePalm as usize - 1] = 2;
@@ -84,8 +84,7 @@ pub fn form(model: usize, width: f32, seed: u32) -> usize {
     let first: usize = FORMS[..model].iter().sum();
     first + match MODELS.get(model) {
         // Leaves don't grow with the tree: a large one has more.
-        Some(Model::TreeBroadleaf) if width > 9. => 3,
-        Some(Model::TreeBroadleaf) => seed as usize % 3,
+        Some(Model::TreeBroadleaf) => usize::from(width > 9.) * 3 + seed as usize % 3,
         _ => seed as usize % FORMS[model],
     }
 }
@@ -367,11 +366,14 @@ impl Mesh {
                     &[(0.45, -0.05, 0.2, 0.025), (0.7, 0.21, 0.02, 0.13)]
                 };
                 for &(y, z, deep, thick) in slats { self.cuboid(m(0., y, z), At(Vec3::new(0., thick, deep), Vec3::X * 0.5), 0x9a6b40, WOOD); }
-                if lod < 2 {
-                    for x in [-0.36, 0.36] {
+                for x in [-0.36, 0.36] {
+                    if lod < 2 {
                         for (y, z, h, d) in [(0.21, -0.15, 0.21, 0.02), (0.42, 0.2, 0.42, 0.02), (0.41, 0., 0.02, 0.2)] {
                             self.cuboid(At(Vec3::new(0., y, z), Vec3::X * x), m(0.025, h, d), 0x33393c, METAL);
                         }
+                    } else {
+                        // Keep the two feet in silhouette even at a distance.
+                        self.cuboid(At(Vec3::new(0., 0.20, -0.03), Vec3::X * x), m(0.043, 0.24, 0.17), 0x383d3f, METAL);
                     }
                 }
             }
@@ -412,18 +414,27 @@ impl Mesh {
     }
 
     fn broadleaf(&mut self, form: usize, lod: usize, random: &mut Random) {
-        let large = form == 3;
+        let large = form >= 3;
         let crown = [
-            Crown { low: 0.30, wide: 0.40, lumps: 0.09, size: 0.29 }, Crown { low: 0.36, wide: 0.39, lumps: 0.12, size: 0.28 },
-            Crown { low: 0.26, wide: 0.38, lumps: 0.10, size: 0.30 }, Crown { low: 0.24, wide: 0.41, lumps: 0.12, size: 0.20 },
+            Crown { low: 0.32, wide: 0.40, lumps: 0.14, size: 0.27 }, Crown { low: 0.23, wide: 0.36, lumps: 0.11, size: 0.28 },
+            Crown { low: 0.40, wide: 0.42, lumps: 0.16, size: 0.26 }, Crown { low: 0.32, wide: 0.41, lumps: 0.16, size: 0.18 },
+            Crown { low: 0.22, wide: 0.35, lumps: 0.11, size: 0.20 }, Crown { low: 0.42, wide: 0.42, lumps: 0.17, size: 0.17 },
         ][form];
         let count = if large { 170 } else { 72 };
-        let sprays = crown.sprays([count, count * 4 / 9, count / 5, if large { 9 } else { 6 }][lod], count, random);
-        for (i, c) in sprays.iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random)); }
+        let mut sprays = crown.sprays([count, count * 4 / 9, count / 5, if large { 10 } else { 7 }][lod], count, random);
+        // A narrower leader with low spreading branches, or the opposite,
+        // a high fork carrying an uneven fan. Keep the profile at every LOD.
+        for (i, c) in sprays.iter_mut().enumerate() {
+            let side = [0.05, -0.28, 0.25][form % 3] * c.out.y + 1.;
+            c.at.x *= side;
+            c.at.z *= side;
+            c.at.y += 0.09 * c.at.x - 0.05 * c.at.z;
+            self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random));
+        }
         let outer = [if large { 130 } else { 90 }, 26, 0, 0][lod];
         for (i, c) in Crown::fringe(&sprays, outer, random).iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random)); }
         let sides = [9, 6, 4, 3][lod];
-        let bark = BARKS[form];
+        let bark = BARKS[form % 3];
         let girth = if large { 0.029 } else { 0.037 };
         let fork = Vec3::new(random.range(-0.03, 0.03), crown.low * 0.86, random.range(-0.03, 0.03));
         let bend = Vec3::new(random.range(-0.02, 0.02), 0., random.range(-0.02, 0.02));
@@ -509,32 +520,63 @@ impl Mesh {
     }
 
     fn palm(&mut self, form: usize, lod: usize, random: &mut Random) {
-        let bark = 0x7b6b58;
+        let bark = 0x675643;
         let bend = Vec3::new(0.04 * form as f32, 0., 0.02);
-        let heart = Vec3::Y * 0.80 + bend;
-        self.limb(&[Vec3::Y * -0.02, Vec3::Y * 0.03, Vec3::Y * 0.4 + bend * 0.7, heart, heart + Vec3::Y * 0.05], &[0.06, 0.048, 0.042, 0.048, 0.02], [9, 6, 4, 3][lod], bark);
-        let count = [30, 18, 11, 6][lod];
+        let heart = Vec3::Y * 0.76 + bend;
+        self.limb(&[Vec3::Y * -0.04, Vec3::Y * 0.03, Vec3::Y * 0.4 + bend * 0.7, heart - Vec3::Y * 0.08, heart, heart + Vec3::Y * 0.038],
+            &[0.061, 0.049, 0.034, 0.039, 0.058, 0.021], [9, 6, 4, 3][lod], bark);
+        let count = [29, 19, 12, 7][lod];
         for i in 0..count {
-            // From the upright young ones to those that hang.
+            // The oldest fronds hang down below the growing tip.
             let age = (i as f32 + 0.5) / count as f32;
-            let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
-            let lift = 1.3 - 2.1 * age + random.range(-0.12, 0.12);
-            let out = Vec3::new(cos * lift.cos(), lift.sin(), sin * lift.cos());
-            let at = heart + Vec3::Y * 0.03 + out * Vec3::new(0.24, 0.085, 0.24);
-            let rgb = if age > 0.9 { 0x7a6c48 } else { 0x546344 };
-            let size = 0.5 * (30. / count as f32).powf(0.3);
-            self.spray(&Spray { at, out, size, roll: 0.5, open: 0.62 + 0.38 * (1. - age) }, 7, shaded(rgb, random));
+            let (sin, cos) = (i as f32 * 2.399_963 + random.range(-0.17, 0.17)).sin_cos();
+            let lift = 1.37 - 2.22 * age + random.range(-0.13, 0.13);
+            let radial = Vec3::new(cos, 0., sin);
+            let out = radial * lift.cos() + Vec3::Y * lift.sin();
+            let root = heart + Vec3::Y * (0.035 - 0.067 * age);
+            let colour = if age > 0.90 { 0x867142 } else if age < 0.28 { 0x849146 } else { 0x596e38 };
+            let rgb = shaded(colour, random);
+            let open = 1. - 0.28 * age;
+            if lod > 1 {
+                let at = root + out * Vec3::new(0.26, 0.11, 0.26);
+                self.spray(&Spray { at, out, size: 0.58, roll: 0.5, open }, 7, rgb);
+                continue;
+            }
+            // Near the eye the fan has a real stem, a central fold and a
+            // drooping outer edge. Use the same leaf and UVs as the card.
+            let side = radial.cross(Vec3::Y);
+            let ribs = if lod == 0 { 3 } else { 2 };
+            let reach = random.range(0.36, 0.47);
+            let span = random.range(0.28, 0.39);
+            let roll = random.range(-0.72, 0.72);
+            let fall = 0.04 + 0.16 * age;
+            let scale = Vec3::new(1., 0.43, 1.);
+            let spine = |t: f32| root + (out * ((t + 0.135) * reach) + Vec3::Y * (0.053 * t - fall * t * t)) * scale;
+            if lod == 0 { self.limb(&[root, spine(0.36)], &[0.007, 0.0035], 3, 0x817331); }
+            for j in 0..=ribs {
+                let t = j as f32 / ribs as f32;
+                let tilt = lift - 0.65 * t * age;
+                let top = Vec3::Y * tilt.cos() - radial * tilt.sin();
+                for k in 0..3 {
+                    let f = k as f32 - 1.;
+                    let fold = roll - f * 0.39;
+                    let at = spine(t) + (side * fold.cos() + top * fold.sin()) * (f * span * 0.5) * scale;
+                    let normal = top * fold.cos() - side * fold.sin() + radial * 0.5;
+                    let id = self.vertex(At(Vec3::ZERO, at), normal, rgb, LEAVES + 7, [k as f32 * 0.5, t], open);
+                    if j > 0 && k > 0 { self.holed.extend([id - 4, id - 3, id, id - 4, id, id - 1]); }
+                }
+            }
         }
     }
 }
 
 const LEAF: u32 = 0x566d46;
-/// By form of broadleaf: plane, lime, chestnut and an old plane.
-const LEAVES_OF: [u32; 4] = [0x566d46, 0x5d6f3f, 0x49643f, 0x5a6d49];
+/// By form of broadleaf, then larger examples of each.
+const LEAVES_OF: [u32; 6] = [0x52663c, 0x5b703a, 0x485f3a, 0x4d603c, 0x566737, 0x415a38];
 const NEEDLES: u32 = 0x4b5a43;
 const PINE: u32 = 0x46593c;
 const STEEL: u32 = 0x7b8387;
-const BARKS: [u32; 4] = [0x625b54, 0x69625a, 0x6c6159, 0x625b54];
+const BARKS: [u32; 3] = [0x625b54, 0x69625a, 0x6c6159];
 /// A usual tree in metres, for what must keep its shape.
 const SIZE: Vec3 = Vec3::new(6.5, 9., 6.5);
 

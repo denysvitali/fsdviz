@@ -76,6 +76,21 @@ fn area(x: f64, y: f64, w: f64, d: f64) -> Geometry {
     Geometry::Area(Polygon::rectangle([P::new(x, y), P::new(x + w, y + d)]))
 }
 
+#[test]
+fn outdoor_baths_leave_room_for_lawns_and_their_mapped_surfaces() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    for (i, tags) in [vec![], vec![("surface", "paved")], vec![("indoor", "yes")]].into_iter().enumerate() {
+        let mut site = vec![("leisure", "sports_centre"), ("sport", "swimming")];
+        site.extend(tags);
+        add(&mut inputs, i as u64 + 1, &site, area(i as f64 * 50., 0., 40., 40.));
+    }
+    let land = land::land(&inputs, &Roads::default());
+    assert_eq!(land.at(P::new(5., 10.)), Some(Material::Grass));
+    assert_eq!(land.at(P::new(55., 10.)), Some(Material::Paving));
+    assert_eq!(land.at(P::new(105., 10.)), None);
+}
+
 /// Things where they mustn't be, and all sorts of others.
 fn crowded() -> Inputs {
     let mut inputs = fixture::town();
@@ -206,7 +221,7 @@ fn neighbouring_units_agree() {
         assert!(dx == 0 || rails(&mine) > 20, "{}", rails(&mine));
         assert!([Model::CafeSet, Model::Mast].iter().all(|m| mine.iter().any(|p| p.model == *m)));
         let ends = |env: &Environment, back: &dyn Fn(P) -> P| -> Vec<(P, bool)> {
-            env.wires.iter().flat_map(|w| w.line.iter().map(|&p| (back(p), w.contact))).filter(|w| strip(w.0)).collect()
+            env.wires.iter().flat_map(|w| w.line.iter().map(|&p| (back(p), w.kind == map_core::WireKind::Contact))).filter(|w| strip(w.0)).collect()
         };
         let (wires, others) = (ends(&here, &|p| p), ends(&other, &back));
         assert!(wires.len() > 10 && wires.len() == others.len());
@@ -359,11 +374,11 @@ fn a_tram_gets_wires_and_a_cafe_its_tables() {
     add(&mut inputs, 32, &[("shop", "books")], point(-60., -11.));
     add(&mut inputs, 33, &[("office", "lawyer")], point(-61., -11.));
     let (_, env) = build_town(&inputs, 0.);
-    let contact: f64 = env.wires.iter().filter(|w| w.contact).map(|w| map_core::geom::length(&w.line)).sum();
+    let contact: f64 = env.wires.iter().filter(|w| w.kind == map_core::WireKind::Contact).map(|w| map_core::geom::length(&w.line)).sum();
     assert!((contact - 600.).abs() < 1., "{contact}");
     assert!(env.wires.iter().all(|w| w.line.len() == w.heights.len() && w.heights.iter().all(|h| (5. ..10.).contains(h))));
     // Spans hold both wires, from walls or from masts clear of the track.
-    let spans: Vec<_> = env.wires.iter().filter(|w| !w.contact && w.line.len() == 4).collect();
+    let spans: Vec<_> = env.wires.iter().filter(|w| w.kind != map_core::WireKind::Contact && w.line.len() == 4).collect();
     assert!((8..=16).contains(&spans.len()), "{}", spans.len());
     let masts: Vec<_> = env.props.iter().filter(|p| p.model == Model::Mast).collect();
     assert!(!masts.is_empty() && masts.iter().all(|p| p.at.x > -1. && p.at.y.abs() > 3.5));
@@ -391,6 +406,34 @@ fn a_retaining_wall_is_as_high_as_its_terrace() {
     assert!(wall.tops.len() == wall.line.len() && wall.tops.iter().all(|t| (t - 402.58).abs() < 0.05), "{:?}", wall.tops);
     let rails: Vec<_> = env.props.iter().filter(|p| p.model == Model::Railing).collect();
     assert!(rails.len() > 15 && rails.iter().all(|p| p.foot.is_some_and(|h| (h - 402.58).abs() < 0.05)));
+}
+
+#[test]
+fn a_garage_parapet_follows_the_high_side_even_where_the_ramp_levels_out() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let (step, columns) = (2., 401);
+    let origin = P::new(-400., -401.);
+    let heights = (0..columns * columns).map(|i| {
+        let x = origin.x + (i % columns) as f64 * step;
+        let y = origin.y + (i / columns) as f64 * step;
+        if y < 0. { 402. - (0.2 * x as f32).clamp(0., 2.) } else { 402. }
+    }).collect();
+    inputs.terrain = Terrain { origin, step, columns, heights };
+    add(&mut inputs, 1, &[("barrier", "retaining_wall")], Geometry::Line(vec![(1, P::new(-8., 0.)), (2, P::new(12., 0.))]));
+    add(&mut inputs, 2, &[("highway", "pedestrian")], area(-10., 0.4, 25., 5.));
+    let tags = &[("amenity", "parking_entrance"), ("parking", "underground")];
+    // An unrelated garage above the wall leaves the railing alone.
+    add(&mut inputs, 3, tags, Geometry::Point(P::new(11., 2.)));
+    let (_, env) = build_town(&inputs, 0.);
+    assert!(env.props.iter().any(|p| p.model == Model::Railing));
+    add(&mut inputs, 4, tags, Geometry::Point(P::new(11., -2.)));
+    let (_, env) = build_town(&inputs, 0.);
+    let [wall] = &env.barriers[..] else { panic!("{:?}", env.barriers) };
+    assert_eq!(wall.line[0], P::new(-8., 0.));
+    assert_eq!(wall.tops.len(), wall.line.len());
+    assert!(wall.tops.iter().all(|t| (t - 403.).abs() < 0.05), "{:?}", wall.tops);
+    assert!(!env.props.iter().any(|p| p.model == Model::Railing));
 }
 
 #[test]
@@ -528,6 +571,42 @@ fn lamps_stand_on_bridges_and_hang_in_tunnels() {
 }
 
 #[test]
+fn only_exposed_electrified_tracks_get_catenary_and_the_masts_stand_outside_the_pair() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    inputs.terrain.heights.fill(401.);
+    for (id, y, tag) in [(1, -1.9, ("name", "A")), (2, 1.9, ("name", "B")), (3, 38., ("service", "yard")),
+        (4, 65., ("tunnel", "yes")), (5, 90., ("electrified", "no")), (6, 113., ("covered", "yes"))] {
+        add(&mut inputs, id, &[("railway", "rail"), ("electrified", "contact_line"), tag],
+            Geometry::Line(vec![(id * 2, P::new(-155., y)), (id * 2 + 1, P::new(155., y))]));
+    }
+    let (_, env) = build_town(&inputs, 0.);
+    assert_eq!(env.wires.iter().filter(|w| w.kind == map_core::WireKind::Contact).count(), 2);
+    assert!(env.wires.iter().all(|w| w.line.iter().all(|p| p.y.abs() < 7.)));
+    let poles: Vec<_> = env.props.iter().filter(|p| p.model == Model::Mast).collect();
+    assert!(poles.len() >= 6 && poles.iter().all(|p| p.at.y.abs() > 4.3));
+    assert_eq!(env.wires.iter().filter(|w| w.kind == map_core::WireKind::Arm).count(), 2 * poles.len());
+}
+
+#[test]
+fn a_local_power_line_sags_between_mapped_poles_and_stops_at_an_unknown_support() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    inputs.terrain.heights.fill(401.);
+    let nodes = vec![(1, P::new(-50., 15.)), (2, P::new(50., 15.)), (3, P::new(145., 15.))];
+    for &(id, p) in &nodes[..2] { add(&mut inputs, id, &[("power", "pole"), ("height", "12")], Geometry::Point(p)); }
+    add(&mut inputs, 4, &[("power", "line"), ("cables", "3")], Geometry::Line(nodes));
+    let (_, env) = build_town(&inputs, 0.);
+    assert_eq!(env.props.iter().filter(|p| p.model == Model::Mast && p.evidence == Evidence::Mapped).count(), 2);
+    let lines: Vec<_> = env.wires.iter().filter(|w| w.kind == map_core::WireKind::Cable).collect();
+    assert_eq!(lines.len(), 3);
+    for w in lines {
+        assert!(w.line.iter().all(|p| p.x <= 50.));
+        assert!(w.heights[0] - w.heights[w.heights.len() / 2] > 1.5);
+    }
+}
+
+#[test]
 fn two_tracks_share_one_railway_span_over_water() {
     let mut inputs = fixture::town();
     inputs.features.clear();
@@ -536,11 +615,15 @@ fn two_tracks_share_one_railway_span_over_water() {
     add(&mut inputs, 2, &[("man_made", "bridge")], area(-40., -4., 80., 8.));
     for (id, y) in [(3, -1.8), (4, 1.8)] {
         let line = Geometry::Line(vec![(1, P::new(-40., y)), (2, P::new(40., y))]);
-        add(&mut inputs, id, &[("railway", "rail"), ("bridge", "yes"), ("gauge", "1000")], line);
+        add(&mut inputs, id, &[("railway", "rail"), ("bridge", "yes"), ("gauge", "1000"), ("electrified", "contact_line")], line);
     }
     let (_, env) = build_town(&inputs, 0.);
     let deck = env.platforms.iter().find(|p| p.material == Material::Ballast).unwrap();
     assert_eq!(env.platforms.len(), 5);
+    let spans = env.wires.iter().filter(|w| w.base == map_core::WireBase::Span(deck.top));
+    assert_eq!(spans.clone().filter(|w| w.kind == map_core::WireKind::Contact).count(), 2);
+    assert_eq!(spans.filter(|w| w.kind == map_core::WireKind::Cable).count(), 2);
+    assert!(env.props.iter().all(|p| p.model != Model::Mast));
     for y in [-2.3, -1.3, 1.3, 2.3] {
         assert!(env.platforms.iter().any(|p| p.material == Material::Rail && p.bottom == deck.top && p.polygon.contains(P::new(0., y))));
     }

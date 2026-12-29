@@ -383,17 +383,34 @@ pub struct Platform {
     pub piles: Option<f64>,
 }
 
+/// The surface above which a wire's height is measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WireBase {
+    Ground,
+    /// Index into [`Roads::decks`].
+    Road(usize),
+    /// A separate, level railway span, metres above sea level.
+    Span(f64),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireKind {
+    /// Vehicles touch it.
+    Contact,
+    Cable,
+    /// A rigid support from a pole.
+    Arm,
+}
+
 /// Overhead, straight between its points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wire {
     pub line: Vec<P>,
     /// At each point, above the street or the bridge there.
     pub heights: Vec<f64>,
-    /// Vehicles touch it. Otherwise it only carries others.
-    pub contact: bool,
+    pub kind: WireKind,
+    pub base: WireBase,
     pub evidence: Evidence,
-    /// Index into [`Roads::decks`].
-    pub deck: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]

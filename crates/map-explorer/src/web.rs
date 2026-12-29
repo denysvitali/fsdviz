@@ -5,7 +5,7 @@ use crate::place::Place;
 use crate::scene::Scene;
 use js_sys::{Array, Object, Reflect};
 use crate::CHANNEL;
-use map_render::{MapRenderer, Quality};
+use map_render::{Light, MapRenderer, Quality};
 use map_runtime::{Budget, Decoder, Http, Map, Select, State};
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, Worker};
@@ -251,9 +251,28 @@ impl Explorer {
         true
     }
 
+    /// Retain the camera and the loaded tiles when changing the light.
+    #[wasm_bindgen(js_name = setLight)]
+    pub fn set_light(&mut self, preset: &str) {
+        self.scene.renderer.light = match preset {
+            "sunset" => Light::SUNSET,
+            "night" => Light::NIGHT,
+            _ => Light::DAY,
+        };
+        self.scene.touch();
+    }
+
     #[wasm_bindgen(js_name = setQuality)]
     pub fn set_quality(&mut self, high: bool) {
         self.scene.renderer.quality = if high { Quality::HIGH } else { Quality::LOW };
+        self.scene.touch();
+    }
+
+    /// Automatic reductions keep the sun's shadows as long as possible.
+    #[wasm_bindgen(js_name = lowerQuality)]
+    pub fn lower_quality(&mut self) {
+        self.scene.renderer.quality = if self.scene.renderer.quality == Quality::HIGH { Quality::BALANCED } else { Quality::LOW };
+        self.pace = 16.;
         self.scene.touch();
     }
 

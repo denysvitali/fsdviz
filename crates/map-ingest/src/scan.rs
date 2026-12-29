@@ -1,8 +1,8 @@
-//! Single trees from a classified airborne laser scan.
+//! Single trees and building heights from a classified airborne laser scan.
 //!
 //! A sheet of swissSURFACE3D has some 20 million returns. One pass over it
-//! leaves the height of the vegetation above the ground in half-metre cells,
-//! and only that is kept. A crown is where that is highest and farthest from
+//! leaves vegetation and roof heights above ground in half-metre cells.
+//! A crown is where that is highest and farthest from
 //! its edge. Each decision looks at most [`APRON`] cells around, so trees near
 //! a sheet's edge come out the same whoever asks.
 use crate::areas::{Item, Shape};
@@ -20,8 +20,10 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+pub(crate) mod roofs;
+
 /// Raise it when a sheet's raster holds something else than before.
-const RASTER: u32 = 1;
+const RASTER: u32 = 2;
 /// Cells along a sheet's edge, half a metre each.
 const SIDE: usize = 2000;
 const CELL: f64 = 0.5;
@@ -31,6 +33,7 @@ const APRON: usize = 60;
 const LOW: f32 = 2.4;
 const GROUND: u8 = 2;
 const PLANT: u8 = 3;
+const BUILDING: u8 = 6;
 
 /// Kilometres east and north in LV95.
 type Cell = (i64, i64);
@@ -43,6 +46,8 @@ struct Raster {
     /// Strength of the returns. The scans are flown in winter, when only
     /// evergreens have leaves to reflect them.
     shine: Vec<f32>,
+    /// Top of a building in quarter metres, 0 where absent and 255 if clipped.
+    roofs: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +68,7 @@ fn list(region: &str) -> String {
     format!("regions/{region}/trees.tsv")
 }
 
-pub fn fetch(store: &Store, region: &str, units: &[TileId]) -> Result<SourceInfo, Error> {
+pub fn fetch(store: &Store, region: &str, units: &[TileId], items: &[Item]) -> Result<SourceInfo, Error> {
     let mut sheets: BTreeMap<Cell, (String, String, String)> = BTreeMap::new();
     for &unit in units { catalogue(store, unit, &mut sheets)?; }
     if sheets.is_empty() { return Err(Error("no coverage".into())); }
@@ -84,6 +89,8 @@ pub fn fetch(store: &Store, region: &str, units: &[TileId]) -> Result<SourceInfo
     // tens of gigabytes.
     let mut near: BTreeMap<Cell, Raster> = BTreeMap::new();
     let mut trees: Vec<Tree> = vec![];
+    let outlines = roofs::outlines(items);
+    let mut heights = String::new();
     for &cell in sheets.keys() {
         let around = |c: &Cell| (c.0 - cell.0).abs() <= 1 && (c.1 - cell.1).abs() <= 1;
         near.retain(|c, _| around(c));
@@ -91,6 +98,7 @@ pub fn fetch(store: &Store, region: &str, units: &[TileId]) -> Result<SourceInfo
             if !near.contains_key(c) { near.insert(*c, Raster::read(&store.root.join(path(c, sheet)))?); }
         }
         trees.extend(find(&near, cell));
+        if let Some(houses) = outlines.get(&cell) { roofs::measure(houses, &near, &mut heights); }
     }
     trees.sort_by(|a, b| a.east.total_cmp(&b.east).then(a.north.total_cmp(&b.north)));
     let mut text = String::new();
@@ -98,6 +106,9 @@ pub fn fetch(store: &Store, region: &str, units: &[TileId]) -> Result<SourceInfo
     for t in &trees { text += &format!("{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.1}\t{:.0}\n", t.east, t.north, t.height, t.width, t.foot, t.shine); }
     write(&store.root.join(list(region)), text.as_bytes())?;
     store.made(&list(region))?;
+    let path = roofs::list(region);
+    write(&store.root.join(&path), heights.as_bytes())?;
+    store.made(&path)?;
     Ok(SourceInfo {
         id: "swisssurface3d".into(), version: sheets.values().map(|s| s.0.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", "),
         credit: "© swisstopo".into(), license: "https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices".into(),
@@ -191,6 +202,7 @@ fn rasterise(las: &mut impl Read, cell: Cell) -> std::io::Result<Raster> {
 
     let n = SIDE * SIDE;
     let mut ground = vec![f32::NAN; n];
+    let mut roof = vec![f32::NAN; n];
     let (mut top, mut foot) = (vec![f32::NEG_INFINITY; n], vec![f32::INFINITY; n]);
     let (mut shine, mut count) = (vec![0f32; n], vec![0u16; n]);
     let mut batch = vec![0; record * 16384];
@@ -201,13 +213,15 @@ fn rasterise(las: &mut impl Read, cell: Cell) -> std::io::Result<Raster> {
         }
         for p in batch[..filled].chunks_exact(record) {
             let kind = if class == 15 { p[15] & 31 } else { p[16] };
-            if kind != GROUND && kind != PLANT { continue; }
+            if !matches!(kind, GROUND | PLANT | BUILDING) { continue; }
             let at = |i: usize| f64::from(i32::from_le_bytes([p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]])) * scale[i] + shift[i];
             let (x, y) = ((at(0) - cell.0 as f64 * 1000.) / CELL, (at(1) - cell.1 as f64 * 1000.) / CELL);
             if !(0. ..SIDE as f64).contains(&x) || !(0. ..SIDE as f64).contains(&y) { continue; }
             let (i, z) = (y as usize * SIDE + x as usize, at(2) as f32);
             if kind == GROUND {
                 ground[i] = ground[i].max(z);
+            } else if kind == BUILDING {
+                roof[i] = roof[i].max(z);
             } else {
                 (top[i], foot[i]) = (top[i].max(z), foot[i].min(z));
                 shine[i] += f32::from(u16::from_le_bytes([p[12], p[13]]));
@@ -224,7 +238,9 @@ fn rasterise(las: &mut impl Read, cell: Cell) -> std::io::Result<Raster> {
         }
         (top[i], foot[i], shine[i]) = ((top[i] - ground[i]).max(0.), (foot[i] - ground[i]).max(0.), shine[i] / f32::from(count[i]));
     }
-    Ok(Raster { top, foot, shine })
+    // Missing returns and unknown ground both give NaN, which casts to 0.
+    let roofs = roof.iter().zip(ground).map(|(top, g)| ((top - g) * 4.).round() as u8).collect();
+    Ok(Raster { top, foot, shine, roofs })
 }
 
 /// Spreads known ground into the gaps under crowns and buildings, a ring of
@@ -251,10 +267,10 @@ impl Raster {
     /// Steps of 0.2 m, which is finer than leaves move in the wind.
     fn png(&self) -> Vec<u8> {
         let step = |v: f32| (v * 5.).round().clamp(0., 255.) as u8;
-        let data: Vec<u8> = (0..SIDE * SIDE).flat_map(|i| [step(self.top[i]), step(self.foot[i]), self.shine[i].round().clamp(0., 255.) as u8]).collect();
+        let data: Vec<u8> = (0..SIDE * SIDE).flat_map(|i| [step(self.top[i]), step(self.foot[i]), self.shine[i].round().clamp(0., 255.) as u8, self.roofs[i]]).collect();
         let mut out = vec![];
         let mut encoder = png::Encoder::new(&mut out, SIDE as u32, SIDE as u32);
-        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_color(png::ColorType::Rgba);
         encoder.write_header().and_then(|mut w| w.write_image_data(&data)).expect("writing to memory");
         out
     }
@@ -262,11 +278,11 @@ impl Raster {
     fn read(path: &Path) -> Result<Self, Error> {
         let file = BufReader::new(File::open(path).map_err(Error::at(path))?);
         let mut reader = png::Decoder::new(file).read_info().map_err(Error::at(path))?;
-        let mut data = vec![0; SIDE * SIDE * 3];
+        let mut data = vec![0; SIDE * SIDE * 4];
         if reader.output_buffer_size() != Some(data.len()) { return Err(Error(format!("{}: unexpected size", path.display()))); }
         reader.next_frame(&mut data).map_err(Error::at(path))?;
-        let channel = |k: usize, by: f32| data.iter().skip(k).step_by(3).map(|&v| f32::from(v) * by).collect();
-        Ok(Self { top: channel(0, 0.2), foot: channel(1, 0.2), shine: channel(2, 1.) })
+        let channel = |k: usize, by: f32| data.iter().skip(k).step_by(4).map(|&v| f32::from(v) * by).collect();
+        Ok(Self { top: channel(0, 0.2), foot: channel(1, 0.2), shine: channel(2, 1.), roofs: data.iter().skip(3).step_by(4).copied().collect() })
     }
 }
 
@@ -415,6 +431,10 @@ mod tests {
             let (x, y) = (f64::from(i % 200) * 0.5 + 0.2, f64::from(i / 200) * 0.5 + 0.2);
             let ground = 300. + 0.1 * x;
             let crown = trees.iter().filter_map(|&[tx, ty, h, r]| { let d = (x - tx).hypot(y - ty) / r; (d < 1.).then_some(h * (1. - 0.4 * d * d)) }).fold(0., f64::max);
+            if (10. ..30.).contains(&x) && (38. ..50.).contains(&y) {
+                point(e + x, n + y, ground + 10.25, BUILDING);
+                point(e + x, n + y, ground + 8., BUILDING);
+            }
             if crown > 0. { point(e + x, n + y, ground + crown, PLANT); }
             if crown == 0. || i % 7 == 0 { point(e + x, n + y, ground, GROUND); }
         }
@@ -431,6 +451,13 @@ mod tests {
         std::fs::write(&path, raster.png()).unwrap();
         let sheets = BTreeMap::from([(cell, Raster::read(&path).unwrap())]);
         std::fs::remove_file(path).unwrap();
+        // A roof in a different class survives both rasterisation and
+        // caching without growing any more trees. Keep the highest return.
+        let base = map_core::P::new(2_717_000., 1_095_000.);
+        let building = map_core::Polygon::rectangle([base + map_core::P::new(10., 38.), base + map_core::P::new(30., 50.)]);
+        let mut out = String::new();
+        roofs::measure(&[(Id(42), building)], &sheets, &mut out);
+        assert_eq!(out, "42\tflat\t10.25\t0.00\n");
         let found = find(&sheets, cell);
         assert_eq!(found.len(), 3, "{found:?}");
         for [x, y, h, r] in &trees[..3] {

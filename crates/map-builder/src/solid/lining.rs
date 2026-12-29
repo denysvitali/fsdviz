@@ -33,6 +33,66 @@ fn nearest(edges: &Rows, p: P, reach: f64) -> Option<P> {
         .filter(|q| q.distance_squared(p) <= reach * reach)
 }
 
+/// Between two joined bores only the common opening is clear. The slab
+/// above a low side road and a step between diverging carriageways both
+/// need a return. The road stage leaves a narrow cut between the outlines
+/// to prevent slivers of one becoming full-height walls in the other.
+pub(super) struct Join<'a> {
+    deck: &'a Deck,
+    edges: Rows,
+}
+
+impl<'a> Join<'a> {
+    pub(super) fn new(deck: &'a Deck) -> Self {
+        Self { deck, edges: Rows::new(&deck.outline) }
+    }
+
+    pub(super) fn touches(&self, p: P, height: f64) -> bool {
+        (self.deck.height(p) - height).abs() < 1.5 && self.edges.contains(p)
+    }
+
+    /// Cut the wall where the opening actually starts. A single terrain
+    /// panel can straddle a side street. Testing only its midpoint can
+    /// leave a hole outside the corner or a wall across part of a lane.
+    pub(super) fn split(&self, a: P, b: P, points: &mut Vec<P>) {
+        let side = b - a;
+        let area = [a.min(b) - 0.03, a.max(b) + 0.03];
+        for [u, v] in self.edges.edges(area) {
+            let edge = v - u;
+            let det = side.perp_dot(edge);
+            if det.abs() > 1e-9 {
+                let s = (u - a).perp_dot(edge) / det;
+                let t = (u - a).perp_dot(side) / det;
+                if (0. ..=1.).contains(&s) && (0. ..=1.).contains(&t) { points.push(a + side * s); }
+            }
+            // Collinear, or only separated by the road stage's 2 cm cut.
+            for q in [u, v] {
+                let t = (q - a).dot(side) / side.length_squared().max(1e-12);
+                let p = a + side * t;
+                if (0. ..=1.).contains(&t) && p.distance(q) < 0.03 { points.push(p); }
+            }
+        }
+    }
+
+    pub(super) fn close(&self, out: &mut Builder, local: &Local, surface: &Surface, from: &Deck, side: [P; 2]) {
+        let other = side.map(|p| nearest(&self.edges, p, 0.16).unwrap_or(p));
+        let height = |deck: &Deck, p: P| [deck.height(p), deck.ceiling(p, surface.at(p))];
+        let [a, b] = side.map(|p| height(from, p));
+        let [c, d] = other.map(|p| height(self.deck, p));
+        for k in 0..2 {
+            // Exactly one of the two decks closes each level. A level
+            // join can still have horizontal separation.
+            let diff = (a[k] + b[k]) - (c[k] + d[k]);
+            if diff < 0. || diff == 0. && from.roads > self.deck.roads { continue; }
+            let [p, q] = [local.at(side[0], a[k]), local.at(side[1], b[k])];
+            let [r, s] = [local.at(other[0], c[k]), local.at(other[1], d[k])];
+            out.edge();
+            out.face([p, r, s], 0);
+            out.face([p, s, q], 0);
+        }
+    }
+}
+
 impl<'a> Profile<'a> {
     pub(super) fn new(deck: &'a Deck, near: &[&Deck], local: &Local, surface: &Surface) -> Option<Self> {
         let length = geom::length(&deck.line);
@@ -205,7 +265,7 @@ mod tests {
         let mut meshes = Meshes::new();
         let roads = map_core::Roads { decks: decks.to_vec(), ..Default::default() };
         for d in &roads.decks {
-            deck(&mut meshes, local, &Surface { ground, stride: 1 }, d, &Shape::default(), &roads, &Default::default());
+            deck(&mut meshes, local, &Surface { ground, stride: 1 }, d, (&Shape::default(), &Default::default()), &roads, (&Shape::default(), &[]));
         }
         meshes.remove(&(Material::TunnelLining as i32)).unwrap().finish().encode(Material::TunnelLining).decode().unwrap()
     }
@@ -354,6 +414,37 @@ mod tests {
                 assert!(count == 1 && nearest(&walls, a.lerp(b, 0.5), 0.01).is_some(), "{edge:?} used {count} times");
             }
         }
+    }
+
+    #[test]
+    fn a_branch_that_starts_part_way_across_a_panel_has_a_closed_corner() {
+        let (local, ground) = site(P::splat(80.));
+        let main = tunnel(vec![P::new(20., 80.), P::new(95., 80.)], 7.2);
+        let mut branch = tunnel(vec![P::new(47.239, 80.), P::new(47.239, 144.)], 5.2);
+        branch.roads = vec![1];
+        let mesh = render(&local, &ground, &[main, branch]);
+        // The branch is 4 m from axis to outside wall.
+        for (x, closed) in [(43.17, true), (43.31, false), (51.16, false), (51.31, true)] {
+            let wall = hits(&mesh, &local, x, 1.6, false).into_iter().any(|y| (y - 85.).abs() < 0.05);
+            assert_eq!(wall, closed, "x={x}");
+        }
+    }
+
+    #[test]
+    fn the_opening_between_two_passages_has_a_sill_and_a_lintel() {
+        let (local, ground) = site(P::splat(80.));
+        let one = tunnel(vec![P::new(20., 80.), P::new(95., 80.)], 7.2);
+        let mut two = tunnel(vec![P::new(20., 90.02), P::new(95., 90.02)], 7.2);
+        // Both leave the same junction but on different grades.
+        two.line.push(one.line[1]);
+        two.heights = vec![401., 401., 400.];
+        two.bore = Bore::SERVICE;
+        two.roads = vec![1];
+        let mesh = render(&local, &ground, &[one, two]);
+        let across = |h| hits(&mesh, &local, 69.45, h, false).into_iter().filter(|y| (y - 85.).abs() < 0.05).count();
+        assert_eq!(across(0.58), 1);
+        assert_eq!(across(2.30), 0);
+        assert_eq!(across(4.54), 1);
     }
 
     #[test]

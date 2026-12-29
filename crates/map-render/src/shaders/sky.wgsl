@@ -38,6 +38,71 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4f {
     let ground = land(d);
     if (ground.w > 0.0) { return finished(ground.rgb, d * ground.w); }
     if (frame.host.z > 1.5) { discard; }
-    // The photo is already exposed. Haze takes over toward the horizon.
-    return written(mix(tone(haze_colour(d)), sky(d, 0.0), smoothstep(-0.01, 0.14, d.y)) * mix(1.0, frame.canopy.z, 0.5));
+    // Air fills more of a view along the horizon than one overhead.
+    let clouds = sky(d, 0.0);
+    let share = smoothstep(-0.01, 0.105, d.y) * (1.0 - 0.72 * exp(-6.0 * max(0.0, d.y)));
+    let sky_light = mix(haze_colour(d), clouds, share) + shafts(d, 76.0);
+    return written(tone(sky_light * mix(1.0, frame.canopy.z, 0.45)));
+}
+
+// Light scattered around a bright lens. Only map lamps produce these
+// instances. The depth test keeps them behind the buildings and foliage.
+struct Glow {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) light: vec2f,
+}
+
+@vertex
+fn vs_glow(@builtin(vertex_index) i: u32, @location(0) lens: vec4f) -> Glow {
+    let j = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[i];
+    let uv = 2.0 * vec2f(f32(j & 1u), f32(j >> 1u)) - 1.0;
+    if ((frame.clip * vec4f(lens.xyz, 1.0)).w <= 0.35) { return Glow(); }
+    let distance = max(length(lens.xyz), 0.45);
+    let toward = -lens.xyz / distance;
+    let axis = vec3f(toward.z, 0.0, -toward.x);
+    let right = axis / max(0.0001, length(axis));
+    let width = min(max(1.03, distance * 0.033), 12.0 * max(0.123, distance * frame.look.z));
+    let point = lens.xyz + toward * 0.19 + (uv.x * right + uv.y * cross(toward, right)) * width;
+    let size = max(0.123, distance * frame.look.z);
+    let visible = mix(1.0, 0.095 + 0.385 * max(0.0, lens.w), smoothstep(0.0, 0.34, toward.y));
+    let fade = select(1.0 - smoothstep(470.0, 900.0, distance), 1.0 - smoothstep(105.0, 170.0, distance), lens.w < 0.0);
+    let power = select(frame.sunlight.w, mix(0.46, 0.9, frame.dome.w), lens.w < 0.0) * visible * fade * 0.123 / size;
+    return Glow(frame.clip * vec4f(point, 1.0), uv, vec2f(power, size / width));
+}
+
+@fragment
+fn fs_glow(in: Glow) -> @location(0) vec4f {
+    let r2 = dot(in.uv, in.uv);
+    let edge = saturate(1.0 - r2);
+    let lens = exp2(-1.65 * r2 / (in.light.y * in.light.y));
+    let glow = (2.7 * lens + 0.24 * edge / (1.0 + 19.0 * r2)) * edge * in.light.x;
+    let around = 0.25 * frame.haze.rgb + 0.008;
+    return vec4f(encoded(around + glow * vec3f(1.0, 0.72, 0.39)).rgb - encoded(around).rgb, 0.0);
+}
+
+// A lens seen in the mirror is a bright small source. Draw it against
+// the reflected scene's depth, *before* the waves scatter it. The air
+// around a street light must not be reflected as another camera flare.
+@vertex
+fn vs_lens(@builtin(vertex_index) i: u32, @location(0) lens: vec4f) -> Glow {
+    let eye = vec3f(0.0, 2.0 * frame.canopy.w, 0.0);
+    let distance = length(lens.xyz - eye);
+    if (lens.y <= frame.canopy.w || lens.w < 0.0 || distance > 900.0) { return Glow(); }
+    let j = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[i];
+    let uv = 2.0 * vec2f(f32(j & 1u), f32(j >> 1u)) - 1.0;
+    let toward = (eye - lens.xyz) / max(distance, 0.01);
+    let axis = vec3f(toward.z, 0.0, -toward.x);
+    let right = axis / max(0.0001, length(axis));
+    let radius = max(0.39, distance * 0.0066);
+    let point = lens.xyz + toward * 0.21 + (uv.x * right + uv.y * cross(toward, right)) * radius * 2.5;
+    let attenuation = (1.0 - smoothstep(470.0, 900.0, distance)) * 0.26 / (radius * radius);
+    return Glow(frame.clip * vec4f(point, 1.0), uv, vec2f(attenuation * frame.sunlight.w, lens.w));
+}
+
+@fragment
+fn fs_lens(in: Glow) -> @location(0) vec4f {
+    let strength = exp2(-8.5 * dot(in.uv, in.uv)) * in.light.x;
+    let colour = mix(vec3f(1.0, 0.82, 0.59), vec3f(1.0, 0.64, 0.33), in.light.y);
+    return vec4f(strength * colour, 0.0);
 }

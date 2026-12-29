@@ -32,7 +32,12 @@ impl Line {
 pub struct Vertex {
     pub at: [i32; 3],
     /// Centimetres along and up a facade, or above the foot and total
-    /// height for a modelled wall. Zeroes when unused.
+    /// height for a modelled wall. Water and beach sand store proximity to the bank
+    /// in per cent in u. In a marked pool use 8192 per half-length and
+    /// 512 per lane. Pitch markings carry distance across the stripe
+    /// (256 per half-width) and its sRGB colour. Open meshes use 64 per
+    /// thread spacing in both directions. Pavers and embossed metal use
+    /// 256 per metre along the site or model axes. Zeroes when unused.
     pub uv: [i32; 2],
 }
 
@@ -47,8 +52,13 @@ pub struct Triangles {
 impl Triangles {
     pub fn encode(&self, material: Material) -> Mesh {
         let column = |f: fn(&Vertex) -> i32| differences(self.vertices.iter().map(f));
-        let mapped = material == Material::Facade
-            || material == Material::Wall && self.vertices.iter().any(|v| v.uv[1] != 0);
+        let mapped = match material {
+            Material::Facade | Material::Translucent => true,
+            Material::Water | Material::Sand | Material::Wall | Material::Pitch | Material::Paving | Material::Metal => {
+                self.vertices.iter().any(|v| v.uv != [0; 2])
+            }
+            _ => false,
+        };
         Mesh {
             material: material as i32,
             x: column(|v| v.at[0]),
@@ -73,8 +83,8 @@ impl Mesh {
 
     pub fn decode(&self) -> Result<Triangles, Error> {
         let n = self.x.len();
-        let facade = !self.u.is_empty();
-        if self.y.len() != n || self.h.len() != n || facade && (self.u.len() != n || self.v.len() != n) || !facade && !self.v.is_empty() {
+        let mapped = !self.u.is_empty();
+        if self.y.len() != n || self.h.len() != n || mapped && (self.u.len() != n || self.v.len() != n) || !mapped && !self.v.is_empty() {
             return Err(Error::Content("mesh columns"));
         }
         if self.runs.iter().map(|r| u64::from(r.vertices)).sum::<u64>() != n as u64 {
@@ -150,6 +160,28 @@ mod tests {
         let plain = quad().encode(Material::Asphalt);
         assert!(plain.u.is_empty());
         assert_eq!(plain.decode().unwrap().vertices[2].at, [300, 12, 9000]);
+    }
+
+    #[test]
+    fn local_patterns_keep_both_columns_only_on_tiles_using_them() {
+        use crate::proto::Finish;
+        for (material, finish) in [(Material::Metal, Finish::Tread), (Material::Metal, Finish::Ribbed), (Material::Paving, Finish::Herringbone)] {
+            let mut mesh = quad();
+            for v in &mut mesh.vertices { v.uv = [0; 2]; }
+            assert!(mesh.encode(material).u.is_empty());
+            mesh.vertices[1].uv = [-244, 0];
+            mesh.runs[0].finish = finish as i32;
+            assert_eq!(mesh.encode(material).decode(), Ok(mesh));
+        }
+    }
+
+    #[test]
+    fn marked_water_keeps_signed_lane_coordinates_and_count() {
+        let mut course = quad();
+        course.vertices[0].uv = [-8192, -2];
+        course.vertices[2].uv = [8192, 8 * 512];
+        course.runs[0].pool_lanes = 8;
+        assert_eq!(course.encode(Material::Water).decode(), Ok(course));
     }
 
     #[test]

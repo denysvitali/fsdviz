@@ -361,7 +361,11 @@ impl Extract {
         let places = |v: &[i32]| v.iter().scan(0_i32, |sum, v| { *sum = sum.wrapping_add(*v); Some(f64::from(*sum) / DEGREE) }).collect::<Vec<_>>();
         let (lat, lon) = (places(&self.latitudes), places(&self.longitudes));
         let nodes: HashMap<i64, [f64; 2]> = sums(&self.nodes).zip(lat.into_iter().zip(lon).map(|(a, b)| [a, b])).collect();
-        let tags = |o: &Object| o.tags.chunks_exact(2).map(|t| (self.strings[t[0] as usize].clone(), self.strings[t[1] as usize].clone())).collect();
+        // Only the locked laser survey can provide scan measurements.
+        let tags = |o: &Object| o.tags.chunks_exact(2).filter_map(|t| {
+            let key = &self.strings[t[0] as usize];
+            (key != "scan" && !key.starts_with("scan:")).then(|| (key.clone(), self.strings[t[1] as usize].clone()))
+        }).collect();
         // At the border of the extract some nodes are missing.
         let line = |o: &Object| sums(&o.refs).filter_map(|id| Some((id as u64, *nodes.get(&id)?))).collect::<Vec<_>>();
         let mut items: Vec<Item> = self.points.iter().filter_map(|o| Some(Item::point(o.id as u64, tags(o), *nodes.get(&o.id)?))).collect();

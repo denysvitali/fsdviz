@@ -593,6 +593,22 @@ fn a_third_lane_needs_the_continuation_kerbs_and_both_dividers() {
 }
 
 #[test]
+fn only_a_shared_underground_junction_lowers_a_building_passage() {
+    for (continuation, expected) in [
+        ("highway=unclassified tunnel=yes layer=-1", Structure::Tunnel),
+        ("highway=unclassified tunnel=yes layer=-2", Structure::Ground),
+        ("highway=unclassified layer=-1", Structure::Ground),
+        ("highway=service tunnel=yes layer=-1", Structure::Ground),
+    ] {
+        let mut place = Place::new(flat);
+        place.way("highway=unclassified name=Passage tunnel=building_passage layer=-1", &[[-80., 0.], [0., 0.]])
+            .way(continuation, &[[0., 0.], [80., 0.]]);
+        let (roads, _) = place.build();
+        assert_eq!(named(&roads, "Passage")[0].structure, expected, "{continuation}");
+    }
+}
+
+#[test]
 fn surveyed_kerbs_come_first() {
     let mut place = Place::new(flat);
     place.way("highway=residential name=S sidewalk=both", &[[-90., 0.], [90., 0.]])

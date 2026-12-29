@@ -1,18 +1,21 @@
 // What the new map needs of a page (viewer/src/render/world/page.rs): its
 // pictures, and a worker that unpacks them and the tiles.
-import asphalt from "../public/riva/asphalt.webp?url";
+import ground from "../assets/landscape/ground.webp?url";
 import bark from "../assets/landscape/bark.webp?url";
 import facades from "../assets/landscape/facades.webp?url";
 import hills from "../assets/landscape/hills.webp?url";
 import leaves from "../assets/landscape/leaves.webp?url";
-import turf from "../assets/landscape/turf.webp?url";
+import relief from "../assets/landscape/relief.webp?url";
+import shops from "../assets/landscape/shops.webp?url";
+import turf from "../assets/landscape/lawn.webp?url";
 import Unpacker from "./map.worker?worker";
 import { fileLoader, type MapHost } from "./viewer";
 
 /** PICTURES in crates/map-render. */
 const files = fileLoader<string>({
-  "assets/landscape/leaves.webp": leaves, "assets/landscape/bark.webp": bark, "public/riva/asphalt.webp": asphalt,
-  "assets/landscape/facades.webp": facades, "assets/landscape/turf.webp": turf, "assets/landscape/hills.webp": hills,
+  "assets/landscape/leaves.webp": leaves, "assets/landscape/bark.webp": bark, "assets/landscape/ground.webp": ground,
+  "assets/landscape/facades.webp": facades, "assets/landscape/lawn.webp": turf, "assets/landscape/hills.webp": hills,
+  "assets/landscape/relief.webp": relief, "assets/landscape/shops.webp": shops,
 }, { priority: "low" });
 
 const open = (module: WebAssembly.Module) => {

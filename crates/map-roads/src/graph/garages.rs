@@ -121,10 +121,26 @@ impl Ramps {
     }
 }
 
+/// Tube walls across a basement's aisles would block all its crossings.
+/// A negative layer may also be a street underpass. Require an actual
+/// floor number or the entire aisle inside an underground parking area.
+fn basement(f: &Feature, nodes: &[(u64, P)], areas: &[([P; 2], Shape)]) -> bool {
+    if !f.is("service", "parking_aisle") || !f.is("tunnel", "yes") { return false; }
+    if f.tag("level").and_then(|s| s.parse::<f64>().ok()).is_some_and(|x| x.is_finite() && x < 0.) { return true; }
+    areas.iter().any(|([lo, hi], area)| {
+        if !nodes.iter().all(|n| n.1.cmpge(*lo).all() && n.1.cmple(*hi).all()) { return false; }
+        let line: Vec<_> = nodes.iter().map(|n| n.1).collect();
+        area.clip(&line, false).is_empty() && !area.clip(&line, true).is_empty()
+    })
+}
+
 pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
     let mut indoor = HashSet::new();
     let garages: Vec<_> = inputs.features.iter().filter_map(garage).collect();
-    if garages.is_empty() { return indoor; }
+    let basements: Vec<_> = inputs.features.iter().filter(|f| f.is("parking", "underground")).filter_map(|f| {
+        let Geometry::Area(p) = &f.geometry else { return None };
+        Some((p.bounds(), Shape::from(p.clone())))
+    }).collect();
 
     let mut usage = HashMap::<u64, usize>::new();
     let mut services = vec![];
@@ -132,7 +148,10 @@ pub(super) fn indoor(inputs: &Inputs) -> HashSet<Id> {
         let Geometry::Line(nodes) = &f.geometry else { continue };
         if nodes.len() < 2 || nodes.iter().any(|n| !n.1.is_finite()) { continue; }
         for &(id, _) in nodes { *usage.entry(id).or_default() += 1; }
-        if candidate(f) { services.push((f, nodes)); }
+        if candidate(f) {
+            if basement(f, nodes, &basements) { indoor.insert(f.id); }
+            else if !garages.is_empty() { services.push((f, nodes)); }
+        }
     }
     for garage in garages {
         let bounds = garage.bounds();
@@ -243,6 +262,21 @@ mod tests {
             (Id::derived("node", lat, lon).number(), p)
         }).collect();
         add(inputs, tags, Geometry::Line(nodes))
+    }
+
+    #[test]
+    fn underground_parking_aisles_end_at_the_door() {
+        let mut inputs = place("amenity=parking parking=underground", Polygon::rectangle([P::splat(-10.), P::splat(10.)]));
+        let aisle = "highway=service service=parking_aisle tunnel=yes";
+        let inside = way(&mut inputs, aisle, &[[-5., 0.], [5., 0.]]);
+        let below = way(&mut inputs, &format!("{aisle} level=-2"), &[[-5., 15.], [5., 15.]]);
+        way(&mut inputs, aisle, &[[-20., 0.], [-7., 0.], [-5., 0.]]);
+        way(&mut inputs, aisle, &[[-6., 4.], [0., 13.], [6., 4.]]);
+        way(&mut inputs, &format!("{aisle} level=0"), &[[-3., 16.], [3., 16.]]);
+        way(&mut inputs, &format!("{aisle} layer=-1"), &[[-4., 17.], [4., 17.]]);
+        way(&mut inputs, "highway=service service=driveway tunnel=yes", &[[-6., 2.], [6., 2.]]);
+        way(&mut inputs, "highway=service service=parking_aisle", &[[-6., 3.], [6., 3.]]);
+        assert_eq!(indoor(&inputs), HashSet::from([inside, below]));
     }
 
     const UPPER: &str = "highway=service service=parking_aisle level=2 oneway=yes";

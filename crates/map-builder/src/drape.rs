@@ -109,6 +109,18 @@ impl Builder {
         self.out.indices.extend(ids);
     }
 
+    /// One two-sided sheet. Subtract whole periods before packing so a
+    /// pattern remains continuous across spans, including at tile seams.
+    pub fn net(&mut self, span: [([i32; 3], P); 4], rgb: u32) {
+        let offset = span[0].1.floor();
+        let [a, b, c, d] = span.map(|(at, grid)| Vertex {
+            at, uv: ((grid - offset) * 64.).to_array().map(|v| v.round() as i32),
+        });
+        self.edge();
+        self.finished([a, b, c], rgb, Finish::WireMesh);
+        self.finished([a, c, d], rgb, Finish::WireMesh);
+    }
+
     /// A convex piece of something flat, seen from above or below. Rounding can
     /// turn a sliver over. Those are left out.
     pub fn fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> [i32; 3]) {
@@ -116,18 +128,46 @@ impl Builder {
     }
 
     pub fn tinted_fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> [i32; 3], rgb: u32) {
+        self.mapped_fan(up, piece, |p| Vertex { at: at(p), uv: [0; 2] }, rgb);
+    }
+
+    pub fn mapped_fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> Vertex, rgb: u32) {
+        self.finished_fan(up, piece, at, rgb, Finish::Unspecified);
+    }
+
+    pub fn finished_fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> Vertex, rgb: u32, finish: Finish) {
         for i in 1..piece.len() - 1 {
             let [a, b, c] = [piece[0], piece[i], piece[i + 1]].map(&at);
-            let side = |p: [i32; 3], k: usize| i64::from(p[k] - a[k]);
+            let side = |p: Vertex, k: usize| i64::from(p.at[k] - a.at[k]);
             // y runs south.
             if side(b, 0) * side(c, 1) >= side(b, 1) * side(c, 0) { continue; }
-            self.face(if up { [a, b, c] } else { [a, c, b] }, rgb);
+            self.finished(if up { [a, b, c] } else { [a, c, b] }, rgb, finish);
         }
+    }
+
+    /// The actual triangles may differ from the terrain grid, for example
+    /// where the beach meets the water. Sample the mesh we're about to ship.
+    pub fn height_at(&self, local: &Local, p: P) -> Option<f64> {
+        let foot = local.at(p, local.base);
+        self.out.indices.chunks_exact(3).find_map(|f| {
+            let t = [f[0], f[1], f[2]].map(|i| self.out.vertices[i as usize].at);
+            rise(t, foot).map(|up| local.base + up)
+        })
     }
 
     pub fn finish(self) -> Triangles {
         self.out
     }
+}
+
+/// Signed metres from a point to a triangle directly above or below it.
+/// The nearly vertical faces in a millimetre sliver are not ground.
+pub fn rise(t: [[i32; 3]; 3], [x, y, h]: [i32; 3]) -> Option<f64> {
+    let [a, b, c] = t.map(|c| [f64::from(c[0] - x), f64::from(c[1] - y), f64::from(c[2] - h)]);
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if area.abs() < 40. { return None; }
+    let w = [b[0] * c[1] - b[1] * c[0], c[0] * a[1] - c[1] * a[0], a[0] * b[1] - a[1] * b[0]].map(|v| v / area);
+    w.iter().all(|w| *w >= 0.).then(|| (w[0] * a[2] + w[1] * b[2] + w[2] * c[2]) * 1e-3)
 }
 
 /// The ground at one level of detail: every `stride`th node of the grid.
@@ -253,6 +293,15 @@ pub fn stations(surface: &Surface, a: P, b: P) -> Vec<P> {
 mod tests {
     use super::*;
     use map_core::geom::ring_area;
+
+    #[test]
+    fn a_foot_follows_its_own_triangle_and_stops_at_the_edge() {
+        let t = [[0, 0, 0], [100, 0, 1200], [0, 100, 600]];
+        assert_eq!(rise(t, [0, 0, 1000]), Some(-1.));
+        assert_eq!(rise(t, [50, 50, 0]), Some(0.9));
+        assert_eq!(rise(t, [50, 51, 0]), None);
+        assert_eq!(rise([t[0], t[1], [0, 0, 3000]], [0, 0, 0]), None);
+    }
 
     #[test]
     fn cells_cover_a_shape_once() {

@@ -44,7 +44,7 @@ pub struct Design {
     pub sill: f32,
     pub wall: u32,
     pub shutter: u32,
-    /// [`HINGED`], [`STORES`] and [`ARCADE`].
+    /// [`HINGED`], [`STORES`] and [`ARCADE`], then the mapped ground floor.
     pub bits: u32,
     pub seed: f32,
 }
@@ -126,7 +126,8 @@ impl Design {
             high, sill: sill.min(storey - high - 0.3).max(0.1),
             wall: if run.rgb != 0 { run.rgb } else { pick(&WALLS, r(3)) },
             shutter: pick(&SHUTTERS, r(5)),
-            bits: [(HINGED, hinged), (STORES, shops), (ARCADE, arcade)].into_iter().filter(|b| b.1).map(|b| b.0).sum(),
+            bits: [(HINGED, hinged), (STORES, shops), (ARCADE, arcade)].into_iter().filter(|b| b.1).map(|b| b.0).sum::<u32>()
+                | (run.ground() as u32) << 3,
             seed: r(6),
         }
     }
@@ -248,10 +249,11 @@ mod tests {
 
     #[test]
     fn slight_bends_stay_one_front_and_corners_start_another() {
-        let run = Run { front: Front::Palace as i32, levels: 4, walls: vec![SHOPS, SHOPS, COVERED], ..Default::default() };
+        let run = Run { front: Front::Palace as i32, levels: 4, ground: map_format::proto::GroundFloor::Food as i32, walls: vec![SHOPS, SHOPS, COVERED], ..Default::default() };
         let (f, of) = facades(&house(&[(0, 0, 0), (1000, 1500, 0), (1600, 2390, 90), (2600, 2400, -1400)], run));
         assert_eq!((f.len(), &of[..], f[0].path.len()), (2, &[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1][..], 3));
         let d = f[0].design;
+        assert_eq!(d.texels(f[0].eaves)[4][3] as u32 >> 3, 2);
         assert!(d.has(STORES) && d.length == 16. && d.bays == 4 && d.storeys == 3, "{d:?}");
         // Bays and storeys fill the wall exactly.
         assert!((d.margin * 2. + d.pitch * d.bays as f32 - d.length).abs() < 1e-3);

@@ -2,7 +2,7 @@
 //! the size and the neighbours.
 use crate::index::{between, chance, hash, Blocks, Points, Segments};
 use crate::tags::{channels, colour, hidden, length, metres, one_of, pack, plausible, year, years};
-use map_core::geom::{bounds, overlaps, ring_area, simplify, stroke, Cap};
+use map_core::geom::{oriented_box, overlaps, ring_area, simplify, stroke, Cap};
 use map_core::{Building, Country, Evidence, Feature, Front, Geometry, Ground, Id, Inputs, Note, Photo, Polygon, Road, Roads, Roof, Shape, Tags, MARGIN, P};
 use std::collections::BTreeMap;
 
@@ -61,6 +61,7 @@ pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, asphalt: &Segments
     let half = P::splat(inputs.frame.side / 2. + reach);
     let mut volumes = volumes(inputs);
     register(inputs, &mut volumes);
+    for v in &mut volumes { measured(v); }
     let mut known = Points::default();
     let heights: Vec<(f64, f64, bool)> = volumes.iter().map(|v| {
         let total = v.height().or_else(|| v.levels().map(|l| l * 3.1 + 1.)).unwrap_or(0.);
@@ -90,6 +91,19 @@ pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, asphalt: &Segments
     crate::tolls::canopies(inputs, roads, &mut out);
     ground_floors(inputs, &mut out);
     (out, notes)
+}
+
+/// The scan can predate a new building. Keep a mapped height or roof,
+/// and reject a return incompatible with the known number of floors.
+fn measured(v: &mut Volume) {
+    let (Some(kind), Some(height), Some(rise)) = (v.tag("scan:roof"), v.metres("scan:height"), v.metres("scan:rise")) else { return };
+    if v.height().is_some() || v.under.is_some() || v.base() > 0. || is_canopy(v.usage()) || is_small(v.usage())
+        || v.tag("building:part").is_some() || v.tag("roof:shape").is_some() || height < 2.6 || rise > height * 0.5 { return; }
+    if v.levels().is_some_and(|l| !(2.25..=5.).contains(&((height - rise) / l))) { return; }
+    v.tags.insert("roof:shape".into(), kind.into());
+    v.tags.insert("roof:height".into(), rise.to_string());
+    v.tags.insert("height".into(), height.to_string());
+    v.evidence = Evidence::Measured;
 }
 
 fn is_house(usage: &str) -> bool {
@@ -168,7 +182,11 @@ fn volumes(inputs: &Inputs) -> Vec<Volume> {
         let covered = grounded.or(&raised);
         let left = whole.minus(&covered);
         if left.area() < whole.area() * 0.03 { continue; }
-        out.extend(left.0.into_iter().map(|p| volume(f, f.tags.clone(), p)));
+        // A scan fitted the whole footprint. Its ridge says nothing
+        // about the shape or height of a remaining wing.
+        let mut tags = f.tags.clone();
+        tags.retain(|k, _| !k.starts_with("scan:"));
+        out.extend(left.0.into_iter().map(|p| volume(f, tags.clone(), p)));
         // A steeple without a mapped lower half stands on its building. An
         // overhang at the height of a passage doesn't.
         for &i in &inside {
@@ -267,20 +285,6 @@ pub fn interior(polygon: &Polygon) -> P {
     cuts.chunks_exact(2).max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0]))).map_or(middle, |c| P::new((c[0] + c[1]) / 2., middle.y))
 }
 
-/// Sides of the tightest box around a ring, the longer first.
-fn extent(ring: &[P]) -> P {
-    let mut best = P::INFINITY;
-    for i in 0..ring.len() {
-        let d = (ring[(i + 1) % ring.len()] - ring[i]).normalize_or_zero();
-        if d == P::ZERO { continue; }
-        let turned: Vec<P> = ring.iter().map(|p| P::new(p.dot(d), p.dot(d.perp()))).collect();
-        let [lo, hi] = bounds(&turned);
-        let size = hi - lo;
-        if best.x == f64::INFINITY || size.x * size.y < best.x * best.y { best = size; }
-    }
-    if best.x < best.y { P::new(best.y, best.x) } else { best }
-}
-
 fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
     let usage = v.usage();
     let seed = hash(v.id.0, 1);
@@ -288,7 +292,7 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
     let at = interior(&v.polygon);
     let country = inputs.country_at(at);
     let south = southern(inputs, country, at);
-    let size = extent(&v.polygon.rings[0]);
+    let size = 2. * oriented_box(&v.polygon.rings[0]).2;
     let boxy = v.polygon.rings.len() == 1 && ring_area(&v.polygon.rings[0]) > 0.86 * size.x * size.y;
     let compact = v.polygon.rings.len() == 1 && ring_area(&v.polygon.rings[0]) > 0.7 * size.x * size.y;
     let base = v.base();
@@ -622,6 +626,22 @@ mod tests {
         // The steeple gets the lower half nobody mapped.
         assert_eq!(volume(P::new(34., 8.)), [(0., 15.), (15., 40.)]);
         assert_eq!(volume(P::new(39., 2.)), [(0., 40.)]);
+    }
+
+    #[test]
+    fn measured_roofs_yield_to_mapping_and_incompatible_storeys() {
+        let house = |extra: (&str, &str)| {
+            let tags = [("building", "apartments"), ("scan:height", "15.5"), ("scan:rise", "3.25"), ("scan:roof", "gabled"), extra];
+            run(vec![feature(1, &tags, [0., 0., 22., 14.])], Shape::default()).remove(0)
+        };
+        let b = house(("building:levels", "4"));
+        assert_eq!((b.height_evidence, b.height, b.roof, b.roof_height, b.levels), (Evidence::Measured, 15.5, Roof::Gabled, 3.25, 4));
+        let tagged = house(("height", "12"));
+        assert_eq!((tagged.height_evidence, tagged.height), (Evidence::Mapped, 12.));
+        assert_eq!(house(("roof:shape", "flat")).roof, Roof::Flat);
+        let newer = house(("building:levels", "8"));
+        assert_eq!(newer.height_evidence, Evidence::Mapped);
+        assert!(newer.height > 23.);
     }
 
     #[test]

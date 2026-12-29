@@ -23,11 +23,18 @@ struct Frame {
     // To the map of what hides the sky, drawn from straight above. Depth is 0
     // at the top.
     cover: mat4x4f,
-    // Its depth in metres, 0 without one, its radius, and the exposure.
+    // Direction from the reflected eye to clip space.
+    mirror: mat4x4f,
+    // To the cached street view. In disk.xy the share of its width and
+    // height occupied by a metre a metre ahead, then near plane and texel.
+    contact: mat4x4f,
+    disk: vec4f,
+    // The cover's depth in metres, 0 without one, its radius, the exposure
+    // and the water plane relative to the eye (negative, or zero to skip).
     canopy: vec4f,
     // The host's light (light.rs): of the sun and how many lamps are lit, of
     // the sky and one over the reach of sight, from below, and what walls
-    // send into the shade.
+    // send into the shade. bounce.w powers the distant street lights.
     sunlight: vec4f,
     skylight: vec4f,
     groundlight: vec4f,
@@ -36,7 +43,7 @@ struct Frame {
     // Tints the sky's photo. w: how much of the tone curve is a night's.
     dome: vec4f,
     // From here to the picture of street light (lamps.rs): u, v, and metres
-    // above its middle. Then where it counts (x, z), and the lamps' power.
+    // above its middle. Then where it counts (x, z) and tunnel, street power.
     lamps: array<vec4f, 3>,
     pool: vec4f,
     // Of a host (host.rs): to its scene, to its map of shadows from there, its
@@ -57,20 +64,21 @@ struct Frame {
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var tiled: sampler;
-@group(0) @binding(2) var noise_map: texture_2d<f32>;
-@group(0) @binding(3) var leaf_map: texture_2d<f32>;
-@group(0) @binding(4) var bark_map: texture_2d<f32>;
-@group(0) @binding(5) var grain_map: texture_2d<f32>;
-@group(0) @binding(6) var room_map: texture_2d<f32>;
-@group(0) @binding(7) var turf_map: texture_2d<f32>;
-@group(0) @binding(8) var sky_map: texture_2d<f32>;
-@group(0) @binding(9) var clamped: sampler;
-@group(0) @binding(10) var lamp_map: texture_2d<f32>;
-@group(0) @binding(11) var seen_map: texture_2d<f32>;
+@group(0) @binding(2) var noise_map: texture_2d_array<f32>;
+// 3 and 4 are material-specific, in tile.wgsl and model.wgsl.
+@group(0) @binding(5) var turf_map: texture_2d<f32>;
+@group(0) @binding(6) var sky_map: texture_2d<f32>;
+@group(0) @binding(7) var relief_map: texture_2d<f32>;
+@group(0) @binding(8) var clamped: sampler;
+@group(0) @binding(9) var lamp_map: texture_2d<f32>;
+@group(0) @binding(10) var seen_map: texture_2d<f32>;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
 @group(1) @binding(2) var cover_map: texture_depth_2d;
 @group(1) @binding(3) var thrown_map: texture_depth_2d;
+@group(1) @binding(4) var reflection_map: texture_2d<f32>;
+@group(1) @binding(5) var bounce_map: texture_2d<f32>;
+@group(1) @binding(6) var detail_map: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 const EARTH: f32 = 6371000.0;
@@ -162,7 +170,7 @@ fn noise4(p: vec2f, foot: f32) -> vec4f {
     let i = floor(p);
     let f = p - i;
     let at = i + f * f * (3.0 - 2.0 * f);
-    return textureSampleLevel(noise_map, tiled, (at + 0.5) / 256.0, log2(max(foot, 1.0)) + 0.4 * step(1.0, foot));
+    return textureSampleLevel(noise_map, tiled, (at + 0.5) / 256.0, 0, log2(max(foot, 1.0)) + 0.4 * step(1.0, foot));
 }
 
 fn noise(p: vec2f, foot: f32) -> f32 {
@@ -210,23 +218,72 @@ fn boxed(p: vec2f, lo: vec2f, hi: vec2f, aa: vec2f) -> f32 {
 
 // ------------------------------------------------------------------- light
 
+// Warm light on the underside of clouds when the sun is low. The
+// viewer supplies the sun's true elevation, including through dusk.
+fn evening() -> f32 {
+    return (1.0 - smoothstep(0.11, 0.37, frame.sun.y)) * (1.0 - frame.dome.w);
+}
+
 // The photographed sky, turned so that its sun is ours. `blur` counts halvings
 // of the picture. Its hills lie below what is looked up.
 fn sky(d: vec3f, blur: f32) -> vec3f {
-    let up = asin(clamp(sqrt(d.y * d.y + 0.034), 0.0, 1.0)) / (0.5 * PI);
+    // Crop the photographed ridge off the bottom of the hemisphere.
+    // A fixed angular scale keeps cloud edges sharp down to the horizon.
+    let up = 0.126 + 0.874 * asin(min(abs(d.y), 1.0)) / (0.5 * PI);
     let turn = atan2(d.z, d.x) - atan2(frame.sun.z, frame.sun.x);
-    let edge = 0.6 * exp2(blur) / 512.0;
-    return textureSampleLevel(sky_map, tiled, vec2f(0.6 + turn / (2.0 * PI), clamp(1.0 - up, edge, 1.0 - edge)), blur).rgb * frame.dome.rgb;
+    // In replay the sun can be at a different altitude from the small
+    // white disk in the panorama. Diffuse that disk before adding ours.
+    let radius = length(vec2f(1.48 * sin(0.5 * turn), 1.57 * (up - 0.473)));
+    let shifted = smoothstep(0.027, 0.12, abs(frame.sun.y - 0.59)) * (1.0 - smoothstep(0.027, 0.095, radius));
+    let level = max(blur, 5.4 * shifted);
+    let edge = 0.6 * exp2(level) / 512.0;
+    let photo = textureSampleLevel(sky_map, tiled, vec2f(0.6 + turn / (2.0 * PI), clamp(1.0 - up, edge, 1.0 - edge)), level).rgb;
+    // The photo is exposed for the clouds. Put the light back into the
+    // part around the sun, including in what glass and water reflect.
+    let a = max(0.0, 1.0 - dot(frame.sun.xyz, d));
+    let glow = 0.15 / (1.0 + a * 13.0) + 0.68 / (1.0 + a * 275.0) + 2.4 / (1.0 + a * 7400.0);
+    // Deepest blue across the sun. Leave the bright cloud tops alone.
+    let blue = smoothstep(0.025, 0.28, photo.b - photo.r) * (1.0 - frame.dome.w);
+    let clean = blue * (1.0 - pow(abs(dot(frame.sun.xyz, d)), 2.0));
+    let dome = photo * (1.0 - clean * vec3f(0.32, 0.13, 0.04));
+    // The underside of a cloud sees a longer path through the air than
+    // its top. The unclouded sky above it stays blue.
+    let low = evening() * (1.0 - smoothstep(0.12, 0.75, abs(d.y)));
+    let warmth = low * (0.19 + 0.81 * saturate(1.0 - a)) * smoothstep(0.04, 0.72, photo.r);
+    let clouds = dome * frame.dome.rgb * (1.0 + warmth * vec3f(1.65, 0.45, -0.37));
+    // Sun subtends about half a degree. Filter its edge over a pixel.
+    let pixel = max(frame.look.z, 0.0005);
+    let disc = (1.0 - smoothstep(0.00465 - pixel, 0.00465 + pixel, sqrt(2.0 * a))) * exp2(-blur);
+    return clouds + (glow + 7.0 * disc) * frame.sunlight.rgb * (1.0 - frame.dome.w);
 }
 
 fn haze_colour(d: vec3f) -> vec3f {
-    let toward = 0.5 + 0.5 * dot(d, frame.sun.xyz);
-    return frame.haze.rgb + vec3f(0.11, 0.09, 0.05) * frame.sunlight.rgb * toward * toward * toward;
+    // Sunlight scattered forward by the air warms the sunward hills. Keep
+    // the blue of the open sky on the other side of the valley.
+    let toward = saturate(0.5 + 0.5 * dot(d, frame.sun.xyz));
+    let forward = toward * toward * toward;
+    let sunset = evening() * (1.0 - smoothstep(0.02, 0.48, abs(d.y)));
+    let horizon = vec3f(0.048, 0.042, 0.021) + 0.16 * forward * forward;
+    return frame.haze.rgb + frame.sunlight.rgb * forward * (horizon + sunset * vec3f(0.18, 0.12, 0.08));
 }
 
 // The share of the air's colour over `d` metres.
-fn haze(d: f32) -> f32 {
-    return 1.0 - exp(-pow(d * frame.skylight.w, 1.25));
+fn haze(ray: vec3f, d: f32) -> f32 {
+    // Most of the dust hangs over the valley floor. Rays near the horizon
+    // travel through more of it, particularly looking towards the sun.
+    let forward = max(0.0, dot(ray, frame.sun.xyz));
+    let low = 1.0 - smoothstep(0.0, 0.54, abs(ray.y));
+    // A bright far horizon should not lift blacks in the first few
+    // hundred metres. The dust builds up across successive ridgelines.
+    let clear = mix(0.48, 1.0, smoothstep(0.0, 1.4, d * frame.skylight.w));
+    let depth = clear * (0.90 + 0.16 * low + 0.36 * smoothstep(0.02, 0.095, d * frame.skylight.w)) + low * clear * 0.76 * forward * forward * forward;
+    // Integrate a falling aerosol density up to the ridge. The uniform
+    // already accounts for the height of the eye above the terrain, so
+    // the downward path to the valley needs no further correction.
+    let climb = max(ray.y * d / 1100.0, 0.0);
+    let column = select(1.0 - 0.5 * climb, (1.0 - exp(-climb)) / max(climb, 0.01), climb > 0.01);
+    let path = d * frame.skylight.w * mix(depth * column, 1.0, frame.dome.w);
+    return 1.0 - exp(-mix(path, pow(path, 1.25), frame.dome.w));
 }
 
 fn shadow_at(c: u32, rel: vec3f, n: vec3f) -> vec4f {
@@ -258,7 +315,13 @@ fn sunlit(rel: vec3f, n: vec3f) -> f32 {
     var light = 1.0;
     let near = shadow_at(0u, rel, n).xyz;
     if (inside(near, 0u)) {
-        light = penumbra(near, 2.4);
+        // A sill casts a much harder edge on the wall than a crown does
+        // on the road. Test for a blocker several metres toward the sun.
+        let z = near.z - 3.5 * length(transpose(frame.shadow[0])[2].xyz);
+        let step = vec2f(1.5, 3.0) * frame.texel.z;
+        let close = textureSampleCompareLevel(shadow_map, shadow_sampler, near.xy + step, z)
+                  + textureSampleCompareLevel(shadow_map, shadow_sampler, near.xy - step, z);
+        light = penumbra(near, mix(3.5, 1.2, 0.5 * close));
     } else {
         let far = shadow_at(1u, rel, n).xyz;
         if (!inside(far, 1u)) { return 1.0; }
@@ -283,16 +346,83 @@ fn ambient(n: vec3f) -> vec3f {
     return mix(frame.groundlight.rgb, frame.skylight.rgb, n.y * 0.5 + 0.5);
 }
 
+// Reserve more range in the night-time mirror for lamp filaments.
+// The linear colour target uses sRGB storage to retain dark detail.
+fn mirror_range() -> f32 {
+    return 2.0 + 30.0 * frame.sunlight.w;
+}
+
+// Both pictures of the surroundings use the sun's atlas. In the overhead
+// one keep the light a surface sends upwards. In the water add the air and
+// leave transparent sky for the clouds. Half scale leaves room for highlights.
+fn reflected_colour(rel: vec3f, n: vec3f, colour: vec3f, glow: vec3f) -> vec4f {
+    let overhead = frame.facing.w > 0.5;
+    if (!overhead && rel.y < frame.canopy.w - 0.035) { discard; }
+    var sun = max(dot(n, frame.sun.xyz), 0.0);
+    let q = shadow_at(1u, rel, n).xyz;
+    if (sun > 0.0 && inside(q, 1u)) {
+        let light = textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy, q.z);
+        sun *= mix(1.0, light, frame.sun.w);
+    }
+    let c = colour * (ambient(n) + frame.sunlight.rgb * sun) + glow;
+    if (overhead) { return vec4f(c * 0.5, 1.0); }
+    let from_eye = rel - vec3f(0.0, 2.0 * frame.canopy.w, 0.0);
+    let ray = normalize(from_eye);
+    let lit = c + colour * street_lamps(rel, n).light;
+    return vec4f(mix(lit, haze_colour(ray), haze(ray, length(from_eye))) / mirror_range(), 1.0);
+}
+
 const SPIRAL = array<vec2f, 8>(
     vec2f(0.5, 0.1), vec2f(-0.45, 0.75), vec2f(-0.55, -1.1), vec2f(1.35, -0.9),
     vec2f(1.5, 1.7), vec2f(-2.6, 0.9), vec2f(-1.2, -3.1), vec2f(3.7, 0.6),
 );
 
+// Average neighbours at the same depth. A wall that comes into view
+// behind a balcony must not pick up the shadow on the balcony itself.
+fn contact_shade(rel: vec3f) -> vec2f {
+    if (frame.disk.x <= 0.0 || dot(rel, rel) > 3600.0) { return vec2f(1.0); }
+    let q = frame.contact * vec4f(rel, 1.0);
+    if (q.w <= frame.disk.z) { return vec2f(1.0); }
+    let uv = q.xy / q.w * vec2f(0.5, -0.5) + 0.5;
+    let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+    if (edge > 0.49) { return vec2f(1.0); }
+    var sum = vec3f(0.0);
+    var d = vec2f(1.08, 0.39) * frame.disk.w;
+    for (var i = 0u; i < 4u; i++) {
+        let tap = textureSampleLevel(detail_map, clamped, uv + d, 0.0);
+        let depth = dot(tap.gb, vec2f(63.75, 0.25));
+        let weight = saturate(1.0 - abs(depth - q.w) / (0.075 + 0.032 * q.w));
+        sum += vec3f(tap.ra, 1.0) * weight;
+        d = vec2f(d.y, -d.x);
+    }
+    let fade = (1.0 - smoothstep(0.42, 0.49, edge)) * (1.0 - smoothstep(32.0, 60.0, length(rel)));
+    return 1.0 - sum.xy * fade / max(sum.z, 0.75);
+}
+
 // The light of the sky, less what walls and crowns hide of it, and what they
 // send back instead.
-fn skylight(rel: vec3f, n: vec3f, open: f32) -> vec3f {
-    let o = openness(rel, n);
-    return (ambient(n) * o.x + frame.bounce.rgb * (1.0 - o.x)) * o.y * open;
+fn indirect(rel: vec3f, n: vec3f, o: vec2f) -> vec3f {
+    var fill = mix(frame.bounce.rgb, ambient(n), o.x);
+    // Walls and soffits see the pavement below. Upward faces pick up less,
+    // only where the sky is obscured. Don't project a sharp image of the
+    // ground onto a wall: average a footprint in front of the surface.
+    let share = saturate(0.85 - n.y) + 0.25 * (1.0 - o.x);
+    if (frame.canopy.x > 0.0 && share > 0.02) {
+        let at = (frame.cover * vec4f(rel + vec3f(n.x, 0.0, n.z) * 3.6, 1.0)).xy;
+        let edge = max(abs(at.x - 0.5), abs(at.y - 0.5));
+        if (edge < 0.47) {
+            let c = textureSampleLevel(bounce_map, clamped, at, 0.0);
+            let weight = (1.0 - smoothstep(0.36, 0.47, edge)) * frame.sun.w * (1.0 - frame.dome.w);
+            fill += (min(c.rgb * 2.0, vec3f(0.84)) - frame.groundlight.rgb * c.a * 0.34) * (0.43 * weight * share);
+        }
+    }
+    // A roof overhead screens the zenith, but a wall under the eaves
+    // still faces the bright, open street. Keep some of that side light
+    // even when all the closest sky probes land on the roof.
+    let upright = 1.0 - abs(n.y);
+    let side = upright * (1.0 - frame.dome.w) * smoothstep(0.04, 0.54, o.x);
+    fill += frame.skylight.rgb * (side * 0.16);
+    return max(fill, vec3f(0.0)) * mix(o.y, 1.0, side * 0.57);
 }
 
 // The share of the sky seen from here past walls and crowns, 1 for all, and
@@ -313,15 +443,104 @@ fn openness(rel: vec3f, n: vec3f) -> vec2f {
         seen += free;
         if (i < 4u) { near += free; }
     }
-    let contact = mix(mix(0.60, 0.72, frame.dome.w), 1.0, near / 4.0);
+    let contact = mix(mix(0.40, 0.72, frame.dome.w), 1.0, near / 4.0);
     return mix(vec2f(1.0), vec2f(seen / 8.0, contact), (1.0 - smoothstep(0.8, 0.96, rim)) * frame.sun.w);
 }
 
+// Looking out from metal or glass. Where a wall or tree cuts off the sky, pick
+// up the colour it sends back. Beyond the overhead map use the horizon.
+fn reflected(rel: vec3f, ray: vec3f, blur: f32) -> vec3f {
+    let clouds = sky(ray, blur);
+    let street = mix(frame.groundlight.rgb, frame.skylight.rgb, smoothstep(-0.6, 0.6, ray.y)) * 0.32;
+    var seen = mix(street, clouds, smoothstep(-0.08, 0.09, ray.y));
+    if (frame.canopy.x > 0.0 && ray.y < 0.9) {
+        let start = (frame.cover * vec4f(rel, 1.0)).xyz;
+        let step = (frame.cover * vec4f(ray, 0.0)).xyz;
+        for (var d = 3.5; d <= 56.0; d *= 2.0) {
+            let p = start + step * d;
+            let rim = max(abs(p.x - 0.5), abs(p.y - 0.5));
+            let free = textureSampleCompareLevel(cover_map, shadow_sampler, p.xy, p.z);
+            if (free < 1.0 && rim < 0.49) {
+                let hit = textureSampleLevel(bounce_map, clamped, p.xy, 0.0);
+                // The top of the object gets more daylight than its sides.
+                let colour = mix(street, hit.rgb * 2.0, 0.62 - 0.34 * ray.y);
+                seen = mix(seen, colour, (1.0 - free) * frame.sun.w * (1.0 - smoothstep(0.39, 0.49, rim)));
+                if (free < 0.1) { break; }
+            }
+        }
+    }
+    return seen;
+}
+
+// Bright, neutral metal exposes the conductor beneath the finish.
+// Painted or blackened iron retains a diffuse component.
+fn bare_metal(rgb: vec3f) -> f32 {
+    let tint = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
+    return 0.74 * smoothstep(0.075, 0.35, luma(rgb)) * (1.0 - smoothstep(0.095, 0.31, tint));
+}
+
+// GGX with colour at normal incidence. The light is already scaled for Lambert, so the pi
+// in the distribution cancels. Use a joint visibility term at grazing angles.
+fn specular(n: vec3f, v: vec3f, l: vec3f, roughness: f32, f0: vec3f) -> vec3f {
+    let nl = saturate(dot(n, l));
+    let half = v + l;
+    let h = half * inverseSqrt(max(dot(half, half), 1e-5));
+    let nv = saturate(dot(n, v));
+    let nh = saturate(dot(n, h));
+    let alpha = roughness * roughness;
+    let a2 = alpha * alpha;
+    let d = 1.0 + nh * nh * (a2 - 1.0);
+    let visibility = 0.5 / max(0.001, mix(2.0 * nl * nv, nl + nv, alpha));
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(h, v)), 5.0);
+    return fresnel * visibility * a2 / (d * d);
+}
+
+// Zero roughness here means diffuse only. Sample the shadow once for both
+// lobes, and keep the sky reflection out of the shade under a canopy.
+// Offset visibility tests along the geometric normal. At grazing incidence
+// the surface hides even sun-facing grains on the dark side of the terminator.
+fn material_light(albedo: vec3f, face: vec3f, n: vec3f, rel: vec3f, open: f32, roughness: f32, metal: f32) -> vec3f {
+    let facing = min(dot(n, frame.sun.xyz), 1.35 * dot(face, frame.sun.xyz));
+    let o = openness(rel, face);
+    let shade = contact_shade(rel);
+    let contact = shade.x;
+    let fill = indirect(rel, n, o) * (open * contact);
+    let lamps = street_lamps(rel, n);
+    let diffuse = (1.0 - metal) * albedo;
+    var c = diffuse * fill + lamplit(diffuse, lamps.light + car_lights(rel, n)) * contact;
+    var direct = diffuse;
+    if (roughness > 0.0) {
+        let v = -normalize(rel);
+        let glance = 1.0 - saturate(dot(n, v));
+        let sky = 0.020 + (1.0 - roughness) * 0.36 * pow(glance, 4.0);
+        let f0 = mix(vec3f(0.035), min(albedo, vec3f(0.94)), metal);
+        c += fill * sky * (o.x * (1.0 - metal));
+        if (metal > 0.0) {
+            let mirror = reflect(-v, n);
+            let spec = f0 + (1.0 - f0) * pow(glance, 5.0);
+            let occlusion = contact * mix(0.33, 1.0, o.x);
+            c += spec * reflected(rel, mirror, 4.0) * (occlusion * (1.0 - 0.26 * roughness) * smoothstep(0.0, 0.19, metal));
+        }
+        // On a rough, porous surface only the exposed grains give a
+        // specular return. Otherwise dry asphalt looks wet at grazing angles.
+        let coat = 1.0 - 0.89 * smoothstep(0.38, 0.70, roughness);
+        direct += coat * specular(n, v, frame.sun.xyz, roughness, f0);
+        if (lamps.light.r > 0.001) {
+            let l = lamp_direction(lamps.slope);
+            let sheen = specular(n, v, l, max(0.44, roughness - 0.07), f0);
+            c += lamps.light * (contact * coat * saturate(dot(n, l)) * min(sheen, vec3f(1.2)));
+        }
+    }
+    if (facing > 0.0) { c += direct * frame.sunlight.rgb * (facing * min(sunlit(rel, face), mix(0.17, 1.0, shade.y)) * mix(0.53, 1.0, contact)); }
+    return c;
+}
+
+fn surface_light(albedo: vec3f, face: vec3f, n: vec3f, rel: vec3f, open: f32, roughness: f32) -> vec3f {
+    return material_light(albedo, face, n, rel, open, roughness, 0.0);
+}
+
 fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
-    let facing = dot(n, frame.sun.xyz);
-    var sun = 0.0;
-    if (facing > 0.0) { sun = facing * sunlit(rel, n); }
-    return albedo * (frame.sunlight.rgb * sun + skylight(rel, n, open)) + lamplit(albedo, lamplight(rel, n));
+    return surface_light(albedo, n, n, rel, open, 0.0);
 }
 
 // White light on saturated greens looks fluorescent: leaves and grass return
@@ -336,11 +555,12 @@ fn lamplit(albedo: vec3f, light: vec3f) -> vec3f {
 // Keep them like those of the host's own scene (scene.wgsl in the viewer), or
 // its cars would stand in another light than the street.
 fn lamplight(rel: vec3f, n: vec3f) -> vec3f {
-    var light = street_lamps(rel, n);
-    if (frame.beam.z > 0.0) {
-        light += own_lamps((frame.scene * vec4f(rel, 1.0)).xyz, normalize((frame.scene * vec4f(n, 0.0)).xyz));
-    }
-    return light;
+    return street_lamps(rel, n).light + car_lights(rel, n);
+}
+
+fn car_lights(rel: vec3f, n: vec3f) -> vec3f {
+    if (frame.beam.z <= 0.0) { return vec3f(0.0); }
+    return own_lamps((frame.scene * vec4f(rel, 1.0)).xyz, normalize((frame.scene * vec4f(n, 0.0)).xyz));
 }
 
 // One lamp's low beam on level ground, `x` to the right of it and `ahead`: a
@@ -393,22 +613,66 @@ fn returned(rel: vec3f) -> vec3f {
     return LED * (frame.beam.z * beams(at) * 0.55 * smoothstep(3.0, 25.0, ahead));
 }
 
-fn street_lamps(rel: vec3f, n: vec3f) -> vec3f {
-    let power = frame.pool.w;
-    if (power <= 0.0) { return vec3f(0.0); }
+struct StreetLight {
+    light: vec3f,
+    slope: vec2f,
+}
+
+// Each texel stores the brightness-weighted horizontal direction
+// d / sqrt(d² + 0.35 h²) from lamps.rs. Recover the height component
+// for a broad, continuous reflection.
+fn lamp_direction(slope: vec2f) -> vec3f {
+    let up = sqrt(saturate(1.0 - dot(slope, slope)) / 0.35);
+    return normalize(vec3f(slope.x, up, slope.y));
+}
+
+// The two levels share one atlas. A lamp directly above an underpass
+// should neither take the place of a strip below it nor add to its beam.
+fn street_lamps(rel: vec3f, n: vec3f) -> StreetLight {
+    if (frame.pool.z + frame.pool.w + frame.bounce.w <= 0.0) { return StreetLight(); }
     let away = distance(rel.xz, frame.pool.xy);
-    if (away > 160.0) { return vec3f(0.0); }
+    if (away >= 350.0 || (away >= 160.0 && frame.bounce.w <= 0.0)) { return StreetLight(); }
     let p = vec4f(rel, 1.0);
-    let t = textureSampleLevel(lamp_map, clamped, vec2f(dot(p, frame.lamps[0]), dot(p, frame.lamps[1])), 0.0);
-    // How far the lamps are above: they shine down, and not on what lies below
-    // their bridge.
-    let above = (t.g - 0.5) * 128.0 - dot(p, frame.lamps[2]);
+    let uv = vec2f(dot(p, frame.lamps[0]), dot(p, frame.lamps[1]) * 0.5);
+    let y = dot(p, frame.lamps[2]);
+    let fade = 1.0 - smoothstep(115.0, 160.0, away);
+    var c = StreetLight();
+    var enclosed = 0.0;
+    if (frame.pool.z > 0.0 && fade > 0.0) {
+        let t = textureSampleLevel(lamp_map, clamped, uv + vec2f(0.0, 0.5), 0.0);
+        let above = (t.g - 0.5) * 128.0 - y;
+        let inside = smoothstep(-0.72, -0.1, above) * (1.0 - smoothstep(5.4, 7.1, above));
+        enclosed = smoothstep(0.0, 0.046, t.r) * inside;
+        let facing = 0.25 + 0.74 * saturate(n.y) + saturate(dot(n.xz, t.ba * 2.0 - 1.0));
+        let energy = t.r * (1.5 + 0.12 / (0.09 + t.r));
+        c = StreetLight(vec3f(1.0, 0.91, 0.77) * (energy * facing * inside * fade), t.ba * 2.0 - 1.0);
+    }
+    if (frame.pool.w > 0.0 && fade > 0.0 && enclosed < 1.0) {
+        let t = textureSampleLevel(lamp_map, clamped, uv, 0.0);
+        let light = open_light(t, y, n, (1.0 - enclosed) * frame.pool.w * fade);
+        c.slope = mix(c.slope, t.ba * 2.0 - 1.0, light.r / max(0.001, light.r + c.light.r));
+        c.light += light;
+    }
+    if (frame.bounce.w > 0.0 && fade < 1.0 && enclosed < 1.0) {
+        // The upper half of mip one spans twice as far. Blend light
+        // after testing heights so a distant pier cannot light a bridge.
+        let t = textureSampleLevel(lamp_map, clamped, uv * 0.5 + vec2f(0.25, 0.125), 1.0);
+        let falloff = (1.0 - fade) * (1.0 - smoothstep(255.0, 350.0, away));
+        let light = open_light(t, y, n, (1.0 - enclosed) * frame.bounce.w * falloff);
+        c.slope = mix(c.slope, t.ba * 2.0 - 1.0, light.r / max(0.001, light.r + c.light.r));
+        c.light += light;
+    }
+    return c;
+}
+
+fn open_light(t: vec4f, y: f32, n: vec3f, beam: f32) -> vec3f {
+    let above = (t.g - 0.5) * 128.0 - y;
     let down = mix(0.06, 1.0, smoothstep(-1.5, 0.8, above)) * (1.0 - smoothstep(11.0, 14.0, above));
     let facing = 0.80 * max(n.y, 0.0) + 0.95 * max(dot(n.xz, t.ba * 2.0 - 1.0), 0.0) + 0.06;
-    // Where pools meet, eyes adapt: pale paving must not look like day.
-    // Low over the ground it is a shop window.
+    // Where pools meet, eyes adapt. Low over the ground it is a shop.
     let warm = (1.0 - smoothstep(2.4, 4.2, above)) * max(n.y, 0.0);
-    return mix(vec3f(1.0, 0.86, 0.69), vec3f(1.0, 0.74, 0.46), warm) * (2.3 * t.r / (1.0 + 0.8 * t.r) * power * facing * down * (1.0 - smoothstep(115.0, 160.0, away)));
+    let colour = mix(vec3f(1.0, 0.86, 0.69), vec3f(1.0, 0.74, 0.46), warm);
+    return colour * (2.3 * t.r / (1.0 + 0.8 * t.r) * beam * facing * down);
 }
 
 // ------------------------------------------------------------------ output
@@ -418,11 +682,13 @@ fn street_lamps(rel: vec3f, n: vec3f) -> vec3f {
 // As in PBR Neutral, compress all channels together then ease toward white.
 fn tone(c: vec3f) -> vec3f {
     let y = max(luma(c), 0.0);
-    let day = mix(c, vec3f(y), 0.055) * (1.0 - 0.029 / (y + 0.14));
+    // Keep the hue all the way through the toe. The middle of the curve
+    // crosses neutral grey and its slope puts contrast back in pale stone.
+    let day = c * (1.14 - 0.051 / (y + 0.095));
     let night = c * (1.0 - 0.009 / (y + 0.05));
     let x = mix(day, night, frame.dome.w);
     let peak = max(x.r, max(x.g, x.b));
-    let knee = mix(0.57, 0.76, frame.dome.w);
+    let knee = mix(0.62, 0.76, frame.dome.w);
     if (peak < knee) { return x; }
     let range = 1.0 - knee;
     let top = 1.0 - range * range / (peak + range - knee);
@@ -448,7 +714,31 @@ fn encoded(c: vec3f) -> vec4f {
     return written(tone(c * frame.canopy.z));
 }
 
+// A short integral along the actual view ray. Scatter towards the eye
+// only where the sun reaches the air, so an occluded low sun can shine
+// through branches without shining through the inside of a building.
+// Stop at the nearest surface. Beyond the street use the smooth haze.
+fn shafts(ray: vec3f, distance: f32) -> vec3f {
+    let angle = dot(ray, frame.sun.xyz);
+    let ahead = smoothstep(0.68, 0.96, angle);
+    let reach = min(distance, 76.0);
+    let power = ahead * frame.sun.w * (1.0 - frame.dome.w) * reach * frame.skylight.w;
+    if (power < 0.00035 || frame.disk.w <= 0.0) { return vec3f(0.0); }
+    let energy = power * smoothstep(0.00035, 0.001, power) * (1.0 - smoothstep(42.0, 60.0, frame.look.x));
+    let start = frame.shadow[1][3].xyz;
+    let step = (frame.shadow[1] * vec4f(ray * (reach / 8.0), 0.0)).xyz;
+    var p = start + step * (dither * 255.0 + 0.5);
+    var light = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        if (inside(p, 1u)) { light += textureSampleCompareLevel(shadow_map, shadow_sampler, p.xy, p.z); }
+        p += step;
+    }
+    let phase = 0.055 / (0.0625 + max(0.0, 1.0 - angle));
+    return frame.sunlight.rgb * (energy * light * phase * (0.30 + 0.36 * evening()));
+}
+
 fn finished(c: vec3f, rel: vec3f) -> vec4f {
     let d = length(rel);
-    return encoded(mix(c, haze_colour(rel / d), haze(d)));
+    let ray = rel / max(d, 0.001);
+    return encoded(mix(c, haze_colour(ray), haze(ray, d)) + shafts(ray, d));
 }

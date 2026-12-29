@@ -52,6 +52,24 @@ pub fn bounds<'a>(points: impl IntoIterator<Item = &'a P>) -> [P; 2] {
     points.into_iter().fold([P::INFINITY, P::NEG_INFINITY], |[lo, hi], &p| [lo.min(p), hi.max(p)])
 }
 
+/// The tightest box around an outline: its middle, the long axis and half
+/// the extents along and across.
+pub fn oriented_box(ring: &[P]) -> (P, P, P) {
+    let mut best = (f64::INFINITY, (P::ZERO, P::X, P::ZERO));
+    for i in 0..ring.len() {
+        let d = (ring[(i + 1) % ring.len()] - ring[i]).normalize_or_zero();
+        if d == P::ZERO { continue; }
+        let turned: Vec<P> = ring.iter().map(|p| P::new(p.dot(d), p.dot(d.perp()))).collect();
+        let [lo, hi] = bounds(&turned);
+        let (size, middle) = (hi - lo, (lo + hi) / 2.);
+        if size.x * size.y < best.0 - 1e-6 {
+            let centre = d * middle.x + d.perp() * middle.y;
+            best = (size.x * size.y, if size.x >= size.y { (centre, d, size / 2.) } else { (centre, d.perp(), P::new(size.y, size.x) / 2.) });
+        }
+    }
+    best.1
+}
+
 pub fn overlaps(a: [P; 2], b: [P; 2]) -> bool {
     a[0].cmple(b[1]).all() && b[0].cmple(a[1]).all()
 }

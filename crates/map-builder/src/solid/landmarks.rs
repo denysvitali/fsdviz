@@ -1,6 +1,6 @@
 //! Authored structures are baked into ordinary map meshes. Resolve a site
 //! once, before cutting tiles: several volumes can describe a single model.
-use super::{frame, mesh, Local, Meshes, Surface};
+use super::{mesh, Local, Meshes, Surface};
 use glam::DVec3 as V;
 use map_core::{Building, Evidence, Frame, Id, Kind, Roof, Shape, P};
 use map_format::{proto::{self, Material}, TileId, UNIT};
@@ -8,11 +8,18 @@ use catalog::{building::Anchor, poi::Feature, Site, LIBRARY};
 
 mod catalog;
 mod obj;
+mod ground;
 mod pools;
 pub use catalog::digest;
+pub use ground::{Grounds, Pitches};
 pub use pools::Pools;
 
 type Paint = (Material, u32, proto::Finish);
+
+fn axes(ring: &[P]) -> (P, P, P) {
+    let (centre, axis, half) = map_core::geom::oriented_box(ring);
+    (centre, if axis.y < 0. { -axis } else { axis }, half)
+}
 
 struct Placed {
     site: &'static Site,
@@ -20,6 +27,9 @@ struct Placed {
     centre: P,
     first: usize,
     geometry: obj::Geometry,
+    props: Vec<obj::Geometry>,
+    walks: Vec<ground::Layer>,
+    sidewalk: Shape,
 }
 
 impl Placed {
@@ -40,11 +50,49 @@ fn buildings() -> impl Iterator<Item = (&'static Site, &'static catalog::Buildin
     })
 }
 
+// Use the renderer’s instanced foliage and its levels of detail. A trunk
+// that was already picked up by the survey takes precedence.
+fn plant(props: &mut Vec<map_core::Prop>, plants: &[catalog::Planting], centre: P, along: P, foot: f64) {
+    use map_core::{Model, Prop};
+    for group in plants {
+        for pos in &group.at {
+            let at = centre + along * pos.x + along.perp() * pos.y;
+            if props.iter().any(|p| matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm)
+                && p.at.distance_squared(at) < 1.) { continue; }
+            let scale = pos.scale.unwrap_or(1.);
+            props.push(Prop { model: group.model(), at, yaw: -along.to_angle() - pos.degrees.to_radians(),
+                height: group.height * scale, width: group.width * scale, crown: 0., foot: Some(foot + pos.z), evidence: Evidence::Inferred });
+        }
+    }
+}
+
+// Unlike meshes, lamp instances must live in the tile containing their foot.
+fn fixtures(local: &Local, lamps: &[catalog::CeilingLamp], centre: P, along: P, foot: f64, out: &mut Vec<map_format::mesh::Copy>) {
+    if local.part(centre) != 0 { return; }
+    for lamp in lamps {
+        let at = centre + along * lamp.x + along.perp() * lamp.y;
+        if !local.owns(at) { continue; }
+        out.push(map_format::mesh::Copy {
+            at: local.at(at, foot),
+            yaw: ((lamp.degrees.to_radians() - along.to_angle()) * 1000.).round() as i32,
+            height: (lamp.z * 1000.).round() as i32, width: 700, crown: 0,
+        });
+    }
+}
+
 impl Landmarks {
     pub fn sources(units: &[TileId]) -> impl Iterator<Item = proto::Source> + '_ {
         LIBRARY.credits.iter().filter(|c| buildings().any(|(s, b)| b.credit == c.id
             && units.contains(&TileId::containing(s.poi.lat.to_radians(), s.poi.lon.to_radians(), UNIT))))
             .map(|c| proto::Source { id: c.id.clone(), version: c.version.clone(), credit: c.credit.clone(), url: c.url.clone(), license: c.license.clone() })
+    }
+
+    pub fn plant(&self, surface: &Surface, environment: &mut map_core::Environment) {
+        for l in &self.0 {
+            if l.building.planting.is_empty() { continue; }
+            let foot = l.foot(surface, &environment.buildings);
+            plant(&mut environment.props, &l.building.planting, l.centre, P::X, foot);
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
@@ -82,7 +130,18 @@ impl Landmarks {
                 b.roof_height = 0.;
                 b.levels = 0;
             }
-            placed.push(Placed { site, building, centre, first, geometry });
+            let mut sidewalk = Shape::default();
+            let mut walks = vec![];
+            for walk in &building.walk {
+                let line: Vec<_> = walk.xy.chunks_exact(2).map(|xy| centre + P::from_slice(xy)).collect();
+                let path = map_core::geom::stroke(&line, walk.width, map_core::geom::Cap::Butt);
+                if let Some(rgb) = walk.rgb {
+                    walks.push(ground::Layer::plain(path, rgb));
+                } else {
+                    sidewalk = sidewalk.or(&path);
+                }
+            }
+            placed.push(Placed { site, building, centre, first, geometry, props: site.furniture(), walks, sidewalk });
         }
         Self(placed)
     }
@@ -91,8 +150,15 @@ impl Landmarks {
         self.0.iter().any(|l| l.site.parts.contains(&b.id))
     }
 
+    pub fn walks(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, rest: &mut Shape) {
+        for walk in self.0.iter().flat_map(|l| &l.walks) {
+            walk.draw(meshes, local, surface, rest, Material::Paving);
+        }
+    }
+
     pub fn paving(&self, mut paved: Shape, buildings: &[Building]) -> Shape {
         for l in &self.0 {
+            if !l.sidewalk.is_empty() { paved = paved.or(&l.sidewalk); }
             if l.building.paved {
                 paved = paved.or(&buildings[l.first].polygon.clone().into());
             }
@@ -100,34 +166,26 @@ impl Landmarks {
         paved
     }
 
-    // Unlike meshes, instances must live in the tile containing their foot.
     pub fn lamps(&self, local: &Local, surface: &Surface, buildings: &[Building]) -> Vec<map_format::mesh::Copy> {
         let mut copies = vec![];
         for l in &self.0 {
-            if local.part(l.centre) != 0 || l.building.ceiling_lamp.is_empty() { continue; }
-            let foot = l.foot(surface, buildings);
-            for lamp in &l.building.ceiling_lamp {
-                let at = l.centre + P::new(lamp.x, lamp.y);
-                if !local.owns(at) { continue; }
-                copies.push(map_format::mesh::Copy {
-                    at: local.at(at, foot),
-                    yaw: (lamp.degrees.to_radians() * 1000.).round() as i32,
-                    height: (lamp.z * 1000.).round() as i32, width: 700, crown: 0,
-                });
-            }
+            if l.building.ceiling_lamp.is_empty() { continue; }
+            fixtures(local, &l.building.ceiling_lamp, l.centre, P::X, l.foot(surface, buildings), &mut copies);
         }
         copies
     }
 
     pub fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, buildings: &[Building]) {
         for l in &self.0 {
-            if !local.owns(l.centre) { continue; }
+            if !local.owns(l.centre) && !l.building.props.iter().any(|g| g.surface != 0) { continue; }
             let foot = l.foot(surface, buildings);
             let height = match l.building.anchor {
                 Some(Anchor::GroundHeight(h)) => Some(h),
                 _ => None,
             };
-            l.geometry.draw(&mut Model { meshes, height, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot });
+            let mut model = Model { meshes, height, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot };
+            if local.owns(l.centre) { l.geometry.draw(&mut model); }
+            model.furnish(&l.building.props, &l.props, None);
         }
     }
 }
@@ -143,7 +201,38 @@ struct Model<'a> {
 }
 
 impl Model<'_> {
+    fn furnish(&mut self, groups: &[catalog::Instances], models: &[obj::Geometry], area: Option<&map_core::Polygon>) {
+        for (group, model) in groups.iter().zip(models) {
+            let grounded = group.surface() != Material::Unspecified;
+            if !grounded && !self.local.owns(self.centre) { continue; }
+            for at in &group.at {
+                let centre = self.centre + self.along * at.x + self.along.perp() * at.y;
+                let (foot, part) = if grounded {
+                    if !self.local.owns(centre) || area.is_some_and(|a| !a.contains(centre)) { continue; }
+                    let Some(foot) = self.meshes.get(&group.surface).and_then(|m| m.height_at(self.local, centre)) else { continue };
+                    (foot, self.local.part(centre))
+                } else { (self.foot, self.part) };
+                let along = self.along.rotate(P::from_angle(at.degrees.to_radians()));
+                model.draw_scaled(&mut Model { meshes: self.meshes, local: self.local, centre, along,
+                    height: None, foot: foot + at.z, part }, at.scale.unwrap_or(1.));
+            }
+        }
+    }
+
     fn shape(&mut self, shape: &catalog::Shape, x: f64) {
+        if self.part == 0 {
+            for net in &shape.net {
+                let mut along = 0.;
+                for p in net.knot.windows(2) {
+                    let next = along + (p[0].x - p[1].x).hypot(p[0].y - p[1].y);
+                    let corner = |i: usize, d, z| (self.at(V::new(p[i].x + x, p[i].y, z)), P::new(d, z) / net.pitch);
+                    let span = [corner(0, along, p[0].bottom), corner(1, next, p[1].bottom),
+                        corner(1, next, p[1].top), corner(0, along, p[0].top)];
+                    mesh(self.meshes, Material::Translucent).net(span, net.rgb);
+                    along = next;
+                }
+            }
+        }
         for b in &shape.beam {
             if self.part != 0 && b.detail { continue; }
             let paint = (if b.metal { Material::Metal } else { Material::Concrete }, b.rgb, proto::Finish::Unspecified);
@@ -181,14 +270,25 @@ impl Model<'_> {
         self.local.at(self.centre + self.along * p.x + self.along.perp() * p.y, self.foot + p.z)
     }
 
-    fn face<const N: usize>(&mut self, (material, rgb, finish): Paint, points: [V; N]) {
-        let v = points.map(|p| map_format::mesh::Vertex { at: self.at(p), uv: match (material, self.height) {
-            (Material::Wall, Some(h)) => [(p.z * 100.).round() as i32, (h * 100.).round() as i32],
-            _ => [0; 2],
-        } });
+    fn face<const N: usize>(&mut self, paint: Paint, points: [V; N]) {
+        self.facet(paint, points, false, [[0; 2]; N]);
+    }
+
+    fn facet<const N: usize>(&mut self, (material, rgb, finish): Paint, points: [V; N], connected: bool, texture: [[i32; 2]; N]) {
+        let v = std::array::from_fn::<_, N, _>(|i| {
+            let p = points[i];
+            let uv = match (material, self.height) {
+                (Material::Metal, _) if matches!(finish, proto::Finish::Tread | proto::Finish::Ribbed) => [p.x, p.y].map(|a| (a * 256.).round() as i32),
+                (Material::Wall, _) if finish == proto::Finish::Showcase => texture[i],
+                (Material::Wall, _) if finish == proto::Finish::Riprap => [(p.z * 100.).round() as i32, 1],
+                (Material::Wall, Some(h)) => [(p.z * 100.).round() as i32, (h * 100.).round() as i32],
+                _ => [0; 2],
+            };
+            map_format::mesh::Vertex { at: self.at(p), uv }
+        });
         let out = mesh(self.meshes, material);
         out.part(self.part);
-        out.edge();
+        if !connected { out.edge(); }
         for i in 1..N - 1 { out.finished([v[0], v[i], v[i + 1]], rgb, finish); }
     }
 }
@@ -230,6 +330,14 @@ mod tests {
             assert_eq!(placed.names().collect::<Vec<_>>(), [site.poi.name.as_str()]);
             assert!(buildings.iter().all(|b| placed.replaces(b)));
             assert!(!placed.replaces(&house(Roof::Flat)));
+            let paving = placed.paving(Shape::default(), &buildings);
+            let coloured = model.walk.iter().filter(|w| w.rgb.is_some()).count();
+            assert_eq!(placed.0[0].walks.len(), coloured);
+            for w in model.walk.iter().filter(|w| w.rgb.is_none()) {
+                let a = P::from_slice(&w.xy[..2]);
+                let b = P::from_slice(&w.xy[2..]);
+                assert!(paving.contains(centre + a.midpoint(b)));
+            }
             let mut count = 0;
             let mut render = |tile| {
                 let bounds = frame.bounds(tile);
@@ -278,10 +386,26 @@ mod tests {
     }
 
     #[test]
+    fn planting_follows_the_site_frame_and_preserves_existing_trunks() {
+        let mut props = vec![];
+        let mut plants = [catalog::Planting {
+            model: proto::Model::TreeBroadleaf as i32, height: 7., width: 4.,
+            at: vec![catalog::Placement { x: 2., y: -3., z: 1., degrees: 0., scale: Some(1.5) }],
+        }];
+        plant(&mut props, &plants, P::ZERO, P::Y, 400.);
+        plants[0].model = proto::Model::TreePalm as i32;
+        plant(&mut props, &plants, P::new(0., 0.6), P::Y, 400.);
+        assert_eq!(props.len(), 1);
+        let p = &props[0];
+        assert_eq!(p.model, proto::Model::TreeBroadleaf);
+        assert_eq!((p.at, p.height, p.width, p.foot), (P::new(3., 2.), 10.5, 6., Some(401.)));
+    }
+
+    #[test]
     fn adjoining_faces_with_one_tint_keep_their_own_finishes() {
         use proto::Finish::*;
         let mut text = String::from("v 0 0 0\nv 1 0 0\nv 1 0 1\n");
-        for name in ["ashlar", "glass", "marble", "frosted", "timber", "formwork", "lamp", "wall"] {
+        for name in ["ashlar", "glass", "marble", "frosted", "timber", "boards", "fabric", "formwork", "lamp", "backlit", "wall"] {
             text.push_str(&format!("usemtl {name}_abcded\nf 1 2 3\n"));
         }
         let tile = TileId::containing(0., 0., UNIT);
@@ -292,14 +416,29 @@ mod tests {
             meshes: &mut meshes, local: &local, part: 0, centre: P::ZERO, along: P::X, foot: 0., height: Some(3.),
         });
         let wall = meshes.remove(&(Material::Wall as i32)).unwrap().finish();
-        assert_eq!(wall.runs.iter().map(|r| r.finish()).collect::<Vec<_>>(), [Ashlar, Glass, Marble, Frosted, Timber, BoardFormed, Luminaire, Unspecified]);
+        assert_eq!(wall.runs.iter().map(|r| r.finish()).collect::<Vec<_>>(),
+            [Ashlar, Glass, Marble, Frosted, Timber, VerticalTimber, Fabric, BoardFormed, Luminaire, Backlit, Unspecified]);
         assert_eq!(wall.vertices[2].uv, [100, 300]);
         assert!(wall.runs.iter().all(|r| r.vertices == 3 && r.rgb == 0xabcded));
     }
 
     #[test]
+    fn only_smooth_patches_of_the_same_material_share_normals() {
+        let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 1\nusemtl stone_929292\ns 1\nf 1 2 3\nf 2 4 3\nusemtl stone_332211\nf 1 2 3\ns off\nf 2 4 3";
+        let tile = TileId::containing(0., 0., UNIT);
+        let bounds = Frame::new(tile).bounds(tile);
+        let local = Local { tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let mut meshes = Meshes::new();
+        obj::Geometry::read(text).unwrap().draw(&mut Model {
+            meshes: &mut meshes, local: &local, part: 0, centre: P::ZERO, along: P::X, foot: 0., height: None,
+        });
+        let stone = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
+        assert_eq!(stone.runs.iter().map(|r| r.vertices).collect::<Vec<_>>(), [4, 6]);
+    }
+
+    #[test]
     fn invalid_models_are_rejected_at_the_offending_line() {
-        for text in ["v NaN 0 1", "v 0 1 500", "usemtl fabric_ffffff", "f 1 2 3", "unsupported"] {
+        for text in ["v NaN 0 1", "v 0 1 500", "usemtl unknown_ffffff", "usemtl fabric_fff", "f 1 2 3", "unsupported"] {
             assert_eq!(obj::Geometry::read(text).err(), Some(1));
         }
         let model = "v 0 0 0\nv 1 0 0\nv 1 0 1\nusemtl metal_333333\n";

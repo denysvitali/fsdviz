@@ -22,14 +22,8 @@ beam { from: [-34,-27.3,3.35] to: [-34,-27.3,4.41] width: 0.055 height: 0.055 rg
 beam { from: [-33,-21.2,1.33] to: [-30.6,-21.2,1.33] width: 0.15 height: 2.7 rgb: 0x444340 detail: true copies: 4 step: [4,0,0] }
 beam { from: [17,-21.2,1.33] to: [19.4,-21.2,1.33] width: 0.15 height: 2.7 rgb: 0x444340 detail: true copies: 4 step: [4,0,0] }
 
-# Boundary benches, fence and light standards.
-beam { from: [-24,17.1,0.4] to: [-21,17.1,0.4] width: 0.58 height: 0.29 rgb: 0xdedbd0 copies: 8 step: [6,0,0] }
-beam { from: [-24,17.33,0.69] to: [-21,17.33,0.69] width: 0.13 height: 0.4 rgb: 0xc3c4b6 detail: true copies: 8 step: [6,0,0] }
+# Boundary fence.
 beam { from: [-33,18.5,1.06] to: [18,18.5,1.06] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
 beam { from: [-33,18.5,0] to: [-33,18.5,1.06] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 27 step: [1.962,0,0] }
 beam { from: [18,18.5,1.06] to: [70,18.5,1.06] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
 beam { from: [18,18.5,0] to: [18,18.5,1.06] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 27 step: [2,0,0] }
-beam { from: [-25,-14,-0.2] to: [-25,-14,9.1] width: 0.13 height: 0.13 rgb: 0x9fa9ab metal: true copies: 3 step: [25,0,0] }
-beam { from: [-25.57,-14,9] to: [-24.43,-14,9] width: 0.38 height: 0.44 rgb: 0x526169 metal: true copies: 3 step: [25,0,0] }
-beam { from: [-25,15,-0.2] to: [-25,15,9.1] width: 0.13 height: 0.13 rgb: 0x9fa9ab metal: true copies: 3 step: [25,0,0] }
-beam { from: [-25.57,15,9] to: [-24.43,15,9] width: 0.38 height: 0.44 rgb: 0x526169 metal: true copies: 3 step: [25,0,0] }

@@ -1,12 +1,12 @@
-//! What hangs above a street: contact wires of trams and trolleybuses, what
-//! carries them, and the wires that lamps hang from.
+//! Overhead lines along streets and railways, and the wires that carry lamps.
 use crate::crowd::Crowd;
 use crate::index::{yaw, Lattice, Segments};
 use crate::street::right;
-use crate::tags::one_of;
+use crate::tags::{hidden, one_of, yes};
 use crate::{prop, Site, CLEAR};
 use map_core::geom::{at, offset, project, simplify};
-use map_core::{Evidence, Feature, Geometry, Model, Structure, Wire, P};
+use map_core::{Evidence, Feature, Geometry, Material, Model, Platform, Structure, Wire, WireBase, WireKind, P};
+mod poles;
 
 /// Above the rails, or the road.
 const CONTACT: f64 = 5.5;
@@ -37,13 +37,18 @@ struct Run {
     wires: Vec<Vec<P>>,
 }
 
-fn runs<'a>(site: &Site<'a>) -> Vec<(&'a Feature, Run)> {
+fn runs<'a>(site: &Site<'a>, railway: bool) -> Vec<(&'a Feature, Run)> {
     let near = |line: &[P]| { let [lo, hi] = map_core::geom::bounds(line); lo.max(-hi).max_element() < site.half + 60. };
     site.inputs.features.iter().filter_map(|f| {
         let Geometry::Line(nodes) = &f.geometry else { return None };
+        if nodes.len() < 2 { return None; }
+        if railway {
+            if !one_of(f, "railway", &["rail", "light_rail", "narrow_gauge"]) || !f.is("electrified", "contact_line")
+                || hidden(f) || yes(f, "tunnel") || yes(f, "covered") || one_of(f, "service", &["yard", "spur", "siding"]) { return None; }
+        } else if !f.is("railway", "tram") && f.tag("trolley_wire").is_none() { return None; }
         let axis: Vec<P> = nodes.iter().map(|n| n.1).collect();
         if !near(&axis) || f.tag("tunnel").is_some_and(|t| t != "no" && t != "building_passage") { return None; }
-        if f.is("railway", "tram") {
+        if railway || f.is("railway", "tram") {
             if one_of(f, "electrified", &["no", "rail", "ground-level_power_supply"]) || one_of(f, "service", &["yard"]) { return None; }
             return Some((f, Run { wires: vec![axis.clone()], axis }));
         }
@@ -72,16 +77,35 @@ fn pieces(line: &[P]) -> Vec<P> {
     out
 }
 
-pub fn build(site: &Site, crowd: &mut Crowd) -> Vec<Wire> {
-    let runs = runs(site);
+pub fn build(site: &Site, crowd: &mut Crowd, platforms: &[Platform]) -> Vec<Wire> {
     let mut out = vec![];
+    poles::build(site, crowd, &mut out);
+    for railway in [false, true] {
+        let runs = runs(site, railway);
+        if !runs.is_empty() { connect(site, crowd, platforms, &runs, railway, &mut out); }
+    }
+    out
+}
+
+// Separate the two networks. A tram crossing a station must not carry the
+// railway's contact wires, nor hang them from the nearest house.
+fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Feature, Run)], railway: bool, out: &mut Vec<Wire>) {
     let (mut axes, mut contacts) = (Segments::new(&site.inputs.frame), Segments::new(&site.inputs.frame));
     for (i, (f, run)) in runs.iter().enumerate() {
         let bridge = f.tag("bridge").is_some_and(|b| b != "no");
-        let deck = bridge.then(|| at(&run.axis, map_core::geom::length(&run.axis) / 2.)).flatten()
-            .and_then(|(m, _)| site.roads.decks.iter().position(|d| d.structure == Structure::Bridge && d.outline.contains(m)));
-        if bridge && deck.is_none() { continue; }
-        if !bridge { axes.line(&run.axis, i as u32); }
+        let base = if bridge {
+            let Some((p, _)) = at(&run.axis, map_core::geom::length(&run.axis) / 2.) else { continue };
+            if railway {
+                let Some(span) = platforms.iter().find(|s| s.material == Material::Ballast && s.polygon.contains(p)) else { continue };
+                WireBase::Span(span.top)
+            } else {
+                let Some(index) = site.roads.decks.iter().position(|d| d.structure == Structure::Bridge && d.outline.contains(p)) else { continue };
+                WireBase::Road(index)
+            }
+        } else {
+            axes.line(&run.axis, i as u32);
+            WireBase::Ground
+        };
         for wire in &run.wires {
             contacts.line(wire, i as u32);
             let points = pieces(wire);
@@ -89,12 +113,14 @@ pub fn build(site: &Site, crowd: &mut Crowd) -> Vec<Wire> {
             for part in points.windows(2).collect::<Vec<_>>().chunk_by(|a, b| [a, b].iter().all(|w| !site.built((w[0] + w[1]) / 2., 0., CONTACT))) {
                 if site.built((part[0][0] + part[0][1]) / 2., 0., CONTACT) { continue; }
                 let line: Vec<P> = part[0][..1].iter().copied().chain(part.iter().map(|w| w[1])).collect();
-                out.push(Wire { heights: vec![CONTACT; line.len()], line, contact: true, evidence: Evidence::Inferred, deck });
+                if railway {
+                    out.push(Wire { heights: vec![CARRIER; line.len()], line: line.clone(), kind: WireKind::Cable, evidence: Evidence::Inferred, base });
+                }
+                out.push(Wire { heights: vec![CONTACT; line.len()], line, kind: WireKind::Contact, evidence: Evidence::Inferred, base });
             }
         }
     }
-    if runs.is_empty() { return out; }
-    let lattice = Lattice { frame: site.inputs.frame, n: CELLS };
+    let lattice = Lattice { frame: site.inputs.frame, n: if railway { CELLS / 2 } else { CELLS } };
     let half = P::splat(site.half + 20.);
     // At most one in a cell, and of two neighbours too close together only one.
     let candidate = |x: i64, y: i64| {
@@ -105,12 +131,47 @@ pub fn build(site: &Site, crowd: &mut Crowd) -> Vec<Wire> {
         let Some((q, i)) = candidate(x, y) else { continue };
         let rank = |x, y| lattice.seed(x, y);
         let close = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy))).filter(|c| *c != (x, y))
-            .any(|(a, b)| rank(a, b) < rank(x, y) && candidate(a, b).is_some_and(|c| c.0.distance(q) < 14.));
+            .any(|(a, b)| rank(a, b) < rank(x, y) && candidate(a, b).is_some_and(|c| c.0.distance(q) < lattice.step() * 0.52));
         if close || site.keep.within(q, 0.5) { continue; }
         let Some((_, along)) = at(&runs[i as usize].1.axis, project(&runs[i as usize].1.axis, q).0) else { continue };
-        support(site, &axes, &contacts, crowd, q, along, &mut out);
+        if railway { cantilever(site, &axes, crowd, q, along, out); }
+        else { support(site, &axes, &contacts, crowd, q, along, out); }
     }
-    out
+}
+
+/// Measured upwards from the rail bed, in metres.
+const CARRIER: f64 = 6.85;
+
+/// A braced arm over one track. On a pair the poles go on the two
+/// outsides, never between trains. Only plant them on solid ground.
+fn cantilever(site: &Site, axes: &Segments, crowd: &mut Crowd, q: P, along: P, out: &mut Vec<Wire>) {
+    let side = along.perp();
+    let other = [side, -side].into_iter().find_map(|d| axes.nearest(q + d * 4.4, 1.25).map(|(p, _, _)| (p, d)));
+    let mut stand = |at: P, d: P| {
+        let level = site.ground.floor(at);
+        let Some(p) = (10..=17).map(|i| at + d * (f64::from(i) * 0.25)).find(|&p| {
+            axes.nearest(p, 2.45).is_none() && site.free(p, CLEAR, 0.3, MAST) && crowd.room(p, 0.35)
+                && !matches!(site.land.at(p), Some(Material::Rail | Material::Ballast))
+                && (site.ground.floor(p) - level).abs() < 1.5
+        }) else { return false };
+        if site.built(at.lerp(p, 0.5), 0.1, MAST) { return false; }
+        let base = site.ground.floor(p);
+        crowd.add(prop(Model::Mast, p, yaw(-d), [MAST + level - base, 0.32], Evidence::Procedural));
+        let mut arm = |kind, a, ha, b, hb| out.push(Wire {
+            kind, line: vec![a, b], heights: vec![level + ha - site.ground.floor(a), level + hb - site.ground.floor(b)],
+            evidence: Evidence::Procedural, base: WireBase::Ground,
+        });
+        arm(WireKind::Arm, p, CARRIER + 0.08, at - d * 0.35, CARRIER + 0.08);
+        arm(WireKind::Arm, p, CONTACT - 0.15, at + d * 0.6, CARRIER + 0.08);
+        arm(WireKind::Cable, at + d * 0.04, CARRIER + 0.08, at, CONTACT);
+        true
+    };
+    if let Some((p, d)) = other {
+        stand(q, -d);
+        stand(p, d);
+    } else if !stand(q, side) {
+        stand(q, -side);
+    }
 }
 
 /// A wire across the street that holds the contact wires, between walls or
@@ -147,7 +208,7 @@ fn support(site: &Site, axes: &Segments, contacts: &Segments, crowd: &mut Crowd,
     }
     points.push((last.0, last.1));
     let (line, heights) = points.into_iter().unzip();
-    out.push(Wire { line, heights, contact: false, evidence: Evidence::Procedural, deck: None });
+    out.push(Wire { line, heights, kind: WireKind::Cable, evidence: Evidence::Procedural, base: WireBase::Ground });
 }
 
 /// Between the houses on both sides of `p`, if there are any near enough.
@@ -158,5 +219,5 @@ pub fn between_walls(site: &Site, p: P, along: P, reach: f64) -> Option<[(P, f64
 /// The wire a lamp hangs from.
 pub fn hanger([a, b]: [(P, f64); 2], p: P, height: f64) -> Wire {
     let middle = a.0.lerp(b.0, a.0.distance(p) / a.0.distance(b.0).max(1e-6));
-    Wire { line: vec![a.0, middle, b.0], heights: vec![a.1.min(height + 1.2), height, b.1.min(height + 1.2)], contact: false, evidence: Evidence::Procedural, deck: None }
+    Wire { line: vec![a.0, middle, b.0], heights: vec![a.1.min(height + 1.2), height, b.1.min(height + 1.2)], kind: WireKind::Cable, evidence: Evidence::Procedural, base: WireBase::Ground }
 }

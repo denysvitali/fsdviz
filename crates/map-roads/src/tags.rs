@@ -112,7 +112,7 @@ pub struct Section {
     pub lanes_known: bool,
 }
 
-pub fn section(tags: &Tags, country: Country) -> Option<Section> {
+pub fn at_structure(tags: &Tags, country: Country, structure: Structure) -> Option<Section> {
     let class = tags.get("highway")?.clone();
     let kind = kind(&class).to_owned();
     let lane = lane_width(&kind, country)?;
@@ -151,7 +151,6 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
         lane_list(key, heading).map(|v| v.split('|').map(|s| if s == "none" { String::new() } else { s.to_owned() }).collect()).unwrap_or_default()
     };
 
-    let structure = structure(tags);
     let unpaved = unpaved(tags);
     let speed = speed(tags, country);
 
@@ -311,6 +310,10 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
         lanes, forward, oneway, roundabout, layer, structure, speed, unpaved, divider, left, right, turns, turns_back,
     };
     Some(Section { road, reverse, walks_known, lanes_known })
+}
+
+pub fn section(tags: &Tags, country: Country) -> Option<Section> {
+    at_structure(tags, country, structure(tags))
 }
 
 #[cfg(test)]

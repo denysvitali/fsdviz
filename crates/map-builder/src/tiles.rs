@@ -1,14 +1,16 @@
 //! One unit's world as tiles.
 use crate::drape::{cells, Builder, Local, Surface};
-use crate::solid::{self, landmarks::{Landmarks, Pools}, mesh, Meshes};
+use crate::solid::{self, landmarks::{Grounds, Landmarks, Pitches, Pools}, mesh, Meshes};
 use map_core::geom::{offset, stroke, Cap, Rows};
 use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Marking, Material, Model, Polygon, Prop, Roads, Shape, Structure, P, RAISED};
-use map_format::mesh::Copy;
+use map_format::mesh::{Copy, Vertex};
 use map_format::proto::{self, Instances, Line, RenderTile};
 use map_format::{TileId, SEMANTIC_EXTENT};
 use map_roads::Galleries;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+
+mod shore;
 
 /// Paint above what it is on: enough to survive rounding to millimetres.
 const PAINT: f64 = 0.012;
@@ -32,7 +34,11 @@ struct Cover {
 /// What a surface is made of where it is too steep for that.
 fn steep(material: Material) -> Material {
     match material {
-        Material::Woodland | Material::Rock | Material::Gravel => Material::Rock,
+        // A hillside can carry forest well past the grade of a man-made
+        // bank. Keep the mapped cover so cliffs can emerge gradually as
+        // the slope increases, without outlining individual triangles.
+        Material::Woodland | Material::Asphalt | Material::Kerb => material,
+        Material::Rock | Material::Gravel => Material::Rock,
         _ => Material::Concrete,
     }
 }
@@ -69,6 +75,9 @@ pub struct World<'a> {
     barriers: solid::Barriers<'a>,
     pub landmarks: Landmarks,
     pub pools: Pools,
+    pub pitches: Pitches,
+    pub grounds: Grounds,
+    banks: shore::Banks,
 }
 
 /// Narrower than anyone plants: where a surveyed kerb and a road's assumed
@@ -95,6 +104,18 @@ fn gaps(paved: &Shape, taken: &Shape) -> Shape {
     closed.or(&Shape(pockets)).minus(paved).minus(taken)
 }
 
+/// Clipping two nearly identical outlines can leave a strip a few
+/// millimetres wide. Raising that strip would stand a kerb across a
+/// forecourt. Measure whole pieces before cutting them at a tile edge.
+fn raised_walks(mut walks: Shape) -> Shape {
+    walks.0.retain(|p| {
+        let ring = &p.rings[0];
+        let perimeter = map_core::geom::length(ring) + ring[0].distance(ring[ring.len() - 1]);
+        p.area() > 0.01 * perimeter
+    });
+    walks
+}
+
 /// The survey gives a traffic island its height and kerb. Only an explicit
 /// planting footprint can replace its paving, even in the middle of a park.
 fn planted(inputs: &Inputs, roads: &Roads) -> Shape {
@@ -118,8 +139,30 @@ fn approach_overlap(asphalt: &Shape, decks: &[map_core::Deck], ground: &Ground) 
         for piece in asphalt.and(&deck.asphalt).0 {
             let station = map_core::geom::project(&deck.line, piece.centroid()).0;
             if station.min(length - station) > 12. { continue; }
-            if piece.rings[0].iter().all(|&p| (ground.floor(p) - deck.height(p)).abs() < 1.5) {
+            let gap = |p| ground.floor(p) - deck.height(p);
+            let near = |&p: &P| gap(p).abs() < 1.5;
+            if piece.rings[0].iter().all(near) {
                 overlaps.push(piece);
+            } else if piece.rings[0].iter().any(near) {
+                // The toe of a rounded approach can run down a steep
+                // embankment. Its low tip must not keep the high part
+                // above the paint. Split on the same planes as the road.
+                let (points, faces) = piece.triangulate();
+                for face in faces {
+                    ground.cut(face.map(|i| points[i as usize]), |part| {
+                        let mut clipped = part.to_vec();
+                        for side in [-1., 1.] {
+                            let mut ring = vec![];
+                            for (&a, &b) in clipped.iter().zip(clipped.iter().cycle().skip(1)) {
+                                let (u, v) = (side * gap(a) - 1.5, side * gap(b) - 1.5);
+                                if u <= 0. { ring.push(a); }
+                                if u * v < 0. { ring.push(a.lerp(b, u / (u - v))); }
+                            }
+                            clipped = ring;
+                        }
+                        if clipped.len() >= 3 { overlaps.push(Polygon::new(vec![clipped])); }
+                    });
+                }
             }
         }
     }
@@ -129,8 +172,11 @@ fn approach_overlap(asphalt: &Shape, decks: &[map_core::Deck], ground: &Ground) 
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
         let pools = Pools::place(inputs, environment);
+        let pitches = Pitches::place(inputs);
+        let grounds = Grounds::place(inputs);
         let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
         let surface = Surface { ground, stride: 1 };
+        landmarks.plant(&surface, environment);
         let mut hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
         let sides = Galleries::new(inputs, roads, ground);
         let shelters = solid::Shelters::new(sides.shelters(), roads, &inputs.frame, ground);
@@ -158,7 +204,7 @@ impl<'a> World<'a> {
             let area: Shape = Polygon::rectangle(inputs.frame.bounds(t)).into();
             let [open, taken, paved, asphalt, beds, land @ ..] = &shapes[..] else { unreachable!() };
             // Joined, or a kerb would stand along every hairline between them.
-            let walks = paved.or(&gaps(&paved.or(asphalt), taken)).close(0.06).minus(asphalt).minus(open);
+            let walks = raised_walks(paved.or(&gaps(&paved.or(asphalt), taken)).close(0.06).minus(asphalt).minus(open));
             let kerbs = walks.and(&asphalt.buffer(KERB));
             let within = |area: &Shape| -> Layers {
                 vec![
@@ -187,7 +233,8 @@ impl<'a> World<'a> {
         }).collect();
         let barriers = solid::Barriers::new(inputs, &environment.barriers, ground, &roads.decks, &hoods);
         solid::Gallery::roofs(&mut galleries, &roads.decks, &mut hoods);
-        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, planted, landmarks, pools, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        let banks = shore::Banks::surveyed(inputs, roads, &environment.water);
+        Self { inputs, roads, ground, markings, environment, covers, hoods, galleries, shelters, planted, landmarks, pools, pitches, grounds, banks, barriers, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -207,7 +254,7 @@ impl<'a> World<'a> {
         solid::retain(&mut meshes, &local, &surface, self.roads, &self.galleries, |p| if walks.contains(p) { RAISED } else { 0. });
         let area = local.shape();
         let pavement: Vec<_> = self.roads.decks.iter().zip(&self.hoods).zip(&self.galleries).map(|((deck, open), gallery)| {
-            solid::deck(&mut meshes, &local, &surface, deck, open, self.roads, gallery)
+            solid::deck(&mut meshes, &local, &surface, deck, (open, gallery), self.roads, (&cover.ground[1].2, &self.barriers.approaches))
         }).collect();
         self.shelters.draw(&mut meshes, &local);
         for paint in &self.markings.paint {
@@ -242,19 +289,23 @@ impl<'a> World<'a> {
             if local.owns(b.polygon.centroid()) && !self.landmarks.replaces(b) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
         }
         let roofs: Vec<_> = self.roads.decks.iter().zip(&self.hoods).filter(|r| !r.1.is_empty()).collect();
-        for b in &self.barriers.plain { solid::barrier(&mut meshes, &local, &surface, b, &roofs); }
+        let mut shrubs = vec![];
+        for b in &self.barriers.plain { solid::barrier(&mut meshes, &local, &surface, b, &roofs, &mut shrubs); }
         self.barriers.screens(&mut meshes, &local, &surface);
         for p in &self.environment.platforms {
             if map_core::geom::overlaps(p.polygon.bounds(), local.bounds) { solid::platform(&mut meshes, &local, p); }
         }
         for w in &self.environment.wires {
             if !map_core::geom::overlaps(map_core::geom::bounds(&w.line), local.bounds) { continue; }
-            let deck = w.deck.and_then(|d| self.roads.decks.get(d));
-            solid::wire(&mut meshes, &local, w, |p| deck.map_or_else(|| self.ground.floor(p), |d| d.height(p)));
+            solid::wire(&mut meshes, &local, w, |p| match w.base {
+                map_core::WireBase::Ground => self.ground.floor(p),
+                map_core::WireBase::Road(index) => self.roads.decks[index].height(p),
+                map_core::WireBase::Span(height) => height,
+            });
         }
         self.skirt(&mut meshes, &local, &surface, 1.5);
         let props = self.environment.props.iter().filter(|p| local.owns(p.at));
-        self.finish(&local, meshes, props, &surface)
+        self.finish(&local, meshes, props, &surface, shrubs)
     }
 
     /// Paint and the like, just above a deck or whatever the ground is there.
@@ -306,9 +357,18 @@ impl<'a> World<'a> {
             solid::building(&mut meshes, &local, &surface, &self.around, &map_core::Building { polygon, ..b.clone() }, part);
         }
         self.skirt(&mut meshes, &local, &surface, 8.);
-        // Every tree: one that came or went while zooming would be seen.
-        let trees = self.environment.props.iter().filter(|p| matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm) && local.owns(p.at));
-        self.finish(&local, meshes, trees, &surface)
+        // Trees keep their silhouettes. Street lights still show across
+        // a lake at night, even after the poles disappear. Long strips
+        // under tunnel ceilings are local to the detailed tiles.
+        let skyline = self.environment.props.iter().filter(|p| {
+            let keep = match p.model {
+                Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Lamp | Model::Lantern | Model::LampWall => true,
+                Model::LampSuspended => p.width <= 1.,
+                _ => false,
+            };
+            keep && local.owns(p.at)
+        });
+        self.finish(&local, meshes, skyline, &surface, vec![])
     }
 
     /// The layers as they show from some hundred metres: kerbs with the paving,
@@ -352,7 +412,7 @@ impl<'a> World<'a> {
             let cut = &self.ground.cuts[*i];
             let height = |p: P| cut.at(self.ground, p);
             let mut rest = layers[layers.len() - 1].2.clone();
-            for (material, raise, shape) in layers { spread(meshes, local, surface, &mut rest, *material, *raise, shape, &height); }
+            for (material, raise, shape) in layers { spread(meshes, local, surface, &mut rest, *material, *raise, shape, &height, None); }
             self.kerb(meshes, local, surface, &layers[WALKS].2, |p| cut.rows.contains(p), &height);
         }
         let layers = &cover.ground;
@@ -363,7 +423,7 @@ impl<'a> World<'a> {
         }
         // Asphalt shares the terrain triangles with its paint.
         for (material, raise, shape) in &layers[..2] {
-            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &|p| surface.at(p));
+            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &|p| surface.at(p), None);
         }
         // A coarse river bank can poke through the deck at either end.
         // Keep the land and its edge together, below the running surface.
@@ -378,7 +438,7 @@ impl<'a> World<'a> {
             }
             h
         };
-        let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, raise, shape, &height);
+        let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, raise, shape, &height, Some(&self.banks));
         // Water lies under roads but over any land.
         for (material, raise, shape) in &layers[2..=WALKS] { lay(meshes, *material, *raise, shape); }
         let mut wet = vec![];
@@ -386,13 +446,13 @@ impl<'a> World<'a> {
             let part = lay(meshes, Material::Unspecified, 0., shape);
             if part.is_empty() { continue; }
             let out = mesh(meshes, Material::Water);
-            let rgb = self.pools.tint(index);
-            for piece in &part.0 {
-                let (points, faces) = piece.triangulate();
-                for f in faces { out.tinted_fan(true, &f.map(|i| points[i as usize]), |p| local.at(p, *level), rgb); }
-            }
-            wet.push((part, *level));
+            let pool = self.pools.water(index, out, local, &part, *level);
+            if !pool { self.banks.draw(out, local, &part, *level); }
+            wet.push((part, *level, pool));
         }
+        self.pools.decks(meshes, local, surface, &mut rest);
+        self.landmarks.walks(meshes, local, surface, &mut rest);
+        self.pitches.draw(meshes, local, surface, &mut rest);
         // Only natural ground remains. Leave water, cuts and paving alone.
         if close {
             for (deck, gallery) in self.roads.decks.iter().zip(&self.galleries) {
@@ -401,16 +461,18 @@ impl<'a> World<'a> {
                 // otherwise rise through the asphalt at the tunnel mouth.
                 if !gallery.covered.is_empty() && map_core::geom::overlaps(gallery.covered.bounds(), local.rim) {
                     let bed = gallery.covered.buffer(0.1).and(&deck.outline.buffer(-0.01));
-                    lay(meshes, Material::Land, 0., &bed);
+                    spread(meshes, local, surface, &mut rest, Material::Land, 0., &bed, &height, Some(&self.banks));
                 }
                 if gallery.bank.is_empty() { continue; }
-                let part = lay(meshes, Material::Unspecified, 0., &gallery.bank);
+                let part = spread(meshes, local, surface, &mut rest, Material::Unspecified, 0., &gallery.bank, &height, None);
                 solid::Gallery::slope(meshes, local, surface, deck, &part);
             }
         }
-        for (material, raise, shape) in &layers[WALKS + 1..] { lay(meshes, *material, *raise, shape); }
-        lay(meshes, Material::Land, 0., &local.shape());
-        solid::shore(meshes, local, surface, &wet, &self.environment.water, &height);
+        for (material, raise, shape) in &layers[WALKS + 1..] {
+            spread(meshes, local, surface, &mut rest, *material, *raise, shape, &height, Some(&self.banks));
+        }
+        spread(meshes, local, surface, &mut rest, Material::Land, 0., &local.shape(), &height, None);
+        solid::shore(meshes, local, surface, &wet, &self.environment.water, &|p| self.banks.profile(p, height(p)).0);
         let cuts: Vec<_> = cover.cuts.iter().map(|c| &self.ground.cuts[c.0].rows).collect();
         if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| !cuts.iter().any(|c| c.contains(p)), &height); }
     }
@@ -466,8 +528,10 @@ impl<'a> World<'a> {
         }
     }
 
-    fn finish<'p>(&self, local: &Local, meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface) -> RenderTile {
+    fn finish<'p>(&self, local: &Local, mut meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface, shrubs: Vec<Copy>) -> RenderTile {
+        self.grounds.furnish(&mut meshes, local);
         let mut copies: BTreeMap<i32, Vec<Copy>> = BTreeMap::new();
+        if !shrubs.is_empty() { copies.insert(Model::Shrub as i32, shrubs); }
         let cover = self.covers.get(&local.tile);
         let banks: Vec<_> = self.roads.decks.iter().zip(&self.galleries)
             .filter(|(_, g)| cover.is_some() && map_core::geom::overlaps(g.bank.bounds(), local.rim)).collect();
@@ -481,12 +545,14 @@ impl<'a> World<'a> {
                 banks.iter().filter(|(_, g)| g.bank.contains(p.at)).fold(ground, |z, (d, _)| z.min(d.height(p.at) + RAISED))
             });
             let Some(height) = self.shelters.lamp(p, foot) else { continue; };
+            if self.grounds.draw(&mut meshes, local, p, foot) { continue; }
             copies.entry(p.model as i32).or_default().push(Copy {
                 at: local.at(p.at, foot), yaw: (p.yaw * 1000.).round() as i32,
                 height: (height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32, crown: (p.crown * 1000.).round() as i32,
             });
         }
-        let lamps = self.landmarks.lamps(local, surface, &self.environment.buildings);
+        let mut lamps = self.landmarks.lamps(local, surface, &self.environment.buildings);
+        self.pools.lamps(local, self.environment, &mut lamps);
         if !lamps.is_empty() { copies.entry(Model::LampSuspended as i32).or_default().extend(lamps); }
         pack(local, meshes, copies)
     }
@@ -566,7 +632,7 @@ impl<'a> World<'a> {
         for w in &self.environment.wires {
             out.wires.extend(area.clip(&w.line, true).into_iter().map(|line| proto::Wire {
                 height_cm: line.iter().map(|&p| (map_core::geom::value(&w.line, &w.heights, p) * 100.).round() as u32).collect(),
-                line: Some(Line::new(line.iter().map(|&p| unit(p)))), contact: w.contact, evidence: w.evidence as i32,
+                line: Some(Line::new(line.iter().map(|&p| unit(p)))), contact: w.kind == map_core::WireKind::Contact, evidence: w.evidence as i32,
             }));
         }
         // What lies flush with the ground is nothing to a car.
@@ -626,16 +692,24 @@ impl<'a> World<'a> {
 /// Covers what is left of an area with a material, as far as a shape goes.
 /// Returns that part.
 #[expect(clippy::too_many_arguments)]
-fn spread(meshes: &mut Meshes, local: &Local, surface: &Surface, rest: &mut Shape, material: Material, raise: f64, shape: &Shape, height: &dyn Fn(P) -> f64) -> Shape {
+fn spread(meshes: &mut Meshes, local: &Local, surface: &Surface, rest: &mut Shape, material: Material, raise: f64, shape: &Shape, height: &dyn Fn(P) -> f64, banks: Option<&shore::Banks>) -> Shape {
     // Millimetre slivers between simplified layers aren't worth a face.
     let part = rest.and(shape);
     if part.is_empty() { return part; }
     *rest = rest.minus(&part);
     if material == Material::Unspecified { return part; }
-    let soil = !matches!(material, Material::Asphalt | Material::Kerb);
+    let bank = steep(material);
     cells(&part, local.rim, surface.step(), &mut |piece| {
-        let material = if soil && slope(piece, height) > STEEP { steep(material) } else { material };
-        mesh(meshes, material).fan(true, piece, |p| local.at(p, height(p) + raise));
+        let material = if bank != material && slope(piece, height) > STEEP { bank } else { material };
+        let out = mesh(meshes, material);
+        if let Some(banks) = banks.filter(|_| material == Material::Sand) {
+            out.mapped_fan(true, piece, |p| {
+                let (h, damp) = banks.profile(p, height(p));
+                Vertex { at: local.at(p, h + raise), uv: [damp, 0] }
+            }, 0);
+        } else {
+            out.fan(true, piece, |p| local.at(p, height(p) + raise));
+        }
     });
     part
 }
@@ -1125,6 +1199,15 @@ mod tests {
             assert!(!seam.is_empty());
             assert!(seam.iter().all(|v| (v.z - z).abs() < 0.001));
         }
+        // An apron running down the bank, still above the paint at the
+        // joint, several metres below the road at its far end.
+        let apron = strip(50., 70., 4.);
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 0.035 - (ground.node(i).x - 60.) * 0.5;
+        }
+        let cut = approach_overlap(&apron, &roads.decks, &ground);
+        assert!(cut.contains(P::new(61., 30.)));
+        assert!(!cut.contains(P::new(69., 30.)));
         ground.heights.fill(-5.);
         assert!(approach_overlap(&roads.asphalt, &roads.decks, &ground).is_empty());
     }
@@ -1261,9 +1344,19 @@ mod tests {
     }
 
     #[test]
+    fn clipping_hairlines_do_not_raise_kerbs() {
+        let sliver = Polygon::rectangle([P::ZERO, P::new(9., 0.004)]);
+        let kerb = Polygon::rectangle([P::new(0., 2.), P::new(9., 2.15)]);
+        let walks = raised_walks(Shape(vec![sliver, kerb]));
+        assert_eq!(walks.0.len(), 1);
+        assert!(walks.contains(P::new(3., 2.1)));
+    }
+
+    #[test]
     fn ground_too_steep_for_grass_is_a_wall_or_rock() {
         let piece = [P::ZERO, P::new(4., 0.), P::new(0., 4.)];
         assert!((slope(&piece, &|p| p.x * 1.5) - 1.5).abs() < 1e-9 && (slope(&piece, &|p| 3. * p.x - 4. * p.y) - 5.).abs() < 1e-9);
-        assert_eq!([Material::Grass, Material::Paving, Material::Woodland].map(steep), [Material::Concrete, Material::Concrete, Material::Rock]);
+        assert_eq!([Material::Grass, Material::Paving, Material::Gravel].map(steep), [Material::Concrete, Material::Concrete, Material::Rock]);
+        assert_eq!(steep(Material::Woodland), Material::Woodland);
     }
 }

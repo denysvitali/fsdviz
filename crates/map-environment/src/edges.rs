@@ -292,8 +292,20 @@ fn runs(yes: &[bool]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     })
 }
 
-/// A wall that holds up the ground on one side: as high as the terrain has
-/// it, with a railing where people walk above. False if there is no such drop.
+/// The road into a garage can pass below the sidewalk within one ground cell.
+pub fn underground(inputs: &Inputs) -> Points {
+    let mut entrances = Points::default();
+    for f in &inputs.features {
+        let Geometry::Point(p) = f.geometry else { continue };
+        if f.is("amenity", "parking_entrance") && f.is("parking", "underground") {
+            entrances.push(p, 0);
+        }
+    }
+    entrances
+}
+
+/// A wall that holds up the ground on one side, with a railing where people
+/// walk above. False if there is no such drop.
 pub fn retaining(site: &Site, f: &Feature, line: &[P], thickness: f64, screens: Option<&Segments>, props: &mut Vec<Prop>, out: &mut Vec<Barrier>) -> bool {
     let panels = panels(&site.inputs.frame, line, false, PANEL);
     // Up the slope, and how high it is on both sides.
@@ -307,17 +319,32 @@ pub fn retaining(site: &Site, f: &Feature, line: &[P], thickness: f64, screens: 
     }).collect();
     let deep: Vec<bool> = sides.iter().map(|s| s.is_some_and(|s| s.1 - s.2 > STEP)).collect();
     if !deep.contains(&true) { return false; }
-    for range in runs(&deep) {
+    // At a short ramp with a mapped underground entrance on the low
+    // side, continue the parapet along the sidewalk to the shallow end.
+    // Keep the checks for driveways, other barriers and buildings above.
+    let garage = map_core::geom::length(line) <= 36. && panels.iter().zip(&sides).any(|(&[a, b], &s)| {
+        let Some((up, high, low)) = s else { return false };
+        let m = (a + b) / 2.;
+        high - low > DROP && site.paved(m + up * 1.7) && site.garages.within(m, 5.).any(|(p, _)| (p - m).dot(up) < -0.5)
+    });
+    let spans = if garage { sides.iter().map(Option::is_some).collect() } else { deep };
+    for range in runs(&spans) {
         let line: Vec<P> = panels[range.start][..1].iter().copied().chain(panels[range.clone()].iter().map(|p| p[1])).collect();
         let top = |i: usize| sides[i.clamp(range.start, range.end - 1)].map_or(0., |s| s.1);
-        let tops: Vec<f64> = line.iter().enumerate().map(|(k, &p)| (top(range.start + k).max(top((range.start + k).saturating_sub(1))) + 0.08).max(site.ground.at(p) + 0.2)).collect();
-        for i in range.clone() {
-            let Some((up, high, low)) = sides[i] else { continue };
-            let [a, b] = panels[i];
-            let m = (a + b) / 2.;
-            if high - low < DROP || ![1., 2.2].iter().any(|&d| site.paved(m + up * d)) { continue; }
-            let k = i - range.start;
-            props.push(Prop { foot: Some((tops[k] + tops[k + 1]) / 2.), ..prop(Model::Railing, m, yaw(up), [1., a.distance(b)], Evidence::Inferred) });
+        let tops: Vec<f64> = line.iter().enumerate().map(|(k, &p)| {
+            let bank = top(range.start + k).max(top((range.start + k).saturating_sub(1)));
+            let base = site.ground.at(p);
+            if garage { bank.max(base) + 1. } else { (bank + 0.08).max(base + 0.2) }
+        }).collect();
+        if !garage {
+            for i in range.clone() {
+                let Some((up, high, low)) = sides[i] else { continue };
+                let [a, b] = panels[i];
+                let m = (a + b) / 2.;
+                if high - low < DROP || ![1., 2.2].iter().any(|&d| site.paved(m + up * d)) { continue; }
+                let k = i - range.start;
+                props.push(Prop { foot: Some((tops[k] + tops[k + 1]) / 2.), ..prop(Model::Railing, m, yaw(up), [1., a.distance(b)], Evidence::Inferred) });
+            }
         }
         out.push(Barrier { id: f.id, material: Material::Concrete, line, height: 1., thickness, tops });
     }

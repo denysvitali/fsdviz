@@ -15,32 +15,54 @@ thread_local! {
     pub static STATUS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// What a recording gives up where frames stay slow even with fewer pixels. It
-/// never takes it back: a world that comes and goes is worse.
+/// What a recording gives up when frames stay slow even with fewer
+/// pixels. Keep each reduction for the rest of the replay.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    #[default]
+    Full,
+    Balanced,
+    Low,
+    Off,
+}
+
+impl Detail {
+    fn quality(self) -> map_render::Quality {
+        use map_render::Quality as MapQuality;
+        match self {
+            Self::Full => MapQuality::HIGH,
+            Self::Balanced => MapQuality::BALANCED,
+            Self::Low | Self::Off => MapQuality::LOW,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Patience {
-    /// 0 for everything, 1 for a leaner map, 2 for none.
-    level: u8,
+    level: Detail,
     since: Option<f64>,
 }
 
 impl Patience {
-    /// Milliseconds of slow frames before dropping map shadows.
+    /// First lower shadow resolution and omit the close-up passes.
     const LEAN: f64 = 2500.;
-    /// Milliseconds of unusable frames while lean before dropping the map.
+    /// Out of five seconds below about 15 fps, try the last 3.5 without
+    /// shadows. Recovery at either step restarts the clock.
+    const PLAIN: f64 = 1500.;
     const DROP: f64 = 5000.;
-    /// Frame delta (ms) considered too slow even when lean (< ~15 FPS).
     const UNUSABLE_MS: f64 = 65.;
 
     fn watch(&mut self, constrained: bool, passed: f64, now: f64) {
-        let (slow, wait) = match self.level {
-            0 => (constrained, Self::LEAN),
-            1 => (constrained && passed > Self::UNUSABLE_MS, Self::DROP),
-            _ => return,
-        };
-        self.since = if slow { self.since.or(Some(now)) } else { None };
-        if self.since.is_some_and(|s| now - s >= wait) {
-            (self.level, self.since) = (self.level + 1, None);
+        if !constrained || self.level != Detail::Full && passed <= Self::UNUSABLE_MS {
+            self.since = None;
+            return;
+        }
+        let duration = now - *self.since.get_or_insert(now);
+        match self.level {
+            Detail::Full if duration >= Self::LEAN => (self.level, self.since) = (Detail::Balanced, None),
+            Detail::Balanced if duration >= Self::PLAIN => self.level = Detail::Low,
+            Detail::Low if duration >= Self::DROP => self.level = Detail::Off,
+            _ => {}
         }
     }
 }
@@ -84,7 +106,7 @@ impl SceneLayer for WorldLayer {
         // Software draws the plain layers of Fast, or nothing would move. The
         // pane decides anew with every step of its budget: the map is the first
         // thing it gives up (`LiveBudget`).
-        let able = f.quality == Quality::Full && if f.seekable { self.patience.level < 2 } else { r.scenery_detail() == SceneryDetail::Full };
+        let able = f.quality == Quality::Full && if f.seekable { self.patience.level != Detail::Off } else { r.scenery_detail() == SceneryDetail::Full };
         let on = able && r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings) && !f.layers.has(Toggle::SignalsOnly) && r.parked.is_none();
         if r.world.as_ref().is_some_and(|w| !w.fits(r)) {
             (r.world, self.opening) = Default::default();
@@ -99,7 +121,7 @@ impl SceneLayer for WorldLayer {
         self.awaited = self.coming;
         self.without = if !r.display_mode.uses_map() || !Opening::possible() { None } else if f.quality != Quality::Full {
             Some("The detailed map needs a graphics card and Fast rendering off.")
-        } else if self.patience.level > 1 {
+        } else if self.patience.level == Detail::Off {
             Some("The detailed map was too slow here. Reload the page to try again.")
         } else { None };
         let Some(mut world) = r.world.take() else {
@@ -107,7 +129,7 @@ impl SceneLayer for WorldLayer {
             return;
         };
         self.opening.dress(&mut world);
-        world.lean(self.patience.level > 0);
+        world.set_quality(self.patience.level.quality());
         let astray = r.scenery.astray();
         let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray, lanes: &f.log.lanes, speed: f.log.speed.sample(f.time).map(|v| f64::from(*v) / 3.6), known: f.seekable && !cfg!(feature = "capture") });
         let mut changed = world.update(r, scene, now);
@@ -137,22 +159,32 @@ impl SceneLayer for WorldLayer {
 fn only_lasting_slowness_costs_detail() {
     let mut p = Patience::default();
     for t in 0..100 { p.watch(t % 20 != 0, 80., f64::from(t) * 100.); }
-    assert_eq!(p.level, 0);
+    assert_eq!(p.level, Detail::Full);
     for t in 100..130 { p.watch(true, 80., f64::from(t) * 100.); }
-    assert_eq!(p.level, 1);
+    assert_eq!(p.level, Detail::Balanced);
     for t in 130..300 { p.watch(true, 80., f64::from(t) * 100.); }
     p.watch(false, 16., 40_000.);
-    assert_eq!(p.level, 2);
+    assert_eq!(p.level, Detail::Off);
 }
 
 #[test]
 fn smooth_lean_playback_keeps_detailed_map() {
     let mut p = Patience::default();
     for t in 0..600 { p.watch(true, 33., f64::from(t) * 33.); }
-    assert_eq!(p.level, 1);
+    assert_eq!(p.level, Detail::Balanced);
     let base = 600. * 33.;
     for i in 0..60 { p.watch(true, 80., base + f64::from(i) * 80.); }
-    assert_eq!(p.level, 1);
+    assert_eq!(p.level, Detail::Low);
     for i in 60..70 { p.watch(true, 80., base + f64::from(i) * 80.); }
-    assert_eq!(p.level, 2);
+    assert_eq!(p.level, Detail::Off);
+}
+
+#[test]
+fn recovering_after_dropping_shadows_keeps_the_map() {
+    let mut p = Patience::default();
+    for t in 0..50 { p.watch(true, 80., f64::from(t) * 100.); }
+    assert_eq!(p.level, Detail::Low);
+    p.watch(true, 32., 5000.);
+    for t in 51..100 { p.watch(true, 80., f64::from(t) * 100.); }
+    assert_eq!(p.level, Detail::Low);
 }

@@ -98,7 +98,7 @@ fn draw(inputs: &Inputs, roads: &Roads, env: &Environment, middle: P, half: f64,
         for r in &b.polygon.rings { c.line(&r.iter().chain(r.first()).copied().collect::<Vec<_>>(), 0.3, if b.min_height > 0. { 0x2040ff } else { 0x402018 }); }
     }
     for p in &env.platforms { c.fill(&p.polygon.rings, if p.piles.is_some() { 0xa07850 } else { 0xc0a890 }); }
-    for w in &env.wires { c.line(&w.line, 0.1, if w.contact { 0x101010 } else { 0x6060a0 }); }
+    for w in &env.wires { c.line(&w.line, 0.1, if w.kind == map_core::WireKind::Contact { 0x101010 } else { 0x6060a0 }); }
     for b in &env.barriers { c.line(&b.line, b.thickness, if b.material == Material::Woodland { 0x2f6a20 } else { 0xb03090 }); }
     let flat = |m: Model| matches!(m, Model::TreeGrate | Model::TreePit);
     let mut props: Vec<_> = env.props.iter().collect();

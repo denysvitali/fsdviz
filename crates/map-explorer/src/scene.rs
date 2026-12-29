@@ -117,6 +117,9 @@ impl Scene {
             if let Some(size) = self.renderer.upload(&tile.packed) {
                 let id = tile.packed.id();
                 self.ground.add(id, tile.ground.clone());
+                if id.z == LEVELS[2] && id == TileId::containing(self.camera.lat, self.camera.lon, id.z) {
+                    self.dirty |= self.camera.detailed(&self.ground);
+                }
                 self.map.uploaded(id, size);
                 self.waiting.pop_front();
             }
@@ -189,11 +192,7 @@ impl Scene {
 
     /// Makes at once what else comes over some pictures.
     pub fn settle(&mut self) {
-        let view = self.view();
-        loop {
-            self.renderer.approach(&view, &self.draw);
-            if self.renderer.settled() { break; }
-        }
+        self.renderer.settle(&self.view(), &self.draw);
     }
 
     pub fn drawn(&self) -> &[TileId] {

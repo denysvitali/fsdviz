@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 16;
+const VERSION: u32 = 17;
 /// Raise it when an [`Extract`] holds something else than before.
 const EXTRACT: u32 = 6;
 /// The coarsest tiles that viewers draw.
@@ -177,7 +177,7 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
             _ => sources.push(source.fetch(&store, &region.id, &region.units)?),
         }
     }
-    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units))); }
+    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units, &items))); }
     let files = store.files();
     // Its tiles have no version: say which these are.
     for source in &mut sources {
@@ -311,6 +311,7 @@ impl Library {
         }
         for id in &region.scan {
             let Some(source) = source(id) else { continue };
+            scan::roofs::attach(cache, &region.id, items.iter_mut().map(|i| &mut i.2))?;
             items.extend(scan::items(cache, &region.id, &region.units)?.into_iter().map(|i| (source, Evidence::Measured, i)));
         }
         items.sort_by_key(|i| i.2.id);

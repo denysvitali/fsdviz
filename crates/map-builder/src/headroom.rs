@@ -49,14 +49,7 @@ impl Lid {
     /// Metres from a place up to each triangle above or below it.
     fn over(&self, [x, y, h]: [i32; 3]) -> impl Iterator<Item = f64> + '_ {
         let bin = |v: i32| (v * BINS).div_euclid(RENDER_EXTENT as i32).clamp(0, BINS - 1);
-        self.bins[(bin(y) * BINS + bin(x)) as usize].iter().filter_map(move |t| {
-            let [a, b, c] = t.map(|c| [f64::from(c[0] - x), f64::from(c[1] - y), f64::from(c[2] - h)]);
-            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            // Upright ones hide nothing.
-            if area.abs() < 40. { return None; }
-            let w = [b[0] * c[1] - b[1] * c[0], c[0] * a[1] - c[1] * a[0], a[0] * b[1] - a[1] * b[0]].map(|v| v / area);
-            w.iter().all(|w| *w >= 0.).then(|| (w[0] * a[2] + w[1] * b[2] + w[2] * c[2]) * 1e-3)
-        })
+        self.bins[(bin(y) * BINS + bin(x)) as usize].iter().filter_map(move |t| crate::drape::rise(*t, [x, y, h]))
     }
 }
 

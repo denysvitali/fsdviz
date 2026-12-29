@@ -124,9 +124,15 @@ message Mesh {
   repeated sint32 indices = 5;
   // Consecutive vertices of one feature. They cover all vertices.
   repeated Run runs = 6;
-  // Centimetres, also differences. Facades use distance along and above
-  // the wall base. Modelled walls optionally carry height above ground
-  // and total building height (zero if unknown) for contact shading.
+  // Differences. Facades use centimetres along and above the wall base.
+  // Modelled walls optionally carry centimetres above the foot and total
+  // building height for contact shading. On water and beach sand, u is
+  // proximity to a bank in per cent (zero offshore). In a pool with lanes,
+  // u is the distance along from the middle in 1/8192 half-lengths, v
+  // the distance across from the first edge in 1/512 lanes. Both can
+  // extend past the racing area in an irregular basin. Pitch markings use
+  // signed distance in 1/256 of a half-width and sRGB paint. On wire mesh
+  // each coordinate is in 1/64 periods of the corresponding thread.
   repeated sint32 u = 7;
   repeated sint32 v = 8;
 }
@@ -150,6 +156,8 @@ message Run {
   // Optional surface treatment. Material and rgb alone describe the
   // underlying surface for clients that do not know the finish.
   Finish finish = 9;
+  // Tinted water only. Zero for a surface without lane markings.
+  uint32 pool_lanes = 10;
 }
 
 enum Finish {
@@ -161,6 +169,26 @@ enum Finish {
   FINISH_TIMBER = 5;
   FINISH_BOARD_FORMED = 6;
   FINISH_LUMINAIRE = 7;
+  FINISH_VERTICAL_TIMBER = 8;
+  FINISH_FABRIC = 9;
+  // Retaining wall. The foot is the waterline, even on a sloping bank.
+  FINISH_QUAY = 10;
+  // Broken rock placed against a bank, also relative to the waterline.
+  FINISH_RIPRAP = 11;
+  // Falling sheet of water, e.g. from a fountain.
+  FINISH_CASCADE = 12;
+  // U and V are distances across each set of threads in 1/64 of a period.
+  FINISH_WIRE_MESH = 13;
+  FINISH_WOOD = 14; // continuous grain, no joints
+  // Interlocking pavers. U and V are 1/256 m along and across the site.
+  FINISH_HERRINGBONE = 15;
+  // Glazed display. UV on the shop sheet from bottom left, 0..65535.
+  FINISH_SHOWCASE = 16;
+  // Backlit glass. RGB is the colour of the light behind the panel.
+  FINISH_BACKLIT = 17;
+  // Embossed surfaces. U and V are local X and Y in 1/256 m.
+  FINISH_TREAD = 18;
+  FINISH_RIBBED = 19;
 }
 
 enum GroundFloor {
@@ -238,6 +266,8 @@ enum Material {
   // The inside of a tunnel.
   TUNNEL_LINING = 23;
   METAL = 24;
+  // Thin surfaces blended over the scene. No depth or shadow writes.
+  TRANSLUCENT = 25;
 }
 
 enum Model {
