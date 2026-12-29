@@ -1379,3 +1379,24 @@ fn a_split_bridge_inside_the_margin_uses_both_banks_over_the_valley() {
         }
     }
 }
+
+#[test]
+fn a_sidewalk_in_a_deeper_cut_cannot_swallow_the_ramp_above_it() {
+    for reverse in [false, true] {
+        let mut place = Place::new(|p| if p.y < -9. || p.y > 12. { 411. } else if p.y < 5. { 400. } else { 405. });
+        let mut ways = [
+            ("highway=primary width=8 sidewalk=both sidewalk:width=3", 0.),
+            ("highway=motorway_link oneway=yes width=4", 8.),
+        ];
+        if reverse { ways.reverse(); }
+        for (tags, y) in ways { place.way(tags, &[[-130., y], [130., y]]); }
+        let (_, ground) = place.build();
+        for x in [-30., 0., 15.] {
+            for y in [-3.5, 0., 3.5, 6.5, 8., 9.5] {
+                let level = ground.floor(P::new(x, y));
+                let expected = if y < 5. { 400. } else { 405. };
+                assert!((level - expected).abs() < 0.5, "{x} {y}, height {level}");
+            }
+        }
+    }
+}

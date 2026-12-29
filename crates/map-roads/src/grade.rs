@@ -464,6 +464,12 @@ impl Profile {
             let [lo, hi] = near[&i];
             if lo <= hi { ground.heights[i] = ground.heights[i].clamp(lo, hi); }
         }
+        // Most cuts never meet another. Build lane outlines only for
+        // those that do, independently of the order of the two cuts.
+        let lanes = vec![std::cell::OnceCell::new(); sunk.ends.len()];
+        let carriageway = |id: usize| lanes[id].get_or_init(|| {
+            self.strips(|i| sunk.cut[i] == Some(id), |s| s.half)
+        });
         for (id, ends) in sunk.ends.iter().enumerate() {
             let mine = |i: usize| sunk.cut[i] == Some(id);
             let mut floor = ground.clone();
@@ -475,8 +481,8 @@ impl Profile {
             // The same samples shape both near an end.
             for &end in ends { ground.around(end, SHARED * self.frame.metre(end), |k, _| { heights.remove(&k); }); }
             let mut cut = Cut::new(id, self.outline(mine), heights);
-            // Where two overlap the lower one has it. The order they come in is
-            // another in the next unit.
+            // The lower cut wins ties. Its sidewalk or rounded corner
+            // must still stop short of the other road's lanes.
             for k in 0..ground.cuts.len() {
                 let other = &ground.cuts[k];
                 if !geom::overlaps(other.bounds, cut.bounds) { continue; }
@@ -484,8 +490,15 @@ impl Profile {
                     let p = p.centroid();
                     other.at(&ground, p) < cut.at(&ground, p)
                 });
-                if !ours.is_empty() { ground.cuts[k] = Cut::new(other.id, other.shape.minus(&Shape(ours)), other.heights.clone()); }
-                if !theirs.is_empty() { cut = Cut::new(id, cut.shape.minus(&Shape(theirs)), cut.heights); }
+                if ours.is_empty() && theirs.is_empty() { continue; }
+                let (a, b) = (carriageway(id), carriageway(other.id));
+                let (ours, theirs) = (Shape(ours), Shape(theirs));
+                let take = theirs.and(a).minus(b);
+                let give = ours.and(b).minus(a);
+                let ours = ours.minus(&give).or(&take);
+                let theirs = theirs.minus(&take).or(&give);
+                if !ours.is_empty() { ground.cuts[k] = Cut::new(other.id, other.shape.minus(&ours), other.heights.clone()); }
+                if !theirs.is_empty() { cut = Cut::new(id, cut.shape.minus(&theirs), cut.heights); }
             }
             ground.cuts.push(cut);
         }
@@ -525,13 +538,17 @@ impl Profile {
 
     /// Along roads from wall to wall, and `more` on both sides.
     fn bands(&self, mine: impl Fn(usize) -> bool, more: f64) -> Shape {
+        self.strips(mine, |s| s.reach + EDGE + more)
+    }
+
+    fn strips(&self, mine: impl Fn(usize) -> bool, half: impl Fn(&Sample) -> f64) -> Shape {
         let mut bands = vec![];
         for road in &self.roads {
             for run in road.split(|&i| !mine(i)).filter(|r| r.len() > 1) {
                 // Junctions are as wide as their widest road.
-                let reach = run.iter().map(|&i| self.samples[i].reach).fold(f64::INFINITY, f64::min);
+                let reach = run.iter().map(|&i| half(&self.samples[i])).fold(f64::INFINITY, f64::min);
                 let line: Vec<P> = run.iter().map(|&i| self.samples[i].at).collect();
-                bands.extend(geom::stroke(&line, 2. * (reach + EDGE + more), geom::Cap::Butt).0);
+                bands.extend(geom::stroke(&line, 2. * reach, geom::Cap::Butt).0);
             }
         }
         Shape::union(bands)
