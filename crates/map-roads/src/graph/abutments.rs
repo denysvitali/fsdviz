@@ -27,8 +27,13 @@ fn approach(net: &Network, arms: &[Arm]) -> Option<(Arm, Arm, Option<Arm>)> {
     let bank = rest.next()?;
     let span = &net.roads[deck.road];
     let road = &net.roads[bank.road];
+    // A local street may change class at the portal while the same
+    // lanes carry straight on. Check the whole mouth against the road above.
+    let local = |r: &Road| matches!(r.class.as_str(), "residential" | "unclassified" | "road");
+    let continuation = span.structure == Structure::Tunnel && local(span) && local(road)
+        && span.lanes == road.lanes && span.oneway == road.oneway && (!road.oneway || deck.start != bank.start);
     let other = match arms.len() {
-        2 if road.structure == Structure::Ground && span.class == road.class
+        2 if road.structure == Structure::Ground && (span.class == road.class || continuation)
             && span.lanes.abs_diff(road.lanes) <= 1 && deck.away.dot(bank.away) <= -0.96 => None,
         3 => {
             let other = rest.next()?;

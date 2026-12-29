@@ -1381,6 +1381,30 @@ mod tests {
     }
 
     #[test]
+    fn a_local_underpass_clears_the_last_lane_where_the_street_changes_class() {
+        let motorway = "highway=motorway lanes=4 width=15";
+        let inputs = roads(&[
+            ("highway=residential lanes=2", &[[-140, 0], [-22, 0]]),
+            ("highway=residential lanes=2 tunnel=yes layer=-1", &[[-22, 0], [16, 0]]),
+            ("highway=unclassified lanes=2", &[[16, 0], [27, 0]]),
+            ("highway=tertiary lanes=2", &[[27, -140], [27, 0], [27, 140]]),
+            (motorway, &[[-9, -140], [-9, 140]]),
+            (motorway, &[[9, 140], [9, -140]]),
+        ]);
+        let (network, ground) = crate::build(&inputs);
+        let deck = &network.decks[0];
+        let exit = network.roads.iter().find(|r| r.class == "unclassified").unwrap();
+        assert!(exit.line[0].x > 16.5);
+        assert!((deck.height(exit.line[0]) - exit.heights[0]).abs() < 1e-6);
+        for centre in [-9., 9.] {
+            for offset in [-6., 0., 6.] {
+                let p = P::new(centre + offset, 0.);
+                assert!(ground.floor(p) - deck.height(p) >= deck.bore.low + Bore::COVER, "exposed roof at {p}");
+            }
+        }
+    }
+
+    #[test]
     fn a_shared_bore_meets_all_four_approaches_at_staggered_portals() {
         let ramp = "highway=trunk lanes=2 oneway=yes maxspeed=60";
         let tunnel = "highway=trunk lanes=2 oneway=yes maxspeed=60 tunnel=yes layer=-1 name=Town";
