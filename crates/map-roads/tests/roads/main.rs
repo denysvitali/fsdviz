@@ -2119,3 +2119,21 @@ fn a_long_four_lane_bore_fits_the_narrow_end_on_both_sides_of_a_unit_edge() {
         previous = Some(widths[0]);
     }
 }
+
+#[test]
+fn staggered_motorway_abutments_keep_their_approaches_at_road_level() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=4", &[[170., 12.], [90., 12.]])
+        .way("highway=motorway lanes=4 bridge=yes", &[[90., 12.], [-25., 12.]])
+        .way("highway=motorway lanes=4", &[[-25., 12.], [-170., 12.]])
+        .way("highway=motorway lanes=3", &[[-170., 0.], [-12., 0.], [0., 0.]])
+        .way("highway=motorway lanes=3 bridge=yes", &[[0., 0.], [110., -23.]])
+        .way("highway=motorway lanes=3", &[[110., -23.], [200., -44.]]);
+    let (roads, ground) = place.build();
+    check(&roads, &ground);
+    for x in -40..=0 {
+        let p = P::new(f64::from(x), 0.);
+        let h = ground.floor(p);
+        assert!((h - 400.).abs() < 0.25, "approach at {p} has height {h}");
+    }
+}

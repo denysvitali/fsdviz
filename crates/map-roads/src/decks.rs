@@ -308,7 +308,10 @@ impl<'a> Decks<'a> {
         let at = (a + b) / 2.;
         let m = self.net.frame.metre(at);
         let station = (chain.stations[k] + chain.stations[k + 1]) / 2.;
-        if station.min(chain.stations[chain.stations.len() - 1] - station) < 8. * m { return; }
+        // Staggered abutments can put the approach of one carriageway
+        // beside the other deck. Neither end is evidence of a lower road.
+        let inside = |span: &Chain, s: f64| s.min(span.stations[span.stations.len() - 1] - s) >= 8. * m;
+        if !inside(chain, station) { return; }
         let dir = (b - a).normalize_or_zero();
         for hit in index.near(at, deck.width / 2. + 8. * m) {
             let Some(lower) = roads.get(hit.line) else { continue };
@@ -323,6 +326,7 @@ impl<'a> Decks<'a> {
                 if j == c || o.along.dot(dir).abs() < 0.9 || (hit.at - at).dot(o.at - hit.at) <= 0. { return false; }
                 let other = &self.chains[j];
                 let s = geom::project(&other.line, o.at).0;
+                if !inside(other, s) { return false; }
                 let q = other.stations.partition_point(|&x| x < s).saturating_sub(1).min(other.line.len() - 2);
                 let r = &roads[other.road_at(q)];
                 r.structure == Structure::Bridge && r.layer > lower.layer && r.oneway
