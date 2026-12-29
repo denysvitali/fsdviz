@@ -7,6 +7,7 @@ use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
 mod gallery;
+mod garages;
 pub mod landmarks;
 mod lining;
 mod screens;
@@ -104,6 +105,7 @@ fn half_plane(g: P, c: f64, near: P) -> Shape {
 
 /// What stands around a wall and decides on its windows.
 pub struct Around<'a> {
+    inputs: &'a Inputs,
     buildings: &'a [Building],
     /// By cells of [`CELL`] metres.
     near: HashMap<[i32; 2], Vec<u32>>,
@@ -119,7 +121,7 @@ fn cell(p: P) -> [i32; 2] {
 }
 
 impl<'a> Around<'a> {
-    pub fn new(inputs: &Inputs, buildings: &'a [Building], streets: [&'a Shape; 2]) -> Self {
+    pub fn new(inputs: &'a Inputs, buildings: &'a [Building], streets: [&'a Shape; 2]) -> Self {
         let mut near: HashMap<_, Vec<_>> = HashMap::new();
         for (i, b) in buildings.iter().enumerate() {
             let [lo, hi] = b.polygon.bounds().map(cell);
@@ -132,7 +134,7 @@ impl<'a> Around<'a> {
                 || f.tag("amenity").is_some_and(|a| matches!(a, "restaurant" | "cafe" | "bar" | "pub" | "fast_food" | "bank" | "pharmacy" | "ice_cream" | "post_office"));
             if open { shops.entry(cell(p)).or_default().push(p); }
         }
-        Self { buildings, near, shops, streets }
+        Self { inputs, buildings, near, shops, streets }
     }
 
     /// At how many of three places along a wall another building stands before
@@ -188,7 +190,8 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     let floor = if b.min_height > 0. { foot + b.min_height } else { foot - 0.3 };
 
     // Canopies and sheds have no windows.
-    let material = if b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
+    let parking = matches!(b.usage.as_str(), "parking" | "parking_garage");
+    let material = if parking || b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
     let walls = mesh(meshes, material);
     let facade = material == Material::Facade;
     walls.part(part);
@@ -196,7 +199,11 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     let grain = if part > 0 { 10. } else { 1. };
     let looks = Run { rgb: b.wall_rgb, ..Default::default() };
     walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
-    for ring in &b.polygon.rings {
+    let rings = if parking && part == 0 && planes.len() == 1 {
+        garages::walls(walls, local, around.inputs, b, [floor, eaves]);
+        &[][..]
+    } else { b.polygon.rings.as_slice() };
+    for ring in rings {
         let mut along = 0.;
         for i in 0..ring.len() {
             let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);

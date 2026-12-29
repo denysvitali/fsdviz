@@ -46,7 +46,7 @@ pub fn build_with_paint(inputs: &Inputs, roads: &Roads, ground: &mut Ground, pai
 fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64, paint: &[Paint]) -> Environment {
     let frame = &inputs.frame;
     let asphalt = Segments::of(frame, &roads.asphalt);
-    let (buildings, mut notes) = buildings::build(inputs, roads, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
+    let (buildings, mut notes) = buildings::build(inputs, roads, ground, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
     let (water, shore) = land::water(inputs, ground);
     edges::banks(inputs, &shore, &asphalt, ground);
     let land = land::land(inputs, roads);

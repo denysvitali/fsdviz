@@ -1,7 +1,7 @@
 //! Parking structures with a building footprint. A surface lot, carport
 //! or garage row alone says nothing about multiple decks.
-use crate::tags::yes;
-use map_core::{geom, Feature, Geometry, Inputs, Polygon, Shape, Tags};
+use crate::{buildings::thick, index::Blocks, tags::yes};
+use map_core::{geom, Bore, Building, Evidence, Feature, Geometry, Ground, Inputs, Polygon, Roads, Roof, Shape, Structure, Tags, P};
 
 pub(super) fn below_ground(f: &Feature) -> bool {
     let parking = |v| matches!(v, Some("parking" | "parking_garage"));
@@ -40,10 +40,112 @@ pub(super) fn guess(inputs: &Inputs, polygon: &Polygon, tags: &Tags) -> f64 {
     f64::from(floors.max(highest_aisle(inputs, polygon).map_or(0, |l| l + 1)))
 }
 
+/// A building stands on its lowest corner. On a hillside that may be
+/// several storeys below the road at the other end.
+fn foot(ground: &Ground, polygon: &Polygon) -> f64 {
+    polygon.rings[0].iter().map(|&p| ground.at(p)).fold(f64::INFINITY, f64::min)
+}
+
+/// Include changes of grade along long straight walls.
+fn range(area: &Shape, height: impl Fn(P) -> f64) -> [f64; 2] {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for ring in area.0.iter().flat_map(|p| &p.rings) {
+        for (i, &p) in ring.iter().enumerate() {
+            let q = ring[(i + 1) % ring.len()];
+            let steps = (p.distance(q) / 2.).ceil().max(1.);
+            for k in 0..steps as u32 {
+                let z = height(p.lerp(q, f64::from(k) / steps));
+                lo = lo.min(z);
+                hi = hi.max(z);
+            }
+        }
+    }
+    [lo, hi]
+}
+
+/// Keep through streets and flyovers outside the building. A mapped
+/// passage or a garage access can run under the actual upper floors,
+/// provided there is room. Resolve everything at absolute road heights.
+pub(super) fn place<'a>(b: Building, roads: &Roads, ground: &Ground, blocks: &Blocks, gates: impl Iterator<Item = (&'a Shape, f64)>, out: &mut Vec<Building>) {
+    let floor = foot(ground, &b.polygon);
+    let bottom = floor + if b.min_height > 0. { b.min_height } else { -0.3 };
+    let top = floor + b.height;
+    let home = Shape::from(b.polygon.clone());
+    let [lo, hi] = home.bounds();
+    let reach = [lo - 1., hi + 1.];
+    let (mut outside, mut access) = (Shape::default(), Shape::default());
+    let mut underside = bottom;
+    let mut reserve = |area: &Shape, level: [f64; 2], clearance: f64, covered: bool| {
+        let head = level[1] + clearance;
+        if head <= bottom || level[0] > top + 1. || area.is_empty() { return; }
+        if covered && head < top - b.roof_height - 0.5 {
+            underside = underside.max(head);
+            access = access.or(area);
+        } else {
+            outside = outside.or(area);
+        }
+    };
+    let mut drive = home.and(&blocks.near(reach));
+    for (shape, clear) in gates {
+        let part = home.and(shape);
+        reserve(&part, range(&part, |p| ground.floor(p)), clear, true);
+        drive = drive.minus(shape);
+    }
+    if !drive.is_empty() {
+        // At a junction the street takes precedence over the access lane.
+        let (mut aisles, mut streets) = (vec![], vec![]);
+        for r in roads.roads.iter().filter(|r| r.structure == Structure::Ground) {
+            let half = r.width / 2. + 1.;
+            if !geom::overlaps([lo - half, hi + half], geom::bounds(&r.line)) { continue; }
+            let lanes = if r.class == "service" { &mut aisles } else { &mut streets };
+            lanes.extend(geom::stroke(&r.line, half * 2., geom::Cap::Round).0);
+        }
+        let service = drive.and(&Shape::union(aisles)).minus(&Shape::union(streets));
+        let street = drive.minus(&service);
+        reserve(&service.buffer(0.5), range(&service, |p| ground.floor(p)), Bore::SERVICE.low + 0.2, true);
+        reserve(&street.buffer(0.5), range(&street, |p| ground.floor(p)), Bore::STREET.inside, false);
+    }
+    for deck in roads.decks.iter().filter(|d| geom::overlaps(reach, d.outline.bounds())) {
+        let part = home.and(&deck.outline.buffer(0.5));
+        let level = range(&part, |p| deck.height(p));
+        let tunnel = deck.structure == Structure::Tunnel;
+        let service = !deck.roads.is_empty() && deck.roads.iter().all(|&i| roads.roads[i].class == "service");
+        let bore = if tunnel { deck.bore } else if service { Bore::SERVICE } else { Bore::STREET };
+        reserve(&part, level, bore.inside, tunnel || service);
+    }
+    if outside.is_empty() && access.is_empty() { return out.push(b); }
+    let pieces = if outside.is_empty() { vec![b.polygon.clone()] } else { thick(home.minus(&outside)) };
+    for polygon in pieces {
+        let piece = Shape::from(polygon.clone());
+        let cut = underside - foot(ground, &polygon);
+        if cut <= b.min_height || piece.and(&access).is_empty() {
+            out.push(Building { polygon, ..b.clone() });
+            continue;
+        }
+        let supports = thick(piece.minus(&access));
+        if cut > b.height - b.roof_height - 0.5 {
+            out.extend(supports.into_iter().map(|polygon| Building { polygon, ..b.clone() }));
+            continue;
+        }
+        // Recompute the support heights from their own corners so the
+        // roof stays continuous and no downhill wall blocks the entrance.
+        for pier in supports {
+            let height = underside - foot(ground, &pier) + 0.02;
+            if height < b.min_height + 0.2 { continue; }
+            out.push(Building {
+                polygon: pier, height, levels: ((height - b.min_height) / 3.).round() as u32,
+                height_evidence: Evidence::Inferred, levels_evidence: Evidence::Inferred,
+                roof: Roof::Flat, roof_height: 0., ..b.clone()
+            });
+        }
+        out.push(Building { polygon, min_height: cut, ..b.clone() });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use map_core::{fixture, Evidence, Ground, Id, Kind, Roads, Roof, P};
+    use map_core::{fixture, Deck, Id, Kind};
 
     fn feature(id: u64, tags: &str, geometry: Geometry) -> Feature {
         let tags = tags.split_whitespace().filter_map(|s| s.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect();
@@ -93,5 +195,86 @@ mod tests {
         for tags in ["amenity=parking parking=multi-storey", "building=parking parking=underground", "building=parking building:levels=0"] {
             assert!(buildings(vec![block(tags)]).is_empty(), "{tags}");
         }
+    }
+
+    fn crossing(building: &str, highway: &str) -> (Inputs, Roads, Ground) {
+        let road = feature(2, highway, Geometry::Line(vec![(3, P::new(-20., 15.)), (4, P::new(80., 15.))]));
+        let mut inputs = Inputs { features: vec![block(building), road], ..fixture::town() };
+        inputs.terrain.heights.fill(400.);
+        let (roads, ground) = map_roads::build(&inputs);
+        (inputs, roads, ground)
+    }
+
+    #[test]
+    fn a_service_passage_keeps_its_roof_and_matches_the_uphill_entrance() {
+        let (inputs, roads, mut ground) = crossing("building=parking building:levels=4 height=12.5", "highway=service");
+        for i in 0..ground.heights.len() {
+            ground.heights[i] = 400. + 0.05 * ground.node(i).x;
+        }
+        let all = crate::build(&inputs, &roads, &mut ground).buildings;
+        assert_eq!(all.len(), 3);
+        let deck = all.iter().find(|b| b.polygon.contains(P::new(30., 15.))).unwrap();
+        assert_eq!((deck.height, deck.levels, deck.height_evidence), (12.5, 4, Evidence::Mapped));
+        assert_eq!(deck.polygon.area(), 1800.);
+        let underside = foot(&ground, &deck.polygon) + deck.min_height;
+        assert!(underside >= 403. + Bore::SERVICE.low);
+        for support in all.iter().filter(|b| b.min_height == 0.) {
+            assert!(roads.asphalt.and(&support.polygon.clone().into()).is_empty());
+            assert!((foot(&ground, &support.polygon) + support.height - underside).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn streets_remain_in_the_open_and_a_low_roof_cannot_swallow_a_ramp() {
+        for (tags, road) in [
+            ("building=parking", "highway=motorway_link"),
+            ("building=yes parking=multi-storey", "highway=residential"),
+            ("building=parking height=2.3", "highway=service"),
+        ] {
+            let (inputs, roads, mut ground) = crossing(tags, road);
+            let all = crate::build(&inputs, &roads, &mut ground).buildings;
+            assert_eq!(all.len(), 2, "{road}");
+            assert!(all.iter().all(|b| b.min_height == 0. && roads.asphalt.and(&b.polygon.clone().into()).is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_garage_entrance_cannot_bridge_the_street_it_joins() {
+        let (mut inputs, ..) = crossing("building=parking", "highway=service");
+        inputs.features.push(feature(3, "highway=primary", Geometry::Line(vec![
+            (5, P::new(30., -5.)), (6, P::new(30., 35.)),
+        ])));
+        let (roads, mut ground) = map_roads::build(&inputs);
+        let all = crate::build(&inputs, &roads, &mut ground).buildings;
+        assert!(all.iter().all(|b| !b.polygon.contains(P::new(30., 15.))));
+        assert!(all.iter().any(|b| b.min_height >= 2.4 && b.polygon.contains(P::new(10., 15.))));
+    }
+
+    #[test]
+    fn only_decks_at_a_conflicting_elevation_affect_the_building() {
+        let (inputs, mut roads, mut ground) = crossing("building=parking height=10 min_height=1", "highway=motorway");
+        let asphalt = std::mem::take(&mut roads.asphalt);
+        let mut draw = |structure: Structure, level: f64| {
+            let r = &mut roads.roads[0];
+            r.structure = structure;
+            r.heights.fill(level);
+            roads.decks = vec![Deck {
+                structure, layer: 1, line: r.line.clone(), heights: r.heights.clone(),
+                outline: asphalt.buffer(0.4), asphalt: asphalt.clone(), roads: vec![0], bore: Bore::STREET,
+            }];
+            crate::build(&inputs, &roads, &mut ground).buildings
+        };
+        for (structure, level) in [(Structure::Bridge, 415.), (Structure::Tunnel, 390.)] {
+            let all = draw(structure, level);
+            assert_eq!(all.len(), 1);
+            assert_eq!((all[0].min_height, all[0].height, all[0].polygon.area()), (1., 10., 1800.));
+        }
+        let split = draw(Structure::Bridge, 404.);
+        assert_eq!(split.len(), 2);
+        assert!(split.iter().all(|b| asphalt.and(&b.polygon.clone().into()).is_empty()));
+        let over = draw(Structure::Tunnel, 398.);
+        assert_eq!(over.len(), 3);
+        let deck = over.iter().find(|b| b.polygon.contains(P::new(30., 15.))).unwrap();
+        assert!(deck.min_height >= 3.19 && deck.height == 10.);
     }
 }

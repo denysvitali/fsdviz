@@ -3,7 +3,7 @@
 use crate::index::{between, chance, hash, Blocks, Points, Segments};
 use crate::tags::{channels, colour, hidden, length, metres, one_of, pack, plausible, year, years};
 use map_core::geom::{bounds, overlaps, ring_area, simplify, stroke, Cap};
-use map_core::{Building, Country, Evidence, Feature, Front, Geometry, Id, Inputs, Note, Photo, Polygon, Road, Roads, Roof, Shape, Tags, MARGIN, P};
+use map_core::{Building, Country, Evidence, Feature, Front, Geometry, Ground, Id, Inputs, Note, Photo, Polygon, Road, Roads, Roof, Shape, Tags, MARGIN, P};
 use std::collections::BTreeMap;
 
 /// Whether a volume leaves room to walk below.
@@ -57,7 +57,7 @@ impl Volume {
     }
 }
 
-pub fn build(inputs: &Inputs, roads: &Roads, asphalt: &Segments, blocks: &Blocks, reach: f64) -> (Vec<Building>, Vec<Note>) {
+pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground, asphalt: &Segments, blocks: &Blocks, reach: f64) -> (Vec<Building>, Vec<Note>) {
     let half = P::splat(inputs.frame.side / 2. + reach);
     let mut volumes = volumes(inputs);
     register(inputs, &mut volumes);
@@ -79,7 +79,13 @@ pub fn build(inputs: &Inputs, roads: &Roads, asphalt: &Segments, blocks: &Blocks
         near.sort_by(f64::total_cmp);
         let near = (near.len() >= 3).then(|| near[near.len() / 2]);
         let building = describe(inputs, v, near);
-        clear(building, &passages, asphalt, blocks, &mut out, &mut notes);
+        if matches!(building.usage.as_str(), "parking" | "parking_garage") {
+            let bounds = building.polygon.bounds();
+            let gates = passages.iter().filter(|p| overlaps(p.bounds, bounds)).map(|p| (&p.shape, p.clear));
+            crate::garages::place(building, roads, ground, blocks, gates, &mut out);
+        } else {
+            clear(building, &passages, asphalt, blocks, &mut out, &mut notes);
+        }
     }
     crate::tolls::canopies(inputs, roads, &mut out);
     ground_floors(inputs, &mut out);
@@ -502,7 +508,7 @@ fn passages(inputs: &Inputs, roads: &Roads) -> Vec<Passage> {
     }).collect()
 }
 
-fn thick(shape: Shape) -> Vec<Polygon> {
+pub(super) fn thick(shape: Shape) -> Vec<Polygon> {
     shape.0.into_iter().map(|p| Polygon::new(p.rings.iter().map(|r| {
         // From an end of the longest edge, since a ring has no fixed ends.
         let i = (0..r.len()).max_by(|&i, &j| r[i].distance(r[(i + 1) % r.len()]).total_cmp(&r[j].distance(r[(j + 1) % r.len()]))).unwrap_or(0);
@@ -573,7 +579,8 @@ mod tests {
     fn run(features: Vec<Feature>, asphalt: Shape) -> Vec<Building> {
         let inputs = Inputs { features, ..fixture::town() };
         let (edges, blocks) = (Segments::of(&inputs.frame, &asphalt), Blocks::new(&inputs.frame, &asphalt));
-        build(&inputs, &Roads { asphalt, ..Default::default() }, &edges, &blocks, 0.).0
+        let ground = Ground::new(&inputs.frame, &inputs.terrain);
+        build(&inputs, &Roads { asphalt, ..Default::default() }, &ground, &edges, &blocks, 0.).0
     }
 
     #[test]
