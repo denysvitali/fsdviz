@@ -217,18 +217,18 @@ impl Profile {
         for &Run { a, b, .. } in &self.runs {
             let (start, end) = (&self.samples[a], &self.samples[b]);
             let Some(along) = (end.at - start.at).try_normalize() else { continue };
-            // On a ten-lane carriageway the usual probes miss the
-            // outer lanes and any cut through them entirely.
-            // Check all lane centres and dividers there. On a flare
-            // the mapped through lanes can undercount the toll gates.
+            // Reach the outside lane centre even when it lies beyond
+            // the usual track. On a flare the mapped through lanes
+            // can undercount the toll gates.
             let bank = start.bank && end.bank;
             let half = start.half.min(end.half);
-            let lanes = start.lanes.min(end.lanes) as i32;
+            let lanes = start.lanes.min(end.lanes).max(1) as i32;
+            let outside = 1. - 1. / f64::from(lanes);
             let (tracks, reach) = if bank {
                 let fill = (start.half.max(end.half) / (4. * start.metre)).ceil() as i32;
                 (fill.max(lanes - 1).max(1), 0.96)
-            } else if lanes >= 5 && start.highway && end.highway {
-                (lanes - 1, 1. - 1. / f64::from(lanes))
+            } else if outside > TRACK && start.highway && end.highway {
+                (lanes - 1, outside)
             } else { (1, TRACK) };
             let radius = |s: &super::Sample| if bank { s.half } else { half };
             // Each triangle only needs one pair of directional bounds
@@ -529,6 +529,27 @@ mod tests {
         profile.fit_grades(&mut ground, &levels, &sunk);
         assert!(slope(&ground, along) < 0.10);
         assert!(slope(&ground, along.perp()) < 0.08);
+    }
+
+    #[test]
+    fn the_outer_lane_of_a_four_lane_motorway_keeps_its_crossfall() {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        let mut way = way(1, "motorway", "15", vec![(1, P::new(-40., -5.2)), (2, P::new(40., -5.2))]);
+        way.tags.insert("lanes".into(), "4".into());
+        inputs.features = vec![way];
+        let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+        let profile = Profile::new(&crate::graph::build(&inputs), &inputs, &ground);
+        let levels = profile.levels();
+        let (sunk, _) = profile.sunk(&levels);
+        // Only the outside lane reaches the cell north of the origin.
+        let lane = P::new(1., -5.2 + 1.5 * 3.75);
+        let bank = ground.corners(lane)[2].0;
+        ground.heights[bank] += 4.;
+        let slope = |g: &Ground| (g.floor(lane) - g.floor(lane - 0.2 * P::Y)).abs() / 0.2;
+        assert!(slope(&ground) > 0.3);
+        profile.fit_grades(&mut ground, &levels, &sunk);
+        assert!(slope(&ground) < 0.08);
     }
 
     #[test]
