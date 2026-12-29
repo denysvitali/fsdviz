@@ -128,6 +128,7 @@ fn settled(region: &Region, items: &[Item]) -> Region {
 }
 
 fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue) -> Result<Lock, Error> {
+    let mut index = crate::stac::Index::new(&mut catalogue);
     let store = Store::new(cache);
     let extract = fetch_osm(region, &store)?;
     let (items, _) = extract.items();
@@ -184,7 +185,7 @@ fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue)
         let (info, provider) = match source {
             crate::PhotoSource::Named(id) => {
                 let provider = Provider::named(id)?;
-                (provider.fetch(&store, &wanted, &mut catalogue)?, provider)
+                (provider.fetch(&store, &wanted, &mut index)?, provider)
             }
             // The user's own file must be there.
             crate::PhotoSource::File(file) => (photo::adopt(&store, file, "photo")?, Provider::local(cache, file)?),
@@ -198,7 +199,7 @@ fn resolve(region: &Region, cache: &Path, mut catalogue: crate::stac::Catalogue)
             _ => sources.push(source.fetch(&store, &region.id, &region.units)?),
         }
     }
-    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units, &items, &mut catalogue))); }
+    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units, &items, &mut index))); }
     let files = store.files();
     // Its tiles have no version: say which these are.
     for source in &mut sources {

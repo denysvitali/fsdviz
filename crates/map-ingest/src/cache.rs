@@ -110,6 +110,19 @@ pub enum Check<'a> {
     Sha256(&'a str),
 }
 
+pub enum Attempts { Once, Retry }
+
+enum Request<'a> {
+    File,
+    Range(&'a str),
+    Head,
+    Json(Attempts),
+}
+
+pub fn sha256_hex(s: &str) -> Option<String> {
+    (s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+}
+
 /// The cache while fetching. Collects what the lock will list.
 pub struct Store {
     pub root: PathBuf,
@@ -170,9 +183,9 @@ impl Store {
 
     /// Without listing it.
     pub fn download<D: Digest>(&self, full: &Path, url: &str, check: Check) -> Result<Option<(String, u64)>, Error> {
-        self.request(url, None, |body| {
+        self.request(url, Request::File, |response| {
             let (pending, mut file) = Pending::new(full)?;
-            let (digest, bytes) = copy::<D>(body, &mut file).map_err(Error::at(url))?;
+            let (digest, bytes) = copy::<D>(&mut response.into_body().into_reader(), &mut file).map_err(Error::at(url))?;
             match check {
                 Check::Sha256(want) if want != digest => return Err(Error(format!("{url}: SHA-256 is {digest} instead of {want}"))),
                 Check::Starts(want) => {
@@ -187,32 +200,46 @@ impl Store {
         })
     }
 
-    pub fn json(&self, url: &str) -> Result<serde_json::Value, Error> {
-        self.request(url, None, |body| serde_json::from_reader(body).map_err(Error::at(url)))?.ok_or_else(|| Error(format!("{url}: not found")))
+    pub fn json(&self, url: &str, attempts: Attempts) -> Result<serde_json::Value, Error> {
+        self.request(url, Request::Json(attempts), |response| serde_json::from_reader(response.into_body().into_reader()).map_err(Error::at(url)))?
+            .ok_or_else(|| Error(format!("{url}: not found")))
+    }
+
+    /// The digest swisstopo publishes on the object itself. Do not use
+    /// an ETag, which can identify a multipart upload instead of its bytes.
+    pub fn published_sha256(&self, url: &str) -> Result<Option<String>, Error> {
+        self.request(url, Request::Head, |response| {
+            response.headers().get("x-amz-meta-sha256").and_then(|h| h.to_str().ok())
+                .and_then(sha256_hex).ok_or_else(|| Error(format!("{url}: invalid or missing SHA-256")))
+        })
     }
 
     /// A slice of a large published archive. Never read the whole file
     /// into memory if the server ignores the Range header.
     pub fn range(&self, url: &str, range: &str) -> Result<Vec<u8>, Error> {
-        self.request(url, Some(range), |body| {
+        self.request(url, Request::Range(range), |response| {
             let mut bytes = Vec::new();
-            body.read_to_end(&mut bytes).map_err(Error::at(url))?;
+            response.into_body().into_reader().read_to_end(&mut bytes).map_err(Error::at(url))?;
             Ok(bytes)
         })?.ok_or_else(|| Error(format!("{url}: not found")))
     }
 
     /// None for a 404. Outages and broken transfers are tried again.
-    fn request<T>(&self, url: &str, range: Option<&str>, mut read: impl FnMut(&mut dyn Read) -> Result<T, Error>) -> Result<Option<T>, Error> {
-        let expected = if range.is_some() { 206 } else { 200 };
+    fn request<T>(&self, url: &str, method: Request<'_>, mut read: impl FnMut(ureq::http::Response<ureq::Body>) -> Result<T, Error>) -> Result<Option<T>, Error> {
+        let expected = if matches!(method, Request::Range(_)) { 206 } else { 200 };
+        let tries = if matches!(method, Request::Json(Attempts::Once)) { 1 } else { TRIES };
         let mut last = Error(String::new());
-        for attempt in 0..TRIES {
+        for attempt in 0..tries {
             if attempt > 0 { std::thread::sleep(PAUSE * (1 << (attempt - 1))); }
-            let mut request = self.agent.get(url);
-            if let Some(range) = range { request = request.header("Range", range); }
+            let request = match method {
+                Request::Head => self.agent.head(url),
+                Request::Range(range) => self.agent.get(url).header("Range", range),
+                _ => self.agent.get(url),
+            };
             match request.call() {
                 Err(e) => last = Error(format!("{url}: {e}")),
                 Ok(response) => match response.status().as_u16() {
-                    code if code == expected => match read(&mut response.into_body().into_reader()) {
+                    code if code == expected => match read(response) {
                         Ok(value) => return Ok(Some(value)),
                         Err(e) => last = e,
                     },
@@ -262,6 +289,16 @@ pub mod tests {
             stream.write_all(answer.as_bytes()).unwrap();
         });
         url
+    }
+
+    #[test]
+    fn object_metadata_needs_a_complete_digest() {
+        let temp = Temp::new("digest");
+        let store = Store::new(&temp.0);
+        let valid = "HTTP/1.1 200 OK\r\nConnection: close\r\nx-amz-meta-sha256: 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\r\nContent-Length: 12345678\r\n\r\n";
+        assert_eq!(store.published_sha256(&serve(vec![valid])).unwrap(), Some("0123456789abcdef".repeat(4)));
+        let short = "HTTP/1.1 200 OK\r\nConnection: close\r\nx-amz-meta-sha256: 1234\r\nContent-Length: 0\r\n\r\n";
+        assert!(store.published_sha256(&serve(vec![short; TRIES as usize])).is_err());
     }
 
     #[test]

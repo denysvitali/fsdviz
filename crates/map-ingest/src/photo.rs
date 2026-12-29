@@ -185,7 +185,7 @@ impl Provider {
     }
 
     /// Stages what these units need. Each is given with its roads.
-    pub fn fetch(&self, store: &Store, units: &[(Frame, Vec<(P, f64)>)], catalogue: &mut stac::Catalogue) -> Result<SourceInfo, Error> {
+    pub fn fetch(&self, store: &Store, units: &[(Frame, Vec<(P, f64)>)], catalogue: &mut stac::Index<'_>) -> Result<SourceInfo, Error> {
         let mut version = String::new();
         let cells: BTreeSet<Cell> = units.iter().flat_map(|(frame, roads)| self.cells(&self.blocks(frame, roads))).collect();
         match self.service {
@@ -194,8 +194,7 @@ impl Provider {
                 for (frame, _) in units {
                     let reach = P::splat(frame.side / 2. + MARGIN + 100.);
                     let ((south, west), (north, east)) = (frame.unproject(-reach), frame.unproject(reach));
-                    let url = format!("https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10/items?limit=100&bbox={west:.6},{south:.6},{east:.6},{north:.6}");
-                    stac::collect(catalogue, url, &mut flights, |url| store.json(url), flight)?;
+                    catalogue.collect(store, stac::Product::Photo, [west, south, east, north], &mut flights, |_| true)?;
                 }
                 let sheets: Vec<_> = flights.iter().filter(|f| cells.contains(f.0)).collect();
                 if sheets.is_empty() { return Err(Error("no coverage".into())); }
@@ -253,17 +252,6 @@ impl Provider {
         let _ = std::fs::remove_file(whole);
         Ok(())
     }
-}
-
-/// "swissimage-dop10_2024_2716-1095" with its 10 cm image, if it has one.
-fn flight(item: &serde_json::Value) -> Option<(Cell, stac::Flight)> {
-    let id = item["id"].as_str()?;
-    let mut parts = id.split('_').skip(1);
-    let (year, (e, n)) = (parts.next()?, parts.next()?.split_once('-')?);
-    let asset = &item["assets"][format!("{id}_0.1_2056.tif")];
-    // A multihash: 12 20 stands for 32 bytes of SHA-256.
-    let sha = asset["checksum:multihash"].as_str()?.to_lowercase().strip_prefix("1220")?.to_owned();
-    Some(((e.parse().ok()?, -n.parse::<i64>().ok()? - 1), (year.into(), asset["href"].as_str()?.into(), sha)))
 }
 
 /// Copies a file into the cache.
@@ -610,11 +598,6 @@ mod tests {
 
     #[test]
     fn reads_the_catalogue() {
-        let item = serde_json::json!({
-            "id": "swissimage-dop10_2024_2683-1247",
-            "assets": { "swissimage-dop10_2024_2683-1247_0.1_2056.tif": { "href": "https://example.org/a.tif", "checksum:multihash": "1220AB" } },
-        });
-        assert_eq!(flight(&item), Some(((2683, -1248), ("2024".into(), "https://example.org/a.tif".into(), "ab".into()))));
         let swiss = Provider::named("swissimage").unwrap();
         assert_eq!(swiss.name((2683, -1248)), "2683_1247");
         let entry = Entry { sha256: String::new(), bytes: 0, url: String::new() };

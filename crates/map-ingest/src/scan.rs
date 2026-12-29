@@ -69,7 +69,7 @@ fn list(region: &str) -> String {
     format!("regions/{region}/trees.tsv")
 }
 
-pub fn fetch(store: &Store, region: &str, units: &[TileId], items: &[Item], catalogue: &mut stac::Catalogue) -> Result<SourceInfo, Error> {
+pub fn fetch(store: &Store, region: &str, units: &[TileId], items: &[Item], catalogue: &mut stac::Index<'_>) -> Result<SourceInfo, Error> {
     let mut sheets = stac::Flights::new();
     for &unit in units { flights(store, unit, catalogue, &mut sheets)?; }
     if sheets.is_empty() { return Err(Error("no coverage".into())); }
@@ -153,20 +153,12 @@ fn leaves(height: f64, width: f64, shine: f64) -> Option<&'static str> {
     (height > 13. && width < 0.55 * height).then_some("needleleaved")
 }
 
-fn flights(store: &Store, unit: TileId, catalogue: &mut stac::Catalogue, sheets: &mut stac::Flights) -> Result<(), Error> {
+fn flights(store: &Store, unit: TileId, catalogue: &mut stac::Index<'_>, sheets: &mut stac::Flights) -> Result<(), Error> {
     let [w, s, e, n] = window(unit);
     let near = Frame::new(unit).unproject(P::ZERO);
     let ((south, west), (north, east)) = (Crs::Lv95.unproject([w as f64, s as f64], near), Crs::Lv95.unproject([e as f64, n as f64], near));
-    let url = format!("https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swisssurface3d/items?limit=100&bbox={west:.6},{south:.6},{east:.6},{north:.6}");
-    stac::collect(catalogue, url, sheets, |url| store.json(url), |item| {
-        // swisssurface3d_2020_2717-1095
-        let mut parts = item["id"].as_str()?.split('_').skip(1);
-        let (year, (east, north)) = (parts.next()?, parts.next()?.split_once('-')?);
-        let cell = (east.parse::<i64>().ok()?, north.parse::<i64>().ok()?);
-        if cell.0 * 1000 > e || (cell.0 + 1) * 1000 < w || cell.1 * 1000 > n || (cell.1 + 1) * 1000 < s { return None; }
-        let (_, asset) = item["assets"].as_object()?.iter().find(|a| a.0.ends_with(".las.zip"))?;
-        let sha = asset["checksum:multihash"].as_str()?.to_lowercase().strip_prefix("1220")?.to_owned();
-        Some((cell, (year.into(), asset["href"].as_str()?.into(), sha)))
+    catalogue.collect(store, stac::Product::Scan, [west, south, east, north], sheets, |(x, y)| {
+        x * 1000 <= e && (x + 1) * 1000 >= w && y * 1000 <= n && (y + 1) * 1000 >= s
     })
 }
 

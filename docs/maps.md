@@ -39,7 +39,9 @@ map inspect 16/34397/23314
 
 Sources, earlier work and the store go to `~/.cache/fsdviz-maps`, or `FSDVIZ_MAP_CACHE`. Never keep them in the checkout. `map fixture` builds a made-up town without any download. A build redoes a unit when its sources or the compiler changed.
 
-A region’s `regions/<id>/lock.json` pins the SWISSIMAGE and swissSURFACE3D sheets returned by [STAC](https://docs.geo.admin.ch/download-data/stac-api/overview.html). A runner that discarded the large photos can download the same files and verify their hashes without querying the catalogue again. A new region or an old lock with no sheet selection still needs the service. Remove the lock to request newer flights.
+A region’s `regions/<id>/lock.json` pins the SWISSIMAGE and swissSURFACE3D sheets returned by [STAC](https://docs.geo.admin.ch/download-data/stac-api/overview.html). A runner that discarded the large photos can download the same files and verify their hashes without querying the catalogue again. Remove the lock to request newer flights.
+
+If STAC is unavailable, the builder reads the federal [sheet grids](https://docs.geo.admin.ch/access-data/identify-features.html) for the same bounds. It checks each published file’s SHA-256 before cutting out road photos or extracting heights. [Newer LiDAR flights](https://www.swisstopo.admin.ch/en/height-model-swisssurface3d) may only offer COPC, so for those squares it looks for the original survey’s LAS archive. The lock records the edition actually used.
 
 Configured road surveys and aerial photos are required. A failed fetch stops publication and leaves the last snapshot online. For Swiss roads, swissBOUNDARIES3D identifies the municipalities around each unit. The importer reads the land cover layer from their [official survey archives](https://data.geo.admin.ch/ch.swisstopo-vd.amtliche-vermessung/meta.txt) with HTTP range requests and checks both files against the ZIP directory. Each region keeps only the nearby land cover polygons in its offline cache.
 
