@@ -10,6 +10,7 @@ mod islands;
 mod junctions;
 mod lines;
 mod motorway;
+mod parking;
 mod photo;
 mod rules;
 mod stops;
@@ -151,6 +152,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         }
         lines::bays(&mut canvas, &scene, i, track, &on[i]);
     }
+    parking::paint(&scene, &mut canvas.paint);
     Markings { paint: canvas.paint, crossings, notes }
 }
 
