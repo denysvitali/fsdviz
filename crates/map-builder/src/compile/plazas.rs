@@ -60,7 +60,16 @@ fn measured_channels_share_the_apron_with_two_through_lanes() {
         let y = f64::from(k) * bank.pitch;
         assert!(roads.asphalt.contains(P::new(4., y)));
         assert!(env.platforms.iter().any(|p| p.id == bank.booth && p.bottom < 410. && p.polygon.contains(P::new(0., y))), "no island {k}");
-        assert!(paint.paint.iter().any(|p| p.kind == Marking::Lane && p.polygon.contains(P::new(-18., y))), "no divider {k}");
+        // At the island there are two edge lines. Its pointed end leads
+        // into a single painted divider farther up the approach.
+        for side in [-1., 1.] {
+            let edge = [P::new(-18., y + side * 0.2), P::new(-18., y + side * 1.1)];
+            assert!(paint.paint.iter().any(|p| p.kind == Marking::Lane
+                && !Shape::from(p.polygon.clone()).clip(&edge, true).is_empty()), "island {k} side {side}");
+        }
+        assert!(paint.paint.iter().any(|p| p.kind == Marking::Hatch && p.evidence == Evidence::Detected
+            && p.polygon.contains(P::new(-24., y))), "no painted nose {k}");
+        assert!(paint.paint.iter().any(|p| p.kind == Marking::Lane && p.polygon.contains(P::new(-40., y))), "no divider {k}");
     }
     clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch);
     clear(&env, &ground, P::ZERO, P::X, 2, roads.roads[0].width / 2.);
@@ -74,6 +83,46 @@ fn neither_a_row_of_vehicles_nor_thin_white_lines_are_islands() {
         assert!(roads.toll_fans.is_empty());
         assert!(!roads.asphalt.contains(P::new(0., 12.)));
     }
+}
+
+fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
+    let mut counts = vec![];
+    let (roads, mut ground) = map_roads::build(inputs);
+    let paint = map_markings::build(inputs, &roads);
+    let env = map_environment::build(inputs, &roads, &mut ground);
+    if name.starts_with("it/") {
+        let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite
+            && m.evidence == Evidence::Detected && m.polygon.rings[0].len() == 3 && m.polygon.area() >= 2.
+            && gates.iter().any(|&(_, p)| p.distance(m.polygon.centroid()) < 65.)).count();
+        assert!(triangles >= 3, "{name} missing payment island markings");
+    }
+    if name == "it/a1-milano-sud" {
+        let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
+        assert!(arrows().filter(|p| p.rgb != 0).count() >= 3, "missing blue chevrons");
+        assert!(arrows().filter(|p| p.material == Material::PaintYellow).count() >= 3, "missing yellow chevrons");
+    }
+    for &(id, p) in gates {
+        let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
+        let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
+        assert_eq!(road.structure, map_core::Structure::Ground);
+        counts.push(road.lanes);
+        if name == "it/a9-grandate" && road.lanes == 2 {
+            let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing A9 payment channels");
+            assert_eq!(fan.channels, 8);
+            assert!((5.5..6.).contains(&fan.pitch));
+        }
+        assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");
+        clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes));
+        let nearby = paint.paint.iter().filter(|m| matches!(m.kind, Marking::Edge | Marking::Lane)
+            && m.polygon.centroid().distance(q) < 60.).count();
+        assert!(nearby >= road.lanes as usize, "{name} missing toll paint");
+        println!("{name} {} lanes, {nearby} nearby guides", road.lanes);
+    }
+    for fan in &roads.toll_fans {
+        clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch);
+        println!("{name} {} payment channels at {:.2} m", fan.channels, fan.pitch);
+    }
+    counts
 }
 
 #[test]
@@ -101,45 +150,22 @@ fn check_plazas() {
             inputs.features = original.iter().filter(|f| !f.is("barrier", "toll_booth")).cloned().collect();
             map_ingest::recognize_plazas(&mut inputs);
             let found: Vec<_> = inputs.features.iter().filter_map(|f| match f.geometry {
-                Geometry::Point(p) if f.is("barrier", "toll_booth") => Some(p),
+                Geometry::Point(p) if f.is("barrier", "toll_booth") => Some((f.id, p)),
                 _ => None,
             }).collect();
+            for &(id, p) in &found {
+                assert_eq!(gates.iter().filter(|&&(_, q)| q.distance(p) < 6.).count(), 1, "{name} unmatched bank {id:?}");
+            }
+            // Require the geometry to survive, too. The single service
+            // lane is outside the scope of motorway canopy inference.
+            let mut recovered = compile_banks(name, &inputs, &found);
+            recovered.sort_unstable();
+            assert_eq!(recovered, expected.into_iter().filter(|&n| n > 1).collect::<Vec<_>>(), "{name} masked labels");
             inputs.features = original;
             let n = inputs.features.len();
             map_ingest::recognize_plazas(&mut inputs);
             assert_eq!(inputs.features.len(), n, "{name} duplicated a booth");
-            let (roads, mut ground) = map_roads::build(&inputs);
-            let paint = map_markings::build(&inputs, &roads);
-            let env = map_environment::build(&inputs, &roads, &mut ground);
-            if name == "it/a1-milano-sud" {
-                let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
-                assert!(arrows().filter(|p| p.rgb != 0).count() >= 3, "missing blue chevrons");
-                assert!(arrows().filter(|p| p.material == Material::PaintYellow).count() >= 3, "missing yellow chevrons");
-            }
-            for (id, p) in gates {
-                let road = roads.roads.iter().filter(|r| geom::project(&r.line, p).1 < 0.6).max_by_key(|r| r.lanes).unwrap();
-                let (q, dir) = geom::at(&road.line, geom::project(&road.line, p).0).unwrap();
-                assert_eq!(road.structure, map_core::Structure::Ground);
-                counts.push(road.lanes);
-                if road.lanes > 1 {
-                    assert!(found.iter().any(|b| b.distance(p) < 6.), "{name} missed {id:?}");
-                }
-                if name == "it/a9-grandate" && road.lanes == 2 {
-                    let fan = roads.toll_fans.iter().find(|f| f.booth == id).expect("missing A9 payment channels");
-                    assert_eq!(fan.channels, 8);
-                    assert!((5.5..6.).contains(&fan.pitch));
-                }
-                assert!(env.platforms.iter().any(|part| part.id == id && part.bottom < ground.floor(q)), "{name} no island at {id:?}");
-                clear(&env, &ground, q, dir, road.lanes, road.width / f64::from(road.lanes));
-                let nearby = paint.paint.iter().filter(|m| matches!(m.kind, Marking::Edge | Marking::Lane)
-                    && m.polygon.centroid().distance(q) < 60.).count();
-                assert!(nearby >= road.lanes as usize, "{name} missing toll paint");
-                println!("{name} {} mapped lanes, {nearby} nearby guides", road.lanes);
-            }
-            for fan in &roads.toll_fans {
-                clear(&env, &ground, fan.centre, fan.along, fan.channels, fan.pitch);
-                println!("{name} {} payment channels at {:.2} m", fan.channels, fan.pitch);
-            }
+            counts.extend(compile_banks(name, &inputs, &gates));
         }
         counts.sort_unstable();
         assert_eq!(counts, expected, "{name}");
