@@ -9,6 +9,7 @@ mod buildings;
 mod crowd;
 mod edges;
 mod fixtures;
+mod forecourt;
 mod index;
 mod lamps;
 mod land;
@@ -71,6 +72,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
     fixtures::bicycles(&site, &mut crowd);
     fixtures::pits(&site, &Segments::of(frame, &strips), &mut crowd);
     fixtures::streets(&site, &mut crowd);
+    forecourt::build(&site, &crowd, &barriers, &mut platforms);
     let mut props = crowd.all;
     props.retain(|p| site.owns(p.at));
     let mut layers = land::unmapped(&site);
