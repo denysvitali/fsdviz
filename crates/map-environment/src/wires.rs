@@ -119,6 +119,22 @@ impl<'a> Crossings<'a> {
         Some([CONTACT, CARRIER])
     }
 
+    /// Follow the same triangles on both sides of a unit boundary. Include
+    /// their edges, where the bed can change slope, and sample about every
+    /// metre along the dominant axis to catch changes in the bridge grade.
+    fn stations(&self, a: P, dir: P, l: f64, r: f64, cuts: &mut Vec<f64>) {
+        cuts.extend([l, r]);
+        let (along, across) = if dir.x.abs() >= dir.y.abs() { (P::X, P::Y) } else { (P::Y, P::X) };
+        let ends = [l, r].map(|s| (a + dir * s - self.ground.origin) / self.ground.step);
+        for axis in [along * 8., across, P::ONE] {
+            let [x, y] = ends.map(|p| p.dot(axis));
+            for k in x.min(y).ceil() as i64..=x.max(y).floor() as i64 {
+                let t = (k as f64 - x) / (y - x);
+                if t > 0. && t < 1. { cuts.push(l + (r - l) * t); }
+            }
+        }
+    }
+
     /// Clip each straight piece to the actual outlines. A short corner of
     /// a deck can miss both endpoints and the middle of a 20 m wire.
     fn profile(&self, base: WireBase, line: &[P], railway: bool) -> Option<Vec<Knot>> {
@@ -167,10 +183,7 @@ impl<'a> Crossings<'a> {
             // is lowest. A joined median need not be at the same level on
             // both carriageways.
             let mut cuts = vec![0., length];
-            for &(l, r, _) in &spans {
-                let n = (r - l).ceil().max(1.);
-                cuts.extend((0..=n as u32).map(|k| l + (r - l) * f64::from(k) / n));
-            }
+            for &(l, r, _) in &spans { self.stations(a, dir, l, r, &mut cuts); }
             cuts.sort_unstable_by(f64::total_cmp);
             cuts.dedup_by(|x, y| (*x - *y).abs() < 1e-5);
             let (start, end) = (floor(a), floor(b));
@@ -292,12 +305,13 @@ fn runs<'a>(site: &Site<'a>, railway: bool) -> Vec<(&'a Feature, Run)> {
     }).collect()
 }
 
-/// Straight for 20 m at most, so that it follows the street up and down.
-fn pieces(line: &[P]) -> Vec<P> {
-    let line = simplify(line, 0.04);
+/// Count in true metres. A different number of 20 m chords in the unit
+/// to the south would change the height of the same wire at their seam.
+fn pieces(line: &[P], metre: f64) -> Vec<P> {
+    let line = simplify(line, 0.04 * metre);
     let mut out = vec![line[0]];
     for w in line.windows(2) {
-        let n = (w[0].distance(w[1]) / 20.).ceil().max(1.);
+        let n = (w[0].distance(w[1]) / (20. * metre)).ceil().max(1.);
         out.extend((1..=n as u32).map(|i| w[0].lerp(w[1], f64::from(i) / n)));
     }
     out
@@ -335,7 +349,7 @@ fn connect(site: &Site, crowd: &mut Crowd, platforms: &[Platform], runs: &[(&Fea
         };
         for wire in &run.wires {
             contacts.line(wire, i as u32);
-            let points = pieces(wire);
+            let points = pieces(wire, site.inputs.frame.metre(wire[0]));
             // Not through what the map has built over the street.
             for part in points.windows(2).collect::<Vec<_>>().chunk_by(|a, b| [a, b].iter().all(|w| !site.built((w[0] + w[1]) / 2., 0., CONTACT))) {
                 if site.built((part[0][0] + part[0][1]) / 2., 0., CONTACT) { continue; }
