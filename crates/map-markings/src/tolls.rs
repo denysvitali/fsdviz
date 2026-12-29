@@ -7,7 +7,7 @@ mod registered;
 mod rumble;
 
 use crate::{Canvas, Evidence, Geometry, Ink, Marking, Material, Scene, Structure, Track};
-use map_core::{Divider, Road, Shape};
+use map_core::{Divider, Feature, Road, Shape};
 
 const REACH: f64 = 66.;
 
@@ -32,6 +32,19 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             (start, at) = (i, s);
         }
         let road = &roads[start];
+        // Truck parking can have a pair of payment gates on service
+        // roads without a toll tag on the roads themselves. Keep the
+        // inferred edges local to the booths and stop before any fork.
+        if road.class == "service" && scene.feature(road.id).is_some_and(|w| w.tag("toll").is_none()) {
+            if let Some(track) = &scene.tracks[start] {
+                if paired_service(scene, start, f, track.along(at)) {
+                    for (side, reach) in [(-1., at), (1., track.length() - at)] {
+                        if reach > 0. { guides(scene, canvas, track, road, at, side, [0., reach.min(24.)]); }
+                    }
+                }
+            }
+            continue;
+        }
         if !approach(road) { continue; }
         if let Some(fan) = scene.roads.toll_fans.iter().find(|bank| bank.booth == f.id) {
             // The graph still describes the through lanes. The additional
@@ -102,6 +115,27 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             if reach > 0. { guides(scene, canvas, &track, road, gate, side, [0., reach.min(REACH)]); }
         }
     }
+}
+
+fn paired_service(scene: &Scene, start: usize, gate: &Feature, along: map_core::P) -> bool {
+    let road = &scene.roads.roads[start];
+    let attached = |r: &Road, f: &Feature| {
+        r.class == "service" && r.oneway && r.lanes == 1 && r.layer == road.layer && r.speed <= 50
+            && !r.unpaved && r.structure == Structure::Ground && f.evidence == Evidence::Mapped
+            && scene.feature(r.id).is_some_and(|w| {
+                !w.is("toll", "no") && !w.is("lane_markings", "no") && !w.is("access", "no")
+                    && matches!(&w.geometry, Geometry::Line(nodes) if nodes.iter().any(|&(n, _)| n == f.id.number()))
+            })
+    };
+    let Geometry::Point(p) = gate.geometry else { return false };
+    attached(road, gate) && scene.inputs.features.iter().any(|f| {
+        let Geometry::Point(q) = f.geometry else { return false };
+        let delta = q - p;
+        (4. ..=24.).contains(&along.perp_dot(delta).abs()) && along.dot(delta).abs() <= 10.
+            && f.toll_stop() && scene.locate(q, 0.6).iter().any(|&(j, s)| {
+                attached(&scene.roads.roads[j], f) && scene.tracks[j].as_ref().is_some_and(|t| t.along(s).dot(along) < -0.94)
+            })
+    })
 }
 
 fn departure(entry: &Road, exit: &Road, distance: f64) -> bool {

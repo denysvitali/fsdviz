@@ -847,6 +847,42 @@ fn two_way_toll_approaches_can_reverse_at_the_canopy() {
 }
 
 #[test]
+fn paired_service_gates_get_short_guides_without_a_fee_tag() {
+    let mut input = inputs(Country::IT);
+    let mut ways = vec![];
+    for (id, y, x) in [(1, -8., -45.), (2, 8., 45.)] {
+        let way = Id::new(Kind::OsmWay, id);
+        input.features.push(Feature {
+            geometry: Geometry::Point(P::new(0., y)), id: Id::new(Kind::OsmNode, id), source: 0,
+            tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+        });
+        input.features.push(Feature {
+            id: way, source: 0, evidence: Evidence::Mapped, tags: [("highway".into(), "service".into())].into(),
+            geometry: Geometry::Line(vec![(10 + id, P::new(x, y)), (id, P::new(0., y)), (20 + id, P::new(-x, y))]),
+        });
+        ways.push(Road { id: way, class: "service".into(), speed: 20, divider: Divider::None, ..motorway(&[[x, y], [-x, y]], true) });
+    }
+    input.features.sort_by_key(|f| f.id);
+    let roads = town(ways, vec![]);
+    let edges = |input: &Inputs, roads: &Roads, x: f64| {
+        let paint = build(input, roads);
+        [-8., 8.].into_iter().flat_map(|y| [y - 1.78, y + 1.78]).filter(|&y| {
+            of(&paint, Marking::Edge).iter().any(|p| p.polygon.contains(P::new(x, y)))
+        }).count()
+    };
+    assert_eq!(edges(&input, &roads, 8.), 4);
+    assert_eq!(edges(&input, &roads, -8.), 4);
+    assert_eq!(edges(&input, &roads, 35.), 0);
+    for key in ["lane_markings", "toll"] {
+        let mut excluded = input.clone();
+        excluded.features.last_mut().unwrap().tags.insert(key.into(), "no".into());
+        assert_eq!(edges(&excluded, &roads, 8.), 0);
+    }
+    input.features.remove(0);
+    assert_eq!(edges(&input, &roads, 8.), 0);
+}
+
+#[test]
 fn individually_mapped_toll_lanes_keep_both_edges_on_shared_asphalt() {
     let mut input = inputs(Country::IT);
     let mut ways = vec![];
