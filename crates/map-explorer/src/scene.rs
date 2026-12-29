@@ -50,6 +50,18 @@ impl Scene {
         self.learn();
         let aim = self.road(input);
         if self.camera.update(dt, input, World { ground: &self.ground, town: &self.town }, aim) { self.dirty = true; }
+        self.select(now);
+    }
+
+    /// Request tiles for a fixed camera, without applying walking clearance
+    /// against temporary terrain. A coarse tile can cover a tunnel until
+    /// the detailed road and its roof arrive.
+    pub fn still(&mut self, now: f64) {
+        self.learn();
+        self.select(now);
+    }
+
+    fn select(&mut self, now: f64) {
         let above = self.above();
         let mut view = map_runtime::View::new(self.camera.eye(), self.camera.direction());
         // The horizon from a hill, but not all of it from an airliner.

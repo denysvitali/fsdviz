@@ -218,6 +218,18 @@ Outlines and IDs © OpenStreetMap contributors. Layout references [SWISSIMAGE ©
 
 Before publishing a new region compare it with Street View from both approaches of its main crossings and junctions. Write down the panorama's date and what differs. Street View is for looking only: nothing from it may enter a source, a rule or a test.
 
+### Checking tunnel and bridge levels
+
+By default `map-shot --at` keeps the requested altitude above sea level while the detailed tiles load. Use `--above-ground` for the top surface or `--above-lowest` for the lower surface inside a tunnel or below a bridge. At a single level the two give the same view. For a road with several stacked decks, specify the absolute altitude to inspect an intermediate level.
+
+Capture both directions at eye height. Check the side openings, markings, transition to daylight and the parapets where the upper road continues over the entrance.
+
+```sh
+mise exec -- cargo run --release -p map-explorer --bin map-shot -- --maps "$STORE" \
+  --above-lowest --at 46.7239118,8.6207001,1.7,208,0 \
+  --at 46.7238488,8.6208426,1.7,28,0 --out /tmp/gallery.png
+```
+
 ### Road marking checks
 
 Run the compiler on the actual sources before reviewing the render. The `look` example puts the aerial photo beside the same photo with the compiled polygons outlined. Green shows detections, orange shows other paint and blue follows the asphalt. Each triple is latitude, longitude and side length in metres. Keep the output outside the checkout.

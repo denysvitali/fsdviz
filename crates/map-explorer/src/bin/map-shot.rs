@@ -22,7 +22,8 @@ mod native {
 
     const USAGE: &str = "\
 map-shot --maps DIR --at LAT,LON,HEIGHT[,HEADING,PITCH] [--at ...] --out PICTURE.png
-  --above-ground   HEIGHT is above the ground, not above sea level
+  --above-ground   HEIGHT is above the top surface instead of sea level
+  --above-lowest   HEIGHT is above the lowest surface, e.g. a tunnel floor
   --size WxH       default 960x540
   --zoom M[,M...]  from the first --at to these heights above the ground, as
                    a pinch goes there. With --bench up to the first and back
@@ -37,10 +38,13 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
 
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    #[derive(Clone, Copy)]
+    enum Surface { Top, Lowest }
+
     struct Options {
         maps: PathBuf,
         at: Vec<Place>,
-        above: bool,
+        above: Option<Surface>,
         size: [u32; 2],
         out: Option<PathBuf>,
         low: bool,
@@ -50,14 +54,17 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
     }
 
     fn options() -> Result<Options> {
-        let mut o = Options { maps: PathBuf::new(), at: vec![], above: false, size: [960, 540], out: None, low: false, night: false, bench: None, zoom: vec![] };
+        let mut o = Options { maps: PathBuf::new(), at: vec![], above: None, size: [960, 540], out: None, low: false, night: false, bench: None, zoom: vec![] };
         let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
             match arg.as_str() {
                 "--maps" => o.maps = value()?.into(),
                 "--at" => o.at.push(Place::parse(&value()?).filter(|p| !p.1).ok_or("--at LAT,LON,HEIGHT[,HEADING,PITCH]")?.0),
-                "--above-ground" => o.above = true,
+                "--above-ground" | "--above-lowest" => {
+                    let surface = if arg == "--above-ground" { Surface::Top } else { Surface::Lowest };
+                    if o.above.replace(surface).is_some() { return Err("choose one reference surface".into()); }
+                }
                 "--size" => {
                     let text = value()?;
                     let (w, h) = text.split_once('x').ok_or("--size WxH")?;
@@ -126,9 +133,9 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
     }
 
     /// Until everything this place needs is loaded and uploaded.
-    fn load(scene: &mut Scene, start: Instant, above: Option<f64>) -> Result {
+    fn load(scene: &mut Scene, start: Instant, above: Option<Surface>) -> Result {
         let begun = Instant::now();
-        let mut settled = above.is_none();
+        let offset = scene.camera.height;
         let mut quiet = 0;
         while quiet < 3 {
             if begun.elapsed() > PATIENCE { return Err(format!("still loading: {:?}", scene.map.stats()).into()); }
@@ -138,16 +145,32 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
                 State::Unavailable if begun.elapsed() > Duration::from_secs(5) => return Err("no map there".into()),
                 _ => {}
             }
-            scene.update(start.elapsed().as_secs_f64() * 1e3, 0., &Input::default());
+            scene.still(start.elapsed().as_secs_f64() * 1e3);
             scene.upload();
-            if let (false, true, Some(above)) = (settled, scene.grounded() && !scene.loading(), above) {
+            let settled = if scene.loading() {
+                false
+            } else if let Some(surface) = above {
                 let c = &mut scene.camera;
-                c.height = scene.ground.top(c.lat, c.lon).unwrap() + above;
-                settled = true;
-            }
-            quiet = if settled && !scene.loading() { quiet + 1 } else { 0 };
-            // Nothing there at all.
-            if !settled && !scene.loading() && begun.elapsed() > Duration::from_secs(3) { return Err("no ground at that place".into()); }
+                let ground = match surface {
+                    Surface::Top => scene.ground.top(c.lat, c.lon),
+                    Surface::Lowest => {
+                        let at = map_format::geo::mercator(c.lat, c.lon, map_format::UNIT);
+                        scene.ground.both(at, map_format::UNIT).map(|[low, _]| low)
+                    }
+                };
+                if let Some(ground) = ground {
+                    let height = ground + offset;
+                    // Changing altitude can request finer tiles. Settle on
+                    // their surface too before counting the quiet frames.
+                    let unchanged = c.height == height;
+                    c.height = height;
+                    unchanged
+                } else {
+                    if begun.elapsed() > Duration::from_secs(3) { return Err("no ground at that place".into()); }
+                    false
+                }
+            } else { true };
+            quiet = if settled { quiet + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
@@ -179,14 +202,14 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
         let canvas = texture.create_view(&Default::default());
         if let Some(frames) = o.bench {
             // Where the ground is only the loaded map knows.
-            load(&mut scene, start, o.above.then_some(o.at[0].height))?;
+            load(&mut scene, start, o.above)?;
             return bench(&mut new_scene(scene.camera), &canvas, frames.max(20), o.zoom.first().copied(), start);
         }
         for i in 0..o.at.len().max(o.zoom.len()) {
             let begun = Instant::now();
             if i == 0 || o.zoom.is_empty() {
                 scene.camera = camera(&o.at[i]);
-                load(&mut scene, start, o.above.then_some(o.at[i].height))?;
+                load(&mut scene, start, o.above)?;
             }
             if let Some(&height) = o.zoom.get(i) {
                 scene.act(|c, world| c.reach(height, world));
