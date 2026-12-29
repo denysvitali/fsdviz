@@ -412,19 +412,16 @@ pub(super) fn corrections(decks: &Decks, ground: &Ground, levels: &[Vec<f64>], p
                 if !highway && !matches!(tags::kind(&road.class), "motorway" | "trunk") { continue; }
                 // Deepening a cut that contains an abutment or portal
                 // can pull both roads down together.
-                let independent = || ground.cuts.iter().any(|cut| cut.contains(pass.at)
+                let independent = || ground.cuts.iter().find(|cut| cut.contains(pass.at)
                     && !cut.contains(chain.line[0]) && !cut.contains(chain.line[chain.line.len() - 1]));
-                if below && !independent() { continue; }
+                if below && independent().is_none() { continue; }
                 let surface = street(decks, ground, pass, sign);
                 let gap = limiting_height(chain, &levels[c], pass, sign) - surface;
                 if sign > 0. {
                     if gap >= CLEAR - 0.2 { continue; }
-                    // The grade fit can put a motorway deeper into a hill
-                    // than the cut requested here. Profile cuts are absolute
-                    // depths, so start at the floor already reached.
-                    let cutting = if independent() { ground.at(pass.at) - ground.floor(pass.at) } else { 0. };
+                    let cutting = independent();
                     for (index, _) in profile.around(pass.line, pass.at) {
-                        let depth = profile.depth(index).max(cutting) + (CLEAR - gap);
+                        let depth = profile.fitted_depth(index, ground, cutting) + (CLEAR - gap);
                         let value = cuts.entry(index).or_insert(0f64);
                         *value = value.max(depth);
                     }
@@ -557,11 +554,13 @@ fn a_bridge_cut_starts_at_the_fitted_floor_only_between_the_abutments() {
     let levels = vec![vec![400.; decks.chains[0].stations.len()]];
 
     // A one metre request, but the fitted lane is four metres below
-    // the bank. Only a cut clear of both ends can use that extra depth.
-    for (right, base) in [(7., 4.), (21., 1.)] {
+    // its original profile. Raising the bank must not deepen the cut.
+    // Only a cut clear of both ends can use the extra depth.
+    for (right, bank, base) in [(7., 400., 4.), (7., 404., 4.), (21., 400., 1.)] {
         let mut ground = bare.clone();
         let strip = Polygon::rectangle([P::new(-7., -30.), P::new(right, 30.)]);
         let heights = ground.heights.iter().enumerate().map(|(i, h)| (i, h - 4.)).collect();
+        ground.heights.fill(bank);
         ground.cuts.push(Cut::new(0, strip.into(), heights));
         let cuts = corrections(&decks, &ground, &levels, &profile, false);
         assert_eq!(cuts.len(), 2);

@@ -373,6 +373,17 @@ impl Profile {
         self.cuts[index]
     }
 
+    /// A grade limit may already have taken the road below its requested
+    /// cut. Measure from the same profile sample that cut() will lower.
+    /// The bank above it can itself have been raised for another road.
+    pub fn fitted_depth(&self, index: usize, ground: &Ground, cut: Option<&Cut>) -> f64 {
+        let sample = &self.samples[index];
+        let Some(cut) = cut.filter(|c| on_grid(ground, sample.at) && c.contains(sample.at)) else {
+            return self.depth(index);
+        };
+        self.depth(index).max(sample.terrain - cut.at(ground, sample.at))
+    }
+
     pub fn node(&self, node: u64) -> Option<usize> {
         self.nodes.get(&node).copied()
     }
