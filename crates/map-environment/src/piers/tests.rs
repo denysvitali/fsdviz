@@ -177,11 +177,17 @@ fn mapped_positions_take_precedence_but_never_override_a_conflict() {
 fn the_same_pier_mapped_as_a_ring_and_an_area_only_stands_once() {
     let (mut inputs, roads, ground) = span();
     let p = P::X * 8.;
-    let shape = Polygon::rectangle([p - 1., p + 1.]);
+    // Less than 10 m corner to corner, but over 12 m across the
+    // axis-aligned bounds. Both encodings must give the same centre.
+    let (a, b) = (P::new(3.2, 3.2), P::new(-1.35, 1.35));
+    let shape = Polygon::quad([p - a - b, p + a - b, p + a + b, p - a + b]);
     let ring = shape.rings[0].iter().copied().enumerate().map(|(k, q)| (k as u64, q));
     let line = Geometry::Line(ring.chain([(0, shape.rings[0][0])]).collect());
     inputs.features.push(feature(5, "bridge:support=pier", line));
     inputs.features.push(feature(6, "bridge:support=pier", Geometry::Area(shape)));
+    assert!(mapped(&inputs.features[2]).unwrap().1.distance(p) < 1e-6);
+    let wall = Polygon::rectangle([p - P::new(7., 1.), p + P::new(7., 1.)]);
+    assert!(mapped(&feature(7, "bridge:support=pier", Geometry::Area(wall))).is_none());
     let all = parts(&inputs, &roads, &ground);
     let here: Vec<_> = all.iter().filter(|part| part.polygon.centroid().distance(p) < BAY - 0.1).collect();
     assert_eq!(here.len(), 2);

@@ -54,9 +54,12 @@ fn eligible(inputs: &Inputs, roads: &Roads, deck: &Deck) -> bool {
 fn mapped(f: &Feature) -> Option<(Id, P)> {
     if !f.is("bridge:support", "pier") { return None; }
     let centre = |a: &Polygon| {
-        let [lo, hi] = a.bounds();
+        // The same narrow pier can have a much larger bounding box
+        // on a diagonal. Limit its radius independently of bearing.
+        let [ring] = a.rings.as_slice() else { return None };
+        if ring.len() < 3 { return None; }
         let c = a.centroid();
-        (lo.distance(hi) <= 12. && a.contains(c)).then_some(c)
+        (a.contains(c) && ring.iter().all(|q| q.distance(c) <= 6.)).then_some(c)
     };
     let p = match &f.geometry {
         Geometry::Point(p) => *p,
