@@ -1,8 +1,10 @@
 //! Avalanche galleries. A gallery in a tunnel shares the tunnel's roof.
 //! On a surface road or bridge the roof stands on its own supports.
+mod shelters;
+
 use crate::index::{cross, Index};
 use crate::tags;
-use map_core::{geom, Bore, Deck, Ground, Inputs, Road, Roads, Structure, Terrain, P};
+use map_core::{geom, Bore, Deck, Feature, Ground, Inputs, Road, Roads, Structure, Terrain, P};
 use std::collections::HashMap;
 
 /// Which side of a road, looking along its line.
@@ -12,18 +14,25 @@ enum Opening {
     Downhill,
 }
 
-fn opening(inputs: &Inputs, road: &Road) -> Option<Opening> {
+fn feature<'a>(inputs: &'a Inputs, road: &Road) -> Option<&'a Feature> {
     let features = &inputs.features;
-    let f = &features[features.binary_search_by_key(&road.id, |f| f.id).ok()?];
+    Some(&features[features.binary_search_by_key(&road.id, |f| f.id).ok()?])
+}
+
+fn opening(inputs: &Inputs, road: &Road) -> Option<Opening> {
+    let f = feature(inputs, road)?;
+    if !matches!(f.tag("tunnel"), Some("avalanche_protector" | "yes" | "true" | "1")) { return None; }
+    side(inputs, f)
+}
+
+fn side(inputs: &Inputs, f: &Feature) -> Option<Opening> {
     if f.is("location", "underground") { return None; }
     // Some galleries use tunnel=yes with the explicit open side. A
     // negative layer, covered=yes or a name on its own says nothing.
-    let gallery = f.is("tunnel", "avalanche_protector");
-    if !gallery && !matches!(f.tag("tunnel"), Some("yes" | "true" | "1")) { return None; }
     let side = match (f.tag("avalanche_protector:left"), f.tag("avalanche_protector:right")) {
         (Some("open"), None | Some("no" | "closed")) => 1.,
         (None | Some("no" | "closed"), Some("open")) => -1.,
-        (None, None) if gallery => return Some(Opening::Downhill),
+        (None, None) if f.is("tunnel", "avalanche_protector") => return Some(Opening::Downhill),
         _ => return None,
     };
     // The tags refer to the OSM way, before the graph turned one-way roads.
@@ -106,7 +115,7 @@ fn cell(p: P) -> (i32, i32) {
 impl Galleries {
     /// Build once for a unit, after fitting its road and ground heights.
     pub fn new(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Self {
-        let mut out = Self::default();
+        let mut out = Self { shelters: shelters::build(inputs, roads, ground), ..Self::default() };
         let mut bores = None;
         for deck in roads.decks.iter().filter(|d| d.structure == Structure::Tunnel) {
             let sides: Vec<_> = deck.roads.iter().map(|&i| opening(inputs, &roads.roads[i])).collect();
@@ -225,6 +234,9 @@ fn downhill(ground: &Ground, p: P, normal: P) -> Option<f64> {
 }
 
 #[cfg(test)]
+mod shelter_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use map_core::{fixture, Evidence, Feature, Geometry, Id, Kind};
@@ -232,19 +244,25 @@ mod tests {
     const GALLERY: &str = "tunnel=avalanche_protector covered=yes layer=-1";
     const TUNNEL: &str = "tunnel=yes covered=yes layer=-1";
 
-    /// Straight roads at 400 m, on a hillside with the given crossfall.
-    /// Fix the deck level so these tests are independent of grade fitting.
-    fn site(ways: &[(&str, i32, i32, i32)], slope: f64) -> (Inputs, Roads, Ground) {
+    pub(super) fn plan(ways: &[(&str, &[[i32; 2]])]) -> Inputs {
         let mut inputs = fixture::town();
-        inputs.features = ways.iter().enumerate().map(|(i, &(tags, a, b, y))| {
-            let nodes = [a, b].map(|x| ((x + 500) as u64 * 1000 + (y + 500) as u64, P::new(x.into(), y.into())));
+        inputs.features = ways.iter().enumerate().map(|(i, &(tags, line))| {
+            let nodes = line.iter().map(|&[x, y]| ((x + 500) as u64 * 1000 + (y + 500) as u64, P::new(x.into(), y.into())));
             Feature {
                 id: Id::new(Kind::OsmWay, i as u64), source: 0, evidence: Evidence::Mapped,
-                geometry: Geometry::Line(nodes.into()),
+                geometry: Geometry::Line(nodes.collect()),
                 tags: format!("highway=motorway lanes=2 {tags}").split_whitespace().map(|s| s.split_once('=').unwrap())
                     .map(|(k, v)| (k.into(), v.into())).collect(),
             }
         }).collect();
+        inputs
+    }
+
+    /// Straight roads at 400 m, on a hillside with the given crossfall.
+    /// Fix the deck level so these tests are independent of grade fitting.
+    pub(super) fn site(ways: &[(&str, i32, i32, i32)], slope: f64) -> (Inputs, Roads, Ground) {
+        let lines: Vec<_> = ways.iter().map(|&(_, a, b, y)| [[a, y], [b, y]]).collect();
+        let inputs = plan(&ways.iter().zip(&lines).map(|(w, l)| (w.0, &l[..])).collect::<Vec<_>>());
         let (mut roads, mut ground) = crate::build(&inputs);
         for deck in &mut roads.decks { deck.heights.fill(400.); }
         for i in 0..ground.heights.len() { ground.heights[i] = 400. + slope * ground.node(i).y; }
