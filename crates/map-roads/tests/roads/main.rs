@@ -1402,6 +1402,56 @@ fn a_sidewalk_in_a_deeper_cut_cannot_swallow_the_ramp_above_it() {
 }
 
 #[test]
+fn overlapping_widths_on_a_terrace_keep_both_road_surfaces() {
+    // The paths fit between the walls but the inferred carriageways
+    // overlap by a metre. The lower cut must not take the ramp's edge.
+    let along = P::from_angle(0.53);
+    let mut place = Place::new(|p| {
+        let y = p.dot(P::from_angle(0.53).perp());
+        if y < -2. { 400. } else if y < 3.5 { 405. } else { 410. }
+    });
+    let at = |x: f64, y: f64| along * x + along.perp() * y;
+    for (y, tags) in [
+        (-4.2, "highway=primary lanes=2 width=6.4 sidewalk=no"),
+        (0., "highway=motorway_link lanes=1 oneway=yes layer=1"),
+        (7., "highway=motorway_link lanes=1 oneway=yes"),
+    ] {
+        place.way(tags, &[-160., 160.].map(|x| at(x, y).to_array()));
+    }
+    let (_, ground) = place.build();
+    for x in (-70..70).map(f64::from) {
+        for (y, width, height) in [(-4.2, 2.3, 400.), (0., 1.45, 405.)] {
+            let z = ground.floor(at(x, y));
+            assert!((z - height).abs() < 1.);
+            for edge in [y - width, y + width] {
+                assert!((z - ground.floor(at(x, edge))).abs() < 0.25, "step at {x}, {edge}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_upper_street_keeps_its_full_width_at_a_motorway_portal() {
+    // The near lane is only one terrain triangle away from the entrance.
+    let mut place = Place::new(|p| if (3.5..120.).contains(&p.x) { 408. } else { 400. });
+    place.way("highway=motorway lanes=2", &[[-200., 0.], [0., 0.]])
+        .way("highway=motorway lanes=2 tunnel=yes layer=-1", &[[0., 0.], [132., 0.]])
+        .way("highway=motorway lanes=2", &[[132., 0.], [222., 0.]])
+        .way("highway=primary width=7 lanes=2 sidewalk=no", &[[6., -100.], [6., 100.]]);
+    let (roads, ground) = place.build();
+    let deck = &roads.decks[0];
+    for y in (-12..=12).map(f64::from) {
+        let centre = ground.floor(P::new(6., y));
+        for x in [3.5, 8.5] {
+            let lane = ground.floor(P::new(x, y));
+            assert!((lane - centre).abs() < 0.3, "upper road tilts at {x}, {y}");
+            if y.abs() < 3. { assert!(lane - deck.height(P::new(x, y)) > 5.); }
+        }
+    }
+    assert!((ground.floor(P::new(-0.1, 0.)) - 400.).abs() < 0.2);
+}
+
+#[test]
 fn two_parallel_carriageways_on_a_bend_keep_their_own_grade() {
     // Two directions on each terrace. The DEM spreads the wall halfway
     // across the verge, so a slope probe at the kerb alone misses it.

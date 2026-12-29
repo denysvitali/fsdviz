@@ -305,15 +305,15 @@ impl Profile {
             if self.cuts[i] > DROP / 3. || (far - edge).abs() > SLOPE * BESIDE && (far - edge) * (far - levels[i]) > 0. { far - levels[i] } else { 0. }
         };
         let index = Nearby::new(self.samples.iter().map(|s| s.at));
-        // A terrain grid can miss the retaining wall between parallel
-        // carriageways. Don't close the lower cut while the higher road
-        // still needs the same triangles at a very different elevation.
+        // Parallel carriageways or a main road over a motorway portal
+        // can need the same triangles at quite different elevations.
+        // Keep the lower cut open even when the DEM misses the wall.
         let higher = |i: usize| {
             let a = &self.samples[i];
-            a.highway && index.within(a.at, 30. * a.metre).any(|j| {
+            a.priority >= 1. && index.within(a.at, 30. * a.metre).any(|j| {
                 let b = &self.samples[j];
                 let rise = levels[j] - levels[i];
-                if !b.highway || rise <= DROP { return false; }
+                if b.priority < 1. || !(a.highway || b.highway) || rise <= DROP { return false; }
                 let gap = (a.at.distance(b.at) - a.half - b.half) / a.metre;
                 gap < SHOULDER + FADE + 2. * EDGE && rise > SLOPE * gap
             })
@@ -491,7 +491,16 @@ impl Profile {
         // those that do, independently of the order of the two cuts.
         let lanes = vec![std::cell::OnceCell::new(); sunk.ends.len()];
         let carriageway = |id: usize| lanes[id].get_or_init(|| {
-            self.strips(|i| sunk.cut[i] == Some(id), |s| s.half)
+            let mine = |i: usize| sunk.cut[i] == Some(id);
+            // Even the estimated lane widths can overlap. Reserve the
+            // travel paths on both levels before assigning the shoulders.
+            // Keep most of a narrow lane and at least the inner lanes on
+            // wide roads. Treat verges on slower streets as more flexible.
+            let core = self.strips(mine, |s| {
+                let edge = if s.highway { 0.4 } else { 0.8 };
+                s.half - (s.half / 4.).min(edge * s.metre)
+            });
+            (self.strips(mine, |s| s.half), core)
         });
         for (id, ends) in sunk.ends.iter().enumerate() {
             let mine = |i: usize| sunk.cut[i] == Some(id);
@@ -514,10 +523,10 @@ impl Profile {
                     other.at(&ground, p) < cut.at(&ground, p)
                 });
                 if ours.is_empty() && theirs.is_empty() { continue; }
-                let (a, b) = (carriageway(id), carriageway(other.id));
+                let ((a, path_a), (b, path_b)) = (carriageway(id), carriageway(other.id));
                 let (ours, theirs) = (Shape(ours), Shape(theirs));
-                let take = theirs.and(a).minus(b);
-                let give = ours.and(b).minus(a);
+                let take = theirs.and(a).minus(b).or(&theirs.and(path_a).minus(path_b));
+                let give = ours.and(b).minus(a).or(&ours.and(path_b).minus(path_a));
                 let ours = ours.minus(&give).or(&take);
                 let theirs = theirs.minus(&take).or(&give);
                 if !ours.is_empty() { ground.cuts[k] = Cut::new(other.id, other.shape.minus(&ours), other.heights.clone()); }
