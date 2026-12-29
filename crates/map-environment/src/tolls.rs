@@ -642,7 +642,15 @@ pub fn build(site: &mut Site, paint: &[Paint]) -> (Vec<Platform>, Vec<Barrier>) 
                 islands.extend(Island::verge(site, axis, half, pitch, Some((path, roof)), false));
             }
             let covered = f.is("covered", "yes") || path.covered;
-            let tips = tips::measure(axis, pitch, channels, paint);
+            let mut tips = tips::measure(axis, pitch, channels, paint);
+            if let Some(fan) = fan {
+                // The other carriageway may supply most of the evidence
+                // for a short row. Never follow paint into the merge.
+                for nose in &fan.noses {
+                    let side = usize::from(nose.start > 0.);
+                    tips[nose.divider as usize][side] = nose.start.abs().min(fan.approach[side]);
+                }
+            }
             // At a measured edge, put the island directly on its
             // boundary. The opposite bank shares the central island.
             let skip = u32::from(!ends);

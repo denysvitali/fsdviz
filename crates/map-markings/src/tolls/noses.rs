@@ -91,3 +91,23 @@ pub(super) fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Ro
     }
     out
 }
+
+/// Already checked against the other bank. Only the straight portion
+/// belongs to these channels, even if paint leads on into a fork.
+pub(super) fn divided(canvas: &mut Canvas, track: &Track, road: &Road, [gate, sign]: [f64; 2], far: f64, tapers: &[map_core::TollNose]) -> Vec<Option<Nose>> {
+    let pitch = road.width / f64::from(road.lanes);
+    let mut out = vec![None; road.lanes as usize - 1];
+    for t in tapers.iter().filter(|t| t.start * sign > 0.) {
+        let (start, end) = (t.start.abs().min(far), t.end.abs().min(far));
+        let y = road.width / 2. - f64::from(t.divider) * pitch;
+        let half = t.half_width;
+        // Keep the two rims up to the base even at a short merge.
+        out[t.divider as usize - 1] = Some(Nose { start, end, half, shift: 0., support: t.confidence });
+        if end - start < 2. { continue; }
+        let at = |d, side| track.at(gate + sign * d, y + side);
+        let shape = Polygon::new(vec![vec![at(start, -half), at(start, half), at(end, 0.)]]);
+        let ink = Ink { material: Material::PaintWhite, kind: Marking::Hatch, evidence: Evidence::Detected, deck: None, confidence: t.confidence };
+        canvas.put(ink, shape, 0.95);
+    }
+    out
+}

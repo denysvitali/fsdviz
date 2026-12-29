@@ -488,6 +488,7 @@ fn a_divided_row_ends_at_paint_and_places_one_shared_median_island() {
     assert_eq!(islands, 7);
     for bank in &roads.toll_fans {
         assert_eq!(bank.edges, map_core::TollEdges::Median);
+        assert_eq!(bank.noses.len(), 2 * (bank.channels - 1) as usize);
         assert!((bank.pitch - 5.).abs() < 0.15);
         assert!(bank.centre.y * bank.along.x < 0.);
         clear(&env, &ground, bank.centre, bank.along, bank.channels, bank.pitch, 3.);
@@ -898,16 +899,12 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
     if matches!(name, "it/a1-milano-sud" | "it/a58-paullo" | "it/a1-napoli-nord") {
         assert_eq!(medians, 2, "missing median between the measured banks");
     }
-    if matches!(name, "it/a21-cremona" | "it/a21-manerbio") {
+    if matches!(name, "it/a21-cremona" | "it/a21-manerbio" | "it/a58-paullo") {
         let islands = env.platforms.iter().filter(|p| gates.iter().any(|&(id, _)| id == p.id)
             && p.bottom < ground.floor(p.polygon.centroid())).count();
-        assert_eq!(islands, if name == "it/a21-cremona" { 7 } else { 5 }, "{name} needs one island at every internal boundary");
+        let count = match name { "it/a21-cremona" => 7, "it/a21-manerbio" => 5, _ => 9 };
+        assert_eq!(islands, count, "{name} needs one island per divider, sharing the centre island");
         assert_eq!(roads.toll_fans.len(), 2);
-    }
-    if name == "it/a58-paullo" {
-        let islands = env.platforms.iter().filter(|p| gates.iter().any(|&(id, _)| id == p.id)
-            && p.bottom < ground.floor(p.polygon.centroid())).count();
-        assert_eq!(islands, 9, "expected eight channels with a single shared centre island");
     }
     if name == "at/bosruck" {
         let area = roads.toll_slabs.area();
@@ -923,7 +920,7 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
         assert!(roads.toll_slabs.is_empty(), "{name} unconfirmed pavement change");
     }
     println!("{name} {medians} median sections");
-    if matches!(name, "it/a1-milano-sud" | "it/a9-grandate" | "it/a58-paullo") {
+    if matches!(name, "it/a1-milano-sud" | "it/a9-grandate" | "it/a58-paullo" | "it/a21-cremona" | "it/a21-manerbio") {
         let triangles = paint.paint.iter().filter(|m| m.kind == Marking::Hatch && m.material == Material::PaintWhite
             && m.evidence == Evidence::Detected && m.polygon.rings[0].len() == 3 && m.polygon.area() >= 2.
             && gates.iter().any(|&(_, p)| p.distance(m.polygon.centroid()) < 65.)).count();
@@ -935,7 +932,8 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                 a.distance(b) > 15.
             }).count();
         println!("{name} {extended} extended islands");
-        assert!(extended >= 3, "{name} missing island extensions");
+        let minimum = match name { "it/a21-cremona" => 6, "it/a21-manerbio" => 4, _ => 3 };
+        assert!(extended >= minimum, "{name} missing island extensions");
     }
     if name == "it/a1-milano-sud" {
         let arrows = || paint.paint.iter().filter(|p| p.kind == Marking::Arrow && p.evidence == Evidence::Detected);
@@ -1025,6 +1023,17 @@ fn compile_banks(name: &str, inputs: &Inputs, gates: &[(Id, P)]) -> Vec<u32> {
                 (if fan.along.y > 0. { 2 } else { 4 }, 5.76)
             };
             assert_eq!(fan.channels, expected, "{name} wrong side of median");
+            for side in [-1., 1.] {
+                let mut dividers: Vec<_> = fan.noses.iter().filter(|t| t.start * side > 0.).map(|t| t.divider).collect();
+                dividers.sort_unstable();
+                assert_eq!(dividers, (1..expected).collect::<Vec<_>>(), "{name} incomplete island tips");
+            }
+            if fan.channels >= 4 {
+                let arrows = paint.paint.iter().filter(|p| p.kind == Marking::Arrow
+                    && p.material == Material::PaintYellow && p.evidence == Evidence::Detected
+                    && fan.apron.contains(p.polygon.centroid()));
+                assert!(arrows.count() >= 4, "{name} missing payment chevrons");
+            }
             assert!((fan.pitch - pitch).abs() < 0.15);
             counts.push(fan.channels);
         } else if name == "it/a1-napoli-nord" {

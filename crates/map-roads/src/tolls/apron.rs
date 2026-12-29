@@ -253,5 +253,5 @@ pub(super) fn spread(inputs: &Inputs, net: &Network, parts: &[(usize, f64)], id:
             _ => {}
         }
     }
-    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, edges, approach, merges: [None; 2], bars: vec![], apron })
+    Some(TollFan { booth: id, register: None, centre: mid, along, channels, pitch, edges, approach, merges: [None; 2], bars: vec![], noses: vec![], apron })
 }

@@ -205,6 +205,10 @@ edge paint, the complete row of inside islands and a raised median
 visible beyond both ends of the row. The median sets the directional
 split. The two banks share one island there and end at paint on the
 outside. The through lanes return to their mapped paths before the forks.
+For each side of the canopy the compiler looks for white taper markings
+on at least three dividers across both banks. Matching tapers set the
+ends of the concrete islands and their painted tips. A row of coloured
+chevrons can continue onto the narrowing approach beyond the island tips.
 
 A long canopy can span two main carriageways and both links. The
 [shared row detector](../crates/map-core/src/toll_photo/shared.rs) requires

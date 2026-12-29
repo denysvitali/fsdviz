@@ -46,7 +46,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
             if let Some(track) = &scene.tracks[start] {
                 if paired_service(scene, start, f, track.along(at)) {
                     for (side, reach) in [(-1., at), (1., track.length() - at)] {
-                        if reach > 0. { guides(scene, canvas, track, road, at, side, [0., reach.min(24.)]); }
+                        if reach > 0. { guides(scene, canvas, track, road, [at, side], [0., reach.min(24.)], None); }
                     }
                 }
             }
@@ -74,7 +74,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                     // At a nearby fork the straight guides end where
                     // the measured apron narrows back to through lanes.
                     let far = if reach < map_core::TollFan::REACH || sign < 0. && !fan.bars.is_empty() { reach } else { 54. };
-                    guides(scene, canvas, &track, &bank, REACH, sign, [0., far]);
+                    guides(scene, canvas, &track, &bank, [REACH, sign], [0., far], Some(fan));
                 }
                 canvas.block(None, fan.apron.clone().into());
                 continue;
@@ -145,7 +145,7 @@ pub fn paint(scene: &Scene, canvas: &mut Canvas) {
                     }).unwrap_or(1.)
                 });
             }
-            guides(scene, canvas, &track, road, gate, side, [0., reach.min(limit)]);
+            guides(scene, canvas, &track, road, [gate, side], [0., reach.min(limit)], None);
         }
     }
 }
@@ -176,13 +176,19 @@ fn departure(entry: &Road, exit: &Road, distance: f64) -> bool {
         && entry.lanes >= 3 && entry.lanes == exit.lanes && entry.to == exit.from && entry.layer == exit.layer
 }
 
-fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: f64, sign: f64, [near, far]: [f64; 2]) {
+fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, [gate, sign]: [f64; 2],
+          [near, far]: [f64; 2], fan: Option<&map_core::TollFan>) {
     let pitch = road.width / f64::from(road.lanes);
     if !(2.8..=6.01).contains(&pitch) { return; }
     let half = road.width / 2.;
     let station = |d| gate + sign * d;
     let ink = Ink { material: Material::PaintWhite, kind: Marking::Lane, evidence: Evidence::Inferred, confidence: 0., deck: None };
-    let noses = scene.inputs.photo.as_ref().map_or_else(Vec::new, |photo| noses::paint(photo, canvas, track, road, gate, sign, [near, far]));
+    let measured = fan.map_or(&[][..], |f| f.noses.as_slice());
+    let noses = if measured.iter().any(|n| n.start * sign > 0.) {
+        noses::divided(canvas, track, road, [gate, sign], far, measured)
+    } else {
+        scene.inputs.photo.as_ref().map_or_else(Vec::new, |photo| noses::paint(photo, canvas, track, road, gate, sign, [near, far]))
+    };
     let detections = scene.inputs.photo.as_ref().map(|photo| {
         let mut lines = measured::lines(photo, track, road, gate, sign, [near, far]);
         // Where island tips are visible, keep the chevron detector on
@@ -191,7 +197,10 @@ fn guides(scene: &Scene, canvas: &mut Canvas, track: &Track, road: &Road, gate: 
         starts.sort_by(f64::total_cmp);
         let apron = if starts.len() >= 3 { near.max(starts[starts.len() / 2] - 1.) } else { near };
         if sign < 0. { rumble::paint(photo, canvas, track, road, gate, [apron, far]); }
-        let guides = chevrons::paint(photo, canvas, track, road, [gate, sign], [apron, far], &lines);
+        // An arrow can remain visible after the straight portion of a
+        // short payment lane. Keep inferred lines out of the merge.
+        let taper = fan.filter(|f| f.edges == map_core::TollEdges::Median).map(|f| &f.apron);
+        let guides = chevrons::paint(photo, canvas, (track, road), [gate, sign], [apron, far], &lines, taper);
         for (strokes, guide) in lines.iter_mut().zip(guides) {
             if let Some(g) = guide { measured::overlay(strokes, g); }
         }

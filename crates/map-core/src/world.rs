@@ -228,6 +228,18 @@ pub enum TollEdges {
     Both,
 }
 
+/// The white taper at one end of a physical payment island.
+#[derive(Clone, Copy, Debug)]
+pub struct TollNose {
+    /// Between channels 1 and 2 for divider 1, counting from the left.
+    pub divider: u32,
+    /// Signed metres along traffic from the gate to the base and tip.
+    pub start: f64,
+    pub end: f64,
+    pub half_width: f64,
+    pub confidence: f64,
+}
+
 /// A measured payment plaza with additional channels beside the mapped
 /// through lanes. These channels describe the site, not traffic permissions.
 #[derive(Clone, Debug)]
@@ -249,6 +261,8 @@ pub struct TollFan {
     pub merges: [Option<TollMerge>; 2],
     /// Transverse bars used to measure the taper and their visible fractions.
     pub bars: Vec<(Polygon, f64)>,
+    /// Confirmed across both banks, before clipping paint to the apron.
+    pub noses: Vec<TollNose>,
     pub apron: Polygon,
 }
 

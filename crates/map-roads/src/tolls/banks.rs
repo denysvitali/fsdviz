@@ -3,6 +3,7 @@
 //! against independent lane paint. Preserve the mapped lane counts, widths
 //! and junctions. Without this evidence use the original ways unchanged.
 mod group;
+mod noses;
 use super::{apron, pieces, tapers};
 use crate::graph::Network;
 use map_core::{geom, Evidence, Geometry, Id, Inputs, Note, Polygon, Roads, Shape, Structure, TollFan, TollTaper, P};
@@ -73,7 +74,9 @@ fn fit(inputs: &Inputs, net: &Network, gates: &[Gate; 2], roof: &Polygon) -> Opt
         };
         let (a, first) = prepare(0, p)?;
         let (b, second) = prepare(1, q)?;
-        return Some(([a, b], vec![first, second]));
+        let mut fans = [first, second];
+        if pair.edges == map_core::TollEdges::Median { noses::measure(photo, &mut fans); }
+        return Some(([a, b], fans.into()));
     }
     let ring = roof.rings.first()?;
     let edge = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| b - a)

@@ -203,9 +203,11 @@ fn alignment(peaks: &[Chevron], pitch: f64, lanes: u32) -> impl Fn(f64) -> f64 {
     move |d| best.1 + best.2 * (d - 24.)
 }
 
-pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [gate, sign]: [f64; 2], [near, far]: [f64; 2], lines: &[Vec<Stroke>]) -> Vec<Option<Stroke>> {
+pub fn paint(photo: &Photo, canvas: &mut Canvas, (track, road): (&Track, &Road), [gate, sign]: [f64; 2],
+             [near, far]: [f64; 2], lines: &[Vec<Stroke>], taper: Option<&Polygon>) -> Vec<Option<Stroke>> {
     let pitch = road.width / f64::from(road.lanes);
-    if road.lanes < 3 || far - near.max(12.) < 9. || sign > 0. && road.oneway { return vec![]; }
+    let search = if taper.is_some() { 54. } else { far };
+    if road.lanes < 3 || search - near.max(12.) < 9. || sign > 0. && road.oneway { return vec![]; }
     let half = (pitch * 0.34).min(1.65);
     let rise = half * 1.12;
     // The paint often runs obliquely across several differently curved
@@ -217,7 +219,7 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [ga
     let scale = |d| super::scale(track, gate + sign * d);
     let shift = |d| (track.at(gate + sign * d, 0.) - origin).dot(dir.perp());
     let project = |d, y| (y - shift(d)) / scale(d);
-    let peaks = detect(project, at, road.width, pitch, half, [near, far]);
+    let peaks = detect(project, at, road.width, pitch, half, [near, search]);
     if peaks.len() < 3 { return vec![]; }
     let offset = alignment(&peaks, pitch, road.lanes);
     let centre = |i: usize| road.width * 0.5 - (i as f64 + 0.5) * pitch;
@@ -227,6 +229,13 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [ga
         let y = v.left - offset(v.distance);
         let i = index(y);
         if !(0..road.lanes as i32).contains(&i) { continue; }
+        // The photo can cover a second road beyond a nearby fork. Count
+        // only chevrons whose apex and arms belong to this bank.
+        if let Some(p) = taper {
+            if ![-1_f64, 0., 1.].iter().all(|&side| {
+                p.contains(point(v.distance + v.rise * side.abs(), v.left + half * side))
+            }) { continue; }
+        }
         let k = i as usize;
         let forward = k >= (road.lanes - road.forward) as usize;
         if forward != (sign < 0.) || (y - centre(k)).abs() > pitch * 0.42 { continue; }
@@ -257,6 +266,7 @@ pub fn paint(photo: &Photo, canvas: &mut Canvas, track: &Track, road: &Road, [ga
                 vertex(-1., -0.32), vertex(0., -0.32), vertex(1., -0.32),
                 vertex(1., 0.32), vertex(0., 0.32), vertex(-1., 0.32),
             ]]);
+            if taper.is_some_and(|p| polygon.rings[0].iter().any(|&q| !p.contains(q))) { return false; }
             canvas.tinted(ink, polygon, 0.85, rgb)
         });
     }
