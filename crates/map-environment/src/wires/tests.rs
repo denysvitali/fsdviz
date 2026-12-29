@@ -260,3 +260,25 @@ fn a_support_between_two_walls_can_hit_a_ramp_on_either_side_of_the_open_middle(
     roads.decks[0].heights.fill(410.);
     assert!(Crossings::new(&roads, &ground).clear_span(&ends));
 }
+
+#[test]
+fn a_mast_can_stand_over_a_buried_tunnel_but_must_move_off_an_exposed_roof() {
+    let (inputs, mut roads, ground) = crossing();
+    roads.decks[0].structure = Structure::Tunnel;
+    roads.decks[0].bore = Bore::STREET;
+    roads.decks[0].heights.fill(394.);
+    let build = |roads: &Roads| crate::build(&inputs, roads, &mut ground.clone());
+    let plain = build(&roads);
+    let foot = plain.props.iter().find(|p| p.model == Model::Mast && p.at.x.abs() < 100.).unwrap().at;
+    roads.decks[0].outline = Polygon::rectangle([foot - 0.5, foot + 0.5]).into();
+    let buried = build(&roads);
+    assert!(buried.props.iter().any(|p| p.model == Model::Mast && p.at.distance(foot) < 0.01));
+    roads.decks[0].heights.fill(399.7);
+    let exposed = build(&roads);
+    let roof = roads.decks[0].outline.buffer(0.3);
+    let poles: Vec<_> = exposed.props.iter().filter(|p| p.model == Model::Mast).collect();
+    assert!(poles.iter().all(|p| !roof.contains(p.at)));
+    assert!(poles.iter().any(|p| (p.at.x - foot.x).abs() < 0.01));
+    let contacts = |w: &&Wire| w.kind == WireKind::Contact;
+    assert!(exposed.wires.iter().filter(contacts).eq(buried.wires.iter().filter(contacts)));
+}

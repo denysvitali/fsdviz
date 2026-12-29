@@ -5,7 +5,7 @@ use crate::street::right;
 use crate::tags::{hidden, one_of, yes};
 use crate::{prop, Site, CLEAR};
 use map_core::geom::{at, bounds, offset, overlaps, project, simplify, Rows};
-use map_core::{Deck, Evidence, Feature, Geometry, Ground, Material, Model, Platform, Roads, Structure, Wire, WireBase, WireKind, P};
+use map_core::{Bore, Deck, Evidence, Feature, Geometry, Ground, Material, Model, Platform, Roads, Structure, Wire, WireBase, WireKind, P};
 use std::cell::OnceCell;
 mod poles;
 #[cfg(test)]
@@ -35,17 +35,21 @@ const EDGE: f64 = 0.35;
 #[derive(Clone, Copy, PartialEq)]
 enum Network { Street, Rail, Rack }
 
-struct Bridge<'a> {
+struct Crossing<'a> {
     deck: &'a Deck,
     bounds: [P; 2],
     shadow: OnceCell<Rows>,
 }
 
-impl Bridge<'_> {
+impl Crossing<'_> {
+    fn shadow(&self) -> &Rows {
+        self.shadow.get_or_init(|| Rows::new(&self.deck.outline.buffer(EDGE)))
+    }
+
     /// Fractions of a straight wire under the slab. A viaduct can have
     /// thousands of edges. Only intersect edges near this short segment.
     fn covered(&self, [a, b]: [P; 2]) -> Vec<[f64; 2]> {
-        let rows = self.shadow.get_or_init(|| Rows::new(&self.deck.outline.buffer(EDGE)));
+        let rows = self.shadow();
         let u = b - a;
         let mut cuts = vec![0., 1.];
         for [p, q] in rows.edges(bounds(&[a, b])) {
@@ -131,7 +135,8 @@ impl Knot {
 struct Crossings<'a> {
     ground: &'a Ground,
     decks: &'a [Deck],
-    bridges: Vec<Bridge<'a>>,
+    bridges: Vec<Crossing<'a>>,
+    tunnels: Vec<Crossing<'a>>,
     /// The arms on either approach have to reach the new wire heights.
     fitted: Vec<[Knot; 2]>,
     middles: Points,
@@ -139,13 +144,22 @@ struct Crossings<'a> {
 
 impl<'a> Crossings<'a> {
     fn new(roads: &'a Roads, ground: &'a Ground) -> Self {
-        let bridges = roads.decks.iter().filter(|d| d.structure == Structure::Bridge && d.roads.iter().filter_map(|&i| roads.roads.get(i)).any(|r| {
+        let (bridges, tunnels) = roads.decks.iter().filter(|d| d.structure != Structure::Ground && d.roads.iter().filter_map(|&i| roads.roads.get(i)).any(|r| {
             matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link")
         })).map(|deck| {
             let [lo, hi] = deck.outline.bounds();
-            Bridge { deck, bounds: [lo - EDGE, hi + EDGE], shadow: OnceCell::new() }
-        }).collect();
-        Self { ground, decks: &roads.decks, bridges, fitted: vec![], middles: Points::default() }
+            Crossing { deck, bounds: [lo - EDGE, hi + EDGE], shadow: OnceCell::new() }
+        }).partition(|s| s.deck.structure == Structure::Bridge);
+        Self { ground, decks: &roads.decks, bridges, tunnels, fitted: vec![], middles: Points::default() }
+    }
+
+    /// Ground above a buried tunnel supports a mast. At a portal the
+    /// terrain can be inside the bore, below its exposed concrete roof.
+    fn footing(&self, p: P) -> bool {
+        self.tunnels.iter().filter(|t| overlaps(t.bounds, [p, p])).all(|t| {
+            let roof = t.deck.ceiling(p, self.ground.at(p)) + Bore::COVER;
+            roof <= self.ground.floor(p) + 0.001 || !t.shadow().contains(p)
+        })
     }
 
     /// A pole outside the deck can still reach through it, particularly
@@ -347,9 +361,9 @@ pub fn wall(site: &Site, p: P, d: P, reach: f64) -> Option<(P, f64)> {
 }
 
 /// Where a mast can stand from `p` along `d`.
-fn mast(site: &Site, tracks: &Segments, crowd: &Crowd, p: P, d: P) -> Option<P> {
+fn mast(site: &Site, tracks: &Segments, crossings: &Crossings, crowd: &Crowd, p: P, d: P) -> Option<P> {
     (6..=60).map(|i| p + d * (f64::from(i) * 0.25)).take_while(|&q| !site.solids.contains(q))
-        .find(|&q| site.free(q, CLEAR, 0.25, MAST) && tracks.nearest(q, TRACK).is_none() && crowd.room(q, 0.25))
+        .find(|&q| site.free(q, CLEAR, 0.25, MAST) && tracks.nearest(q, TRACK).is_none() && crowd.room(q, 0.25) && crossings.footing(q))
 }
 
 /// Contact wires along one way, and what they follow.
@@ -476,7 +490,7 @@ fn cantilever(site: &Site, axes: &Segments, crossings: &Crossings, crowd: &mut C
         let Some(p) = (10..=17).map(|i| at + d * (f64::from(i) * 0.25)).find(|&p| {
             axes.nearest(p, 2.45).is_none() && site.free(p, CLEAR, 0.3, MAST) && crowd.room(p, 0.35)
                 && !matches!(site.land.at(p), Some(Material::Rail | Material::Ballast))
-                && (site.ground.floor(p) - level).abs() < 1.5
+                && (site.ground.floor(p) - level).abs() < 1.5 && crossings.footing(p)
         }) else { return false };
         if site.built(at.lerp(p, 0.5), 0.1, MAST) || !crossings.clear([p, at - d * 0.35], || level + carrier + 0.08) { return false; }
         let base = site.ground.floor(p);
@@ -503,7 +517,7 @@ fn cantilever(site: &Site, axes: &Segments, crossings: &Crossings, crowd: &mut C
 fn support(site: &Site, (axes, contacts): (&Segments, &Segments), crossings: &Crossings, crowd: &mut Crowd, q: P, along: P, out: &mut Vec<Wire>) {
     let ends = [right(along), -right(along)].map(|d| {
         if let Some((p, h)) = wall(site, q, d, 14.).filter(|w| w.1 > 6.3) { return Some((p, h.min(MAST), false)); }
-        mast(site, axes, crowd, q, d).map(|p| (p, MAST - 0.4, true))
+        mast(site, axes, crossings, crowd, q, d).map(|p| (p, MAST - 0.4, true))
     });
     let near = |e: &Option<(P, f64, bool)>| e.map_or(f64::INFINITY, |e| e.0.distance(q));
     let (first, second) = if near(&ends[0]) <= near(&ends[1]) { (ends[0], ends[1]) } else { (ends[1], ends[0]) };
