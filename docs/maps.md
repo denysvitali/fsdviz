@@ -7,6 +7,7 @@ flowchart LR
   P[providers] --> I[map-ingest] --> R[map-roads]
   R --> M[map-markings] --> B[map-builder]
   R --> E[map-environment] --> B
+  M -- detected paint --> E
   L[landmark catalogue] --> B
   B --> S[(objects + snapshot)]
   S --> T[map-runtime] --> D[map-render] --> X[Explore, Inspector, native]
@@ -89,13 +90,14 @@ parts together to check the joins between them.
 
 ```sh
 map highways ch-transit@8/48 ch-transit@9/48 --jobs 2
-map highways it-a9-grandate it-a1-milano-sud at-bosruck si-hrusica
+map highways it-a9-grandate it-a1-milano-sud it-a58-paullo at-bosruck si-hrusica
 ```
 
 This compiles the roads without writing tiles. It checks every motorway,
 trunk and link in each unit against the source node IDs, including pieces
 between junctions. A missing piece, differing numbers of edge crossings or
-an edge disagreement over 5 cm fails the check. Local grades over 15% are
+a height step over 5 cm at a shared node or tile edge fails the check.
+Local grades over 15% are
 listed with coordinates and way IDs for review. A steep reading can come
 from just one terrain triangle. Long bridges and tunnels use terrain at
 both banks or portals, even across extracts. Fetch again after changing
@@ -108,18 +110,51 @@ lane at intervals of at most two metres. A run of six metres without a
 surface within half a metre of the expected height in one detail tile
 blocks publication. Debug notes give the location, way, structure and lane.
 
-For real toll approaches use `it-a9-grandate`, `at-bosruck` and `si-hrusica`.
-The build log counts mapped booth nodes with room for a cabin. A node on a
-multi-lane way can represent the entire plaza. Check the canopy, islands,
-lane count and clearance visually in both directions. A toll fee alone
-doesn't imply a physical booth.
+### Toll plazas
 
-At a mapped booth, inferred white lane guides extend up to 66 m along
-each approach and exit. They follow continuous ways with the same width
-and lane count, stopping at ambiguous forks. Short dashes become solid
-near the booth. A covered multi-lane motorway can have an island at each
-divider where the geometry leaves room. Separately mapped single lanes
-get edge lines. The guides don't identify payment methods or open gates.
+One OSM `barrier=toll_booth` node can stand for a whole row of booths.
+The compiler keeps through lanes separate from the extra channels that
+fan out under a canopy. The build log counts nodes with room for a cabin.
+Use the following sites to check both approaches and the merge.
+
+| Region | What to check in the pinned data |
+| --- | --- |
+| `it-a1-milano-sud` | 22 and 9 lanes, two groups of transverse bars, coloured guides and the median |
+| `it-a9-grandate` | 11 lanes opposite two through lanes that fan into nine payment channels |
+| `it-a58-paullo` | Two single-lane links, three and five payment channels, nine islands including one shared in the middle |
+| `at-bosruck` | Five and six lanes between the A9 bridges and tunnel portals |
+| `si-hrusica` | Four lanes and a separate service lane, using mapped geometry without aerial paint |
+
+The [canopy classifier](../crates/map-ingest/src/plazas.rs) looks for missing
+booth nodes using roof and road geometry. A toll fee alone is insufficient.
+The [paint classifier](../crates/map-core/src/toll_photo.rs) checks lines in
+open aerial imagery. Inferring extra channels requires repeated island
+positions and independent paint evidence. Inferred white guides stop at
+ambiguous forks. Repeated coloured chevrons can also colour the overhead
+panels. The tiles carry no live lane availability or payment information.
+
+Run the following from the repository root. The first test masks the
+mapped booths, checks the inferred positions, then restores the source
+and checks lane widths, islands, paint and clearance. The second evaluates
+the paint model on held-out synthetic images. The last refits the canopy
+model with geographic cross-validation and checks the committed weights.
+It also needs the pinned Swiss extract in the cache.
+
+```sh
+export FSDVIZ_MAP_CACHE=${FSDVIZ_MAP_CACHE:-$HOME/.cache/fsdviz-maps}
+for site in it-a1-milano-sud it-a9-grandate it-a58-paullo at-bosruck si-hrusica
+do
+  map fetch "$site"
+done
+mise exec -- cargo test --locked -p map-builder check_plazas -- --ignored --nocapture
+mise exec -- cargo test --locked -p map-core toll_photo::training::held_out -- --ignored --nocapture
+map fetch ch-transit@1/48
+mise exec -- cargo test --locked -p map-ingest train_plazas -- --ignored --nocapture
+```
+
+The [paint training script](../scripts/maps-train-toll.rs) describes how
+to refit that model. Normal builds use the checked-in weights. Run
+`map build` and `map validate` to check the finished triangles too.
 
 ## Landmarks
 
