@@ -43,7 +43,7 @@ jobs:
       - run: pnpm run build
         env:
           # The latest map, wherever this page is. many.town serves it for any site.
-          VITE_MAPS_URL: https://many.town/maps/
+          VITE_MAPS_URL: https://many-town.denys-358.workers.dev/rolling.fsdmap
       - name: None in the website either
         run: pnpm run check:private dist
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
