@@ -64,7 +64,8 @@ fn hides(centre: vec3f, radius: f32, eye: vec3f, car: vec3f) -> f32 {
     let ray = eye - car;
     let t = clamp(dot(centre - car, ray) / dot(ray, ray), 0.0, 1.0);
     let gap = distance(centre, car + ray * t) - radius;
-    return 0.86 * (1.0 - smoothstep(0.3, 1.6, gap));
+    // Leave no stipple across the car when the crown crosses the sightline.
+    return 1.0 - smoothstep(0.3, 1.6, gap);
 }
 
 // How a kind of tree grows. Broadleaves are planes, limes, maples and
