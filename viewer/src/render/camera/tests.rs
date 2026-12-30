@@ -726,3 +726,38 @@ fn follow_keeps_below_the_ceiling_and_returns_to_its_framing() {
         assert_eq!((rig.eye(), rig.target()), home);
     }
 }
+
+#[test]
+fn explore_only_from_park_and_leave_it_on_reset_or_drive() {
+    use crate::render::touch::Settle;
+    let mut rig = CameraRig::new(View::Orbit, 1.6);
+    rig.frame_live(1.6);
+    rig.jump(|o| o.dolly(1.4));
+    assert!(!rig.exploring());
+    rig.gesture(|o| o.dolly(1.2));
+    assert!(rig.exploring() && !rig.trailing());
+    let start = rig.target();
+    rig.jump(|o| o.swing(200., 100., 800.));
+    let panned = rig.target();
+    assert!(panned.x < start.x && panned.z < start.z && panned.y == start.y);
+    let mut settle = Settle::default();
+    settle.hold();
+    settle.release(0.);
+    assert!(!settle.step(3000., &mut rig, false));
+    rig.jump(|o| o.dolly(0.5));
+    rig.set_crop(0.4);
+    assert_eq!(rig.target(), panned);
+    rig.jump(|o| o.swing(100_000., 0., 800.));
+    assert!((rig.target().distance(start) - 180.).abs() < 0.001);
+    rig.reset_live();
+    assert!(!rig.exploring() && !rig.trailing());
+    rig.jump(|o| o.dolly(2.));
+    assert!(rig.exploring());
+    rig.set_view(View::Follow);
+    rig.frame_live(1.6);
+    rig.jump(|o| o.dolly(100.));
+    assert!(!rig.exploring());
+    assert_eq!(rig.orbit.radius(), 260.);
+    rig.jump(|o| o.swing(100., 0., 800.));
+    assert_eq!(rig.orbit.pan, Vec3::ZERO);
+}

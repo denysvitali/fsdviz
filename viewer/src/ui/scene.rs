@@ -499,7 +499,7 @@ impl Scene {
         }
 
         // The Park studio draws only the ego model and contact patches.
-        let studio = f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit
+        let studio = f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit && !r.camera.exploring()
             && f.follow.is_none() && self.ego.borrow().is_some();
         let tracks = if studio {
             std::borrow::Cow::Borrowed(&[][..])

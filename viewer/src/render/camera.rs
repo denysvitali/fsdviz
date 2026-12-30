@@ -120,6 +120,13 @@ impl Lens {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Framing {
+    Standard,
+    Studio,
+    Explore,
+}
+
 /// OrbitControls' state: a target and spherical offset (three.js
 /// convention: theta around +Y from +Z, phi down from +Y), with the
 /// replay's limits.
@@ -128,7 +135,8 @@ pub struct Orbit {
     // Preset framing in camera space, so it turns with the eye.
     look_ahead: Vec3,
     focus: Vec3,
-    /// Pan in units of the current radius. A symmetric pinch cancels the
+    framing: Framing,
+    /// Ground metres in Explore, otherwise units of the current radius. A symmetric pinch cancels the
     /// two pointer motions even when the spread changes between events.
     pan: Vec3,
     lens: Lens,
@@ -154,7 +162,7 @@ impl Orbit {
     const TURN: f32 = 2. * PI;
     const SWING: f32 = 1.1 * PI;
     pub const MIN_DISTANCE: f32 = 4.0;
-    pub const MAX_DISTANCE: f32 = 130.0;
+    pub const MAX_DISTANCE: f32 = 260.0;
     const EPS: f32 = 1e-6;
 
     /// Aims at a shot the way `camera.position.set; controls.update()` does:
@@ -168,7 +176,7 @@ impl Orbit {
             (offset.x.atan2(offset.z), (offset.y / radius).clamp(-1.0, 1.0).acos())
         };
         let mut orbit = Orbit {
-            look_ahead: Vec3::ZERO, focus: shot.focus, pan: Vec3::ZERO,
+            framing: Framing::Standard, look_ahead: Vec3::ZERO, focus: shot.focus, pan: Vec3::ZERO,
             lens: Lens { aspect, zoom: shot.zoom },
             fit_car: !matches!(view, View::Driver | View::Detail),
             home_radius: radius.clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE),
@@ -219,6 +227,9 @@ impl Orbit {
     /// Gradually give up the preset's look-ahead as we approach the car.
     /// Derive this from distance so reversing a zoom restores the framing.
     pub fn target(&self) -> Vec3 {
+        if self.framing == Framing::Explore {
+            return self.focus + self.pan;
+        }
         let t = self.scale.min(1.);
         self.focus + self.orientation() * self.look_ahead * (t * t.sqrt()) + self.pan * self.radius()
     }
@@ -235,7 +246,13 @@ impl Orbit {
 
     /// The same for the car's cameras, on the page and in its pane.
     pub fn swing(&mut self, dx: f32, dy: f32, height: f32) {
-        self.turn(dx, dy, Self::SWING / height.max(1.0));
+        if self.framing == Framing::Explore {
+            // Keep the target inside nearby scenery, which loads around the car.
+            let metres = 2. * self.radius() * (0.5 * self.lens.fov_y()).tan() / height.max(1.);
+            self.pan = (self.pan + Vec3::new(-dx, 0., -dy / self.phi.cos()) * metres).clamp_length_max(180.);
+        } else {
+            self.turn(dx, dy, Self::SWING / height.max(1.0));
+        }
     }
 
     fn turn(&mut self, dx: f32, dy: f32, k: f32) {
@@ -379,6 +396,10 @@ impl CameraRig {
         self.view
     }
 
+    pub fn exploring(&self) -> bool {
+        self.orbit.framing == Framing::Explore
+    }
+
     pub fn lens(&self) -> Lens {
         self.orbit.lens
     }
@@ -429,6 +450,11 @@ impl CameraRig {
             return;
         }
         self.live_aspect = Some(aspect);
+        if self.exploring() {
+            self.orbit.lens = Lens { aspect, zoom: self.cropped(aspect).1 };
+            self.orbit.refit();
+            return;
+        }
         if self.view == View::Orbit {
             self.orbit = self.park_preset(aspect);
             return;
@@ -588,7 +614,7 @@ impl CameraRig {
         let target = Vec3::new(0.18, 0.75, -0.16);
         let mut shot = Shot::new((target + back * distance).into(), target.into());
         shot.zoom = 1.85 * zoom;
-        Orbit::framed(&shot, View::Orbit, full, 1.)
+        Orbit { framing: Framing::Studio, ..Orbit::framed(&shot, View::Orbit, full, 1.) }
     }
 
     /// Angular travel back behind the car, in radians. A drag may have
@@ -661,7 +687,17 @@ impl CameraRig {
         if self.fixed.is_some() { return false; }
         let old = self.trailed();
         input(&mut self.orbit);
-        self.trail(old);
+        // A deliberate zoom out of the Park studio opens the local map.
+        // Cut between scenes so the low studio angle never shows the map.
+        if self.orbit.framing == Framing::Studio && self.orbit.scale >= 1.6 {
+            let aspect = self.lens().aspect;
+            let mut shot = Shot::new([0., 60., 15.], [0., 0., 0.]);
+            shot.zoom = self.cropped(aspect).1;
+            self.orbit = Orbit { framing: Framing::Explore, ..Orbit::framed(&shot, View::Orbit, aspect, 1.) };
+            self.lag = Lag::default();
+        } else {
+            self.trail(old);
+        }
         true
     }
 
@@ -672,7 +708,9 @@ impl CameraRig {
         (self.park, self.junction) = (park, junction);
         self.frame_live(old.lens.aspect);
         self.caught = caught;
-        self.trail(old);
+        if old.framing != Framing::Explore {
+            self.trail(old);
+        }
     }
 
     /// Moves the drawn camera on to `now` (ms). Returns whether it moved.

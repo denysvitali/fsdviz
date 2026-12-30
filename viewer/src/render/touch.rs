@@ -165,7 +165,7 @@ impl Settle {
     pub fn step(&mut self, now: f64, camera: &mut CameraRig, driving: bool) -> bool {
         let Some((released, previous)) = self.returning else { return false };
         let [pause, ease] = match camera.view() {
-            View::Orbit => Self::PARK,
+            View::Orbit if !camera.exploring() => Self::PARK,
             View::Follow => Self::ROAD,
             _ => {
                 self.returning = None;

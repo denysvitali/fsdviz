@@ -29,6 +29,8 @@ A replay shows the road and traffic as the car knew them at the time. **Layers â
 - Replay glides down into **Car** and fills the available space. Touch the scene to skip the glide. Park shows the studio, other gears follow behind.
 - While **Car** plays, the controls fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline, [driving readout](#read-the-scene) and forecast stay visible.
 - Drag rotates. Scroll or pinch zooms. Double-click resets. **Car** eases back after release, in Park sooner. The transition out of reverse keeps your angle and zoom.
+- In **Car** while parked, pinch your fingers together or scroll out until the studio switches to the map. Drag to pan up to 180 m from the car. Pinch or scroll to zoom. The view stays put until you double-tap or leave Park. Scenery detail depends on nearby tiles.
+- The camera can pull back to 260 m in Park or on the road.
 - To reduce camera movement, turn on reduced motion on your device before opening a replay. **Car** skips the opening glide and follows the carâ€™s heading without swinging into turns or automatically recentering after a drag on the road.
 - Zoom out in **Car**, **Follow**, **Chase**, **Wide**, **Overhead** or **Orbit** to hold the viewing direction through turns. The camera keeps the car in view. Zoom back in to follow its heading again.
 - **Director**, **Follow**, **Chase**, **Driver**, **Wide**, **Overhead**, **Orbit**, **Detail** and **Roadside** are replay presets. Drag to orbit or right-drag to pan.

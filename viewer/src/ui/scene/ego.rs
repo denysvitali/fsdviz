@@ -137,7 +137,7 @@ impl Ego {
             if cfg!(target_arch = "wasm32") && r.live.is_some_and(|_| view != View::Orbit) || r.live.is_none() {
                 rig.ride(&mut joints, &Ride::at(log, f.time, rig.wheelbase(), bumps));
             }
-            r.parked = (r.live.is_some() && view == View::Orbit).then_some([id, contacts]);
+            r.parked = (r.live.is_some() && view == View::Orbit && !r.camera.exploring()).then_some([id, contacts]);
             let patches: Vec<Instance> = match *middle {
                 // Flat: the traffic layer throws its shadow where the sun pass doesn't.
                 Some(at) => vec![Instance::new(placement * Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(1., 0., 1.)))],
