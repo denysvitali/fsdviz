@@ -374,6 +374,9 @@ impl LogBuilder {
         if let Some((time, &on)) = old.brakes.last() {
             self.log.brakes.push(time, on);
         }
+        if let Some((time, &charger)) = old.charger.last() {
+            self.log.charger.push(time, charger);
+        }
         if let Some((time, &state)) = old.openings.last() {
             self.log.openings.push(time, state);
         }
@@ -455,6 +458,9 @@ fn record(
     if let Some(on) = tags.brake {
         log.brakes.push(time, on);
     }
+    if let Some(charger) = tags.charger {
+        log.charger.push(time, charger);
+    }
     if let Some(state) = tags.state {
         log.openings.push(time, state & !PARK);
     }
@@ -467,12 +473,13 @@ fn record(
 const PARK: u16 = 1 << 7;
 
 /// Recorder tags after the sender in a record source:
-/// `sender[;brake=0|1][;state=<u16>][;omit=<n>]`. Unknown keys and malformed values are
+/// `sender[;brake=0|1][;state=<u16>][;charger=<kind>][;omit=<n>]`. Unknown keys and malformed values are
 /// ignored, so older and newer recorders both stay readable.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Tags {
     pub brake: Option<bool>,
     pub state: Option<u16>,
+    pub charger: Option<Charger>,
     /// Packets the recorder left out on purpose since the last such tag.
     pub omit: u64,
 }
@@ -482,6 +489,13 @@ impl Tags {
         let mut tags = Self::default();
         for (key, value) in source.split(';').skip(1).filter_map(|t| t.split_once('=')) {
             match key {
+                "charger" => tags.charger = Some(match value {
+                    "off" => Charger::Disconnected,
+                    "generic" => Charger::Generic,
+                    "supercharger" => Charger::Supercharger,
+                    "wall" => Charger::Wall,
+                    _ => continue,
+                }),
                 "brake" => match value {
                     "0" => tags.brake = Some(false),
                     "1" => tags.brake = Some(true),

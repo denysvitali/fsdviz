@@ -817,7 +817,7 @@ fn brake_taps_survive_seeks_and_live_rollover_but_expire() {
 
 #[test]
 fn source_tags_parse_in_any_order_and_ignore_garbage() {
-    let t = |brake, state| Tags { brake, state, omit: 0 };
+    let t = |brake, state| Tags { brake, state, ..Tags::default() };
     for (source, want) in [
         ("sender", t(None, None)),
         ("1.2.3.4:5", t(None, None)),
@@ -837,6 +837,29 @@ fn source_tags_parse_in_any_order_and_ignore_garbage() {
     let omit = |source| Tags::parse(source).omit;
     assert_eq!((omit("sender;brake=1;omit=24"), omit("sender;omit=-1"), omit("sender;omit=")), (24, 0, 0));
     assert_eq!(omit("sender;omit=99999999999999999999"), 0);
+}
+
+#[test]
+fn charger_is_independent_of_the_door_and_expires_across_rollover() {
+    let packet = vehicle(1, 0);
+    let mut builder = LogBuilder::new();
+    for (ms, source) in [
+        (0, "sender;state=64"), (100, "sender;charger=generic"), (200, "sender;charger=off"),
+        (300, "sender;charger=wall"), (400, "sender;charger=supercharger"), (500, "sender;charger=?"),
+    ] {
+        builder.live_record(frame::Record {
+            offset: 0, time_ns: ms * 1_000_000, source: source.as_bytes(), payload: &packet,
+        }).unwrap();
+    }
+    let c = &builder.log().charger;
+    assert_eq!(c.sample(0.), None);
+    assert_eq!(c.sample(0.15), Some(&Charger::Generic));
+    assert_eq!(c.sample(0.25), Some(&Charger::Disconnected));
+    assert_eq!(c.sample(0.35), Some(&Charger::Wall));
+    let mut next = LogBuilder::new();
+    next.continue_live(&builder);
+    assert_eq!(next.log().charger.sample(2.), Some(&Charger::Supercharger));
+    assert_eq!(next.log().charger.sample(3.), None);
 }
 
 #[test]

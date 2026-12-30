@@ -96,6 +96,7 @@ pub(super) async fn load(
 pub(super) struct Placed {
     pub size: Option<Vec3>,
     pub footprint: Option<Footprint>,
+    pub port: Option<Vec3>,
     pub lamps: [u8; 4],
 }
 
@@ -132,12 +133,18 @@ impl Ego {
             let steering = motion.map_or(0.0, |m| m.steering);
             let mut joints = rig.transforms(meters, steering);
             let patches = rig.contacts(&joints);
+            let state = if r.camera.charging() {
+                placed.port = rig.charge_port().or_else(|| placed.footprint.map(|p| {
+                    Vec3::new(-p.half_width as f32, 0.81, p.rear as f32 - 0.4)
+                }));
+                state | 64
+            } else { state };
             rig.articulate(&mut joints, state, m.now);
             // On a page. The driver of the car feels it already.
             if cfg!(target_arch = "wasm32") && r.live.is_some_and(|_| view != View::Orbit) || r.live.is_none() {
                 rig.ride(&mut joints, &Ride::at(log, f.time, rig.wheelbase(), bumps));
             }
-            r.parked = (r.live.is_some() && view == View::Orbit && !r.camera.exploring()).then_some([id, contacts]);
+            r.parked = (r.live.is_some() && view == View::Orbit && !r.camera.exploring() && !r.camera.charging()).then_some([id, contacts]);
             let patches: Vec<Instance> = match *middle {
                 // Flat: the traffic layer throws its shadow where the sun pass doesn't.
                 Some(at) => vec![Instance::new(placement * Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(1., 0., 1.)))],

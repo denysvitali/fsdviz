@@ -41,6 +41,7 @@ use crate::render::trace;
 #[cfg(all(target_arch = "wasm32", feature = "capture"))]
 mod capture;
 mod camera;
+mod charging;
 mod ego;
 #[cfg(feature = "native")]
 mod offline;
@@ -106,6 +107,7 @@ struct Moment<'a> {
 
 pub struct Scene {
     pub state: u16,
+    charging: charging::Charging,
     pub(super) fps_meter: Option<FpsMeter>,
     renderer: Rc<RefCell<Renderer>>,
     #[cfg(target_arch = "wasm32")]
@@ -177,6 +179,7 @@ impl Scene {
             in_flight: Default::default(),
             input,
             state: 0,
+            charging: Default::default(),
             fps_meter: None,
             ego: Rc::default(),
             layers: crate::render::layers::all(),
@@ -244,6 +247,7 @@ impl Scene {
         Self {
             renderer: Rc::new(RefCell::new(renderer)),
             state: 0,
+            charging: Default::default(),
             fps_meter: None,
             ego: Rc::default(),
             layers: crate::render::layers::all(),
@@ -498,8 +502,13 @@ impl Scene {
             r.scenery.begin_replay(f.time, now, align);
         }
 
+        // Live Park is chosen by the host. Replay presets use recorded gear.
+        let in_park = if f.live_edge { r.camera.view() == View::Orbit } else { log.gear_at(f.time) == crate::log::ape::PARK };
+        let connection = log.charger.sample(f.time).copied()
+            .filter(|kind| in_park && *kind != crate::log::model::Charger::Disconnected);
+        r.camera.frame_charger(connection.is_some());
         // The Park studio draws only the ego model and contact patches.
-        let studio = f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit && !r.camera.exploring()
+        let studio = connection.is_none() && f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit && !r.camera.exploring()
             && f.follow.is_none() && self.ego.borrow().is_some();
         let tracks = if studio {
             std::borrow::Cow::Borrowed(&[][..])
@@ -529,6 +538,8 @@ impl Scene {
         let bumps = self.bumps.at(&log.landmarks, poses, f.time, pose.as_ref());
         let placed = self.ego.borrow_mut().as_mut()
             .map(|car| car.place(&mut r, &moment, view, target.is_some(), self.state, &bumps)).unwrap_or_default();
+        let seconds = if f.reduced_motion { 0. } else if f.live_edge { now * 0.001 } else { f.time };
+        self.charging.place(&mut r, connection, placed.port, seconds);
 
         #[cfg(target_arch = "wasm32")]
         let recorded = {

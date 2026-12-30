@@ -107,7 +107,12 @@ fn prepare(mut scene: Scene, model: &str, finish: &str) -> Result<(Scene, Clock)
 /// batch selects the actual Park or Drive camera.
 fn rehearse_park(scene: &mut Scene, live: &Window) {
     scene.live_camera(true, (0., 0.), 1., true);
-    scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 0.);
+    // Warm the cable and illuminated parts before the pane is visible.
+    let mut log = Log::default();
+    log.charger.push(0., crate::log::Charger::Generic);
+    let plugged = super::model::Drive::from_log(log);
+    scene.draw(&Frame::live(&plugged, 0.), &plugged, 0.);
+    scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 360.);
 }
 
 /// The tiles that the controller fetches besides the free map and photos.
@@ -267,6 +272,22 @@ mod tests {
         assert!(ready.compiled.len() > 40, "{:?}", ready.compiled);
         assert_eq!(scene.renderer().never_drawn(&ready), [""; 0]);
         scene.set_scenery(Box::new(Town::default()));
+
+        // Plugging in leaves the studio and animates even at a fixed
+        // observation time. Unplugging restores the original Park view.
+        let mut log = Log::default();
+        log.charger.push(0., crate::log::Charger::Supercharger);
+        log.charger.push(1., crate::log::Charger::Wall);
+        log.charger.push(2., crate::log::Charger::Disconnected);
+        let drive = super::super::model::Drive::from_log(log);
+        let draw = |scene: &mut Scene, time, now| {
+            scene.draw(&Frame::live(&drive, time), &drive, now);
+            assert_eq!(scene.renderer().parked.is_some(), time >= 2.);
+            scene.renderer().shown().map(<[_]>::to_vec).collect::<Vec<_>>()
+        };
+        assert_ne!(draw(&mut scene, 0., 400.), draw(&mut scene, 0., 500.));
+        draw(&mut scene, 1., 600.);
+        draw(&mut scene, 2., 1000.);
 
         // Half a minute of the demo, in every look the controller can ask for,
         // then up a hill on the map: switching looks starts it over.

@@ -347,6 +347,7 @@ pub struct CameraRig {
     /// Visible share of the surface width, centred (1 = all of it). QtCar
     /// keeps the AP surface full width and crops it when the pane collapses.
     crop: f32,
+    charging: bool,
     /// How far live Follow has eased into the park view (0…1).
     park: ParkView,
     /// How far it pulls out for a junction, less what the user's zoom does.
@@ -384,6 +385,7 @@ impl CameraRig {
             overview: None,
             live_aspect: None,
             crop: 1.,
+            charging: false,
             park: ParkView::default(),
             junction: JunctionView::default(),
             glide: 0.,
@@ -395,6 +397,8 @@ impl CameraRig {
     pub fn view(&self) -> View {
         self.view
     }
+
+    pub fn charging(&self) -> bool { self.charging }
 
     pub fn exploring(&self) -> bool {
         self.orbit.framing == Framing::Explore
@@ -604,7 +608,27 @@ impl CameraRig {
         self.orbit = next;
     }
 
+    /// Reframe on connection changes only, so drags and zoom survive a refresh.
+    pub fn frame_charger(&mut self, connected: bool) {
+        if self.charging != connected {
+            self.charging = connected;
+            if let Some(full) = self.live_aspect.filter(|_| self.view == View::Orbit) {
+                self.orbit = self.park_preset(full);
+                self.lag = Lag::default();
+            }
+        }
+    }
+
     fn park_preset(&self, full: f32) -> Orbit {
+        if self.charging {
+            let (aspect, zoom) = self.cropped(full);
+            let target = Vec3::new(-0.35, 0.65, 0.35);
+            let distance = (4.4 / Lens::half_width(aspect)).max(8.);
+            let eye = target + Vec3::new(-1., 0.72, 0.86).normalize() * distance;
+            let mut shot = Shot::new(eye.into(), target.into());
+            shot.zoom = zoom;
+            return Orbit::framed(&shot, View::Orbit, full, 1.);
+        }
         // Low front three-quarter view, nose left and trunk right,
         // under QtCar's fixed Park controls. Fit narrow panes too.
         // Preserve horizontal coverage through the portrait FOV transition.

@@ -123,6 +123,15 @@ impl Channel {
     }
 }
 
+/// Wired connection reported by the host, independent of the port door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
+pub enum Charger {
+    Disconnected,
+    Generic,
+    Supercharger,
+    Wall,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     pub(crate) blocks: super::block::Index,
@@ -143,6 +152,7 @@ pub struct Log {
     pub brakes: Stream<bool>,
     /// Source `;state=` tag: `Scene.state` openings bits (park bit 7 clear).
     pub openings: Held<u16>,
+    pub charger: Held<Charger>,
     /// Type 1 field 11 poses chained across frame resets.
     pub poses: Vec<LocalPose>,
     /// Change-only: type 1 field 5 (FSD engaged), type 31 field 0
@@ -324,7 +334,7 @@ impl Log {
             ("furniture", self.furniture.heap()),
             ("notices", self.notices.heap() + self.notices.iter().map(|(_, s)| s.capacity()).sum::<usize>()),
             ("motion", self.motion.heap()),
-            ("brakes", self.brakes.heap() + self.openings.heap()),
+            ("brakes", self.brakes.heap() + self.openings.heap() + self.charger.heap()),
             ("poses", cap(&self.poses)),
             ("autopilot", self.engaged.heap() + self.interventions.heap() + self.available.heap() + self.gears.heap()),
             ("tracks", self.tracks.heap()),
@@ -357,6 +367,7 @@ impl Log {
         self.motion.shrink();
         self.brakes.shrink();
         self.openings.shrink();
+        self.charger.shrink();
         self.poses.shrink_to_fit();
         self.engaged.shrink();
         self.interventions.shrink();

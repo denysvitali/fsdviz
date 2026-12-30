@@ -141,6 +141,27 @@ fn camera_presets() {
 }
 
 #[test]
+fn connection_frames_the_port_once_and_unplugging_restores_park() {
+    for aspect in [0.55, 1., 1.75] {
+        let mut rig = CameraRig::new(View::Orbit, aspect);
+        rig.frame_live(aspect);
+        let studio = rig.eye();
+        rig.frame_charger(true);
+        assert!(rig.eye().x < 0. && rig.eye().z > 0.);
+        for point in [Vec3::new(-2.4, 1.9, 0.9), Vec3::new(-0.9, 0.8, 1.9)] {
+            let clip = rig.view_projection().project_point3(point);
+            assert!(clip.x.abs() < 1. && clip.y.abs() < 1.);
+        }
+        rig.jump(|o| o.rotate(100., 20., 1100.));
+        let moved = rig.eye();
+        rig.frame_charger(true);
+        assert_eq!(rig.eye(), moved);
+        rig.frame_charger(false);
+        assert_eq!(rig.eye(), studio);
+    }
+}
+
+#[test]
 fn park_frames_the_car_under_the_controls_and_keeps_drag_across_scaling() {
     let aspect = 1920. / 1100.;
     let mut rig = CameraRig::new(View::Orbit, aspect);

@@ -106,6 +106,12 @@ impl Rig {
         Some(FIRST_PANEL + index)
     }
 
+    /// Centre of the socket just behind the flap hinge, in driving coordinates.
+    pub fn charge_port(&self) -> Option<Vec3> {
+        let hinge = self.panels[6].as_ref()?.pivot;
+        (hinge.x < -0.5 && hinge.z > 1.).then(|| hinge + Vec3::new(0., 0.012, self.body_z() + 0.08))
+    }
+
     pub fn articulate(&mut self, joints: &mut [Mat4; JOINTS], state: u16, now: f64) {
         let step = self.last_ms.replace(now).map_or(1., |t| ((now - t) / 360.).clamp(0., 1.) as f32);
         for (i, panel) in self.panels.iter_mut().enumerate() {

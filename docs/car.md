@@ -66,6 +66,7 @@ Change these together with the controller. Cars run any release of their contrac
 
 - `start()` loads the viewer and resolves to `mount(element, options)`. Pass `firmware: true` for the car's models, `{ name, follow }` for a recording, and `apiBase` and `token` for the API.
 - `LiveScene` draws the live feed. `set_night(night)` and `set_background("map" | "hybrid" | "satellite")` switch its look while it runs. It starts in `satellite`. `set_terrain(true)` lets the road climb ([Hillsides](scenery.md#hillsides)), once the CSP allows `https://tiles.mapterhorn.com`. Optional.
+- Both live renderers read the optional [charger tag](format.md#source-tokens) on incoming FSD records. In Park, send the connected kind to show the cable and surroundings, and `off` on unplug. The pedestal location and pulse speed are illustrative. Scenery requires a pose and map coverage.
 - `globalThis.__FSDVIZ_MODEL__(name)` returns a model as an `ArrayBuffer`: `Model3`, `ModelY`, `Highland`, `Juniper`, and `walking_ped`. Other road users come with the bundle.
 - `globalThis.__FSDVIZ_USB__` lists TeslaCam events for Time Machine. Optional.
 - `globalThis.__FSDVIZ_GOOGLE_KEY__` is a Map Tiles API key. Set it before `start()`. Optional.

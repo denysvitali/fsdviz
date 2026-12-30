@@ -36,6 +36,7 @@
 - Bits 0–3 — LF, RF, LR, RR doors.
 - Bits 4–6 — hood, liftgate, charge port. Bit 7 stays clear. APE supplies gear.
 - High byte — liftgate travel (1–255). Zero means binary pose.
+- `;charger=generic|supercharger|wall|off` — physical cable connection. Send on changes and refresh every second. Expires after 2.5 s. Opening the flap alone does not imply a connection.
 - `;omit=N` — the recorder left out N parking slices since the last such tag. The viewer does not count them as missing sequence IDs.
 
 [Signals](signals.md) · [Map service](map-service.md) · [Viewer](viewer.md)
