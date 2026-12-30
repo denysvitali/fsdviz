@@ -1,6 +1,6 @@
-// The page around the map explorer (crates/map-explorer, docs/maps.md).
+// The page around the map explorer (explorer/, from denysvitali/many-town).
 // `?explore` is for everyone, `?inspect` the same with the map's innards.
-import type { Explorer } from "../../crates/map-explorer/pkg/map_explorer";
+import type { Explorer } from "../../explorer/pkg/map_explorer";
 import { Gesture, type Point } from "./gesture";
 import { storeUrl } from "./store";
 import leaves from "../../assets/landscape/leaves.webp?url";
@@ -13,8 +13,8 @@ import shops from "../../assets/landscape/shops.webp?url";
 import sky from "../../assets/landscape/hills.webp?url";
 import "./explore.css";
 
-type Bindings = typeof import("../../crates/map-explorer/pkg/map_explorer");
-/** In the order of PICTURES in crates/map-render. */
+type Bindings = typeof import("../../explorer/pkg/map_explorer");
+/** In the order of PICTURES in many-town's map-render. */
 const pictures = Promise.all([leaves, bark, ground, rooms, turf, sky, relief, shops].map(async (url) => {
   const r = await fetch(url);
   if (!r.ok) throw Error(`${url}: ${r.status}`);
@@ -431,12 +431,12 @@ addEventListener("focus", wake);
 setInterval(() => /^(absent|unavailable)$/.test(explorer?.status().state) && wake(), 2000);
 // A crash in WebAssembly reaches no promise.
 addEventListener("error", (e) => explorer || say(`The map can't be shown: ${e.message}`, true));
-if (inspecting) bindings = (await import("../../crates/map-explorer/pkg/inspector/map_explorer")) as unknown as Bindings;
-else bindings = await import("../../crates/map-explorer/pkg/map_explorer");
+if (inspecting) bindings = (await import("../../explorer/pkg/inspector/map_explorer")) as unknown as Bindings;
+else bindings = await import("../../explorer/pkg/map_explorer");
 await bindings.default(
   inspecting
-    ? { module_or_path: (await import("../../crates/map-explorer/pkg/inspector/map_explorer_bg.wasm?url")).default }
-    : { module_or_path: (await import("../../crates/map-explorer/pkg/map_explorer_bg.wasm?url")).default },
+    ? { module_or_path: (await import("../../explorer/pkg/inspector/map_explorer_bg.wasm?url")).default }
+    : { module_or_path: (await import("../../explorer/pkg/map_explorer_bg.wasm?url")).default },
 );
 try {
   await open(location.hash);

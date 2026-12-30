@@ -1,0 +1,21 @@
+[package]
+name = "fsdviz-explorer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+description = "WebAssembly bindings around many-town's map-explorer for ?explore and ?inspect"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+inspector = ["many-town-explorer/inspector"]
+
+[dependencies]
+many-town-explorer = { package = "map-explorer", git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88" }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 4

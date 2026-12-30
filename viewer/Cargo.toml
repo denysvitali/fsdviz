@@ -25,10 +25,10 @@ earcut = "0.4"
 image-webp = { version = "0.2", default-features = false }
 
 # The map (render/world.rs, scenery/regional/maps.rs). Reads and draws only:
-# neither GIS nor C.
-map-format = { path = "../crates/map-format" }
-map-render = { path = "../crates/map-render" }
-map-runtime = { path = "../crates/map-runtime" }
+# neither GIS nor C. Built and published by denysvitali/many-town.
+map-format = { git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88" }
+map-render = { git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88" }
+map-runtime = { git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88" }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -82,8 +82,8 @@ leptos = { version = "0.8", features = ["csr"] }
 console_error_panic_hook = "0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-map-format = { path = "../crates/map-format", features = ["write"] }
-map-runtime = { path = "../crates/map-runtime", features = ["fixture"] }
+map-format = { git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88", features = ["write"] }
+map-runtime = { git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88", features = ["fixture"] }
 # A device that checks every call and draws nothing.
 wgpu = { version = "31", default-features = false, features = ["std", "noop"] }
 

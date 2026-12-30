@@ -1,7 +1,7 @@
 // Unpacks map tiles away from the thread that draws. Always the plain build:
 // the inspector's tiles are the same.
-import start, { decode } from "../../crates/map-explorer/pkg/map_explorer";
-import module_or_path from "../../crates/map-explorer/pkg/map_explorer_bg.wasm?url";
+import start, { decode } from "../../explorer/pkg/map_explorer";
+import module_or_path from "../../explorer/pkg/map_explorer_bg.wasm?url";
 
 const ready = start({ module_or_path });
 // An error event tells the page to do without. A rejection would not reach it.

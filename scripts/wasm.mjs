@@ -64,12 +64,12 @@ function compile(name, args) {
   return wasm;
 }
 
-/** The map explorer, and with more code its inspector (docs/maps.md). */
+/** The map explorer, and with more code its inspector (from denysvitali/many-town). */
 function explorer() {
   for (const [out, features] of [["pkg", []], ["pkg/inspector", ["--features", "inspector"]]]) {
-    const dir = join("crates/map-explorer", out);
-    const wasm = compile("map_explorer", ["-p", "map-explorer", ...features]);
-    run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-dir", dir, wasm);
+    const dir = join("explorer", out);
+    const wasm = compile("fsdviz_explorer", ["--manifest-path", "explorer/Cargo.toml", ...features]);
+    run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-name", "map_explorer", "--out-dir", dir, wasm);
     const binary = join(dir, "map_explorer_bg.wasm");
     run("wasm-opt", "-O3", "--all-features", binary, "-o", binary);
   }

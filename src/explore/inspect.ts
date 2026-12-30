@@ -1,5 +1,5 @@
 // The Map Inspector's panel. Only loaded for `?inspect`.
-import type { Explorer } from "../../crates/map-explorer/pkg/inspector/map_explorer";
+import type { Explorer } from "../../explorer/pkg/inspector/map_explorer";
 
 const LAYERS = { borders: "Tile borders and ids", roads: "Road centre lines", evidence: "Evidence of paint, buildings, crossings", notes: "Compiler notes", wireframe: "Wireframe" };
 const COLOURS = ["Map", "Level of detail", "Materials", "Normals"];
