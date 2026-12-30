@@ -233,7 +233,8 @@ impl Renderer {
             fov: self.camera.lens().fov_y(),
             size: [self.draw_size.0, self.draw_size.1],
             ground: self.lift.grade.at(glam::Vec2::new(eye.x, eye.z)),
-            focus: self.camera.subject().map(|at| (at, 2.6)),
+            // The charging shot includes the post and cable behind the rear bumper.
+            focus: self.camera.subject().map(|at| (at, if self.camera.charging() { 5.8 } else { 2.6 })),
             climb: self.world.as_ref().map_or(0., |w| self.lift.grade.at(glam::Vec2::new(w.path.x, w.path.y))),
         };
         let Some(world) = &mut self.world else { return };

@@ -13,16 +13,16 @@ pub(super) struct Charging {
 
 // Stand behind the rear bumper, clear of the adjacent lane and doors.
 // Local X follows the face, Z points out from it towards the road.
-const POST: Vec3 = Vec3::new(-0.24, 0., 1.68);
+const POST: Vec3 = Vec3::new(-0.24, 0., 1.43);
 const HANDLE: Vec3 = Vec3::new(-0.24, 0.67, 0.);
 
 fn stand() -> Mat4 {
-    Mat4::from_translation(POST) * Mat4::from_rotation_y(-0.98)
+    Mat4::from_translation(POST) * Mat4::from_rotation_y(-0.32)
 }
 
 fn cable(kind: Charger, t: f32) -> Vec3 {
     let start = stand().transform_point3(if kind == Charger::Supercharger {
-        Vec3::new(-0.405, 1.84, 0.)
+        Vec3::new(-0.39, 1.84, 0.)
     } else {
         Vec3::new(-0.27, 1., 0.)
     });
@@ -44,22 +44,26 @@ fn cable(kind: Charger, t: f32) -> Vec3 {
 fn v4(body: &mut Mesh, lights: &mut Mesh) {
     let frame = stand();
     let black = hex(0x111317);
-    body.box_at(frame * Mat4::from_translation(Vec3::Y * 1.01), Vec3::new(0.675, 2.02, 0.168), black, 0.022);
+    body.box_at(frame * Mat4::from_translation(Vec3::Y * 1.035), Vec3::new(0.632, 1.97, 0.205), black, 0.022);
     for yaw in [0., std::f32::consts::PI] {
         let face = frame * Mat4::from_rotation_y(yaw);
         let mut rings = Vec::new();
         for i in 0..=12 {
             let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_2 / 12.).sin_cos();
-            rings.push([0.54 - 0.37 * cos, 0., 0.119, 0.37 * sin.max(0.01), 0.061 - 0.015 * cos]);
+            rings.push([0.51 - 0.334 * cos, 0., 0.126, 0.334 * sin.max(0.01), 0.044 - 0.006 * cos]);
         }
         rings.extend([
-            [0.59, 0., 0.119, 0.37, 0.061],
-            [1.98, 0., 0.119, 0.37, 0.061],
-            [2.008, 0., 0.119, 0.362, 0.058],
-            [2.024, 0., 0.119, 0.332, 0.054],
-            [2.032, 0., 0.119, 0.24, 0.04],
+            [0.56, 0., 0.126, 0.334, 0.044],
+            [1.985, 0., 0.126, 0.334, 0.044],
+            [2.002, 0., 0.126, 0.33, 0.044],
+            [2.018, 0., 0.126, 0.265, 0.044],
+            [2.03, 0., 0.126, 0.16, 0.044],
+            [2.035, 0., 0.126, 0.04, 0.044],
         ]);
-        body.loft(face, &rings, 0.83, 56, hex(0xd2d6db));
+        // The dark gasket follows the same curved edge as the cover.
+        body.loft(face * Mat4::from_translation(-Vec3::Z * 0.024),
+            &rings, 0.44, 48, black);
+        body.loft(face, &rings, 0.44, 48, hex(0xc6cdd3));
         // Small spaced lettering, drawn from strokes in the panel plane.
         for (i, strokes) in [
             &[[0, 0, 4, 0], [2, 0, 2, 5]][..],
@@ -68,9 +72,9 @@ fn v4(body: &mut Mesh, lights: &mut Mesh) {
             &[[0, 0, 0, 5], [0, 5, 4, 5]],
             &[[0, 5, 2, 0], [2, 0, 4, 5], [1, 3, 3, 3]],
         ].iter().enumerate() {
-            let point = |x, y| face.transform_point3(Vec3::new((i as f32 - 2.) * 0.093 + (x as f32 - 2.) * 0.013, 1.76 - y as f32 * 0.012, 0.183));
+            let point = |x, y| face.transform_point3(Vec3::new((i as f32 - 2.) * 0.082 + (x as f32 - 2.) * 0.011, 1.705 - y as f32 * 0.011, 0.171));
             for &[x, y, u, v] in *strokes {
-                lights.limb(point(x, y), point(u, v), 0.007, hex(0xc51b29));
+                lights.limb(point(x, y), point(u, v), 0.006, hex(0xbb202b));
             }
         }
     }
@@ -78,17 +82,26 @@ fn v4(body: &mut Mesh, lights: &mut Mesh) {
     body.limb(frame.transform_point3(Vec3::new(-0.30, 1.84, 0.)), exit, 0.031, black);
     body.taper(exit + Vec3::Y * 0.036, exit - Vec3::Y * 0.104, [0.035, 0.025], black);
     let side = |x, y| frame * Mat4::from_translation(Vec3::new(x, y, 0.));
-    body.box_at(side(-0.34, 1.09), Vec3::new(0.014, 0.26, 0.126), Ink::Gloss(0x272c31), 0.006);
-    body.box_at(side(-0.351, 1.15), Vec3::new(0.025, 0.115, 0.09), black, 0.012);
-    lights.box_at(side(-0.349, 1.025), Vec3::new(0.005, 0.079, 0.081), hex(0x9eafbc), 0.);
-    // Recessed side rails and the base plate sit behind the curved skins.
+    // Payment terminal, inset glass and reader on the cable side.
+    body.box_at(side(-0.321, 1.105), Vec3::new(0.028, 0.305, 0.146), hex(0x30343a), 0.012);
+    body.box_at(side(-0.337, 1.16), Vec3::new(0.012, 0.142, 0.119), Ink::Gloss(0x101921), 0.005);
+    body.box_at(side(-0.337, 1.01), Vec3::new(0.012, 0.085, 0.092), hex(0x111419), 0.005);
+    lights.box_at(side(-0.344, 1.205), Vec3::new(0.002, 0.007, 0.07), hex(0xbed8e7), 0.);
     for sign in [-1., 1.] {
-        for z in [-0.073, 0.073] {
-            body.box_at(side(sign * 0.342, 1.) * Mat4::from_translation(Vec3::Z * z),
-                Vec3::new(0.019, 1.98, 0.02), Ink::Gloss(0x30343a), 0.006);
+        for z in [-0.087, 0.087] {
+            body.box_at(side(sign * 0.317, 1.04) * Mat4::from_translation(Vec3::Z * z),
+                Vec3::new(0.013, 1.94, 0.022), Ink::Gloss(0x30343a), 0.006);
         }
     }
-    body.box_at(side(0., 0.03), Vec3::new(0.726, 0.06, 0.24), black, 0.012);
+    // Bolted mounting plate sits on a chamfered precast pad.
+    body.box_at(side(0., 0.025), Vec3::new(0.95, 0.1, 0.59), hex(0x979998), 0.021);
+    body.box_at(side(0., 0.09), Vec3::new(0.746, 0.034, 0.325), black, 0.009);
+    for x in [-0.346, 0.346] {
+        for z in [-0.126, 0.126] {
+            body.cylinder(side(x, 0.114) * Mat4::from_translation(Vec3::Z * z),
+                [0.014; 2], 0.018, 6, Ink::Metal(0x92989e), true);
+        }
+    }
 }
 
 fn pedestal(kind: Charger, body: &mut Mesh, lights: &mut Mesh) {
@@ -194,7 +207,7 @@ impl Charging {
         let shade = |at: Vec3, w, d| Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(w, 1., d)));
         let foot = port + POST + Vec3::Y * 0.026;
         set_instances(r, ids[3], &[
-            shade(foot, 0.66, 1.04), shade(foot, 0.95, 1.32),
+            shade(foot, 1.19, 0.94), shade(foot, 1.6, 1.22),
             shade(foot + Vec3::Z * 0.22, 0.81, 1.25),
             shade(port + Vec3::new(-0.55, 0.026, 0.5), 0.28, 0.94),
         ]);

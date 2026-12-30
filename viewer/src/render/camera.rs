@@ -622,10 +622,11 @@ impl CameraRig {
     fn park_preset(&self, full: f32) -> Orbit {
         if self.charging {
             let (aspect, zoom) = self.cropped(full);
-            let target = Vec3::new(-0.35, 0.84, 0.78);
+            let target = Vec3::new(-0.35, 0.82, 0.62);
             let distance = (3.94 / Lens::half_width(aspect)).max(5.65) * 1.52;
-            let eye = target + Vec3::new(-1., 0.335, 0.49).normalize() * distance;
+            let eye = target + Vec3::new(-1., 0.47, 0.53).normalize() * distance;
             let mut shot = Shot::new(eye.into(), target.into());
+            shot.focus = target;
             shot.zoom = 1.52 * zoom;
             return Orbit { framing: Framing::Park, ..Orbit::framed(&shot, View::Orbit, full, 1.) };
         }
