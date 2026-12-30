@@ -5,6 +5,14 @@ use std::fmt::Write;
 use std::{env, fs, path::PathBuf};
 
 fn main() {
+    // Only the first ten seconds of the synthetic demo are needed for
+    // dashboard previews. Keep the remaining blocks out of the car bundle.
+    let demo = "../public/examples/zurich.fsdv2";
+    println!("cargo:rerun-if-changed={demo}");
+    let bytes = fs::read(demo).unwrap();
+    let stored = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("preview.fsdv2"), &bytes[..20 + stored]).unwrap();
+
     let dir = PathBuf::from("../public/streets");
     let catalog = dir.join("index.json");
     println!("cargo:rerun-if-changed={}", catalog.display());

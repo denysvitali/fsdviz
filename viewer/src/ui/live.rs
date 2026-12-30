@@ -2,6 +2,8 @@
 use super::model::Drive;
 use crate::log::frame::Framer;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(super) mod preview;
 mod clock;
 pub(super) use clock::Clock;
 

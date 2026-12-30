@@ -4,15 +4,20 @@ use super::RecordFile;
 use crate::{
     analysis::ride::driving,
     render::camera::View,
-    ui::{layers::{DisplayMode, Layer, Layers}, live::{Clock, Window}, scene::{Frame, Scene}},
+    ui::{layers::{DisplayMode, Layer, Layers}, live::{preview::Preview, Clock, Window}, scene::{Frame, Scene}},
 };
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
+enum Source {
+    Live(Box<Window>),
+    Preview(Box<Preview>),
+}
+
 #[wasm_bindgen]
 pub struct LiveScene {
     scene: Scene,
-    live: Window,
+    source: Source,
     clock: Clock,
     layers: Layers,
 }
@@ -38,14 +43,37 @@ impl LiveScene {
         scene.set_live_model(model, finish, plate).await?;
         Ok(Self {
             scene,
-            live: Window::default(),
+            source: Source::Live(Box::default()),
             clock,
             layers: Layers::default(),
         })
     }
 
     pub fn set_state(&mut self, state: u16) {
+        if matches!(self.source, Source::Live(_)) {
+            self.scene.set_car_state(state, &mut self.clock);
+        }
+    }
+
+    /// Switch the dashboard alone to a synthetic frame. Returning to live
+    /// starts a fresh stream, so an interrupted record cannot cross over.
+    pub fn set_preview(&mut self, name: &str) -> Result<(), JsValue> {
+        let (state, zoom) = if name == "live" {
+            self.source = Source::Live(Box::default());
+            self.clock = Clock::new(self.scene.quality());
+            (0, 1.)
+        } else {
+            let p = Preview::new(name)?;
+            let view = (p.state, if p.explore { 2. } else { 1. });
+            self.clock = Clock::for_replay(self.scene.quality());
+            self.clock.receive(p.time, 0.);
+            self.source = Source::Preview(Box::new(p));
+            view
+        };
+        self.scene.reset_history();
         self.scene.set_car_state(state, &mut self.clock);
+        self.scene.live_camera(self.clock.parked, (0., 0.), zoom, true);
+        Ok(())
     }
 
     /// Switches between the day and night look, which shows on the next draw.
@@ -75,9 +103,10 @@ impl LiveScene {
     }
 
     pub fn push(&mut self, bytes: &[u8], now: f64) -> Result<bool, JsValue> {
-        let updated = self.live.push(bytes)?;
+        let Source::Live(live) = &mut self.source else { return Ok(false) };
+        let updated = live.push(bytes)?;
         if updated {
-            self.clock.receive(self.live.drive.log().duration, now);
+            self.clock.receive(live.drive.log().duration, now);
         }
         Ok(updated)
     }
@@ -85,7 +114,20 @@ impl LiveScene {
     /// Request another animation callback only while a fresh observation
     /// is pending or the car camera is held or easing back.
     pub fn draw(&mut self, now: f64) -> bool {
-        let moving = { let log = self.live.drive.log(); driving(&log, log.duration) };
+        let (drive, moving) = match &mut self.source {
+            Source::Live(live) => {
+                if live.take_rollover() {
+                    self.scene.reset_history();
+                }
+                let log = live.drive.log();
+                (&live.drive, driving(&log, log.duration))
+            }
+            Source::Preview(p) => {
+                // The host also wakes us at low frequency for late map tiles.
+                self.clock.redraw();
+                (&p.drive, false)
+            }
+        };
         let camera = self.scene.step_input(now, moving);
         if camera {
             self.clock.redraw();
@@ -93,10 +135,7 @@ impl LiveScene {
         let Some(time) = self.clock.callback(now) else {
             return true;
         };
-        if self.live.take_rollover() {
-            self.scene.reset_history();
-        }
-        self.scene.draw_live(&Frame { layers: self.layers, ..Frame::live(&self.live.drive, time) }, &self.live.drive, now, &mut self.clock);
+        self.scene.draw_live(&Frame { layers: self.layers, ..Frame::live(drive, time) }, drive, now, &mut self.clock);
         self.clock.pending() || camera
     }
 }
