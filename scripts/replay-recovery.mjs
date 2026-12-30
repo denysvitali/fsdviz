@@ -4,14 +4,27 @@
 //   node scripts/replay-recovery.mjs http://localhost:4173/ drive.fsdv2 [--auto]
 //
 // WebGPU, or WebGL2 with --auto (replay-frames.mjs).
-import { openReplay, options, seek } from "./replay-page.mjs";
+import { openReplay, options, prepareFrame, seek } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
 const [url, recording] = args.filter((a) => !a.startsWith("--"));
 if (!url || !recording) throw Error("Expected http://localhost:4173/ recording.fsdv2 [--auto]");
-const { browser, page, scene, check, forgive } = await openReplay(url, recording, options(args));
+const view = options(args);
+const replay = await openReplay(url, recording, view);
+const { browser, page, scene, check, forgive } = replay;
+
+async function checkPicture() {
+  // One flat colour compresses to almost nothing.
+  const picture = (await scene.screenshot()).length;
+  check();
+  if (picture < 100_000) throw Error(`The scene stayed blank (${picture} bytes)`);
+}
+
 try {
-  await seek(page, 30);
+  if (view.auto) {
+    await prepareFrame(replay, 30, view);
+    await checkPicture();
+  } else await seek(page, 30);
   await page.locator(".rp-play").evaluate((b) => b.click());
   const plays = (from) => page.waitForFunction((t) => Number(document.querySelector('[aria-label="Replay time"]').value) > t, from, { timeout: 60000 });
   await plays(30.2);
@@ -27,9 +40,7 @@ try {
   if (at < 30.2) throw Error(`Playback went back to ${at}s`);
   await plays(at + 0.5);
   check();
-  // One flat colour compresses to almost nothing.
-  const picture = (await scene.screenshot()).length;
-  if (picture < 100_000) throw Error(`The scene stayed blank (${picture} bytes)`);
+  await checkPicture();
   console.log(`Recovered from a GPU crash at ${at.toFixed(1)}s`);
 } finally {
   await browser.close();

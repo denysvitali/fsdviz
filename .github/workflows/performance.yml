@@ -7,7 +7,16 @@ on:
     branches: [main]
     paths: &paths
       - viewer/**
+      - "!viewer/examples/**"
+      - "!viewer/**/tests.rs"
+      - "!viewer/**/tests/**"
+      - "!viewer/src/ui/scene/rehearsal.rs"
+      - "!viewer/src/ui/scene/rehearsal/**"
+      - .cargo/**
       - src/**
+      - "!src/**/*.test.ts"
+      - "!src/explore/**"
+      - "!src/car.ts"
       - assets/**
       - public/**
       - index.html
@@ -16,6 +25,7 @@ on:
       - vite.config.ts
       - mise.toml
       - scripts/benchmark-*.mjs
+      - scripts/replay-page.mjs
       - scripts/wasm.mjs
       - .github/workflows/performance.yml
   pull_request:
@@ -107,7 +117,9 @@ jobs:
       - if: steps.built.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: viewer
+          workspaces: |
+            viewer
+            explorer
           shared-key: performance
       - if: steps.built.outputs.cache-hit != 'true'
         # Historical comparison commits still have the npm lockfile.

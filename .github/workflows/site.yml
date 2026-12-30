@@ -16,23 +16,63 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  sources:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      site: ${{ steps.scope.outputs.site }}
+      explore: ${{ steps.scope.outputs.explore }}
+      replay: ${{ steps.scope.outputs.replay }}
+      tools: ${{ steps.scope.outputs.tools }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: node scripts/check-private.mjs
+      - id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the actual PR merge or push range. Run everything on tags,
+          # manual runs and pushes whose base isn't in the shallow checkout.
+          replay=true explore=true tools=true
+          if [[ "$GITHUB_REF" != refs/tags/* && -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/changes"
+            replay=false explore=false tools=false
+            while IFS= read -r -d '' file; do
+              case "$file" in
+                docs/*|AGENTS.md|CLAUDE.md|README.md|TODO.md) continue ;;
+                scripts/surfaces/*|scripts/streetview*.go) tools=true; continue ;;
+                .github/*|mise.toml|package.json|public/*|assets/*) tools=true ;;
+              esac
+              # Both pages use the viewer's pinned textures. Only replay
+              # uses its Rust sources. Test both for shared or unknown inputs.
+              case "$file" in
+                explorer/*|src/explore/*|scripts/check-explore.mjs) explore=true ;;
+                viewer/src/*|viewer/examples/*|viewer/testdata/*|src/replay.*|src/car.ts) replay=true ;;
+                *) replay=true explore=true ;;
+              esac
+            done < "$RUNNER_TEMP/changes"
+          fi
+          site=false
+          if $replay || $explore; then site=true; fi
+          printf 'site=%s\nreplay=%s\nexplore=%s\ntools=%s\n' "$site" "$replay" "$explore" "$tools" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: sources
+    if: needs.sources.outputs.site == 'true'
     concurrency:
       group: site-build-${{ github.ref }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - &mise
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-      - name: No keys, private recordings or foreign models in the sources
-        run: pnpm run check:private
-      - &rust-cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             viewer
@@ -51,9 +91,11 @@ jobs:
           path: dist
 
   deploy:
-    if: github.ref == 'refs/heads/main'
-    # The tests add about three minutes. `browser` would add nine.
-    needs: [build, test, tools]
+    needs: [sources, build, test, tools]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.build.result == 'success' && needs.test.result == 'success' &&
+      (needs.sources.outputs.tools == 'false' || needs.tools.result == 'success')
     # Let an active publish finish while the next revision builds.
     concurrency: site-pages
     runs-on: ubuntu-24.04
@@ -69,7 +111,8 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   browser:
-    needs: build
+    needs: [sources, build]
+    if: needs.sources.outputs.replay == 'true'
     concurrency:
       group: site-browser-${{ github.ref }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -77,35 +120,89 @@ jobs:
     timeout-minutes: 30
     steps:
       - *checkout
-      - *mise
-      - *rust-cache
+      - &node
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: node pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: github-pages
           path: ${{ runner.temp }}
       - run: mkdir dist && tar -xf "$RUNNER_TEMP/artifact.tar" -C dist
-      - name: Open the demo in a browser
+      - name: Start the preview server
         run: |
-          pnpm exec playwright install --with-deps chromium-headless-shell ffmpeg
+          pnpm exec playwright install --with-deps chromium-headless-shell
           pnpm run preview --port 4173 --strictPort &
           curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
-          node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --auto --scale=1 30
       # Runners have no GPU: this times the page's own work per frame, not drawing.
       - name: Keep up with 60 fps in 500 MB
         run: node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 30 12 --min-fps=60 --max-mb=500
-      - name: Survive a GPU crash
+      - name: Render a paused replay and survive a GPU crash
         run: |
           node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2
           node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2 --auto
+
+  # Capture builds its own offline bindings and never reads the Pages artifact.
+  capture:
+    needs: sources
+    if: needs.sources.outputs.replay == 'true'
+    concurrency:
+      group: site-capture-${{ github.ref }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *mise
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: viewer
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm exec playwright install --with-deps chromium-headless-shell ffmpeg
       - name: Capture the live pane from a local file
         run: |
           out="$RUNNER_TEMP/capture"
           pnpm run capture public/examples/zurich.fsdv2 --offline --size 360x544 --at 30,30.25 --video 30:30.5 --fps 4 --out "$out"
           for file in frame-30.png frame-30.25.png clip.webm sheet.jpg index.html; do test -s "$out/$file"; done
 
+  # Generate one town while the site builds. All browsers see the same tiles.
+  fixture:
+    needs: sources
+    if: needs.sources.outputs.explore == 'true'
+    concurrency:
+      group: site-fixture-${{ github.ref }}
+      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - id: map-rev
+        run: echo "rev=$(grep -oP 'rev = "\K[0-9a-f]{40}' explorer/Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: denysvitali/many-town
+          ref: ${{ steps.map-rev.outputs.rev }}
+          path: many-town
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: many-town
+          shared-key: map-fixture
+      - run: cargo run --locked --release -p map-builder -- fixture --cache "$RUNNER_TEMP/town"
+        working-directory: many-town
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: town
+          path: ${{ runner.temp }}/town/maps
+          if-no-files-found: error
+          retention-days: 1
+
   explore:
-    needs: build
+    needs: [build, fixture]
     concurrency:
       group: site-explore-${{ github.ref }}-${{ matrix.part }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -118,18 +215,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
-      - id: map-rev
-        run: echo "rev=$(grep -oP 'rev = "\K[0-9a-f]{40}' explorer/Cargo.toml)" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          repository: denysvitali/many-town
-          ref: ${{ steps.map-rev.outputs.rev }}
-          path: many-town
-          persist-credentials: false
-      - *mise
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: many-town
+          name: town
+          path: ${{ runner.temp }}/town/maps
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -137,12 +227,12 @@ jobs:
           path: ${{ runner.temp }}
       - run: mkdir dist && tar -xf "$RUNNER_TEMP/artifact.tar" -C dist
       - run: pnpm exec playwright install --with-deps chromium-headless-shell
-      - run: cargo run --locked --release -p map-builder -- fixture --cache "$RUNNER_TEMP/town"
-        working-directory: many-town
       - name: Explore a made-up town, and a site without a map
         run: node scripts/check-explore.mjs "$RUNNER_TEMP/town/maps" --only=${{ matrix.part }}
 
   test:
+    needs: sources
+    if: needs.sources.outputs.site == 'true'
     concurrency:
       group: site-test-${{ github.ref }}-${{ matrix.name }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -168,7 +258,9 @@ jobs:
               cargo clippy --locked --lib --target wasm32-unknown-unknown --features capture -- -D warnings
     steps:
       - *checkout
-      - *mise
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: ${{ matrix.name == 'Test' && 'rust node pnpm' || 'rust' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: viewer
@@ -178,6 +270,8 @@ jobs:
 
   # Not part of the site, but what its maps and comparisons are made with.
   tools:
+    needs: sources
+    if: needs.sources.outputs.tools == 'true'
     concurrency:
       group: site-tools-${{ github.ref }}
       cancel-in-progress: true
