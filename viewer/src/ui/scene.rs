@@ -567,7 +567,7 @@ impl Scene {
             .map_or_else(Default::default, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks, !f.live_edge && !raw));
         let standing = pose.as_ref().filter(|p| !p.gap && f.layers.has(frame::Toggle::Tracks) && !raw && !studio)
             .map(|p| parked.standing(&log, f.time, p, &tracks).collect::<Vec<_>>()).unwrap_or_default();
-        let layers = f.layers;
+        let layers = if connection.is_some() { f.layers.with(super::layers::Layer::ParkAssist, false) } else { f.layers };
         #[cfg(feature = "native")]
         let layers = if f.live_edge && !studio && !raw {
             // Decide once before the road allocates its scan mask. Every
