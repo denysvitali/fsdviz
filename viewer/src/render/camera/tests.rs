@@ -772,6 +772,15 @@ fn explore_only_from_park_and_leave_it_on_reset_or_drive() {
     assert!((rig.target().distance(start) - 180.).abs() < 0.001);
     rig.reset_live();
     assert!(!rig.exploring() && !rig.trailing());
+    rig.frame_charger(true);
+    let connected = rig.eye();
+    rig.jump(|o| o.dolly(2.));
+    assert!(rig.exploring());
+    rig.frame_charger(false);
+    assert!(rig.exploring());
+    rig.frame_charger(true);
+    rig.reset_live();
+    assert_eq!(rig.eye(), connected);
     rig.jump(|o| o.dolly(2.));
     assert!(rig.exploring());
     rig.set_view(View::Follow);

@@ -123,7 +123,7 @@ impl Lens {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Framing {
     Standard,
-    Studio,
+    Park,
     Explore,
 }
 
@@ -612,7 +612,7 @@ impl CameraRig {
     pub fn frame_charger(&mut self, connected: bool) {
         if self.charging != connected {
             self.charging = connected;
-            if let Some(full) = self.live_aspect.filter(|_| self.view == View::Orbit) {
+            if let Some(full) = self.live_aspect.filter(|_| self.view == View::Orbit && !self.exploring()) {
                 self.orbit = self.park_preset(full);
                 self.lag = Lag::default();
             }
@@ -627,7 +627,7 @@ impl CameraRig {
             let eye = target + Vec3::new(-1., 0.72, 0.86).normalize() * distance;
             let mut shot = Shot::new(eye.into(), target.into());
             shot.zoom = zoom;
-            return Orbit::framed(&shot, View::Orbit, full, 1.);
+            return Orbit { framing: Framing::Park, ..Orbit::framed(&shot, View::Orbit, full, 1.) };
         }
         // Low front three-quarter view, nose left and trunk right,
         // under QtCar's fixed Park controls. Fit narrow panes too.
@@ -638,7 +638,7 @@ impl CameraRig {
         let target = Vec3::new(0.18, 0.75, -0.16);
         let mut shot = Shot::new((target + back * distance).into(), target.into());
         shot.zoom = 1.85 * zoom;
-        Orbit { framing: Framing::Studio, ..Orbit::framed(&shot, View::Orbit, full, 1.) }
+        Orbit { framing: Framing::Park, ..Orbit::framed(&shot, View::Orbit, full, 1.) }
     }
 
     /// Angular travel back behind the car, in radians. A drag may have
@@ -711,9 +711,9 @@ impl CameraRig {
         if self.fixed.is_some() { return false; }
         let old = self.trailed();
         input(&mut self.orbit);
-        // A deliberate zoom out of the Park studio opens the local map.
+        // A deliberate zoom out of either Park preset opens the local map.
         // Cut between scenes so the low studio angle never shows the map.
-        if self.orbit.framing == Framing::Studio && self.orbit.scale >= 1.6 {
+        if self.orbit.framing == Framing::Park && self.orbit.scale >= 1.6 {
             let aspect = self.lens().aspect;
             let mut shot = Shot::new([0., 60., 15.], [0., 0., 0.]);
             shot.zoom = self.cropped(aspect).1;
@@ -727,9 +727,9 @@ impl CameraRig {
 
     /// Back to the live framing of the view, in a short glide.
     pub fn reset_live(&mut self) {
-        let (old, caught, park, junction) = (self.trailed(), self.caught, self.park, self.junction);
+        let (old, caught, park, junction, charging) = (self.trailed(), self.caught, self.park, self.junction, self.charging);
         self.set_view(self.view);
-        (self.park, self.junction) = (park, junction);
+        (self.park, self.junction, self.charging) = (park, junction, charging);
         self.frame_live(old.lens.aspect);
         self.caught = caught;
         if old.framing != Framing::Explore {
