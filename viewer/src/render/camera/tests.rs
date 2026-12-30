@@ -148,7 +148,7 @@ fn connection_frames_the_port_once_and_unplugging_restores_park() {
         let studio = rig.eye();
         rig.frame_charger(true);
         assert!(rig.eye().x < 0. && rig.eye().z > 0.);
-        for point in [Vec3::new(-2.4, 1.9, 0.9), Vec3::new(-0.9, 0.8, 1.9)] {
+        for point in [Vec3::new(-1.36, 2.04, 3.98), Vec3::new(-0.9, 0.8, 1.9), Vec3::new(0.91, 0.6, -2.35)] {
             let clip = rig.view_projection().project_point3(point);
             assert!(clip.x.abs() < 1. && clip.y.abs() < 1.);
         }
