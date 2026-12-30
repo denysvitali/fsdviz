@@ -42,18 +42,8 @@ jobs:
       - run: pnpm test
       - run: pnpm run build
         env:
-          VITE_MAPS_URL: ${{ vars.MAPS_URL }}
-      # The current map snapshot from many-town, unless hosted externally.
-      - name: Take the map along
-        if: github.ref == 'refs/heads/main' && vars.MAPS_URL == ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release download maps --repo denysvitali/many-town --pattern site.tar --dir "$RUNNER_TEMP"; then
-            tar -xf "$RUNNER_TEMP/site.tar" -C dist
-          else
-            echo "::warning::No map snapshot published"
-          fi
+          # The latest map, wherever this page is. many.town serves it for any site.
+          VITE_MAPS_URL: https://many.town/maps/
       - name: None in the website either
         run: pnpm run check:private dist
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

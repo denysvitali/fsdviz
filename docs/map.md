@@ -1,6 +1,6 @@
 # The map in the replay and the car
 
-The 3D map is made and published by [many-town](https://github.com/denysvitali/many-town): how is in its [docs/maps.md](https://github.com/denysvitali/many-town/blob/main/docs/maps.md), how a car or a page fetches it in [docs/hosting.md](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md). This repository takes `map-format`, `map-runtime`, `map-render` and `map-explorer` from there at one commit, named in `viewer/Cargo.toml` and `explorer/Cargo.toml`. Raise both together. The site takes the `maps` release along when it deploys.
+The 3D map is made and published by [many-town](https://github.com/denysvitali/many-town): how is in its [docs/maps.md](https://github.com/denysvitali/many-town/blob/main/docs/maps.md), how a car or a page fetches it in [docs/hosting.md](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md). This repository takes `map-format`, `map-runtime`, `map-render` and `map-explorer` from there at one commit, named in `viewer/Cargo.toml` and `explorer/Cargo.toml`. Raise both together. The site reads the tiles from `many.town/maps/` (`VITE_MAPS_URL` in [site.yml](../.github/workflows/site.yml)), so a new map shows without a deploy here.
 
 `?explore` and `?inspect` are many-town's explorer (`explorer/`, `src/explore/`). `pnpm run wasm` builds it and puts the renderer's pictures into `explorer/pictures/`.
 
