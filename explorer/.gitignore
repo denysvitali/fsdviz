@@ -1,3 +1,5 @@
 /target/
 # wasm-bindgen output, built by scripts/wasm.mjs
 /pkg/
+# many-town's pictures, copied by scripts/wasm.mjs
+/pictures/

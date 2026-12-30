@@ -1,0 +1,18 @@
+# The map in the replay and the car
+
+The 3D map is made and published by [many-town](https://github.com/denysvitali/many-town): how is in its [docs/maps.md](https://github.com/denysvitali/many-town/blob/main/docs/maps.md), how a car or a page fetches it in [docs/hosting.md](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md). This repository takes `map-format`, `map-runtime`, `map-render` and `map-explorer` from there at one commit, named in `viewer/Cargo.toml` and `explorer/Cargo.toml`. Raise both together. The site takes the `maps` release along when it deploys.
+
+`?explore` and `?inspect` are many-town's explorer (`explorer/`, `src/explore/`). `pnpm run wasm` builds it and puts the renderer's pictures into `explorer/pictures/`.
+
+[world.rs](../viewer/src/render/world.rs) draws the map in the viewer's own pass, as soon as it has the streets around the car. Then it is the world: painters of the same things (`Painter::scenery`) rest. Outside the map, and in Satellite and Signals only, everything stays as without one: the older layers never read a store.
+
+- **Camera and depth**: the viewer hands over its own matrix and depth ([host.rs](https://github.com/denysvitali/many-town/blob/main/crates/map-render/src/host.rs)). [`GeoFrame`](../viewer/src/analysis/geo.rs) says where the scene lies on the ellipsoid.
+- **Which road, which storey**: [track.rs](../viewer/src/render/world/track.rs) lays the last 330 m driven onto the mapped roads. That tells how far GPS is off with no lane line in sight, and, from the last place with a single surface on, whether the car is on the bridge or below it. A car can't jump. [hills.rs](../viewer/src/ui/scene/rehearsal/hills.rs) has made-up drives of that kind: add one after a mistake.
+- **Ground**: a field of the map's heights around the car, 336 m wide, takes the place of the guessed slope (`Grade` in [lift.rs](../viewer/src/render/lift.rs)). So all that the car reports stands on the map without knowing of it. The map's ground lies 12 cm deeper in the depth buffer, for ribbons and decals to stay in sight.
+- **Light**: the viewer's sun, sky, haze and headlamps, counted against `Light::DAY`, which is warm already. Each side has its own shadow map and looks into the other's. At night the map is as bright as the viewer's own painters (`light` in world.rs). The street lamps are the map's: cars stand in the same picture of their light, and the viewer's own rest. `own_lamps` and `street_lamps` in [common.wgsl](https://github.com/denysvitali/many-town/blob/main/crates/map-render/src/shaders/common.wgsl) and [scene.wgsl](../viewer/src/render/shaders/scene.wgsl) belong together: change both.
+- **The car knows better**: [live.rs](../viewer/src/render/world/live.rs) lays the map's lane lines onto those the car sees. A line it keeps seeing where the map has none is painted, but never in a junction. A mapped one in the middle of its lane goes, and so does whatever stands where the car drove.
+- **In the way**: what hides the car from the camera leaves pixel by pixel, and below something all that is above opens.
+- **Slow devices**: a recording first gets fewer details, then the older layers, and keeps them. The pane has the older layers from the first step of its budget on. Software graphics never show the map.
+- **Memory**: CI allows the page 500 MB. A heavy tile takes several times its size while a worker unpacks it, so the page skips coarse ones that are too large and shows their children.
+
+To measure how well the map lies on the demo's lanes run `lanes_on_the_map` in [rehearsal.rs](../viewer/src/ui/scene/rehearsal.rs).

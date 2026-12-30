@@ -3,14 +3,14 @@
 import type { Explorer } from "../../explorer/pkg/map_explorer";
 import { Gesture, type Point } from "./gesture";
 import { storeUrl } from "./store";
-import leaves from "../../assets/landscape/leaves.webp?url";
-import bark from "../../assets/landscape/bark.webp?url";
-import ground from "../../assets/landscape/ground.webp?url";
-import rooms from "../../assets/landscape/facades.webp?url";
-import turf from "../../assets/landscape/lawn.webp?url";
-import relief from "../../assets/landscape/relief.webp?url";
-import shops from "../../assets/landscape/shops.webp?url";
-import sky from "../../assets/landscape/hills.webp?url";
+import leaves from "../../explorer/pictures/leaves.webp?url";
+import bark from "../../explorer/pictures/bark.webp?url";
+import ground from "../../explorer/pictures/ground.webp?url";
+import rooms from "../../explorer/pictures/facades.webp?url";
+import turf from "../../explorer/pictures/lawn.webp?url";
+import relief from "../../explorer/pictures/relief.webp?url";
+import shops from "../../explorer/pictures/shops.webp?url";
+import sky from "../../explorer/pictures/hills.webp?url";
 import "./explore.css";
 
 type Bindings = typeof import("../../explorer/pkg/map_explorer");

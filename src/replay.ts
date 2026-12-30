@@ -6,9 +6,9 @@ import pedestrian from "../assets/models/pedestrian.glb?url";
 import asphalt from "../assets/landscape/asphalt.webp?url";
 import bays from "../assets/landscape/bays.webp?url";
 import crowns from "../assets/landscape/crowns.webp?url";
-import facades from "../assets/landscape/facades.webp?url";
+import facades from "../explorer/pictures/facades.webp?url";
 import grass from "../assets/landscape/grass.webp?url";
-import hills from "../assets/landscape/hills.webp?url";
+import hills from "../explorer/pictures/hills.webp?url";
 import palazzo from "../assets/landscape/palazzo.webp?url";
 import sunset from "../assets/landscape/sunset.webp?url";
 import turf from "../assets/landscape/turf.webp?url";
@@ -31,7 +31,7 @@ const take = async (name: Photo) => {
 };
 
 const params = new URLSearchParams(location.search);
-// The map (docs/maps.md). Without a store beside the page there is none.
+// The map (docs/map.md). Without a store beside the page there is none.
 Object.assign(globalThis, { __FSDVIZ_MAPS__: storeUrl(params.get("maps"), location.href) });
 
 const root = document.getElementById("root")!;

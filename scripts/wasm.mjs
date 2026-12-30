@@ -1,8 +1,16 @@
 // Keep local capture bindings separate from the site and dashboard.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { embedStreets } from "./embed-streets.mjs";
+import { manyTown } from "./many-town.mjs";
+
+// The pictures of many-town's renderer. The page, the car's bundle and our
+// older layers use them, so every build has them.
+mkdirSync("explorer/pictures", { recursive: true });
+const checkout = manyTown("viewer/Cargo.toml");
+for (const name of ["leaves", "bark", "ground", "facades", "lawn", "hills", "relief", "shops"])
+  copyFileSync(join(checkout, `assets/landscape/${name}.webp`), `explorer/pictures/${name}.webp`);
 
 if (process.argv.includes("--explorer")) {
   explorer();
@@ -64,7 +72,7 @@ function compile(name, args) {
   return wasm;
 }
 
-/** The map explorer, and with more code its inspector (from denysvitali/many-town). */
+/** The map explorer, and with more code its inspector, both from many-town. */
 function explorer() {
   for (const [out, features] of [["pkg", []], ["pkg/inspector", ["--features", "inspector"]]]) {
     const dir = join("explorer", out);

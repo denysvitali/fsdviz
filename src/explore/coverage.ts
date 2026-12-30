@@ -57,7 +57,7 @@ export async function coverage(store?: string): Promise<Set<string>> {
   }
 }
 
-/** `Snapshot.regions[].units` of proto/fsdviz/map/v1/map.proto. */
+/** `Snapshot.regions[].units` of many-town's map.proto. */
 export function units(snapshot: Uint8Array) {
   const out = new Set<string>();
   for (const [n, region] of fields(snapshot)) {

@@ -1,5 +1,5 @@
 import * as T from "three";
-import interiors from "../../../assets/landscape/facades.webp?url";
+import interiors from "../../../explorer/pictures/facades.webp?url";
 import { photo, surface } from "./environment";
 import { design, facadeMaterial, type Building, type Facade } from "./facades";
 import { furniture, strands, type Prop, type Strand } from "./furniture";

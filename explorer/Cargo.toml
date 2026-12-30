@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 inspector = ["many-town-explorer/inspector"]
 
 [dependencies]
-many-town-explorer = { package = "map-explorer", git = "https://github.com/denysvitali/many-town", rev = "a834b3a1342a9280d2a3012f64d5d7300c0d8b88" }
+many-town-explorer = { package = "map-explorer", git = "https://github.com/denysvitali/many-town", rev = "9a783e099e4b2d6672ac8e50b86e3a36843b704f" }
 
 [profile.release]
 opt-level = 3

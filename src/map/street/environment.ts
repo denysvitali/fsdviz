@@ -4,9 +4,9 @@ import turf from "../../../assets/landscape/turf.webp?url";
 import asphalt from "../../../assets/landscape/asphalt.webp?url";
 import architectural from "../../../assets/landscape/bays.webp?url";
 import palazzo from "../../../assets/landscape/palazzo.webp?url";
-import facade from "../../../assets/landscape/facades.webp?url";
+import facade from "../../../explorer/pictures/facades.webp?url";
 import tree from "../../../assets/landscape/crowns.webp?url";
-import sky from "../../../assets/landscape/hills.webp?url";
+import sky from "../../../explorer/pictures/hills.webp?url";
 
 export async function photo(path: string) {
   const t = await new T.TextureLoader().loadAsync(path);

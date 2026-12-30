@@ -1,21 +1,10 @@
-//! The map on the car: a folder, a cache and the network (docs/hosting.md), and
+//! The map on the car: a folder, a cache and the network (many-town's docs/hosting.md), and
 //! pictures built into the program.
 use super::{Budget, Decoder, Map, Ready, Renderer, Select, World, CHANNEL};
 use map_runtime::{Config, Depot};
 
-macro_rules! built_in {
-    ($($name:literal),+) => { [$(($name, include_bytes!(concat!("../../../../", $name)))),+] };
-}
-
-/// In the order of [`map_render::PICTURES`].
-const FILES: [(&str, &[u8]); map_render::PICTURES.len()] = built_in!(
-    "assets/landscape/leaves.webp", "assets/landscape/bark.webp", "assets/landscape/ground.webp",
-    "assets/landscape/facades.webp", "assets/landscape/lawn.webp", "assets/landscape/hills.webp", "assets/landscape/relief.webp",
-    "assets/landscape/shops.webp"
-);
-
 fn pictures() -> impl Iterator<Item = Ready> {
-    FILES.iter().enumerate().map(|(i, (name, file))| super::ready(i, file).unwrap_or_else(|| panic!("{name} is no picture")))
+    map_render::FILES.iter().zip(map_render::PICTURES).enumerate().map(|(i, (file, name))| super::ready(i, file).unwrap_or_else(|| panic!("{name} is no picture")))
 }
 
 /// Opens the depot of `FSDVIZ_MAPS`, `FSDVIZ_MAPS_URL` and `FSDVIZ_MAPS_CACHE`,
@@ -64,6 +53,5 @@ impl Source {
 
 #[test]
 fn has_the_pictures_the_map_wants() {
-    assert_eq!(FILES.map(|f| f.0), map_render::PICTURES);
-    assert_eq!(pictures().count(), FILES.len());
+    assert_eq!(pictures().count(), map_render::PICTURES.len());
 }

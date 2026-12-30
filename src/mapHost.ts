@@ -1,17 +1,17 @@
 // What the new map needs of a page (viewer/src/render/world/page.rs): its
 // pictures, and a worker that unpacks them and the tiles.
-import ground from "../assets/landscape/ground.webp?url";
-import bark from "../assets/landscape/bark.webp?url";
-import facades from "../assets/landscape/facades.webp?url";
-import hills from "../assets/landscape/hills.webp?url";
-import leaves from "../assets/landscape/leaves.webp?url";
-import relief from "../assets/landscape/relief.webp?url";
-import shops from "../assets/landscape/shops.webp?url";
-import turf from "../assets/landscape/lawn.webp?url";
+import ground from "../explorer/pictures/ground.webp?url";
+import bark from "../explorer/pictures/bark.webp?url";
+import facades from "../explorer/pictures/facades.webp?url";
+import hills from "../explorer/pictures/hills.webp?url";
+import leaves from "../explorer/pictures/leaves.webp?url";
+import relief from "../explorer/pictures/relief.webp?url";
+import shops from "../explorer/pictures/shops.webp?url";
+import turf from "../explorer/pictures/lawn.webp?url";
 import Unpacker from "./map.worker?worker";
 import { fileLoader, type MapHost } from "./viewer";
 
-/** PICTURES in crates/map-render. */
+/** PICTURES in many-town's map-render. */
 const files = fileLoader<string>({
   "assets/landscape/leaves.webp": leaves, "assets/landscape/bark.webp": bark, "assets/landscape/ground.webp": ground,
   "assets/landscape/facades.webp": facades, "assets/landscape/lawn.webp": turf, "assets/landscape/hills.webp": hills,

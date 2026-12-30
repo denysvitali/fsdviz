@@ -1,6 +1,6 @@
 import * as T from "three";
-import leafAtlas from "../../../assets/landscape/leaves.webp?url";
-import barkPhoto from "../../../assets/landscape/bark.webp?url";
+import leafAtlas from "../../../explorer/pictures/leaves.webp?url";
+import barkPhoto from "../../../explorer/pictures/bark.webp?url";
 import { byBlock } from "./instances";
 import type { Sky } from "./sky";
 

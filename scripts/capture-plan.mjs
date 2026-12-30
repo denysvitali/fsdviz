@@ -18,7 +18,7 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --hills            Raise the ground beside the road (terrain tiles from Mapterhorn)
   --day, --night     Force a theme (default: estimate from GPS and clock)
   --offline          Disable all map requests
-  --maps directory   Draw the map of a local store (docs/maps.md), also with --offline. Waits for it
+  --maps directory   Draw the map of a local store (docs/map.md), also with --offline. Waits for it
   --links            Include GPS-based Street View and satellite links in index.html
   --streetview       Send still positions to Google for side-by-side camera views
   --out directory    Empty directory outside this checkout (default: private temp folder)

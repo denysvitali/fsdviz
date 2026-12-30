@@ -8,14 +8,16 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { manyTown } from "./many-town.mjs";
 import { launch } from "./replay-page.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "fsdviz-shaders-"));
 let modules;
 try {
-  // This test knows all viewer modules, and writes them to the directory.
+  // These tests know all modules, and write them to the directory.
   for (const [manifest, ...test] of [
     ["viewer/Cargo.toml", "--features", "native,capture", "--lib", "--", "--exact", "render::shader::tests::every_module_validates"],
+    [join(manyTown("viewer/Cargo.toml"), "crates/map-render/Cargo.toml"), "--target-dir", "viewer/target", "--all-features", "--lib", "--", "--exact", "pipelines::hands_its_shaders_to_chrome"],
   ]) {
     const before = readdirSync(dir).length;
     execFileSync("cargo", ["test", "--locked", "--manifest-path", manifest, ...test], { stdio: "inherit", env: { ...process.env, FSDVIZ_SHADERS: dir } });

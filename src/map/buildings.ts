@@ -1,6 +1,6 @@
 import { MercatorCoordinate, type CustomLayerInterface, type Map as MapView } from "maplibre-gl";
 import palace from "../../assets/landscape/palazzo.webp?url";
-import facade from "../../assets/landscape/facades.webp?url";
+import facade from "../../explorer/pictures/facades.webp?url";
 import { link, texture } from "./gl";
 import { swissImage } from "./imagery";
 

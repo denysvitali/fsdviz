@@ -1,5 +1,5 @@
 import * as T from "three";
-import panorama from "../../../assets/landscape/hills.webp?url";
+import panorama from "../../../explorer/pictures/hills.webp?url";
 
 const SUN = new T.Vector3(66, 68, 31);
 const TURN = 2.5;

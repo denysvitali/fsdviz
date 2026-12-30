@@ -48,7 +48,7 @@ const dice = (i) => { const v = sin(i * 127.1 + 11.7) * 43758.5453; return 2 * (
 
 // ── Route: one point per metre in east/north metres, corners rounded. ──
 /** Lane centre to the left of STREETS, in metres, between the lane lines of
- * the map (regions/ch/zurich.toml). The OSM way through Quaibrücke runs along
+ * the map (many-town's Zürich). The OSM way through Quaibrücke runs along
  * the divider of the two eastbound lanes. The opposite carriageway is on the
  * far side of the tram reservation. */
 const BESIDE = [

@@ -1552,7 +1552,7 @@ dependencies = [
 [[package]]
 name = "map-format"
 version = "0.1.0"
-source = "git+https://github.com/denysvitali/many-town?rev=a834b3a1342a9280d2a3012f64d5d7300c0d8b88#a834b3a1342a9280d2a3012f64d5d7300c0d8b88"
+source = "git+https://github.com/denysvitali/many-town?rev=9a783e099e4b2d6672ac8e50b86e3a36843b704f#9a783e099e4b2d6672ac8e50b86e3a36843b704f"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1567,7 +1567,7 @@ dependencies = [
 [[package]]
 name = "map-render"
 version = "0.1.0"
-source = "git+https://github.com/denysvitali/many-town?rev=a834b3a1342a9280d2a3012f64d5d7300c0d8b88#a834b3a1342a9280d2a3012f64d5d7300c0d8b88"
+source = "git+https://github.com/denysvitali/many-town?rev=9a783e099e4b2d6672ac8e50b86e3a36843b704f#9a783e099e4b2d6672ac8e50b86e3a36843b704f"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1578,7 +1578,7 @@ dependencies = [
 [[package]]
 name = "map-runtime"
 version = "0.1.0"
-source = "git+https://github.com/denysvitali/many-town?rev=a834b3a1342a9280d2a3012f64d5d7300c0d8b88#a834b3a1342a9280d2a3012f64d5d7300c0d8b88"
+source = "git+https://github.com/denysvitali/many-town?rev=9a783e099e4b2d6672ac8e50b86e3a36843b704f#9a783e099e4b2d6672ac8e50b86e3a36843b704f"
 dependencies = [
  "glam",
  "js-sys",

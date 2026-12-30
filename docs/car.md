@@ -44,11 +44,11 @@ unavailable or corrupt tile falls back to the embedded coverage.
 
 ### Optional map store
 
-`FSDVIZ_MAPS=/srv/maps` points `fsd-apviz` at a store of the [map platform](maps.md).
-On the 3D map the pane [draws it](maps.md#in-the-replay-and-the-car), channel
+`FSDVIZ_MAPS=/srv/maps` points `fsd-apviz` at a store of the [map platform](https://github.com/denysvitali/many-town/blob/main/docs/maps.md).
+On the 3D map the pane [draws it](map.md), channel
 `rolling`, and pins the snapshot until it restarts. `FSDVIZ_MAPS_URL` and
 `FSDVIZ_MAPS_CACHE` add a host and a cache, with a look-ahead along the road
-([hosting.md](hosting.md)). For [GitHub Releases](hosting.md#seekable-releases),
+([hosting.md](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md)). For [GitHub Releases](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md#seekable-releases),
 set the URL to the full `rolling.fsdmap` address and allow HTTPS to GitHub and
 its release asset CDN. Where it has no streets, or drawing
 it takes too long, the pane looks as without it. This is scenery:

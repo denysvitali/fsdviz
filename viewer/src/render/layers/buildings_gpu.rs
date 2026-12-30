@@ -253,7 +253,7 @@ const ATLAS_BINDINGS: [u32; 3] = [14, 15, 16];
 
 #[cfg(any(test, feature = "native"))]
 const PHOTOS: [&[u8]; 3] = [
-    include_bytes!("../../../../assets/landscape/facades.webp"),
+    map_render::FILES[3],
     include_bytes!("../../../../assets/landscape/palazzo.webp"),
     include_bytes!("../../../../assets/landscape/bays.webp"),
 ];

@@ -1,4 +1,4 @@
-//! The map around the car, drawn by map-render (docs/maps.md) in the scene's
+//! The map around the car, drawn by map-render (docs/map.md) in the scene's
 //! own pass. Where it has the car's surroundings, it is the world: ground,
 //! streets, houses, trees and what the sun does to them. The scene's painters
 //! of the same things ([`Painter::scenery`]) then rest, and everything the car

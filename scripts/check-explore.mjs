@@ -1,5 +1,5 @@
 // Opens `?explore` and `?inspect` in real Chromium, without a map and with
-// the made-up town of `map-builder fixture` (docs/maps.md § Look at it).
+// the made-up town of `map-builder fixture` of many-town.
 //   node scripts/check-explore.mjs STORE [--site=URL] [--only=desktop|phone|inspector|cache]
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
@@ -242,7 +242,7 @@ try {
   }
 
   if (part("cache")) {
-    // A plain host that says nothing about caching (docs/hosting.md). Routes
+    // A plain host that says nothing about caching (many-town's docs/hosting.md). Routes
     // like the one above would turn the browser's cache off.
     let asked = [];
     const { origin, pathname } = new URL(site);
