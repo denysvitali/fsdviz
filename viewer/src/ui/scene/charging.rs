@@ -1,5 +1,7 @@
 //! Illustrative equipment relative to the rear-left port. The feed reports
 //! connection type, not the surveyed position of a pedestal.
+mod bay;
+
 use crate::log::model::Charger;
 use crate::render::layers::traffic_mesh::{contact_shadow, hex, matte, set_instances, unlit, Ink, Mesh};
 use crate::render::renderer::{ModelId, Renderer};
@@ -9,6 +11,42 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 #[derive(Default)]
 pub(super) struct Charging {
     models: Option<(Charger, [ModelId; 4])>,
+    row: Option<Row>,
+    layout: Option<(Charger, Vec3)>,
+}
+
+struct Row {
+    pavement: ModelId,
+    kerb: ModelId,
+    idle: ModelId,
+    lettering: ModelId,
+}
+
+impl Row {
+    fn new(r: &mut Renderer) -> Self {
+        let up = r.uploader();
+        let (mut post, mut letters) = (Mesh::new(), Mesh::new());
+        v4(&mut post, &mut letters);
+        let stowed = [
+            (-0.39, 1.84), (-0.40, 1.44), (-0.42, 0.46), (-0.41, 0.36),
+            (-0.37, 0.29), (-0.34, 0.33), (-0.34, 0.44), (-0.36, 0.83),
+        ].map(|(x, y)| (stand().transform_point3(Vec3::new(x, y, -0.02)), 0.022));
+        post.tube(&stowed, 10, hex(0x13171d));
+        post.limb(stowed[7].0, stand().transform_point3(Vec3::new(-0.32, 0.94, 0.)), 0.044, hex(0x1e2024));
+        Self {
+            pavement: r.add_model(bay::surface(&up)),
+            kerb: r.add_model(bay::edging(&up)),
+            idle: r.add_model(post.upload(&up, matte(0.47), matte(0.47))),
+            lettering: r.add_model(letters.upload(&up, unlit(true), unlit(true))),
+        }
+    }
+
+    fn place(&self, r: &mut Renderer, bays: &[Instance], posts: &[Instance]) {
+        set_instances(r, self.pavement, bays);
+        set_instances(r, self.kerb, bays);
+        set_instances(r, self.idle, posts);
+        set_instances(r, self.lettering, posts);
+    }
 }
 
 // Stand behind the rear bumper, clear of the adjacent lane and doors.
@@ -152,11 +190,22 @@ fn equipment(kind: Charger) -> (Mesh, Mesh) {
 
 impl Charging {
     pub fn place(&mut self, r: &mut Renderer, connection: Option<Charger>, port: Option<Vec3>, seconds: f64) {
-        let Some((kind, socket)) = connection.zip(port) else {
-            if let Some((_, ids)) = self.models {
-                for id in ids { set_instances(r, id, &[]); }
+        let layout = connection.zip(port);
+        let changed = self.layout != layout;
+        self.layout = layout;
+        let Some((reported, socket)) = layout else {
+            if changed {
+                r.charging_bays = None;
+                if let Some(row) = &self.row { row.place(r, &[], &[]); }
+                if let Some((_, ids)) = self.models {
+                    for id in ids { set_instances(r, id, &[]); }
+                }
             }
             return;
+        };
+        let (kind, left, right) = match reported {
+            Charger::SuperchargerRow { left, right } => (Charger::Supercharger, left, right),
+            other => (other, 0, 0),
         };
         let ids = match self.models {
             Some((old, ids)) if old == kind => ids,
@@ -204,13 +253,43 @@ impl Charging {
             light.tint = [0.008 + glow * 0.12, 0.012 + glow * 0.94, 0.018 + glow * 0.62, 1.];
             light
         });
+        set_instances(r, ids[2], &pulses);
+        // The pulse moves every frame. The site stays still until the
+        // connection, vehicle or row changes.
+        if !changed { return; }
         let shade = |at: Vec3, w, d| Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(w, 1., d)));
         let foot = port + POST + Vec3::Y * 0.026;
-        set_instances(r, ids[3], &[
+        let mut shadows = vec![
             shade(foot, 1.19, 0.94), shade(foot, 1.6, 1.22),
             shade(foot + Vec3::Z * 0.22, 0.81, 1.25),
             shade(port + Vec3::new(-0.55, 0.026, 0.5), 0.28, 0.94),
-        ]);
-        set_instances(r, ids[2], &pulses);
+        ];
+        if kind == Charger::Supercharger {
+            let row = self.row.get_or_insert_with(|| Row::new(r));
+            let mut pavement = vec![];
+            let mut posts = vec![];
+            // Keep the outside edge of the mounting pad on the end bay.
+            let centre = (foot.x + bay::WIDTH * 0.5 - 0.57).min(0.);
+            let start = -i32::from(left);
+            let end = i32::from(right);
+            for index in start..=end {
+                let x = index as f32 * bay::WIDTH;
+                pavement.push(Instance::new(Mat4::from_translation(Vec3::new(centre + x, 0., foot.z))));
+                if index != 0 {
+                    let offset = Vec3::X * x;
+                    posts.push(Instance::new(Mat4::from_translation(offset) * basis));
+                    shadows.push(shade(foot + offset, 1.4, 1.1));
+                }
+            }
+            row.place(r, &pavement, &posts);
+            r.charging_bays = Some([
+                Vec2::new(centre + (start as f32 - 0.5) * bay::WIDTH, foot.z + bay::FRONT),
+                Vec2::new(centre + (end as f32 + 0.5) * bay::WIDTH, foot.z + bay::BACK),
+            ]);
+        } else {
+            r.charging_bays = None;
+            if let Some(row) = &self.row { row.place(r, &[], &[]); }
+        }
+        set_instances(r, ids[3], &shadows);
     }
 }

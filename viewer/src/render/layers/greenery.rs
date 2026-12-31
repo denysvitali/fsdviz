@@ -227,6 +227,10 @@ mod layer {
             let paused = !f.playing && f.seekable;
             let photo_only = !BROWSER_DETAIL && !map;
             let (reach, most) = if photo_only { (PHOTO_REACH, 18.) } else if fast { FAST } else if map { (REACH, 44.) } else { (PHOTO, 44.) };
+            // Allow tree canopies over the bay, keeping trunks and shrubs off the pavement.
+            let paved_bay = |at: Vec2, margin: f32| r.charging_bays.is_some_and(|[lo, hi]| {
+                at.distance_squared(at.clamp(lo, hi)) <= margin * margin
+            });
             let eye = r.camera.eye();
             let screen = Frustum::new(r.camera.view_projection());
             let (trees, strips) = &mut self.next;
@@ -240,7 +244,7 @@ mod layer {
                 let plants = |at: Vec2, p: &Plant, shown: f32| {
                     let distance = at.length();
                     if distance < MEASURED && p.species != Species::Bush && (p.rank > 0. || p.species == Species::Thicket) { woods.push(at); }
-                    if distance > reach || !map && !p.seen { return; }
+                    if paved_bay(at, if p.species == Species::Bush { p.radius } else { 0.22 }) || distance > reach || !map && !p.seen { return; }
                     let grown = growth(p.rank, distance, reach) * shown;
                     let centre = Vec3::new(at.x, p.height * 0.5, at.y);
                     if grown <= 0. || distance > SHADOW && !screen.visible(r.lift.grade.bend(centre), p.height * 0.6 + p.radius) { return; }
@@ -331,6 +335,7 @@ mod layer {
                 let shrubs = self.growing.follow(&pose, f.time, paused, &r.planting, &woods,
                     |line, height, shown| strips.measured(Fence::Hedge, line, height, 0., shown));
                 for s in shrubs {
+                    if paved_bay(s.at, s.radius) { continue; }
                     let cards = cards(s.at, s.height, s.radius, eye).min(most);
                     trees.push([s.at.x, s.at.y, s.height, s.radius * spread(s.grown), f32::from(Species::Bush as u8), s.seed, cards, s.grown]);
                 }

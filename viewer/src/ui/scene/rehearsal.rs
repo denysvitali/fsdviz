@@ -290,3 +290,18 @@ fn a_replay_keeps_what_comes_later_to_itself() {
     let [cut, whole] = [cut, whole].map(|mut stage| { stage.rest(time); stage });
     same(&whole, &cut);
 }
+
+#[test]
+fn seeking_across_a_charging_session_rebuilds_the_row() {
+    let mut log = demo();
+    log.gears = Default::default();
+    log.gears.push(0., crate::log::ape::PARK);
+    log.charger.push(0.1, crate::log::Charger::SuperchargerRow { left: 1, right: 5 });
+    log.charger.push(1., crate::log::Charger::Disconnected);
+    let mut stage = Stage::new(log, looks()[0]);
+    pollster::block_on(ego::load(&stage.scene.renderer, &stage.scene.ego, Asset::Model3, None, None)).unwrap();
+    for time in [0.5, 1.2, 0.5, 0.] {
+        stage.frame(time, false);
+        assert_eq!(stage.scene.renderer().charging_bays.is_some(), time == 0.5);
+    }
+}

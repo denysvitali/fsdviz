@@ -487,8 +487,16 @@ pub(crate) struct Tags {
 impl Tags {
     pub(crate) fn parse(source: &str) -> Self {
         let mut tags = Self::default();
+        let mut stalls = None;
         for (key, value) in source.split(';').skip(1).filter_map(|t| t.split_once('=')) {
             match key {
+                "stalls" => {
+                    stalls = value.split_once('/').and_then(|(at, total)| {
+                        let (at, total) = (at.parse::<u8>().ok()?, total.parse::<u8>().ok()?);
+                        if at == 0 || at > total || total > 64 { return None; }
+                        Some(Charger::SuperchargerRow { left: at - 1, right: total - at })
+                    });
+                }
                 "charger" => tags.charger = Some(match value {
                     "off" => Charger::Disconnected,
                     "generic" => Charger::Generic,
@@ -509,6 +517,9 @@ impl Tags {
                 "omit" if value.bytes().all(|b| b.is_ascii_digit()) => tags.omit = value.parse().unwrap_or(0),
                 _ => {}
             }
+        }
+        if tags.charger == Some(Charger::Supercharger) && stalls.is_some() {
+            tags.charger = stalls;
         }
         tags
     }

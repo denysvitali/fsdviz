@@ -18,7 +18,7 @@ impl Preview {
             "reverse" => (ape::REVERSE, None),
             "park" | "map" | "open" => (ape::PARK, None),
             "wall" => (ape::PARK, Some(Charger::Wall)),
-            "supercharger" => (ape::PARK, Some(Charger::Supercharger)),
+            "supercharger" => (ape::PARK, Some(Charger::SuperchargerRow { left: 1, right: 3 })),
             _ => return Err("Unknown preview state".into()),
         };
         let mut builder = LogBuilder::new();

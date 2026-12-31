@@ -130,6 +130,8 @@ pub enum Charger {
     Generic,
     Supercharger,
     Wall,
+    /// Additional pedestals on either side, as seen from the driver seat.
+    SuperchargerRow { left: u8, right: u8 },
 }
 
 #[derive(Clone, Debug, Default)]

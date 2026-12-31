@@ -840,6 +840,17 @@ fn source_tags_parse_in_any_order_and_ignore_garbage() {
 }
 
 #[test]
+fn only_a_valid_supercharger_row_adds_neighbours() {
+    let parse = |s| Tags::parse(s).charger;
+    assert_eq!(parse("host;stalls=2/7;charger=supercharger"), Some(Charger::SuperchargerRow { left: 1, right: 5 }));
+    assert_eq!(parse("host;charger=wall;stalls=2/7"), Some(Charger::Wall));
+    assert_eq!(parse("host;stalls=1/7"), None);
+    for bad in ["0/7", "8/7", "2/999", "1/65", "2"] {
+        assert_eq!(parse(&format!("host;charger=supercharger;stalls={bad}")), Some(Charger::Supercharger));
+    }
+}
+
+#[test]
 fn charger_is_independent_of_the_door_and_expires_across_rollover() {
     let packet = vehicle(1, 0);
     let mut builder = LogBuilder::new();

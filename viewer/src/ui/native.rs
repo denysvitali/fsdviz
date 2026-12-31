@@ -109,7 +109,7 @@ fn rehearse_park(scene: &mut Scene, live: &Window) {
     scene.live_camera(true, (0., 0.), 1., true);
     // Warm the cable and illuminated parts before the pane is visible.
     let mut log = Log::default();
-    log.charger.push(0., crate::log::Charger::Generic);
+    log.charger.push(0., crate::log::Charger::SuperchargerRow { left: 0, right: 1 });
     let plugged = super::model::Drive::from_log(log);
     scene.draw(&Frame::live(&plugged, 0.), &plugged, 0.);
     scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 360.);
@@ -276,16 +276,22 @@ mod tests {
         // Plugging in leaves the studio and animates even at a fixed
         // observation time. Unplugging restores the original Park view.
         let mut log = Log::default();
-        log.charger.push(0., crate::log::Charger::Supercharger);
+        log.charger.push(0., crate::log::Charger::SuperchargerRow { left: 1, right: 5 });
+        log.charger.push(0.5, crate::log::Charger::Supercharger);
         log.charger.push(1., crate::log::Charger::Wall);
         log.charger.push(2., crate::log::Charger::Disconnected);
         let drive = super::super::model::Drive::from_log(log);
         let draw = |scene: &mut Scene, time, now| {
             scene.draw(&Frame::live(&drive, time), &drive, now);
             assert_eq!(scene.renderer().parked.is_some(), time >= 2.);
+            assert_eq!(scene.renderer().charging_bays.is_some(), time < 1.);
             scene.renderer().shown().map(<[_]>::to_vec).collect::<Vec<_>>()
         };
         assert_ne!(draw(&mut scene, 0., 400.), draw(&mut scene, 0., 500.));
+        let [lo, hi] = scene.renderer().charging_bays.unwrap();
+        draw(&mut scene, 0.5, 550.);
+        let [a, b] = scene.renderer().charging_bays.unwrap();
+        assert!(((hi.x - lo.x) - 7. * (b.x - a.x)).abs() < 0.001);
         draw(&mut scene, 1., 600.);
         draw(&mut scene, 2., 1000.);
 

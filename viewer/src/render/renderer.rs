@@ -181,6 +181,8 @@ pub struct Renderer {
     pub rails: Vec<glam::Vec2>,
     /// On replay compare the rendered plan with the estimated wall panels.
     pub(crate) plan_check: crate::render::layers::ribbon::PlanCheck,
+    /// Pavement occupied by the charging row in the local XZ plane.
+    pub charging_bays: Option<[glam::Vec2; 2]>,
     /// The measured guard rails, for the greenery layer to draw, and what may
     /// be a hedge.
     pub roadside: crate::render::layers::greenery::hedges::Strips,
@@ -300,6 +302,7 @@ impl Renderer {
             emitters: Vec::new(),
             rails: Vec::new(),
             plan_check: Default::default(),
+            charging_bays: None,
             roadside: Default::default(),
             planting: Vec::new(),
             #[cfg(feature = "capture")]
