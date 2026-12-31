@@ -336,7 +336,9 @@ fn settle_veil(out: ptr<function, Corner>, centre: vec3f, size: vec3f, foot: vec
     let squeeze = vec3f(1.0, size.x / size.y, 1.0);
     let eye = frame.camera.xyz * squeeze;
     let near = distance(eye, centre * squeeze) - size.x;
-    (*out).veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
+    let veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
+    // Finish fading before individual leaves turn into isolated pixels.
+    (*out).veil = smoothstep(0.0, 0.93, veil);
     if (near < 0.8) { (*out).world = foot; }
 }
 

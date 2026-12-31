@@ -98,9 +98,10 @@ fn v4(body: &mut Mesh, lights: &mut Mesh) {
             [2.03, 0., 0.126, 0.16, 0.044],
             [2.035, 0., 0.126, 0.04, 0.044],
         ]);
-        // The dark gasket follows the same curved edge as the cover.
-        body.loft(face * Mat4::from_translation(-Vec3::Z * 0.024),
-            &rings, 0.44, 48, black);
+        // Inset the gasket on every edge so its cap never coincides with the cover.
+        let gasket = Mat4::from_translation(Vec3::new(0., 0.009, -0.024))
+            * Mat4::from_scale(Vec3::new(0.98, 0.991, 1.));
+        body.loft(face * gasket, &rings, 0.44, 48, black);
         body.loft(face, &rings, 0.44, 48, hex(0xc6cdd3));
         // Small spaced lettering, drawn from strokes in the panel plane.
         for (i, strokes) in [
