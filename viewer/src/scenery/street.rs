@@ -101,11 +101,6 @@ pub fn plausible(half: [f64; 2]) -> bool {
     (3.0..=16.0).contains(&(half[0] + half[1]))
 }
 
-/// No adjoining lane and no extra width from observed traffic.
-fn isolated(section: Section, half: [f64; 2]) -> bool {
-    section.single_lane() && half.into_iter().all(|w| w <= 2.6)
-}
-
 /// Another road this much worse than the best leaves no doubt, metres.
 const CLEAR: f32 = 3.5;
 /// Limit a live residential one-way correction to one lane.
@@ -209,7 +204,7 @@ impl Survey {
     /// the same again measured ahead and a plan that agrees with both.
     /// This only places the map. The road mask keeps its parking width.
     pub fn straight_exit(self, section: Section, half: [f64; 2], trace: &[[f32; 2]], plan: &crate::log::Forecast, held: f32) -> Option<Street> {
-        if !isolated(section, half) { return None; }
+        if !section.isolated(half) { return None; }
         for d in [-10., -5., 5., 10.] {
             if path_at(trace, d)?.abs() > 0.6 { return None; }
         }
@@ -234,7 +229,7 @@ impl Survey {
         // A narrow access lane can run parallel to a mapped two-way
         // street. Even the car's map may still name that street. Without
         // evidence of the other lane, don't jump a lane to join it.
-        if !own.oneway && isolated(section, half) && (right - held).abs() > CLEAR {
+        if !own.oneway && section.isolated(half) && (right - held).abs() > CLEAR {
             return None;
         }
         // The part of the range in use, the same for the whole street.

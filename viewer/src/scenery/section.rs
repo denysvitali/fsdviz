@@ -32,13 +32,20 @@ impl Section {
         })
     }
 
-    /// Both ranges at `time` on a street of these half-widths, None while
-    /// shuffling: the lanes seen there are guesses.
+    /// Both ranges for whole-drive registration. Skip guessed lanes
+    /// during parking and isolated lanes far from the reported street.
     pub fn lanes(log: &Log, time: f64, half: [f64; 2]) -> Option<Lanes> {
         if manoeuvring(log, time) > 0.5 || !super::street::plausible(half) {
             return None;
         }
         let section = Self::at(log, time)?;
+        // There is no held snap in a whole-drive solve. If even the
+        // nearer edge would be beyond snapping distance from GPS, one
+        // narrow lane alone cannot confirm the car's road assignment.
+        let reach = super::snap::MAX_LATERAL + half[0].max(half[1]);
+        if section.isolated(half) && log.matches.sample(time).is_some_and(|m| m.kind != 3 && f64::from(m.off) > reach) {
+            return None;
+        }
         Some([section.twoway(half), section.oneway()])
     }
 
@@ -66,6 +73,11 @@ impl Section {
     /// report through a junction is too ambiguous to centre a street.
     pub fn single_lane(self) -> bool {
         self.run == self.ego && (2.25..=4.75).contains(&(self.ego[1] - self.ego[0]))
+    }
+
+    /// No adjoining lane and no extra width from observed traffic.
+    pub(super) fn isolated(self, half: [f64; 2]) -> bool {
+        self.single_lane() && half.into_iter().all(|w| w <= 2.6)
     }
 
     /// The centre of a carriageway in our direction: our lane, with the
@@ -103,6 +115,25 @@ mod tests {
         assert!(Section::of([lane].into_iter()).unwrap().single_lane());
         assert!(!Section::of([(true, [-1.5, 4.4])].into_iter()).unwrap().single_lane());
         assert!(!Section::of([lane, (false, [1.8, 5.])].into_iter()).unwrap().single_lane());
+    }
+
+    #[test]
+    fn one_narrow_lane_cannot_confirm_a_distant_map_match() {
+        use crate::log::{Lane, LanePoint, MapMatch};
+        let mut log = Log::default();
+        for y in [1.7, -1.7] {
+            log.lanes.points.push(LanePoint { x: 0., y, dx: 1., dy: 0. });
+        }
+        log.lanes.packets.stage(Lane { ego: true, styles: [0; 2], start: 0, len: [0, 1, 1] }).unwrap();
+        log.lanes.packets.commit(0., ());
+        log.matches.push(0.1, MapMatch { kind: 1, off: 6., ..MapMatch::default() });
+        log.matches.push(0.2, MapMatch { kind: 1, off: 14., ..MapMatch::default() });
+        log.matches.push(0.3, MapMatch { kind: 3, off: 14., ..MapMatch::default() });
+        assert!(Section::lanes(&log, 0., [2.25; 2]).is_some());
+        assert!(Section::lanes(&log, 0.1, [2.25; 2]).is_some());
+        assert!(Section::lanes(&log, 0.2, [2.25; 2]).is_none());
+        assert!(Section::lanes(&log, 0.2, [5.4, 1.8]).is_some());
+        assert!(Section::lanes(&log, 0.3, [2.25; 2]).is_some());
     }
 
     #[test]
