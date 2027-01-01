@@ -4,6 +4,8 @@
 - Root fields: 0 sequence, 1 type, 2 table, 3 apparent source clock.
 - [`scripts/zurich.mjs`](../scripts/zurich.mjs) writes a complete file from scratch.
 
+For offline sanitization and review see [Private replay review](privacy.md).
+
 ## Parking scans
 
 - Type 29, about 40 rounds per second. Part name in table field 4, image in field 9.

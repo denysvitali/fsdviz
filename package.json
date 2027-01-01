@@ -7,6 +7,7 @@
     "wasm": "node scripts/wasm.mjs && node scripts/wasm.mjs --explorer",
     "capture": "node scripts/capture.mjs",
     "audit": "node scripts/audit.mjs",
+    "privacy": "node scripts/privacy.mjs",
     "dev": "vite",
     "build:car": "node scripts/car.mjs",
     "build": "tsc --noEmit && vite build",
