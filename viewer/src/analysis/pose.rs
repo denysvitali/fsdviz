@@ -295,16 +295,17 @@ impl Sampling {
         // thousands of reports packed into a few milliseconds.
         let start = route.len().saturating_sub(64);
         let delay = self.delay();
-        let mut at = time - delay;
+        let buffered = time - delay;
+        let mut at = buffered;
         if self == Self::Replay {
             // If B arrived after the buffer ran dry, we held A until B
             // arrived. Resume there, even on a seek, then catch up to the
             // buffered clock. A subsequent packet must not end this early.
-            for pair in route[start..].windows(2).rev() {
-                let since = time - pair[1].time;
+            for j in (start + 1..route.len()).rev() {
+                let since = time - route[j].time;
                 // Even the longest continuous interval has caught up.
-                if (CATCH_UP - 1.) * since >= REPLAY_INTERVAL - delay || interrupted(pair) { break; }
-                at = at.min(pair[0].time + CATCH_UP * since);
+                if (CATCH_UP - 1.) * since >= REPLAY_INTERVAL - delay || interrupted(&route[j - 1..=j]) { break; }
+                if ran_dry(route, j) { at = at.min(route[j - 1].time + CATCH_UP * since); }
             }
         }
         let available = if self == Self::Hindsight { &log.poses[..] } else { route };
@@ -316,7 +317,9 @@ impl Sampling {
         // to the newest pose here would make the next frame travel backwards.
         let mut i = route_index(route, at).unwrap_or(0).max(start);
         if let Some(j) = route[i..].windows(2).rposition(interrupted) { i += j + 1; }
-        if let Some(p) = queued(log, route, i, at, sample) { return Some(p); }
+        // Pace a burst on the original clock. Applying the catch-up rate
+        // to an already accelerated clock would multiply the two rates.
+        if let Some(p) = queued(log, route, i, buffered, self, sample).filter(|p| p.time <= at) { return Some(p); }
         let a = sample(i);
         if a.time >= at || i + 1 == available.len() || interrupted(&available[i..=i + 1]) { return Some(a); }
         let b = sample(i + 1);
@@ -328,16 +331,34 @@ fn interrupted(pair: &[LocalPose]) -> bool {
     pair[1].gap || pair[1].time <= pair[0].time || pair[1].time - pair[0].time > REPLAY_INTERVAL
 }
 
+/// A late packet interrupted buffered travel. Regularly sparse positions
+/// and heading-only updates have no buffered travel to recover.
+fn ran_dry(route: &[LocalPose], i: usize) -> bool {
+    let [.., before, held, late] = &route[..=i] else { return false };
+    let delay = Sampling::Replay.delay();
+    late.time - held.time > delay && late.meters > before.meters
+        && !held.gap && held.time > before.time && held.time - before.time <= delay
+}
+
 /// After a stall the recorder can stamp hundreds of milliseconds of
 /// movement only microseconds apart. Space those packets along their
 /// measured path, then rejoin the normal clock. Bound the history even
 /// if the recorder keeps repeating a timestamp.
-fn queued(log: &Log, route: &[LocalPose], i: usize, at: f64, sample: impl Fn(usize) -> PoseSample) -> Option<PoseSample> {
-    let start = i.saturating_sub(80);
-    let j = start + route[start..=i].windows(2).rposition(interrupted)? + 1;
+fn queued(log: &Log, route: &[LocalPose], i: usize, at: f64, sampling: Sampling, sample: impl Fn(usize) -> PoseSample) -> Option<PoseSample> {
+    let j = (i.saturating_sub(80) + 1..=i).rev().find(|&j| {
+        interrupted(&route[j - 1..=j]) || (sampling == Sampling::Replay && ran_dry(route, j))
+    })?;
     let first = &route[j];
-    if first.gap || first.time > at || route.get(j + 1)?.time - first.time > 0.008 { return None; }
-    let (mut a, mut when) = (sample(j), first.time);
+    if first.gap || route.get(j + 1)?.time - first.time > 0.008 { return None; }
+    let mut when = first.time;
+    if !interrupted(&route[j - 1..=j]) {
+        // The first late pose is reached only after drawing the interval
+        // from the held pose. What follows must wait for it.
+        let interval = first.time - route[j - 1].time;
+        when += (interval / CATCH_UP - sampling.delay()).max(0.);
+    }
+    if when > at { return None; }
+    let mut a = sample(j);
     for k in j..=i {
         if interrupted(route.get(k..=k + 1)?) { break; }
         let b = sample(k + 1);
@@ -548,7 +569,7 @@ mod tests {
 
     #[test]
     fn a_late_packet_resumes_at_the_held_pose_even_if_another_follows_immediately() {
-        let samples = [(0., 0.), (0.02, 0.2), (0.11, 1.1), (0.1104, 1.104), (0.13, 1.3), (0.15, 1.5), (0.17, 1.7)];
+        let samples = [(0., 0.), (0.02, 0.2), (0.11, 1.1), (0.1104, 1.104), (0.12, 1.2), (0.13, 1.3), (0.15, 1.5), (0.17, 1.7)];
         let log = drive(&samples, 36.);
         let frame = |log: &Log, t| Sampling::Replay.frame(log, t, false).1.unwrap();
         let mut prev = frame(&log, 0.109);
@@ -567,6 +588,28 @@ mod tests {
         // Hindsight had the second endpoint all along.
         let ahead = Sampling::Hindsight.frame(&log, 0.10, false).1.unwrap();
         assert!((ahead.time - (0.10 - Sampling::Hindsight.delay())).abs() < 1e-9);
+        // A sparse stream never had a full buffer in the first place.
+        let sparse = drive(&[(0., 0.), (0.09, 0.9), (0.18, 1.8)], 36.);
+        assert!((frame(&sparse, 0.19).time - (0.19 - Sampling::Replay.delay())).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_burst_after_a_short_stall_catches_up_only_once() {
+        let mut samples: Vec<_> = (0..=20).map(|i| (0.02 * f64::from(i), 0.2 * i as f32)).collect();
+        // A late, repeated position followed by several steps in 1 ms.
+        samples.extend([(0.495, 4.), (0.4953, 4.3), (0.4956, 4.6), (0.496, 4.8)]);
+        samples.extend((25..=40).map(|i| (0.02 * f64::from(i), 0.2 * i as f32)));
+        let log = drive(&samples, 36.);
+        let frame = |t| Sampling::Replay.frame(&log, t, false).1.unwrap();
+        let mut previous = frame(0.495);
+        for tick in 1..=200 {
+            let t = 0.495 + f64::from(tick) * 0.001;
+            let p = frame(t);
+            assert!(p.time >= previous.time && p.time <= t);
+            assert!((0. ..=0.01601).contains(&(p.meters - previous.meters)), "{t} {previous:?} {p:?}");
+            previous = p;
+        }
+        assert!((previous.time - (0.695 - Sampling::Replay.delay())).abs() < 1e-9);
     }
 
     #[test]
