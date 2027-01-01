@@ -25,7 +25,7 @@
 //! recording is solved as a whole instead ([`drive`]). With GPS
 //! but no local poses the pose plane is the route's tangent plane and the
 //! fit is exact.
-use super::pose::{angle, interpolate, through, with_poses, PoseSample, Poses};
+use super::pose::{angle, interpolate, through, PoseSample, Poses};
 use super::route::{geographic, local_position, route_index, Fix, LocalPose};
 use glam::{Mat4, Vec3, Vec4};
 
@@ -73,9 +73,11 @@ const LOST: [f64; 2] = [18.0, 30.0];
 pub(crate) const MOVING: f64 = 2.0;
 /// Pair each GPS fix with the distance travelled in this many seconds.
 const SPEED_SPAN: f64 = 0.5;
+/// Some receivers report a filtered course this far behind the fix, seconds.
+const HEADING_LAG: f64 = 0.58;
 /// A live rollover must still be able to fit both knots of the next
-/// frame, including the speed sample before their oldest fix.
-pub const HISTORY: f64 = WINDOW + 2. * KNOT + SPEED_SPAN;
+/// frame, including the motion before their oldest fix.
+pub const HISTORY: f64 = WINDOW + 2. * KNOT + HEADING_LAG;
 
 /// The registered transform at one time. Cheap to copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -280,11 +282,47 @@ struct Pair {
     a: (f64, f64),
     /// Pose plane, metres.
     b: (f64, f64),
-    /// GPS and pose headings when both exist.
-    heading: Option<(f64, f64)>,
+    /// Map rotation implied by GPS course, paired with the current
+    /// local heading or the one earlier by HEADING_LAG.
+    heading: Option<[f64; 2]>,
     /// Whether the car moved.
     moving: bool,
     weight: f64,
+}
+
+impl Pair {
+    /// A fix and its distance along one continuous local pose segment.
+    /// Position, speed and antenna offset always belong to the fix time.
+    fn local(poses: &[LocalPose], f: &Fix, a: (f64, f64), weight: f64) -> Option<(Self, f64)> {
+        let p = interpolate(poses, f.time)?;
+        let speed = interpolate(poses, f.time - SPEED_SPAN)
+            .map_or(0., |b| (p.meters - b.meters).max(0.) / SPEED_SPAN);
+        let moving = speed >= MOVING;
+        let heading = f.heading.is_finite().then(|| {
+            let earlier = if moving {
+                interpolate(poses, f.time - HEADING_LAG).map_or(p.heading, |b| b.heading)
+            } else {
+                p.heading
+            };
+            [p.heading, earlier].map(|h| angle(h - f64::from(f.heading)))
+        });
+        Some((Pair { a, b: antenna(&p, speed), heading, moving, weight }, p.meters))
+    }
+}
+
+/// Compare changes across five distinct fixes (about half a second).
+/// This cancels the unknown rotation of the local plane. Stick with
+/// synchronous course unless the earlier heading clearly fits better.
+fn heading_vote(pairs: &[Pair]) -> usize {
+    let mut error = [0.; 2];
+    for (a, b) in pairs.iter().zip(pairs.iter().skip(5)) {
+        if !a.moving || !b.moving { continue; }
+        let (Some(x), Some(y)) = (a.heading, b.heading) else { continue };
+        for i in 0..2 {
+            error[i] += angle(x[i] - y[i]).abs().min(0.1);
+        }
+    }
+    usize::from(error[1] + 0.1 < 0.8 * error[0])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,6 +341,7 @@ struct Fit {
 
 /// Weighted 2-D Procrustes with three Cauchy reweighting rounds.
 fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
+    let vote = heading_vote(pairs);
     let mut robust = vec![1.0; pairs.len()];
     let mut heading_robust = vec![1.0; pairs.len()];
     let mut result = None;
@@ -338,7 +377,7 @@ fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
         let (mut hw, mut hw2) = (0.0, 0.0);
         let mut resting = false;
         for (p, r) in pairs.iter().zip(&heading_robust) {
-            if let Some((gps, pose)) = p.heading {
+            if let Some(heading) = p.heading {
                 let k = p.weight * r * if p.moving { 1. } else { RESTING_WEIGHT };
                 if p.moving {
                     hw += k;
@@ -346,7 +385,7 @@ fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
                 } else {
                     resting = true;
                 }
-                let d = angle(pose - gps);
+                let d = heading[vote];
                 cross += k * LEVER * LEVER * d.sin();
                 dot += k * LEVER * LEVER * d.cos();
             }
@@ -365,8 +404,8 @@ fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
             *r = 1.0 / (1.0 + (res / SCALE).powi(2));
         }
         for (p, r) in pairs.iter().zip(heading_robust.iter_mut()) {
-            if let Some((gps, pose)) = p.heading {
-                *r = 1.0 / (1.0 + (angle(pose - gps - theta) / HEADING_SCALE).powi(2));
+            if let Some(heading) = p.heading {
+                *r = 1.0 / (1.0 + (angle(heading[vote] - theta) / HEADING_SCALE).powi(2));
             }
         }
         // Expected error at REACH: translation noise plus the lever of
@@ -421,7 +460,7 @@ fn segment_start(poses: &[LocalPose], time: f64) -> f64 {
         if p.gap {
             return p.time;
         }
-        if i == 0 || p.time < time - WINDOW {
+        if i == 0 || p.time < time - WINDOW - HEADING_LAG {
             return f64::NEG_INFINITY;
         }
         i -= 1;
@@ -437,15 +476,6 @@ fn antenna(p: &PoseSample, speed: f64) -> (f64, f64) {
     (p.east + ahead * cos, p.north + ahead * sin)
 }
 
-/// Pose-plane position, heading and speed at `time`, within one segment.
-fn plane_at(poses: Poses<'_>, time: f64) -> Option<(PoseSample, f64)> {
-    with_poses!(poses, p => {
-        let now = interpolate(p, time)?;
-        let speed = interpolate(p, time - SPEED_SPAN).filter(|b| !now.gap && b.meters <= now.meters).map_or(0.0, |b| (now.meters - b.meters) / SPEED_SPAN);
-        Some((now, speed))
-    })
-}
-
 fn presence(fit: &Fit) -> f64 {
     if fit.supported { 1. - super::terrain::smoothstep(fit.error, LOST[0], LOST[1]) } else { 0. }
 }
@@ -456,13 +486,13 @@ fn knot(route: &[Fix], poses: Poses<'_>, time: f64) -> Option<Knot> {
     let newest = fixes.last()?;
     let anchor = (newest.lat, newest.lon);
     // Only data up to `time`: the same in every frame and live window.
-    let poses = match poses {
-        Poses::Local(p) => Poses::Local(through(p, time)),
-        gps => gps,
-    };
-    let floor = match poses {
-        Poses::Local(p) => segment_start(p, time),
-        Poses::Gps(_) => f64::NEG_INFINITY,
+    let (poses, floor) = match poses {
+        Poses::Local(p) => {
+            let floor = segment_start(p, time);
+            let p = through(p, time);
+            (Poses::Local(&p[p.partition_point(|q| q.time < floor)..]), floor)
+        }
+        gps => (gps, f64::NEG_INFINITY),
     };
     let mut pairs = Vec::with_capacity(fixes.len().min(MAX_FIXES));
     let mut oldest = newest.time;
@@ -477,16 +507,16 @@ fn knot(route: &[Fix], poses: Poses<'_>, time: f64) -> Option<Knot> {
         }
         oldest = f.time;
         let a = local_position(anchor, (f.lat, f.lon));
-        let (b, heading, moving) = match poses {
-            Poses::Local(_) => {
-                let Some((p, speed)) = plane_at(poses, f.time) else { continue };
-                let heading = (f.heading.is_finite() && p.heading.is_finite()).then_some((f64::from(f.heading), p.heading));
-                (antenna(&p, speed), heading, speed >= MOVING)
+        let weight = (-(time - f.time).abs() / TAU).exp();
+        let pair = match poses {
+            Poses::Local(p) => {
+                let Some((pair, _)) = Pair::local(p, f, a, weight) else { continue };
+                pair
             }
             // The pose plane is the route's own tangent plane.
-            Poses::Gps(_) => ((f.east, f.north), None, true),
+            Poses::Gps(_) => Pair { a, b: (f.east, f.north), heading: None, moving: true, weight },
         };
-        pairs.push(Pair { a, b, heading, moving, weight: (-(time - f.time).abs() / TAU).exp() });
+        pairs.push(pair);
     }
     let fit = match poses {
         Poses::Gps(_) => fit(&pairs, Some(1.))?,

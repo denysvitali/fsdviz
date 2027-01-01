@@ -134,12 +134,46 @@ fn the_car_stands_behind_its_fixes_live_and_in_a_recording() {
 }
 
 #[test]
+fn a_delayed_course_does_not_delay_positions_or_turn_the_map() {
+    // Start straight, then turn through the GPS heading wrap. Over a
+    // short arc the headings have more leverage than the positions.
+    for lag in [0., 0.58] {
+        let course = |t: f64| 2.95 + 0.36 * (t - 1.5).max(0.);
+        let (mut poses, mut route) = (vec![], vec![]);
+        let (mut e, mut n) = (0., 0.);
+        for i in 0..=200 {
+            let t = f64::from(i) / 50.;
+            let (s, c) = course(t).sin_cos();
+            if i > 0 {
+                e += 0.08 * c;
+                n += 0.08 * s;
+            }
+            let (x, y) = to_local((e, n));
+            add_pose(&mut poses, t, 1, x as f32, y as f32, angle(course(t) + THETA) as f32);
+            if i >= 50 && i % 5 == 0 {
+                let ahead = AHEAD + LEAD * 4.;
+                let (lat, lon) = geographic(ORIGIN, e + ahead * c, n + ahead * s);
+                add_fix(&mut route, t, lat, lon, angle(course(t - lag)) as f32);
+            }
+        }
+        let p = interpolate(&poses, 4.).unwrap();
+        let live = Registration::default().at(&route, Poses::Local(&poses), Some(&p), 4.).unwrap();
+        let solved = drive::Drive::new(&route, &poses).at(&route, &p, 4.).unwrap();
+        for geo in [live, solved] {
+            assert!((geo.map_rotation() - THETA).abs() < 0.001, "{lag}: {geo:?}");
+            let (x, y) = local_position(ORIGIN, geo.car());
+            assert!((x - e).hypot(y - n) < 0.01, "{lag}: {geo:?}");
+        }
+    }
+}
+
+#[test]
 fn a_short_burst_of_biased_headings_cannot_turn_a_slow_street() {
     let mut pairs: Vec<_> = (0..600).map(|i| {
         let t = -f64::from(i) / 10.;
         Pair {
             a: (2.2 * t, 0.), b: (2.2 * t, 0.),
-            heading: Some((if t > -2. { 0.22 } else { 0. }, 0.)),
+            heading: Some([if t > -2. { -0.22 } else { 0. }; 2]),
             moving: true, weight: (t / TAU).exp(),
         }
     }).collect();
@@ -160,7 +194,7 @@ fn recent_motion_tracks_accumulating_heading_error() {
         pairs.push(Pair {
             a: (20. * t, 0.),
             b: (radius * s, radius * (1. - c)),
-            heading: Some((0., t * rate)),
+            heading: Some([t * rate; 2]),
             moving: true,
             weight: (t / TAU).exp(),
         });
@@ -323,6 +357,8 @@ fn never_fits_across_a_pose_gap_and_fades_without_gps() {
         p.east += 40.0;
     }
     poses[at].gap = true;
+    // Neither the speed nor a delayed heading may look behind the reset.
+    assert_eq!(knot(&route, Poses::Local(&poses), 31.), knot(&route, Poses::Local(&poses[at..]), 31.));
     let mut reg = Registration::default();
     let t = 40.0;
     let geo = frame(&mut reg, &poses, &route, t).unwrap();
