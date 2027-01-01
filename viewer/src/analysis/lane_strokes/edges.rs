@@ -26,7 +26,11 @@ fn across(curves: &[Curve], z: f64) -> Vec<(usize, usize, f64)> {
     }).collect()
 }
 
-fn agreed(rows: &[Vec<(f64, Kind)>], x: f64, white: bool) -> Option<Edge> {
+const RECENT: usize = 5;
+
+type Row = Vec<(f64, Kind)>;
+
+fn agreed(rows: &[Row], earlier: &[Row], x: f64, white: bool, isolated: bool) -> Option<Edge> {
     let (mut paired, mut broken) = (0, 0);
     for row in rows {
         let matches = |kind| row.iter().any(|&(at, k)| k == kind && (at - x).abs() < SAME);
@@ -39,22 +43,38 @@ fn agreed(rows: &[Vec<(f64, Kind)>], x: f64, white: bool) -> Option<Edge> {
     }
     // As on the estimated road, a lone style 5 never qualifies.
     let confirmed = |n: usize| n >= 3 && 10 * n >= 7 * rows.len();
-    if confirmed(paired) { Some(Edge::Double) } else if confirmed(broken) { Some(Edge::Broken) } else { None }
+    if confirmed(paired) { return Some(Edge::Double); }
+    if confirmed(broken) { return Some(Edge::Broken); }
+
+    // A shared divider can briefly lose one of its sides. Borrow votes
+    // only at this same place. Two current disagreements end the hold.
+    let shared = |row: &Row, reach| row.iter().any(|&(at, k)| k == Kind::Double && (at - x).abs() < reach);
+    let held = paired >= 2 && paired + earlier.iter().filter(|r| shared(r, SAME)).count() >= 4;
+    // On a bend the spline can drift off a solitary trace. Widen only
+    // the style lookup, and only with unanimous two-sided evidence.
+    let wide = isolated && rows.len() == RECENT && rows.iter().all(|r| shared(r, GHOST));
+    if !held && !wide { return None; }
+    let contrary = rows.iter().filter(|r| {
+        r.iter().any(|&(at, k)| (at - x).abs() < SAME && matches!(k, Kind::Broken | Kind::Solid))
+    }).count();
+    (contrary < 2).then_some(Edge::Double)
 }
 
 pub(super) fn observed(log: &Log, scans: &[ScanRef], curves: &[Curve], set: &Setting) -> Vec<Vec<Option<Edge>>> {
     let Some(now) = scans.last() else { return vec![] };
     let mut frames = vec![];
-    for s in scans.iter().rev().take(5) {
+    let mut recent = 0;
+    for (age, s) in scans.iter().rev().take(RECENT + 3).enumerate() {
         if now.time - s.time > 1.6 || s.pose.is_none() { break; }
         if let Some(packet) = log.lanes.packets.sample(s.time) {
             if frames.last().is_none_or(|&(i, _)| i != packet) {
                 frames.push((packet, relative(s.pose.as_ref(), now.pose.as_ref())));
             }
         }
+        if age < RECENT { recent = frames.len(); }
         if s.gap { break; }
     }
-    if frames.len() < 3 { return vec![]; }
+    if recent < 3 { return vec![]; }
     let white = set.area.is_some() && !set.rules.yellow_lines && !set.rules.yellow_cycle_lanes
         && log.speed.sample(now.time).is_none_or(|&v| v < 70.);
     let mut strip_mask = None;
@@ -70,15 +90,21 @@ pub(super) fn observed(log: &Log, scans: &[ScanRef], curves: &[Curve], set: &Set
         }
         let hits = across(curves, z);
         if hits.is_empty() { continue; }
-        for (&(packet, to), row) in frames.iter().zip(&mut rows) {
+        let mut shared = false;
+        for (age, (&(packet, to), row)) in frames.iter().zip(&mut rows).enumerate() {
             row.clear();
-            lane_lines::<true>(log, packet, to, z, |at, kind| row.push((at, kind)));
+            if age >= recent && !shared { continue; }
+            lane_lines::<true>(log, packet, to, z, |at, kind| {
+                shared |= kind == Kind::Double;
+                row.push((at, kind));
+            });
         }
+        let (current, earlier) = rows.split_at(recent);
         for &(i, j, x) in &hits {
-            if curves[i][j].look.style.dash != 0. || hits.iter().any(|&(k, _, u)| k != i && (x - u).abs() < GHOST) {
-                continue;
-            }
-            let Some(edge) = agreed(&rows, x, white) else { continue };
+            if curves[i][j].look.style.dash != 0. { continue; }
+            let nearest = hits.iter().filter(|&&(k, _, _)| k != i).map(|&(_, _, u)| (x - u).abs()).fold(f64::INFINITY, f64::min);
+            if nearest < GHOST { continue; }
+            let Some(edge) = agreed(current, earlier, x, white, nearest >= 2. * GHOST) else { continue };
             if edge == Edge::Broken {
                 let mask = strip_mask.get_or_insert_with(|| set.area.map_or(vec![], |a| strips(set.whole, a)));
                 if mask.get(i) != Some(&true) { continue; }
@@ -94,4 +120,38 @@ pub(super) fn observed(log: &Log, scans: &[ScanRef], curves: &[Curve], set: &Set
         }
     }
     edges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_divider_survives_missing_styles_but_yields_to_fresh_paint() {
+        let pair = vec![(1.5, Kind::Double)];
+        let old = vec![pair.clone(); 3];
+        let mut rows = vec![vec![], vec![], vec![], pair.clone(), pair];
+        let double = |rows: &[Row], earlier: &[Row]| agreed(rows, earlier, 1.5, false, true) == Some(Edge::Double);
+        assert!(double(&rows, &old));
+        assert!(!double(&rows, &old[..1]));
+        let other = vec![vec![(2.2, Kind::Double)]; 3];
+        assert!(!double(&rows, &other));
+        rows[0].push((1.5, Kind::Solid));
+        rows[1].push((1.5, Kind::Broken));
+        assert!(!double(&rows, &old));
+        rows[0].clear();
+        rows[1].clear();
+        rows[3].clear();
+        assert!(!double(&rows, &old));
+    }
+
+    #[test]
+    fn a_displaced_spline_needs_every_recent_vote_and_an_isolated_trace() {
+        let mut rows = vec![vec![(2.1, Kind::Double)]; RECENT];
+        assert!(agreed(&rows, &[], 1.5, false, true) == Some(Edge::Double));
+        assert!(agreed(&rows, &[], 1.5, false, false).is_none());
+        assert!(agreed(&rows, &[], 1., false, true).is_none());
+        rows[0].clear();
+        assert!(agreed(&rows, &[], 1.5, false, true).is_none());
+    }
 }
