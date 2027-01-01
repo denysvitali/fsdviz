@@ -163,12 +163,13 @@ pub(super) fn pose_after<P: Pose>(route: &[P], i: usize, time: f64) -> Option<Po
 /// symmetric filter. Average the travel error over completed intervals
 /// only, relative to the latest motion packet. Never integrate to wall time.
 fn travel_correction(log: &Log, route: &[LocalPose], sampling: Sampling) -> Option<(f64, f64)> {
-    // A replay can absorb a batch delivered together. Keep the car's
-    // shorter history, tighter rejection limits and direction unchanged.
-    let live = sampling == Sampling::Live;
-    let (window, count, interval, tolerance) = match sampling {
-        Sampling::Live => (0.160, 16, 0.080, 0.050),
-        _ => (0.360, 24, REPLAY_INTERVAL, REPLAY_INTERVAL),
+    // Use the same history on the car and in replay. Live has no buffer
+    // to absorb late packets, so keep tighter limits on steps and gaps.
+    const WINDOW: f64 = 0.360;
+    const MOVING: f64 = 0.2;
+    let (interval, tolerance) = match sampling {
+        Sampling::Live => (0.080, 0.050),
+        _ => (REPLAY_INTERVAL, REPLAY_INTERVAL),
     };
     let last = route.last()?;
     let speed = &log.speed;
@@ -176,22 +177,20 @@ fn travel_correction(log: &Log, route: &[LocalPose], sampling: Sampling) -> Opti
     let gear = log.gears.index_at(last.time)?;
     let direction = match *log.gears.value(gear) {
         DRIVE => 1.,
-        REVERSE if !live => -1.,
+        REVERSE => -1.,
         _ => return None,
     };
+    // Speed is signed, distance travelled is not. Ignore a roll in the
+    // opposite direction during a shift.
     let rate = |i| direction * f64::from(*speed.value(i)) / 3.6;
-    let moving = if live { 0.5 } else { 0.2 };
     let mut v = rate(end);
-    if speed.time(end) != last.time || !(moving..=80.).contains(&v) {
+    if speed.time(end) != last.time || !(MOVING..=80.).contains(&v) {
         return None;
     }
     let mut anchor = v;
-    // Taper the correction at walking pace so the last centimetres of a
-    // stop don't jump when the speed report crosses the noise floor.
-    let fade = if live { 1. } else { ((v - moving) / 0.25).min(1.) };
     let (mut integral, mut weight, mut error, mut covered) = (0., 0., 0., 0.);
     let mut moved = false;
-    for (k, pair) in route.windows(2).rev().take(end.min(count)).enumerate() {
+    for (k, pair) in route.windows(2).rev().take(end.min(24)).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
         let dt = b.time - a.time;
         let j = end - k - 1;
@@ -199,26 +198,30 @@ fn travel_correction(log: &Log, route: &[LocalPose], sampling: Sampling) -> Opti
             break;
         }
         let before = rate(j);
-        if !(moving..=80.).contains(&before) { break; }
+        if !(MOVING..=80.).contains(&before) { break; }
         let mean = (before + v) * 0.5;
         let distance = b.meters - a.meters;
         let delta = mean * dt - distance;
-        if delta.abs() > 0.04 + tolerance * mean { break; }
+        // A delayed copy is still the same position. Rejecting it as a
+        // jump would drop the previous correction and rewind the car.
+        if distance > 0. && delta.abs() > 0.04 + tolerance * mean { break; }
         moved |= distance > 0.;
         // Keep the same travel cap for every copy of a repeated pose.
         if !moved { anchor = before; }
         // Weight by time, so a burst of late packets has no extra votes.
-        let span = dt.min(window - covered);
+        let span = dt.min(WINDOW - covered);
         let next = error + delta * (span / dt);
-        // In the longer replay window give older intervals less weight.
-        let share = if live { span } else { span * (1. - 0.6 * (covered + 0.5 * span) / window) };
+        let share = span * (1. - 0.6 * (covered + 0.5 * span) / WINDOW);
         integral += (error + next) * 0.5 * share;
         weight += share;
         error = next;
         covered += span;
-        if covered >= window { break; }
+        if covered >= WINDOW { break; }
         v = before;
     }
+    // Taper near a stop. Like the cap, keep the taper fixed for every
+    // copy of a position, even if the reported speed falls in between.
+    let fade = ((anchor - MOVING) / 0.25).min(1.);
     // Require actual travel. At most one buffer of measured movement
     // (20 ms live), always capped at 60 cm.
     let limit = (sampling.delay().max(0.020) * anchor).min(0.6);
@@ -251,6 +254,8 @@ fn corrected(log: &Log, route: &[LocalPose], mut p: PoseSample, sampling: Sampli
 
 /// Longest packet interval we draw through, in seconds.
 pub const REPLAY_INTERVAL: f64 = 0.1;
+/// Playback rate while draining a backlog.
+const CATCH_UP: f64 = 1.6;
 
 /// Which observations the camera and traffic share. The default replay
 /// can space out packets already received, even when the road is causal.
@@ -286,7 +291,22 @@ impl Sampling {
     fn resample(self, log: &Log, route: &[LocalPose], time: f64) -> Option<PoseSample> {
         let last = route.last()?;
         if time - last.time >= 0.5 { return None; }
-        let at = time - self.delay();
+        // A normal buffer spans 3–4 reports. Bound even a burst with
+        // thousands of reports packed into a few milliseconds.
+        let start = route.len().saturating_sub(64);
+        let delay = self.delay();
+        let mut at = time - delay;
+        if self == Self::Replay {
+            // If B arrived after the buffer ran dry, we held A until B
+            // arrived. Resume there, even on a seek, then catch up to the
+            // buffered clock. A subsequent packet must not end this early.
+            for pair in route[start..].windows(2).rev() {
+                let since = time - pair[1].time;
+                // Even the longest continuous interval has caught up.
+                if (CATCH_UP - 1.) * since >= REPLAY_INTERVAL - delay || interrupted(pair) { break; }
+                at = at.min(pair[0].time + CATCH_UP * since);
+            }
+        }
         let available = if self == Self::Hindsight { &log.poses[..] } else { route };
         let sample = |i: usize| {
             let p = PoseSample::of(&available[i]);
@@ -294,9 +314,7 @@ impl Sampling {
         };
         // Stay on the new side of a gap as the buffer fills. Falling back
         // to the newest pose here would make the next frame travel backwards.
-        // A normal interval spans 3–4 reports. Bound even a burst with
-        // thousands of reports packed into a few milliseconds.
-        let mut i = route_index(route, at).unwrap_or(0).max(route.len().saturating_sub(64));
+        let mut i = route_index(route, at).unwrap_or(0).max(start);
         if let Some(j) = route[i..].windows(2).rposition(interrupted) { i += j + 1; }
         if let Some(p) = queued(log, route, i, at, sample) { return Some(p); }
         let a = sample(i);
@@ -324,10 +342,10 @@ fn queued(log: &Log, route: &[LocalPose], i: usize, at: f64, sample: impl Fn(usi
         if interrupted(route.get(k..=k + 1)?) { break; }
         let b = sample(k + 1);
         let speed = f64::from(log.speed.sample(a.time)?.abs()) / 3.6;
-        // Catch up at 1.6× measured speed. A bad position or a stop
+        // Catch up at a multiple of measured speed. A bad position or a stop
         // must not hold up the rest of the queue.
         let travel = ((b.meters - a.meters) / speed.max(0.5)).clamp(0., 0.08);
-        let next = b.time.max(when + travel / 1.6);
+        let next = b.time.max(when + travel / CATCH_UP);
         if next > at {
             return (when > a.time || next > b.time).then(|| PoseSample::between(&a, &b, (at - when) / (next - when)));
         }
@@ -525,6 +543,71 @@ mod tests {
             let (a, b) = (frame(0.07), frame(0.09));
             assert_eq!(b.east > a.east + 0.1, moves);
             assert_eq!(b.time > log.poses[2].time, moves);
+        }
+    }
+
+    #[test]
+    fn a_late_packet_resumes_at_the_held_pose_even_if_another_follows_immediately() {
+        let samples = [(0., 0.), (0.02, 0.2), (0.11, 1.1), (0.1104, 1.104), (0.13, 1.3), (0.15, 1.5), (0.17, 1.7)];
+        let log = drive(&samples, 36.);
+        let frame = |log: &Log, t| Sampling::Replay.frame(log, t, false).1.unwrap();
+        let mut prev = frame(&log, 0.109);
+        assert_eq!(prev.time, 0.02);
+        assert_eq!(frame(&log, 0.11), prev);
+        for tick in 1..=70 {
+            let t = 0.11 + f64::from(tick) * 0.001;
+            let p = frame(&log, t);
+            assert!((0. ..=0.001601).contains(&(p.time - prev.time)), "{t} {prev:?} {p:?}");
+            assert!((p.east - 10. * p.time).abs() < 1e-6);
+            let received = samples.partition_point(|&(stamp, _)| stamp <= t);
+            assert_eq!(p, frame(&drive(&samples[..received], 36.), t));
+            prev = p;
+        }
+        assert!((prev.time - (0.18 - Sampling::Replay.delay())).abs() < 1e-9);
+        // Hindsight had the second endpoint all along.
+        let ahead = Sampling::Hindsight.frame(&log, 0.10, false).1.unwrap();
+        assert!((ahead.time - (0.10 - Sampling::Hindsight.delay())).abs() < 1e-9);
+    }
+
+    #[test]
+    fn live_and_replay_space_repeated_poses_in_both_gears_through_the_heading_wrap() {
+        for (gear, direction) in [(DRIVE, 1.), (REVERSE, -1.)] {
+            // Facing west. A positive yaw rate turns left in either gear.
+            let x = -0.03 * direction;
+            let mut log = drive(&[(0., 0.), (0.02, x), (0.04, x)], 3.6 * direction);
+            log.gears = test_stream(&[(0., gear)]);
+            for p in &mut log.poses { p.heading = std::f32::consts::PI - 0.0005; }
+            let before = shown(&log, 0.02);
+            let p = shown(&log, 0.04);
+            let step = p.meters - before.meters;
+            assert!((0.014..0.022).contains(&step));
+            assert!(((before.east - p.east) * f64::from(direction) - step).abs() < 1e-6);
+            assert!(before.heading > 3. && p.heading < -3.);
+            assert!((angle(p.heading - before.heading) - 0.25 * step).abs() < 1e-7);
+            assert_eq!(Sampling::Replay.frame(&log, 0.12, false).1, Some(p));
+            assert_eq!(shown(&log, 0.25), p);
+            let raw = PoseSample::of(&log.poses[2]);
+            assert_eq!(Sampling::Live.frame(&log, 0.04, true).1, Some(raw));
+            log.gears = test_stream(&[(0., if gear == DRIVE { REVERSE } else { DRIVE })]);
+            assert_eq!(shown(&log, 0.04), raw);
+        }
+    }
+
+    #[test]
+    fn delayed_or_slowing_copies_do_not_undo_measured_travel() {
+        let late = drive(&[(0., 0.), (0.02, 0.16), (0.08, 0.16)], 36.);
+        let before = shown(&late, 0.02);
+        let after = shown(&late, 0.08);
+        assert!(before.meters > 0.16 && after.meters >= before.meters);
+        assert!(after.meters - late.poses[2].meters <= 0.200001);
+
+        let mut slow = drive(&[(0., 0.), (0.02, 0.012), (0.04, 0.012), (0.0403, 0.012)], 1.44);
+        slow.speed = test_stream(&[(0., 1.44), (0.02, 1.44), (0.04, 1.44), (0.0403, 1.08)]);
+        for mode in [Sampling::Live, Sampling::Replay] {
+            let frame = |t| mode.frame(&slow, t + mode.delay(), false).1.unwrap();
+            let before = frame(0.04);
+            let after = frame(0.0403);
+            assert!(before.meters > 0.012 && after.meters >= before.meters);
         }
     }
 
