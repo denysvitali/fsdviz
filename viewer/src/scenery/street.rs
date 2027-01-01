@@ -101,6 +101,11 @@ pub fn plausible(half: [f64; 2]) -> bool {
     (3.0..=16.0).contains(&(half[0] + half[1]))
 }
 
+/// No adjoining lane and no extra width from observed traffic.
+fn isolated(section: Section, half: [f64; 2]) -> bool {
+    section.single_lane() && half.into_iter().all(|w| w <= 2.6)
+}
+
 /// Another road this much worse than the best leaves no doubt, metres.
 const CLEAR: f32 = 3.5;
 /// Limit a live residential one-way correction to one lane.
@@ -204,7 +209,7 @@ impl Survey {
     /// the same again measured ahead and a plan that agrees with both.
     /// This only places the map. The road mask keeps its parking width.
     pub fn straight_exit(self, section: Section, half: [f64; 2], trace: &[[f32; 2]], plan: &crate::log::Forecast, held: f32) -> Option<Street> {
-        if !section.single_lane() || half.into_iter().any(|w| w > 2.6) { return None; }
+        if !isolated(section, half) { return None; }
         for d in [-10., -5., 5., 10.] {
             if path_at(trace, d)?.abs() > 0.6 { return None; }
         }
@@ -226,6 +231,12 @@ impl Survey {
         let centres = [section.twoway(half), section.oneway()];
         let shift = |pass: &Pass, lane: f32| centres[usize::from(pass.oneway)].map(|c| c - (pass.x - lane));
         let (own, right) = self.own(path, held, shift)?;
+        // A narrow access lane can run parallel to a mapped two-way
+        // street. Even the car's map may still name that street. Without
+        // evidence of the other lane, don't jump a lane to join it.
+        if !own.oneway && isolated(section, half) && (right - held).abs() > CLEAR {
+            return None;
+        }
         // The part of the range in use, the same for the whole street.
         let mut pinned = [None; 2];
         pinned[usize::from(own.oneway)] = Some(right + own.x);
@@ -446,6 +457,22 @@ mod tests {
         survey.line(Vec2::new(-5., 30.), Vec2::new(-5., -30.), false, false);
         survey.line(Vec2::new(3., 30.), Vec2::new(3., -30.), false, false);
         assert!(survey.finish(town(), [5.4, 1.8], &PATH, 0.).is_none());
+    }
+
+    #[test]
+    fn a_narrow_access_lane_does_not_snap_to_a_parallel_street() {
+        let fit = |section, half, held| {
+            let mut survey = Survey::default();
+            survey.line(Vec2::new(-7.5, 30.), Vec2::new(-7.5, -30.), false, false);
+            survey.finish(section, half, &PATH, held)
+        };
+        let one = lanes(&[(true, [-1.8, 1.8])]);
+        assert!(fit(one, [2.25; 2], 0.).is_none());
+        // A previously established correction still fits, as does a
+        // two-way street confirmed by another lane or oncoming traffic.
+        assert!((fit(one, [2.25; 2], 6.).unwrap().estimate.right - 6.).abs() < 0.01);
+        assert!(fit(town(), [5.4, 1.8], 0.).is_some());
+        assert!(fit(one, [5.4, 1.8], 0.).is_some());
     }
 
     #[test]
