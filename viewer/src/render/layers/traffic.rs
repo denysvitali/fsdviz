@@ -44,35 +44,9 @@ pub struct Traffic {
     /// Load state for the Layers panel.
     missing: Vec<&'static str>,
     travel: WheelTravel,
-    lamps: std::collections::HashMap<u16, RunningLights>,
     /// Track positions drawn this frame (picking).
     /// With how high the slope of our road takes them.
     drawn: Vec<(Track, f32)>,
-}
-
-/// Traffic reports turn signals but no running lights. Require sustained
-/// motion before lighting a parked row, and ride through brief rate gaps.
-/// The ends of the ramp absorb noise even at low frame rates.
-#[derive(Default)]
-struct RunningLights {
-    time: f64,
-    moving: bool,
-    level: f64,
-}
-
-impl RunningLights {
-    fn sample(&mut self, time: f64, moving: bool) -> f32 {
-        let dt = time - self.time;
-        if !(0.0..=0.5).contains(&dt) {
-            self.level = 0.;
-        } else if moving == self.moving {
-            let rate = if moving { 4. } else { -2. };
-            self.level = (self.level + rate * dt).clamp(0., 1.);
-        }
-        self.time = time;
-        self.moving = moving;
-        ((self.level - 0.3) / 0.4).clamp(0., 1.) as f32
-    }
 }
 
 impl Traffic {
@@ -255,26 +229,6 @@ impl SceneLayer for Traffic {
             let stood = |size: Vec3| ground * track_matrix(t, size);
             let centre = ground.transform_point3(centre_of(t));
             let size = Vec3::new(t.width, t.height, t.length);
-            // Update outside the frustum too. A car that drove up keeps
-            // its lights through a stop. Reconstructed parked cars stay dark.
-            let noise = 3. + 0.04 * f64::from(t.x.hypot(t.y));
-            let power = if !lights || body.source == Source::Stationary {
-                0.
-            } else {
-                let moving = match body.source {
-                    Source::Bridged => velocity(t, speed, yaw_rate).speed.is_some_and(|v| v / 3.6 > noise),
-                    _ => wheel.is_some_and(|p| p.speed.abs() > noise || p.distance.abs() > 4.),
-                };
-                // A paused seek has no intervening frames to fade through.
-                let lamp = self.lamps.entry(t.id).or_insert_with(|| RunningLights {
-                    time: f64::NEG_INFINITY, ..Default::default()
-                });
-                if f.seekable && !f.playing && f.time != lamp.time {
-                    *lamp = RunningLights { time: f.time, moving, level: f64::from(moving) };
-                }
-                lamp.sample(f.time, moving)
-            };
-            let spill = if r.night && r.live.is_some() { (power * 255.) as u8 } else { 0 };
             if !frustum.visible(r.lift.grade.bend(centre), size.length() * 0.6 + t.height * 3.0) {
                 continue;
             }
@@ -312,6 +266,12 @@ impl SceneLayer for Traffic {
                 pools.push(pools.bracket, Instance::new(ground * indicators::bracket_pose(t)).with_tint(super::ribbon::AZURE).faded(shows * opacity));
             }
             let distance = wheel.map_or(0.0, |p| p.distance);
+            // The log has turn signals, but no traffic headlight state.
+            // Fade illustrative spill with ground motion, so passing a
+            // stationary row doesn't light up the shoulder.
+            let spill = if lights && r.night && r.live.is_some() {
+                wheel.map_or(0, |p| (((p.speed.abs() - 0.45) / 2.).clamp(0., 1.) * 255.) as u8)
+            } else { 0 };
             // Illustrative and stable per ID. On the car's pane and among raw
             // signals, greys just keep overlapping silhouettes legible.
             const NEUTRALS: [u32; 6] = [0xbec3c8, 0x535c69, 0xe2e4e5, 0x9299a1, 0x343d4c, 0xb9b5ac];
@@ -325,9 +285,17 @@ impl SceneLayer for Traffic {
                 };
                 traffic_finish(base, t, signaling).faded(opacity)
             };
-            if power > 0. && dusk > 0. && !matches!(kind, Shape::Pedestrian | Shape::Animal | Shape::Bicycle) {
+            // Parked rows stay dark, also when tracking noise in a turn
+            // seems to move them. A car that drove up keeps its lamps on
+            // through a red light.
+            let noise = 3. + 0.04 * f64::from(t.x.hypot(t.y));
+            let driven = lights && match body.source {
+                Source::Bridged => velocity(t, speed, yaw_rate).speed.is_some_and(|v| v / 3.6 > noise),
+                _ => wheel.is_some_and(|p| p.speed.abs() > noise || p.distance.abs() > 4.),
+            };
+            if driven && dusk > 0. && !matches!(kind, Shape::Pedestrian | Shape::Animal | Shape::Bicycle) {
                 let forward = Vec3::new(t.yaw.sin(), 0., -t.yaw.cos());
-                glow::vehicle(centre, forward, size, kind == Shape::Motorcycle, opacity * power, &mut r.emitters);
+                glow::vehicle(centre, forward, size, kind == Shape::Motorcycle, opacity, &mut r.emitters);
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_ref()) {
                 // The flat quad uses its Y axis to carry the actual track height.
@@ -349,14 +317,13 @@ impl SceneLayer for Traffic {
                 let casts = sun.as_ref().is_some_and(|view| view.intersects(base, middle, v.half));
                 if !visible && !casts { continue; }
                 // Lamps tell who drives from who is parked.
-                let mut body = finish(Instance::new(base)).with_lamps(lit, false, false);
-                body.lamps[2] = (power * 255.) as u8;
+                let mut body = finish(Instance::new(base)).with_lamps(lit, driven, false);
                 if r.live.is_some() && lights {
                     // A dim lens is still visible by reflected light.
                     body.lamps[2] = if r.night {
                         spill.max(32)
                     } else {
-                        let dark = 18. + 237. * power;
+                        let dark = if driven { 255. } else { 18. };
                         (92. + (dark - 92.) * dusk) as u8
                     };
                 }
@@ -423,7 +390,6 @@ impl SceneLayer for Traffic {
                 }
             }
         }
-        self.lamps.retain(|_, lamp| lamp.time == f.time);
         for slot in &mut pools.slots {
             if let Some(copies) = &mut slot.copies {
                 let layout = copies.layout();
@@ -682,27 +648,4 @@ fn a_car_on_a_road_above_ours_stands_on_it_and_tilts_with_it() {
             assert!((wheel.y - slope(Vec2::new(wheel.x, wheel.z))).abs() < 0.03);
         }
     }
-}
-
-#[test]
-fn running_lights_reject_speed_spikes_and_hold_through_rate_gaps() {
-    let mut lamp = RunningLights::default();
-    assert_eq!(lamp.sample(1., false), 0.);
-    assert_eq!(lamp.sample(1.1, true), 0.);
-    assert_eq!(lamp.sample(1.15, true), 0.);
-    assert_eq!(lamp.sample(1.2, false), 0.);
-    assert_eq!(lamp.sample(1.4, false), 0.);
-    assert_eq!(lamp.sample(1.5, true), 0.);
-    let rising = lamp.sample(1.62, true);
-    assert!(rising > 0. && rising < 1.);
-    assert_eq!(lamp.sample(1.62, true), rising);
-    assert_eq!(lamp.sample(1.8, true), 1.);
-    assert_eq!(lamp.sample(1.9, false), 1.);
-    assert_eq!(lamp.sample(2., false), 1.);
-    assert_eq!(lamp.sample(2.1, true), 1.);
-    assert_eq!(lamp.sample(2.2, false), 1.);
-    assert_eq!(lamp.sample(2.6, false), 0.);
-    assert_eq!(lamp.sample(2.7, true), 0.);
-    assert_eq!(lamp.sample(3., true), 1.);
-    assert_eq!(lamp.sample(1., false), 0.);
 }
