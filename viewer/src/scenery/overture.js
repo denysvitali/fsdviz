@@ -28,25 +28,35 @@ function source(archive, wire) {
   };
 }
 
-const unpack = (max) => async (data, compression) => {
+export const unpack = (max) => async (data, compression) => {
   if (compression === Compression.None) {
     if (data.byteLength > max) throw new RangeError("Overture tile too large");
     return data;
   }
   if (compression !== Compression.Gzip) throw new Error("Unsupported Overture compression");
-  const reader = new Response(data).body.pipeThrough(new DecompressionStream("gzip")).getReader();
-  const chunks = [];
-  let size = 0;
+  // A range holds one gzip member. Its final four bytes give the decoded
+  // length (mod 2^32, well past our cap). Check the stream too.
+  const size = new DataView(data).getUint32(data.byteLength - 4, true);
+  if (size > max) throw new RangeError("Overture tile too large");
+  const bytes = new Uint8Array(size);
+  // Stream the smaller compressed Blob so the inflater can work in chunks.
+  // The Blob copied our range. Release each decoded chunk after copying too.
+  const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+  data.transfer?.(0);
+  let at = 0;
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) return new Blob(chunks).arrayBuffer();
-    size += value.byteLength;
-    if (size > max) {
+    if (done) break;
+    if (value.byteLength > size - at) {
       await reader.cancel();
       throw new RangeError("Overture tile too large");
     }
-    chunks.push(value);
+    bytes.set(value, at);
+    at += value.byteLength;
+    if (value.byteLength === value.buffer.byteLength) value.buffer.transfer?.(0);
   }
+  if (at !== size) throw new Error("Truncated Overture tile");
+  return bytes.buffer;
 };
 
 const archives = {};
@@ -62,7 +72,13 @@ export async function overtureTile(theme, z, x, y) {
     const tile = await archives[theme].getZxy(z, x, y);
     if (!tile) return undefined;
     const bytes = new Uint8Array(tile.data);
-    return heavy ? await slim(bytes) : bytes;
+    if (!heavy) return bytes;
+    // PMTiles caches directories only. The compact tile owns its bytes.
+    try {
+      return await slim(bytes);
+    } finally {
+      tile.data.transfer?.(0);
+    }
   } catch (error) {
     if (error instanceof RangeError) return undefined;
     // A rejected directory lookup may be shared by several tiles.
@@ -212,10 +228,13 @@ async function slimLayer(r, pause) {
     }
     return texts.get(i);
   };
+  // A single layer can have tens of thousands of features. Each field
+  // copies its contents, so the next feature can reuse both buffers.
+  const [feature, packed, pairs] = [new Writer(), new Writer(), []];
   for (let i = 0; i < features.length; i++) {
     if (i % 128 === 0) await pause();
     const f = features[i];
-    const feature = new Writer();
+    feature.n = packed.n = pairs.length = 0;
     let [type, tags, geometry] = [0, undefined, undefined];
     while (f.at < f.end) {
       const key = f.varint();
@@ -229,7 +248,6 @@ async function slimLayer(r, pause) {
       else f.skip(key & 7);
     }
     if (!tags || !geometry) continue;
-    const pairs = [];
     let [cls, sub] = ["", ""];
     while (tags.at < tags.end) {
       const [k, v] = [tags.varint(), tags.varint()];
@@ -241,7 +259,6 @@ async function slimLayer(r, pause) {
     if (rule.classes && !rule.classes.has(cls)) continue;
     if (name === "segment" && sub !== "road") continue;
     if (name === "water" && type !== 2 && type !== 3) continue;
-    const packed = new Writer();
     for (let p = 0; p < pairs.length; p += 2) {
       const v = pairs[p + 1];
       if (!renamed.has(v)) {

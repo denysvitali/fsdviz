@@ -102,8 +102,9 @@ impl TileSource for WebSource {
                     None => canopy_tile(x, y).await,
                 };
                 let result = match answer {
-                    Ok(value) if !value.is_undefined() => Fetched::Ok(js_sys::Uint8Array::new(&value).to_vec()),
-                    Ok(_) => Fetched::Missing,
+                    Ok(value) if value.is_undefined() => Fetched::Missing,
+                    // Both loaders return a Uint8Array. Constructing another would copy it.
+                    Ok(value) => value.dyn_into().map(take_bytes).map_or(Fetched::Failed, Fetched::Ok),
                     Err(_) => Fetched::Failed,
                 };
                 shared.borrow_mut().done.push((key, result));
@@ -245,7 +246,14 @@ pub async fn file(url: &str, max: usize, changes: bool) -> Option<Vec<u8>> {
 async fn body(response: &web_sys::Response, max: usize) -> Result<Option<Vec<u8>>, JsValue> {
     let buffer = JsFuture::from(response.array_buffer()?).await?;
     let bytes = js_sys::Uint8Array::new(&buffer);
-    Ok((bytes.length() as usize <= max).then(|| bytes.to_vec()))
+    Ok((bytes.length() as usize <= max).then(|| take_bytes(bytes)))
+}
+
+/// The tile loaders and Response.arrayBuffer() give us fresh buffers.
+fn take_bytes(bytes: js_sys::Uint8Array) -> Vec<u8> {
+    let data = bytes.to_vec();
+    crate::render::frame::release_buffer(bytes);
+    data
 }
 
 async fn resolve(shared: Rc<RefCell<Shared>>) {
