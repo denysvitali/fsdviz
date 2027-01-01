@@ -16,8 +16,9 @@
 //! A recording's laid road is made of such fits too.
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::laid::{self, Laid};
-use super::live_lanes::Fit;
+use super::live_lanes::{same, Fit};
 use crate::analysis::junction_paint::GiveWay;
+use crate::analysis::lane_field::{Field, Seg};
 use crate::analysis::lane_fit;
 use crate::analysis::lane_strokes::{self, Setting};
 use crate::analysis::crossings::{Crossings, Stripe, Zebra};
@@ -146,7 +147,8 @@ pub fn flat_pipeline(
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct PaintVertex {
     position: [f32; 3],
-    // Lateral correction (XZ), then the opacity lost at the scan handoff.
+    // Correction (XZ), then the opacity lost at the scan handoff. A negative
+    // one is what goes: it shows that much of itself and then nothing.
     shift: [f32; 3],
     color: [f32; 3],
     // Offset from line centre and signed side. Zero for filled shapes.
@@ -201,11 +203,12 @@ fn teeth(out: &mut Vec<PaintVertex>, row: &GiveWay) {
     }
 }
 
-fn bar(out: &mut Vec<PaintVertex>, stripe: &Stripe, rules: PaintRules) {
+/// `shift` as in [`PaintVertex`].
+fn bar(out: &mut Vec<PaintVertex>, stripe: &Stripe, shift: [f32; 3], rules: PaintRules) {
     let (color, ink) = colors(if rules.yellow_crossings { Paint::CrossingYellow } else { Paint::White });
     let c = stripe.corners();
     for k in QUAD {
-        out.push(PaintVertex { position: [c[k][0] as f32, 0.018, c[k][1] as f32], shift: [0.; 3], color, edge: [0.; 3], ink, seam: [0.; 3] });
+        out.push(PaintVertex { position: [c[k][0] as f32, 0.018, c[k][1] as f32], shift, color, edge: [0.; 3], ink, seam: [0.; 3] });
     }
 }
 
@@ -350,6 +353,66 @@ pub struct Pooled<'a> {
     pub before: Option<&'a Fit>,
     /// The lines seen in short dashes lately.
     pub dashes: &'a [ShortDashes],
+    /// Whether it still eases over.
+    pub easing: bool,
+}
+
+/// What a slot drew from one fit, without what was on its way out.
+struct Drawn {
+    origin: PoseSample,
+    strokes: Vec<Stroke>,
+    bars: Vec<Stripe>,
+}
+
+impl Drawn {
+    fn placed(mut self, origin: Option<&PoseSample>) -> Self {
+        let to = relative(Some(&self.origin), origin);
+        for s in &mut self.strokes {
+            (s.a, s.b) = (lane_fit::moved(&to, s.a), lane_fit::moved(&to, s.b));
+            s.normals = s.normals.map(|n| lane_fit::turned(&to, n));
+        }
+        for b in &mut self.bars { *b = b.placed(to); }
+        self
+    }
+}
+
+/// Where there is paint along the road, whatever line it belongs to: lines
+/// also change their dashes, or give way to a crossing.
+struct Ink(Field);
+
+impl Ink {
+    fn new(strokes: &[Stroke]) -> Self {
+        Self(Field::new(strokes.iter().filter(|s| s.alpha[0].max(s.alpha[1]) > 0.3).map(|s| {
+            let d = [s.b[0] - s.a[0], s.b[1] - s.a[1]];
+            let length = d[0].hypot(d[1]).max(1e-9);
+            Seg { a: s.a, dir: d.map(|v| v / length), length }
+        }).collect()))
+    }
+
+    fn covers(&self, s: &Stroke) -> bool {
+        let p = [0, 1].map(|k| 0.5 * (s.a[k] + s.b[k]));
+        let [x, z] = s.normals[0];
+        self.0.at(p, [-z, x], same(p)).is_some()
+    }
+}
+
+/// Crossing bars with their [`PaintVertex::shift`]. A corrected row glides
+/// over by less than a stripe, others fade. Without a `before` all stand.
+fn eased(bars: &[Stripe], before: Option<&[Stripe]>) -> Vec<(Stripe, [f32; 3])> {
+    /// From one bar to the same one. The next is a metre away.
+    const SAME: f64 = 0.6;
+    let Some(before) = before else { return bars.iter().map(|b| (*b, [0.; 3])).collect() };
+    let mut left: Vec<Option<Stripe>> = before.iter().copied().map(Some).collect();
+    let mut out: Vec<_> = bars.iter().map(|b| {
+        let apart = |o: &Stripe| (o.x - b.x).hypot(o.z - b.z);
+        let was = left.iter_mut().filter(|o| o.as_ref().is_some_and(|o| apart(o) < SAME && (o.c * b.c + o.s * b.s).abs() > 0.9))
+            .min_by(|p, q| p.as_ref().map_or(SAME, apart).total_cmp(&q.as_ref().map_or(SAME, apart)))
+            .and_then(Option::take);
+        // The weight goes up to a half (vs_paint).
+        (*b, was.map_or([0., 0., 1.], |o| [2. * (o.x - b.x) as f32, 2. * (o.z - b.z) as f32, 0.]))
+    }).collect();
+    out.extend(left.into_iter().flatten().map(|b| (b, [0., 0., -1.])));
+    out
 }
 
 impl Pooled<'_> {
@@ -399,6 +462,8 @@ pub struct PaintSlot {
     remembered: Option<(u64, Vec<usize>, PaintRules)>,
     /// It holds lines pooled from several scans ([`Pooled`]).
     pub fitted: bool,
+    /// The last of those lines and the crossings, to ease over from.
+    previous: Option<Drawn>,
     /// The version of the laid road drawn instead.
     laid: Option<LaidPaint>,
     /// Centre lines in the slot's coordinates for merging the parking scan.
@@ -420,6 +485,7 @@ impl PaintSlot {
             drawn: None,
             remembered: None,
             fitted: false,
+            previous: None,
             laid: None,
             lines: vec![],
             revision: 0,
@@ -539,7 +605,7 @@ impl PaintSlot {
                 bars = crossings.live(log, tl, k, &lines, scratch);
             } else if log.raster.value(scan.raster as usize).feature.is_some() && averages.read(ScanChannel::Feature, log, tl, k, scratch).is_ok() {
                 for stripe in crossings.stripes(scratch, &lines) {
-                    bar(&mut out, &stripe, rules);
+                    bar(&mut out, &stripe, [0.; 3], rules);
                 }
             }
         }
@@ -550,8 +616,11 @@ impl PaintSlot {
         if let Some(p) = fitted.filter(|_| confirm && key.is_some()) {
             crossings.fill_mapped(p.zebras, p.car, &p.fit.origin, area, &mut bars);
         }
-        for stripe in &bars {
-            bar(&mut out, stripe, rules);
+        // Ease over from what this slot drew before, in the frame of the new fit.
+        let before = self.previous.take().filter(|_| fitted.is_some_and(|p| p.easing))
+            .map(|last| last.placed(fitted.map(|p| p.fit.origin).as_ref()));
+        for (stripe, shift) in eased(&bars, before.as_ref().map(|b| &b.bars[..])) {
+            bar(&mut out, &stripe, shift, rules);
         }
         let matcher = other.and_then(|o| {
             let p = tl.scan(o).points?;
@@ -579,10 +648,20 @@ impl PaintSlot {
                 strokes.retain(|s| !row.overlaps(s));
                 teeth(&mut out, &row);
             }
+            if let Some(b) = &before {
+                let then = Ink::new(&b.strokes);
+                for s in &mut strokes { s.fade = [f64::from(u8::from(!then.covers(s))); 2]; }
+            }
             let joins = joint.as_ref().map_or_else(|| vec![[None; 2]; strokes.len()], |j| seams(&strokes, j));
             for (s, join) in strokes.iter().zip(joins) {
                 self.remember(s);
                 quad(&mut out, s, join);
+            }
+            if let Some(p) = fitted {
+                let now = Ink::new(&strokes);
+                let gone = before.iter().flat_map(|b| &b.strokes).filter(|s| !now.covers(s));
+                for s in gone { quad(&mut out, &Stroke { shift: [0.; 2], fade: [-1.; 2], ..*s }, [None; 2]); }
+                self.previous = Some(Drawn { origin: p.fit.origin, strokes, bars });
             }
         }
         self.vertices.write(kit, &out);
@@ -612,7 +691,7 @@ impl PaintSlot {
             let mut out = vec![];
             let (strokes, [stripes, doubtful], row) = laid.ink(band, &state.origin);
             if let Some(row) = row.filter(|_| lanes) { teeth(&mut out, &row); }
-            for stripe in stripes.iter().filter(|_| lanes).chain(doubtful.iter().filter(|_| crossings)) { bar(&mut out, stripe, rules); }
+            for stripe in stripes.iter().filter(|_| lanes).chain(doubtful.iter().filter(|_| crossings)) { bar(&mut out, stripe, [0.; 3], rules); }
             for stroke in strokes.iter().filter(|_| lanes) { quad(&mut out, stroke, [None; 2]); }
             out.truncate(LaidPaint::MOST);
             out
@@ -782,5 +861,43 @@ impl PaintSlot {
 
     pub fn bytes(&self) -> u64 {
         self.vertices.bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_that_turns_to_dashes_keeps_only_those() {
+        let piece = |x: f64, i: i32| Stroke {
+            a: [x, -f64::from(i)], b: [x, -f64::from(i) - 1.], normals: [[-1., 0.]; 2], width: 0.2, paint: Paint::White, shift: [0.; 2], fade: [0.; 2], alpha: [1.; 2],
+        };
+        let solid: Vec<_> = (0..30).map(|i| piece(1.8, i)).collect();
+        let dashed: Vec<_> = (0..30).filter(|i| i % 9 < 3).map(|i| piece(1.9, i)).collect();
+        assert!(dashed.iter().all(|s| Ink::new(&solid).covers(s)));
+        assert_eq!(solid.iter().filter(|s| Ink::new(&dashed).covers(s)).count(), dashed.len());
+        // Farther aside it is another line.
+        assert!(!Ink::new(&solid).covers(&piece(2.6, 5)));
+    }
+
+    #[test]
+    fn a_corrected_crossing_glides_or_fades_over_and_never_pops() {
+        let row = |x: f64, z: f64| (0..6).map(|i| Stripe { x: x + f64::from(i), z, c: 1., s: 0., span: 3. }).collect::<Vec<_>>();
+        let shifts = |now: &[Stripe], then: &[Stripe]| eased(now, Some(then)).into_iter().map(|(b, s)| (b.z, s)).collect::<Vec<_>>();
+        // Half a metre closer: each stripe starts where it was.
+        assert_eq!(shifts(&row(0., -20.), &row(0., -20.5)), vec![(-20., [0., -1., 0.]); 6]);
+        // One more stripe comes in beside them.
+        let wider = shifts(&row(-1., -20.), &row(0., -20.));
+        assert_eq!(wider[0], (-20., [0., 0., 1.]));
+        assert_eq!(wider[1..6], [(-20., [0.; 3]); 5]);
+        // The sixth of the old ones goes.
+        assert_eq!(wider[6..], [(-20., [0., 0., -1.])]);
+        // Three metres off is another place: both show for a while.
+        let far = shifts(&row(0., -17.), &row(0., -20.));
+        assert_eq!(far[..6], [(-17., [0., 0., 1.]); 6]);
+        assert_eq!(far[6..], [(-20., [0., 0., -1.]); 6]);
+        // Paused or on a seek nothing is on its way.
+        assert_eq!(eased(&row(0., -17.), None).len(), 6);
     }
 }

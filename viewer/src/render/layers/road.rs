@@ -347,7 +347,7 @@ impl Road {
             } else { vec![] };
             let src = PaintSource {
                 log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm, rules: self.rules, scratch: &mut a.scratch, seam: None,
-                fitted: Some(Pooled { car: pose, zebras: &zebras, fit: &fit, before: self.lanes.before(), dashes: &dashes }),
+                fitted: Some(Pooled { car: pose, zebras: &zebras, fit: &fit, before: self.lanes.before(), dashes: &dashes, easing: self.lanes.left(f.time) > 0. }),
             };
             let points = fit.key.and_then(|k| tl.scan(&k).points).or(Some(0));
             front.update(&p.kit, src, points, Some(fit.origin), None, crossing.as_ref());

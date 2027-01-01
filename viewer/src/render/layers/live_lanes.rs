@@ -22,6 +22,12 @@ fn budget(dt: f64) -> usize {
     (PIECE as f64 * (dt * 60.).clamp(1., 3.)).round() as usize
 }
 
+/// Fits agree to a few centimetres, less so far ahead. Farther off is
+/// another line, such as the one it parts from.
+pub fn same(p: [f64; 2]) -> f64 {
+    0.25 + 0.008 * p[0].hypot(p[1])
+}
+
 #[derive(Clone)]
 pub struct Fit {
     pub curves: Rc<Fitted>,
@@ -100,12 +106,9 @@ impl Fit {
     /// How far each end of a stroke lies from the same line of an `older`
     /// fit, or None where that had no such line.
     pub fn shift(&self, older: &Fit, p: [f64; 2], normal: [f64; 2]) -> Option<f64> {
-        // Fits agree to a few centimetres, less so far ahead. Farther off is
-        // another line, such as the one it parts from.
-        let same = 0.25 + 0.008 * p[0].hypot(p[1]);
         let r = relative(Some(&self.origin), Some(&older.origin));
         let dir = [-normal[1], normal[0]];
-        older.curves.at(crate::analysis::lane_fit::moved(&r, p), crate::analysis::lane_fit::turned(&r, dir), same)
+        older.curves.at(crate::analysis::lane_fit::moved(&r, p), crate::analysis::lane_fit::turned(&r, dir), same(p))
             .filter(|&(_, alpha)| alpha > 0.3).map(|(d, _)| d)
     }
 }

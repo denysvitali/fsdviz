@@ -55,7 +55,11 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     out.ink = vec4f(srgb_to_linear(ink.rgb), ink.a);
     // Switch scans at the midpoint. Keep shared stripes opaque and
     // ease only the ones that appear in a single observation.
-    out.ink.a = clamp(ink.a * (1. - shift.z * (2. * flat.paint.x) * (1. - join)), 0., 1.);
+    // What the next one lacks goes as they come.
+    let handoff = shift.z * (2. * flat.paint.x) * (1. - join);
+    let share = clamp(select(1. - handoff, -handoff, shift.z < 0.), 0., 1.);
+    // Over scenery the colour carries the lane confidence.
+    out.ink.a = share * select(1., ink.a, flat.mode.y > 0.5);
     out.clip = project(world);
     out.world = world;
     out.color = select(color * ink.a, color, flat.mode.y > 0.5);
@@ -171,7 +175,7 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     }
     let lit = env_lit(in.color, vec3f(0.0, 1.0, 0.0), in.world) + emissive;
     let c = finish(mix(lit, air(in.world), haze(in.world)));
-    return vec4f(c * alpha, alpha);
+    return vec4f(c, 1.0) * (alpha * in.ink.a);
 }
 
 struct RibbonOut {
