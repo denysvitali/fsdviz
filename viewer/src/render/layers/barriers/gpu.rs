@@ -155,16 +155,32 @@ impl Laid {
     }
 }
 
-/// What the map says about the roadside. Without the map's ground every
-/// face is a wall.
+/// How the surroundings affect the measured roadside.
 #[derive(Clone, Copy)]
 struct Map<'a> {
+    garage: bool,
     built: &'a Built,
     mapped: Option<&'a Mapped>,
 }
 
 impl Map<'_> {
     fn tell(&self, of: &Roadside) -> [Vec<Vec<Lip>>; 2] {
+        let mut told = if self.garage {
+            // Set-back faces outdoors can be planting or a facade. In a
+            // garage keep the measured wall beyond the kerb. The surface
+            // map above it cannot tell us which faces to hide.
+            let mut lines = [of.outline.lines.clone(), of.outline.faces.clone()];
+            lines[1].extend_from_slice(&of.outline.far);
+            for p in lines.iter_mut().flatten().flatten() { p.face = Face::Solid; }
+            lines
+        } else {
+            self.outside(of)
+        };
+        for line in told.iter_mut().flatten() { clear_bumpers(line, of.axle, of.facing); }
+        told
+    }
+
+    fn outside(&self, of: &Roadside) -> [Vec<Vec<Lip>>; 2] {
         let mut far = of.outline.far.clone();
         for line in &mut far {
             let bare: Vec<_> = (0..line.len()).map(|i| {
@@ -192,7 +208,6 @@ impl Map<'_> {
         let road = |p: Vec2| verge::cell(p).is_some_and(|i| of.outline.known[i] < 0);
         let rest = self.built.span(&told.concat(), &of.origin, road);
         told[1].extend(rest);
-        for line in told.iter_mut().flatten() { clear_bumpers(line, of.axle, of.facing); }
         told
     }
 }
@@ -253,6 +268,7 @@ impl Surroundings {
 #[derive(Clone, Copy, PartialEq)]
 struct Told {
     low: bool,
+    garage: bool,
     ground: bool,
     built: u32,
     mapped: u32,
@@ -327,7 +343,7 @@ impl Barriers {
         let Some(pose) = f.pose else { return false };
         let known = |time| if live { time } else { further(&f.log.poses, time, AHEAD) };
         let time = known(f.time);
-        let ground = !f.layers.has(Toggle::SignalsOnly)
+        let ground = !r.garage && !f.layers.has(Toggle::SignalsOnly)
             && (f.layers.photos() || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
             && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
         let mut memory = f.roadside.borrow_mut();
@@ -349,8 +365,11 @@ impl Barriers {
         self.laid.follow(at_rest.map(|_| (scenery.solutions(), nudge())), geo, &pose);
         // Only a bare floor needs its kerbs drawn as well.
         if let Some(geo) = &geo { self.mapped.follow(&scenery.details, geo, self.laid.moves, &pose); }
-        let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version, streets: if ground { (r.street_map.revision(), self.laid.moves) } else { (0, 0) } };
-        let map = Map { built: &r.built, mapped: ground.then_some(&self.mapped.near) };
+        let key = Told {
+            low: live && !ground, garage: r.garage, ground, built: r.built.version, mapped: self.mapped.version,
+            streets: if ground { (r.street_map.revision(), self.laid.moves) } else { (0, 0) },
+        };
+        let map = Map { garage: r.garage, built: &r.built, mapped: ground.then_some(&self.mapped.near) };
         let kerbs = &r.street_map;
         let streets = |origin: &PoseSample| -> Box<dyn Fn(Vec2) -> Option<f32> + '_> {
             let lie = match rest(origin) {
@@ -557,6 +576,21 @@ mod tests {
     use crate::analysis::barriers::{memory::test_roadside, outline::Outline};
     use crate::analysis::pose::test_pose;
 
+    #[test]
+    fn a_set_back_wall_stays_visible_in_a_garage_without_map_ground() {
+        let origin = test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false);
+        let far = (0..18).map(|i| Lip {
+            at: Vec2::new(3., -0.5 * i as f32), height: 1.5, sure: 1., face: Face::Planting, ..Default::default()
+        }).collect();
+        let of = test_roadside(origin, Outline { far: vec![far], ..Default::default() });
+        let outside = Map { garage: false, built: &Built::default(), mapped: None };
+        assert!(outside.tell(&of)[1].is_empty());
+        let inside = Map { garage: true, ..outside }.tell(&of);
+        assert_eq!(inside[1].len(), 1);
+        assert!(inside[1][0].iter().all(|p| p.face == Face::Solid && p.height == 1.5));
+        assert!(outside.tell(&of)[1].is_empty());
+    }
+
     /// A paused recording's garden wall 5.5 m to the east and the kerb
     /// up to it, once each solution has put the map at rest that far off:
     /// a house right behind the wall and the kerb a metre before it.
@@ -572,7 +606,7 @@ mod tests {
             let (front, before) = (5.6 + off, laid.moves);
             built.set(vec![vec![[front, 0.], [front + 9., 0.], [front + 9., 12.], [front, 12.]]], vec![]);
             laid.follow(Some((i as u64, Nudge::default())), None, &origin);
-            let map = Map { built: &built, mapped: Some(&Mapped::default()) };
+            let map = Map { garage: false, built: &built, mapped: Some(&Mapped::default()) };
             let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
             match &mut side {
                 Some(side) => side.retell(map, streets, laid.moves != before),
@@ -608,7 +642,7 @@ mod tests {
             }).filter(|&d| d > 0.).min_by(f32::total_cmp).unwrap_or(f32::NAN)
         }
         let (_, log) = crate::log::parity::recording();
-        let map = Map { built: &Built::default(), mapped: None };
+        let map = Map { garage: false, built: &Built::default(), mapped: None };
         let origin = Vec2::from(CONTOUR_ORIGIN.map(|v| v as f32));
         let mut memory = Memory::default();
         let mut previous = None;
