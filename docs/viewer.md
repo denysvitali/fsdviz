@@ -166,7 +166,7 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 
 ## Forecast ribbon
 
-- **Layers → APE path ribbon** shows the recorded forecast.
+- **Layers → APE path ribbon** shows the recorded forecast. Each plan covers the next 2.8 s. The car can swap between driving on and stopping several times a second, and the ribbon shortens and grows with it.
 - On the page the strip spans the car's width and fades towards the endpoint. With an engaged, moving plan in Drive or Reverse, it traces the leading bumper along the recorded headings. It describes the plan and makes no claim about collision clearance. Amber shows planned braking. The strip climbs speed bumps in its way.
 - Diagonal hatching flags a disagreement in the replay. [The check](../viewer/src/render/layers/ribbon/overlap.rs) compares successive bumper sections with the same wall panels being drawn, up to 16 m along the plan. It skips kerbs, edge brushes and spans shorter than 18 cm. **Plan crosses estimated wall** follows after 160 ms of disagreement during continuous playback, or immediately on inspection. This is a display diagnostic. **Park assist** still uses proximity returns, and recorded traffic warnings take priority.
 - A bracket marks an explicit control target or a reported lead directly ahead. The estimated bumper gap uses the portion of its rear edge in front of our car. A closest-in-path flag on a vehicle parked sideways remains visible in the track inspector.

@@ -73,7 +73,10 @@ impl LiveLanes {
             let goal = known.filter(|_| playing && self.shown.is_some()).unwrap_or(*newest);
             self.goal = Some(goal);
             let slice = if playing && self.shown.is_some() { budget(dt) } else { usize::MAX };
-            if self.history.advance(log, tl, &goal, slice) {
+            // After a late scan two fits can come at once. Cutting the first
+            // ease short would snap what it has only half drawn.
+            let settled = !playing || self.left(time) < 0.05;
+            if self.history.advance(log, tl, &goal, slice) && settled {
                 self.goal = None;
                 if let (Some(curves), Some(origin)) = (self.history.ready(tl, &goal), scan(&goal).pose) {
                     // Paused, show the result and not the way there.
@@ -128,6 +131,35 @@ mod tests {
         assert_eq!(budget(0.), PIECE);
         assert_eq!(budget(-4.), PIECE);
         assert_eq!(budget(4.), 3 * PIECE);
+    }
+
+    #[test]
+    fn a_fit_right_after_a_late_one_waits_for_its_ease() {
+        use crate::analysis::terrain::tests::{push_raster, raster};
+        use crate::analysis::route::add_pose;
+        let mut log = Log::default();
+        for i in 0..24 {
+            let t = f64::from(i) * 0.2;
+            add_pose(&mut log.poses, t, 0, 2.6 * i as f32, 0., 0.);
+            // Every third scan is late, and the next on its heels.
+            let received = t + if i % 3 == 1 { 0.3 } else { 0.16 };
+            push_raster(&mut log, received, &raster(i as u8, None), None);
+            let start = log.points.points.len() as u32;
+            for k in 0..150 { log.points.points.push(BevPoint { x: k * 33 - 1000, y: 180, direction: 0, score: 0 }); }
+            log.points.packets.stage(PointGroup { kind: 12, color: 1, start, len: 150 }).unwrap();
+            log.points.packets.commit(received, ());
+        }
+        let (mut lanes, mut tl, mut since) = (LiveLanes::default(), Timeline::default(), vec![]);
+        for frame in 0..240 {
+            let time = f64::from(frame) * 0.02;
+            tl.update_at(&log, time);
+            let (Some(newest), Some(pose)) = (tl.keys.last().copied(), crate::analysis::pose::pose_at(&log.poses, time)) else { continue };
+            if lanes.follow(&log, &tl, &newest, &pose, time, true).is_some_and(|(_, new)| new) { since.push(time); }
+        }
+        assert!(since.len() > 15, "{since:?}");
+        assert!(since.windows(2).all(|w| w[1] - w[0] > 0.15), "{since:?}");
+        // It never falls behind for longer than one ease.
+        assert!(lanes.shown().unwrap().origin.time >= tl.scan(tl.keys.last().unwrap()).time - 0.21);
     }
 
     #[test]
