@@ -270,7 +270,8 @@ jobs:
               pnpm run check:shaders
           - name: Test (scenes)
             cache: Test
-            run: cargo test --locked --features native --lib ui::scene::rehearsal::
+            run: |
+              cargo test --locked --features native --lib ui::scene::rehearsal::
           # Only these need `capture`. Finding none is a failure too.
           - name: Test (audit)
             cache: Test
