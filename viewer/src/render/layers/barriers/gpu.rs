@@ -8,7 +8,9 @@ use crate::analysis::pose::{pose_at, relative, with_poses};
 use crate::analysis::route::local_position;
 use crate::analysis::world::Section;
 use crate::render::frame::{Frame, Toggle};
+use crate::render::layers::aerial::RoadMask;
 use crate::render::layers::greenery::hedges::Strips;
+use crate::render::layers::pavement::past_outline;
 use crate::render::layers::street_map::network::half as half_width;
 use crate::render::layers::traffic_mesh::{set_instances, unit_box};
 use crate::render::material::{Lamp, MaterialParams};
@@ -42,6 +44,8 @@ struct Side {
     /// By which its kerbs move the mapped ones, and what that started from.
     carry: onward::Carry,
     before: Before,
+    /// That goes by the lanes seen, as no map has our road.
+    bare: bool,
 }
 
 /// Where the carried offset comes from.
@@ -56,9 +60,9 @@ enum Before {
 
 impl Side {
     /// Only an upcoming state has time for a round trip to a worker.
-    fn begin(of: &Rc<Roadside>, map: Map, streets: Streets, ahead: bool, before: Before) -> Self {
+    fn begin(of: &Rc<Roadside>, map: Map, streets: Streets, ahead: bool, before: Before, bare: bool) -> Self {
         let mut side = Self {
-            of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(), carry: Default::default(), before,
+            of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(), carry: Default::default(), before, bare,
             #[cfg(target_arch = "wasm32")]
             pending: None,
         };
@@ -110,7 +114,11 @@ impl Side {
     }
 
     /// Follows the map as it loads. Mostly nothing changes.
-    fn retell(&mut self, map: Map, streets: Streets, redrawn: bool) {
+    fn retell(&mut self, map: Map, streets: Streets, redrawn: bool, bare: bool) {
+        // Offsets from the map say nothing about those from the lanes.
+        let other = std::mem::replace(&mut self.bare, bare) != bare;
+        if other && self.before != Before::Laid { self.before = Before::Fresh; }
+        let redrawn = redrawn || other;
         let lines = map.tell(&self.of);
         if !redrawn && lines == self.lines && self.mask.is_empty() == map.mapped.is_none() { return; }
         self.lines = lines;
@@ -125,8 +133,12 @@ impl Side {
     }
 }
 
+/// The car this far past the nearest mapped road is on none, metres. The
+/// ground shader stops trusting the map there as well.
+const UNMAPPED: f32 = 2.5;
+
 /// Metres beyond the mapped kerb, if drawn, of a place in the frame of a
-/// memory's origin.
+/// memory's origin. Without a map, beyond the lanes seen.
 type Streets<'a> = &'a dyn Fn(&PoseSample) -> Box<dyn Fn(Vec2) -> Option<f32> + 'a>;
 
 /// Counts how often the map moved under the roadside. What is told of a
@@ -274,6 +286,7 @@ struct Told {
     mapped: u32,
     /// The drawing, and how often it moved.
     streets: (u64, u32),
+    bare: bool,
 }
 
 #[derive(Default)]
@@ -287,7 +300,7 @@ pub struct Barriers {
     /// The one after them, in the making.
     next: Option<Side>,
     /// What the kerbs last moved the map by, and where the car was.
-    carried: Option<(onward::Carry, [f64; 2])>,
+    carried: Option<(onward::Carry, [f64; 2], bool)>,
     /// The state `faces` lead to.
     shown: Option<(Rc<Roadside>, Told)>,
     faces: transitions::Timeline,
@@ -365,17 +378,35 @@ impl Barriers {
         self.laid.follow(at_rest.map(|_| (scenery.solutions(), nudge())), geo, &pose);
         // Only a bare floor needs its kerbs drawn as well.
         if let Some(geo) = &geo { self.mapped.follow(&scenery.details, geo, self.laid.moves, &pose); }
+        // A road that no map has goes on as the lanes seen there do. Their
+        // outline is a guess as well and gets the same correction.
+        let kerbs = &r.street_map;
+        let unmapped = |geo: &GeoFrame| kerbs.beyond_kerb(kerbs.placement(geo), [0.; 2]).is_none_or(|d| d >= UNMAPPED);
+        let lanes = if live && ground && eased.as_ref().is_none_or(unmapped) {
+            r.pavement.as_ref().and_then(|p| Some((p.outline.clone()?, p.placement))).map(|seen| {
+                let route = || scenery.path.clone().unwrap_or_else(|| RoadMask::route(f.log, f.poses, &pose, f.time));
+                (seen, RoadMask::along(f.log, f.time, route))
+            })
+        } else { None };
         let key = Told {
             low: live && !ground, garage: r.garage, ground, built: r.built.version, mapped: self.mapped.version,
             streets: if ground { (r.street_map.revision(), self.laid.moves) } else { (0, 0) },
+            bare: lanes.is_some(),
         };
         let map = Map { garage: r.garage, built: &r.built, mapped: ground.then_some(&self.mapped.near) };
-        let kerbs = &r.street_map;
         let streets = |origin: &PoseSample| -> Box<dyn Fn(Vec2) -> Option<f32> + '_> {
             let lie = match rest(origin) {
                 Some(geo) => Some((Mat4::IDENTITY, kerbs.placement(&geo))),
                 None => eased.map(|geo| (place(origin), kerbs.placement(&geo))),
             };
+            if let Some(((pixels, placement), mask)) = &lanes {
+                let place = place(origin);
+                return Box::new(move |p| {
+                    let p = place.transform_point3(Vec3::new(p.x, 0., p.y));
+                    let lane = if mask.points.len() > 1 { mask.beyond(p.x, p.z) as f32 } else { 4. };
+                    Some(past_outline(pixels, *placement, [p.x, p.z])?.min(lane).clamp(-4., 4.))
+                });
+            }
             Box::new(move |p| {
                 let (place, rows) = lie?;
                 let p = place.transform_point3(Vec3::new(p.x, 0., p.y));
@@ -390,7 +421,7 @@ impl Barriers {
             for side in &mut self.sides {
                 if let Some(s) = side {
                     if Rc::ptr_eq(&s.of, &new) || old.as_ref().is_some_and(|(o, _)| Rc::ptr_eq(&s.of, o)) {
-                        s.retell(map, streets, k.streets != key.streets);
+                        s.retell(map, streets, k.streets != key.streets, key.bare);
                     } else {
                         *side = None;
                     }
@@ -403,14 +434,14 @@ impl Barriers {
         for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
             let i = slot(&self.sides, of).unwrap_or_else(|| {
                 let near = |[e, n]: [f64; 2]| (e - of.origin.east).hypot(n - of.origin.north) < 20.;
-                let before = match self.carried.filter(|c| near(c.1)) {
+                let before = match self.carried.filter(|c| near(c.1) && c.2 == key.bare) {
                     _ if !live => Before::Laid,
-                    Some((carry, _)) => Before::Known(carry),
+                    Some((carry, ..)) => Before::Known(carry),
                     None => Before::Fresh,
                 };
-                let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets, false, before));
+                let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets, false, before, key.bare));
                 side.finish();
-                self.carried = ground.then_some((side.carry, [of.origin.east, of.origin.north]));
+                self.carried = ground.then_some((side.carry, [of.origin.east, of.origin.north], side.bare));
                 self.sides[free] = Some(side);
                 free
             });
@@ -428,7 +459,7 @@ impl Barriers {
             if let Some(of) = after.filter(|_| begun.as_ref().is_none_or(|s| s.raster.is_some()) && r.turn.may(Job::Roadside)) {
                 self.next = Some(match begun {
                     Some(mut side) => { side.step(); side }
-                    None => Side::begin(&of, map, streets, true, Before::Laid),
+                    None => Side::begin(&of, map, streets, true, Before::Laid, false),
                 });
             } else {
                 self.next = begun;
@@ -609,8 +640,8 @@ mod tests {
             let map = Map { garage: false, built: &built, mapped: Some(&Mapped::default()) };
             let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
             match &mut side {
-                Some(side) => side.retell(map, streets, laid.moves != before),
-                None => side.insert(Side::begin(&of, map, streets, false, Before::Laid)).finish(),
+                Some(side) => side.retell(map, streets, laid.moves != before, false),
+                None => side.insert(Side::begin(&of, map, streets, false, Before::Laid, false)).finish(),
             }
         }
         side.unwrap()

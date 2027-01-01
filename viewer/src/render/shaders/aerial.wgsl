@@ -428,6 +428,8 @@ fn mapped_edge(world: vec2f) -> f32 {
 // where the sensors end, at the same place ahead of the car all the time.
 // See `Carry` in barriers/onward.rs.
 var<private> carried: f32 = 0.;
+// The same by which they lie beyond the lanes seen, where no map has our road.
+var<private> beyond_lanes: f32 = 0.;
 
 // `across` our road, negative to the left.
 fn carry_at(world: vec2f, across: f32) -> f32 {
@@ -439,13 +441,17 @@ fn carry_at(world: vec2f, across: f32) -> f32 {
 }
 
 // Saturated land stays land and road stays road.
+fn moved_by(d: f32, by: f32) -> f32 {
+    return d - by * (1. - smoothstep(3., 4., abs(d)));
+}
+
 fn moved_kerb(d: f32) -> f32 {
-    return d - carried * (1. - smoothstep(3., 4., abs(d)));
+    return moved_by(d, carried);
 }
 
 // Of the car itself. The mapped kerb can run right under it.
 fn car_edge() -> f32 {
-    return mapped_edge(vec2f(0.)) - max(0., max(aerial.carry.x, aerial.carry.y));
+    return moved_by(mapped_edge(vec2f(0.)), max(0., max(aerial.carry.x, aerial.carry.y)));
 }
 
 fn network_edge(world: vec2f) -> f32 {
@@ -648,7 +654,7 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         let trusted = 1.0 - smoothstep(0.5, 2.5, car_edge());
         // Manoeuvring, only the map and the driven path stay put.
         let still = aerial.wake.x;
-        let outline = mix(min(observed_edge(seen, trusted), handover(path.w, -world.y)), 4.0, still);
+        let outline = mix(moved_by(min(observed_edge(seen, trusted), handover(path.w, -world.y)), beyond_lanes), 4.0, still);
         // One live scan is noisier than the map: next to a mapped road only
         // several metres of it add to the width.
         let network = rounded_union(mapped.x, outline + max(4.0 * known, 3.0 * mapped.y), 1.0);
@@ -657,7 +663,7 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         // map's in and out. On a mapped street only the car itself needs
         // room along the path. Parked rows have their own fixed aprons.
         let taken = abs(path.w) - 1.0;
-        let lane = mix(kerb, max(kerb, taken), trusted * (1.0 - still));
+        let lane = mix(moved_by(kerb, beyond_lanes), max(kerb, taken), trusted * (1.0 - still));
         let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
         // Unpack the outer part of the live strip (pavement.rs).
         let packed = 4.0 - 5.8 * seen.b;
@@ -907,7 +913,13 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
     if (!settled() || aerial.overlay.x > 0.0 || hybrid || trust > 0.0 || (measured.sure > 0.0 && measured.d < -0.12)) {
         road = route_at(in.world.xz);
     }
-    if (!settled()) { carried = carry_at(in.world.xz, lateral); }
+    if (!settled()) {
+        let by = carry_at(in.world.xz, lateral);
+        let on_map = 1.0 - smoothstep(0.5, 2.5, car_edge());
+        carried = by * on_map;
+        // Manoeuvring, no lane tells where the road goes.
+        beyond_lanes = by * (1.0 - on_map) * (1.0 - aerial.wake.x);
+    }
     // Keep the renderer's road through the lanes even with perfect
     // registration: photographed vehicles and decks belong to another time.
     let beyond = road.x;

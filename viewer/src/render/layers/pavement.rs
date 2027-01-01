@@ -99,6 +99,18 @@ fn placed([c, s, dx, dz]: [f32; 4], path: &[[f32; 2]]) -> Vec<[f32; 2]> {
     path.iter().map(|&[x, z]| [x * c + z * s + dx, z * c - x * s + dz]).collect()
 }
 
+/// Metres from the outline of the lanes seen to scene (x, z), up to 4, as
+/// aerial.wgsl `observed_edge`. None off the tile.
+pub fn past_outline(pixels: &[u8], [c, s, dx, dz]: [f32; 4], [x, z]: [f32; 2]) -> Option<f32> {
+    if c == 0. && s == 0. { return None; }
+    let (u, v) = (COL as f32 + SCALE as f32 * (x * c + z * s + dx), ROW as f32 + SCALE as f32 * (z * c - x * s + dz));
+    if !(0. ..WIDTH as f32 - 1.).contains(&u) || !(0. ..HEIGHT as f32 - 1.).contains(&v) { return None; }
+    let at = |i: usize, j: usize| f32::from(pixels[4 * (j * WIDTH + i)]);
+    let (i, j) = (u as usize, v as usize);
+    let row = |j| at(i, j) * (1. - u.fract()) + at(i + 1, j) * u.fract();
+    Some(4. - (8. / 255.) * (row(j) * (1. - v.fract()) + row(j + 1) * v.fract()))
+}
+
 /// Centre and half-width between two visible stripes at a station.
 #[derive(Clone, Copy)]
 struct Pair {
@@ -254,6 +266,25 @@ mod tests {
         for x in [-1.8, 0., 2.9] { assert!(past(x) < -0.3); }
         for x in [-3., 4.] { assert!(past(x) > 0.2); }
         assert!(pixels.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0));
+    }
+
+    #[test]
+    fn a_kerb_goes_on_as_measured_where_no_map_has_the_road() {
+        use super::super::barriers::onward::Carry;
+        use crate::analysis::barriers::outline::Lip;
+        // The outline of the lanes lies 5 m to either side, the kerb on the
+        // right 4 m. Measured up to 20 m ahead.
+        let coverage = (0..COUNT).map(|i| if (((i % WIDTH) as f64 - COL) / SCALE).abs() < 5. { 240 } else { 0 });
+        let mut pixels = vec![0; 4 * COUNT];
+        Outline::default().trace(coverage, &[], &mut pixels, 0);
+        let past = |p: Vec2| past_outline(&pixels, [1., 0., 0., 0.], p.to_array());
+        assert!((past(Vec2::new(5., -30.)).unwrap()).abs() < 0.3);
+        assert!(past(Vec2::new(0., -500.)).is_none() && past_outline(&pixels, [0.; 4], [0.; 2]).is_none());
+        let kerb: Vec<_> = (-20..=40).map(|i| Lip { at: Vec2::new(4., -0.5 * i as f32), height: 0.14, kerb: 1., sure: 1., ..Default::default() }).collect();
+        let Carry([[left, right], _]) = Carry::new(&[kerb], Vec2::NEG_Y, &past);
+        assert!(left == 0. && (-1.3..-0.6).contains(&right), "{left} {right}");
+        // Moved by that, the outline meets the kerb where the returns end.
+        assert!((past(Vec2::new(4., -25.)).unwrap() - right).abs() < 0.4);
     }
 
     fn read(pixels: &[u8], x: f64, ahead: f64) -> (f32, u8) {
