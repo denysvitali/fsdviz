@@ -8,12 +8,19 @@ use crate::analysis::terrain::{smoothstep, Key, Timeline};
 use crate::log::model::Log;
 use std::rc::Rc;
 
-/// Fitting per frame in samples: about 0.7 ms on a desktop core.
+/// Samples per 60 Hz frame, about 0.7 ms on a desktop core.
 const PIECE: usize = 2600;
 /// Seconds in which a new fit takes over: about a scan interval.
 const EASE: f64 = 0.18;
 /// Lines of a scan taken this far back say nothing about the road here.
 const STALE: f64 = 25.;
+
+/// At slower rates a fixed slice per frame leaves the visible fit several
+/// scans behind at busy junctions. Keep the same work per second from
+/// 20 to 60 Hz. Cap a single frame even after a long pause or a gap.
+fn budget(dt: f64) -> usize {
+    (PIECE as f64 * (dt * 60.).clamp(1., 3.)).round() as usize
+}
 
 #[derive(Clone)]
 pub struct Fit {
@@ -28,6 +35,7 @@ pub struct Fit {
 #[derive(Default)]
 pub struct LiveLanes {
     history: LaneHistory,
+    last_frame: Option<f64>,
     /// The scan being fitted. Newer ones wait until it is done, or a slow
     /// frame rate would never finish one.
     goal: Option<Key>,
@@ -38,13 +46,14 @@ pub struct LiveLanes {
 impl LiveLanes {
     /// Packets were renumbered. What is drawn stays until the next fit.
     pub fn reset_history(&mut self) {
-        (self.history, self.goal) = (Default::default(), None);
+        (self.history, self.goal, self.last_frame) = (Default::default(), None, None);
         for fit in self.shown.iter_mut().chain(&mut self.before) { fit.key = None; }
     }
 
     /// Works towards the newest scan's lines. Returns those to draw now and
     /// whether they are new, or None where there are none for this place.
     pub fn follow(&mut self, log: &Log, tl: &Timeline, newest: &Key, pose: &PoseSample, time: f64, playing: bool) -> Option<(&Fit, bool)> {
+        let dt = time - self.last_frame.replace(time).unwrap_or(time);
         let near = |f: &Fit| f.since <= time && f.origin.time <= time && time - f.since < 5.
             && (f.origin.east - pose.east).hypot(f.origin.north - pose.north) < STALE;
         self.shown = self.shown.take().filter(near);
@@ -57,8 +66,8 @@ impl LiveLanes {
             let known = self.goal.and_then(|g| tl.keys.iter().rev().take(12).find(|k| k.first == g.first && k.time == g.time)).copied();
             let goal = known.filter(|_| playing && self.shown.is_some()).unwrap_or(*newest);
             self.goal = Some(goal);
-            let budget = if playing && self.shown.is_some() { PIECE } else { usize::MAX };
-            if self.history.advance(log, tl, &goal, budget) {
+            let slice = if playing && self.shown.is_some() { budget(dt) } else { usize::MAX };
+            if self.history.advance(log, tl, &goal, slice) {
                 self.goal = None;
                 if let (Some(curves), Some(origin)) = (self.history.ready(tl, &goal), scan(&goal).pose) {
                     // Paused, show the result and not the way there.
@@ -106,6 +115,17 @@ mod tests {
     use super::*;
     use crate::analysis::terrain::tests::recording;
     use crate::log::{BevPoint, PointGroup};
+
+    #[test]
+    fn slower_frames_keep_up_without_a_burst_after_a_gap() {
+        for hz in [20, 24, 30, 40, 60] {
+            assert_eq!(hz * budget(1. / hz as f64), 60 * PIECE);
+        }
+        assert_eq!(budget(1. / 120.), PIECE);
+        assert_eq!(budget(0.), PIECE);
+        assert_eq!(budget(-4.), PIECE);
+        assert_eq!(budget(4.), 3 * PIECE);
+    }
 
     #[test]
     fn a_line_holds_still_while_its_traces_wander() {
