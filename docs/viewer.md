@@ -76,11 +76,13 @@ A judge that shares no code with the viewer's matcher ([matching.rs](../viewer/s
 
 ## Capture the car view
 
-Run `mise install` and `mise exec -- pnpm install --frozen-lockfile --ignore-scripts` once. The [CLI](../scripts/capture.mjs) builds its own viewer and installs Playwright's Chromium and video encoder as needed. No web server, API key or system FFmpeg is required.
+Run `mise install` and `mise exec -- pnpm install --frozen-lockfile --ignore-scripts` once. The [CLI](../scripts/capture.mjs) builds its own viewer and installs Playwright's Chromium and video encoder as needed. No web server or API key is required. Only front-camera comparisons need a system FFmpeg with H.264 support.
 
 ```sh
 # Nine PNGs spaced across the file
 mise exec -- pnpm run capture /path/to/drive.fsdv2
+# Each timestamped front-camera snapshot with the matching car view
+mise exec -- pnpm run capture /path/to/drive.fsdv2 --roadcam /path/to/snapshots.mp4
 # Specific stills, a short clip, camera comparisons and reference links
 mise exec -- pnpm run capture public/examples/zurich.fsdv2 --at 20,22.75,25 --video 20:25 --streetview --links
 # Inspect the driven bend from above, using only open vector tiles for rendering
@@ -91,6 +93,7 @@ mise exec -- pnpm run capture --help
 ```
 
 - Open the printed **index.html**. Click a still for full size. Choose **Seek** beside a still or click a video thumbnail to pause at that time. Step with ← and →. Append `#t=23.5` to the review URL to open at that recording time. The largest changes in different parts of the clip are useful places to look for a jump. **sheet.jpg** samples up to 16 shots. **clip.webm** is silent VP9. Timestamps are seconds from the first record.
+- `--roadcam` uses the UTC clock in each RoadSnapshots MP4 fragment (`prft`) to select every overlapping frame. It enables offline rendering and defaults to the map. Click a front-camera picture and use ← and → to compare consecutive pairs. Gaps can be long. Ordinary constant-rate video lacks these per-picture clocks. Keep the export private, including the decoded images.
 - `--at` accepts a comma-separated list of seconds and can be repeated. `--video 20:25` includes 20 and stops before 25. Video defaults to 10 fps at 714 × 1080. Software rendering can be much slower than playback. Try a few stills first.
 - `--view car` uses the dashboard camera. `--view overview` looks down into a turn. Both draw the car's forecast as it was known at the time.
 - For an overview with a longer curve, `--path driven` shows the actual path in a **labeled replay**. A separate reader uses at most the next 12 seconds of local poses and stops the ribbon at 36 m, a change of direction or a gap. The other layers still see only the current and earlier records. Without local poses the replay is labeled **no path**.

@@ -183,6 +183,12 @@ impl Capture {
         self.scene.renderer.borrow().driven_path.as_ref().is_some_and(|p| p.len() >= 2)
     }
 
+    /// The exact origin for pairing local front-camera snapshots.
+    #[wasm_bindgen(js_name = startNs)]
+    pub fn start_ns(&self) -> i64 {
+        self.start
+    }
+
     pub fn duration(&self) -> f64 {
         self.duration
     }

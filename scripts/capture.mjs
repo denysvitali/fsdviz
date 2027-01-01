@@ -9,6 +9,7 @@ import { build } from "vite";
 import { launch } from "./replay-page.mjs";
 import { addChange, directory, help, mapFile, mapLinks, offset, parse, plan } from "./capture-plan.mjs";
 import { reviewPage } from "./capture-review.mjs";
+import { roadcam } from "./roadcam.mjs";
 import { webm } from "./webm.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -142,11 +143,12 @@ async function capture(o) {
     await page.goto(origin);
     if (failure) throw failure;
     await page.setInputFiles("input", recording);
-    const duration = await page.evaluate((opts) => window.openCapture(opts), {
+    const { duration, startNs } = await page.evaluate((opts) => window.openCapture(opts), {
       crossings: scenery && process.env.FSDVIZ_CROSSINGS ? readFileSync(process.env.FSDVIZ_CROSSINGS, "utf8") : undefined,
-      width, height, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, maps: !!o.maps, links: !!(o.links || o.streetview),
+      width, height, roadcam: !!o.roadcam, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, maps: !!o.maps, links: !!(o.links || o.streetview),
     });
-    const schedule = plan(o, duration);
+    const photos = o.roadcam && roadcam(o.roadcam, out, startNs, duration);
+    const schedule = plan(photos ? { ...o, at: [...photos.keys()] } : o, duration);
     console.log(`${duration.toFixed(3)} s recording · ${schedule.stills} PNGs · ${schedule.frames} video frames`);
     const partial = join(out, "clip.partial.webm");
     const shots = [], jumps = [], points = [];
@@ -175,7 +177,7 @@ async function capture(o) {
       if (png) write(join(out, file), png);
       if (step.review) {
         const thumbnail = await sharp(png || jpeg).resize({ width: Math.min(width, 360) }).jpeg({ quality: 92 }).toBuffer();
-        shots.push({ time, file, location: result.location, thumbnail });
+        shots.push({ time, file, snapshot: photos?.get(time), location: result.location, thumbnail });
       }
       if (png || performance.now() - progress > 10000) {
         console.log(`${time.toFixed(3)} s${file ? " · " + file : ""}${video ? " · " + frames + "/" + schedule.frames : ""}`);

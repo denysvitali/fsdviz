@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
 import { addChange, directory, mapFile, mapLinks, offset, parse, plan } from "./capture-plan.mjs";
 import { reviewPage } from "./capture-review.mjs";
+import { snapshotTimes } from "./roadcam.mjs";
 import { detail, project } from "./capture-map.mjs";
 
 const options = (...args) => parse(["zurich.fsdv2", ...args]);
@@ -236,5 +237,44 @@ test("exports stay outside the checkout and never overwrite another review", () 
     expect(readFileSync(join(out, "frame.png"), "utf8")).toBe("original");
   } finally {
     rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("front-camera pairs use individual UTC clocks across gaps and omit source paths", () => {
+  const dir = mkdtempSync(join(tmpdir(), "roadcam-"));
+  try {
+    const path = join(dir, "private.mp4");
+    const box = (name, bytes) => {
+      const b = Buffer.alloc(bytes);
+      b.writeUInt32BE(bytes);
+      b.write(name, 4);
+      return b;
+    };
+    const picture = (s, fraction) => {
+      const clock = box("prft", 32);
+      clock[8] = 1;
+      clock.writeUInt32BE(2_208_988_800 + s, 16);
+      clock.writeUInt32BE(fraction, 20);
+      return Buffer.concat([clock, box("moof", 8), box("mdat", 24)]);
+    };
+    const a = picture(10, 0x80000000), b = picture(26, 0x40000000);
+    writeFileSync(path, Buffer.concat([a, b]));
+    expect(snapshotTimes(path, 10_000_000_001n)).toEqual([0.499999999, 16.249999999]);
+    const o = options("--roadcam", path);
+    expect(o.offline && !o.scenery && o.background === "map").toBe(true);
+    expect(() => options("--roadcam", path, "--streetview")).toThrow();
+    expect(() => options("--roadcam", path, "--at", "4")).toThrow();
+    const shot = { time: 0.5, file: "frame-0.5.png", snapshot: { number: 1, file: "roadcam-1.jpg" } };
+    const html = reviewPage(o, plan(o, 30), [shot], [], []);
+    expect(html).toContain('src="roadcam-1.jpg"');
+    expect(html).toContain('id="cameras"');
+    expect(html).not.toContain("Street View");
+    expect(html).not.toContain("private.mp4");
+    for (const invalid of [a.subarray(0, 31), a.subarray(32), Buffer.concat([b, a]), Buffer.concat([a, a])]) {
+      writeFileSync(path, invalid);
+      expect(() => snapshotTimes(path, 0n)).toThrow();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

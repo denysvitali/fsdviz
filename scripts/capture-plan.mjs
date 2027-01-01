@@ -20,6 +20,7 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --offline          Disable all map requests
   --maps directory   Draw the map of a local store (docs/map.md), also with --offline. Waits for it
   --links            Include GPS-based Street View and satellite links in index.html
+  --roadcam file     Pair each RoadSnapshots MP4 frame by UTC (offline, requires ffmpeg)
   --streetview       Send still positions to Google for side-by-side camera views
   --out directory    Empty directory outside this checkout (default: private temp folder)
 
@@ -66,7 +67,7 @@ export function parse(args) {
     background: { type: "string" }, out: { type: "string" },
     detail: { type: "string", default: "full" },
     offline: { type: "boolean" }, night: { type: "boolean" }, day: { type: "boolean" }, links: { type: "boolean" },
-    streetview: { type: "boolean" }, hills: { type: "boolean" }, maps: { type: "string" },
+    roadcam: { type: "string" }, streetview: { type: "boolean" }, hills: { type: "boolean" }, maps: { type: "string" },
   } });
   if (positionals.length !== 1) throw Error(help);
   const at = [...new Set(values.at?.flatMap((s) => s.split(",").map(seconds)))].sort((a, b) => a - b);
@@ -81,7 +82,7 @@ export function parse(args) {
   const [width, height] = values.size.split("x").map(Number);
   if (!/^\d+x\d+$/.test(values.size) || ![width, height].every((n) => n >= 200 && n <= 4096 && n % 2 === 0) || width * height > 2304000)
     throw Error("Use even dimensions from 200 to 4096 with at most 2,304,000 pixels, e.g. --size 714x1080");
-  values.background ??= values.maps != null ? "map" : "satellite";
+  values.background ??= values.maps != null || values.roadcam != null ? "map" : "satellite";
   if (!["satellite", "map", "hybrid", "osm"].includes(values.background)) throw Error("Choose --background satellite, map, hybrid or osm");
   if (!["forecast", "driven"].includes(values.path)) throw Error("Choose --path forecast or driven");
   values.view ??= values.path === "driven" ? "overview" : "car";
@@ -89,6 +90,10 @@ export function parse(args) {
   if (!["car", "overview"].includes(values.view)) throw Error("Choose --view car or overview");
   if (!["full", "compact", "unshadowed", "fast"].includes(values.detail)) throw Error("Choose --detail full, compact, unshadowed or fast");
   if (values.night && values.day) throw Error("Choose one of --day and --night");
+  if (values.roadcam != null) {
+    if (!values.roadcam || values.streetview || at.length) throw Error("Use --roadcam with an MP4 instead of --streetview or --at");
+    values.offline = true;
+  }
   if (values.streetview && values.offline) throw Error("--streetview needs network access. Remove --offline or use --links instead.");
   if (values.maps != null && values.background === "satellite") throw Error("--maps needs --background map, hybrid or osm");
   if (values.maps != null && !existsSync(join(values.maps, "channels"))) throw Error("Use --maps with a map store, a directory with channels in it");

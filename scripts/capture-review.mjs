@@ -42,7 +42,7 @@ function cameras() {
 }
 
 function cameraDialog() {
-  return `<dialog id="cameras" aria-label="Street View comparison">
+  return `<dialog id="cameras" aria-label="Camera comparison">
 <form method="dialog"><h2 aria-live="polite"></h2>
 <button type="button" id="back" aria-label="Previous comparison">←</button>
 <button type="button" id="forward" aria-label="Next comparison">→</button>
@@ -112,12 +112,14 @@ export function reviewPage(o, { start, frames }, shots, jumps, points) {
     const i = Math.round((time - start) * o.fps);
     return `href="clip.webm#t=${(i / o.fps).toFixed(6)}" data-frame="${i}"`;
   };
-  const compare = shots.some((s) => s.street);
-  const cards = (items) => items.map(({ time, location, file, thumbnail, street, camera, cameraFix, pano }) => {
+  const compare = shots.some((s) => s.street || s.snapshot);
+  const source = o.roadcam ? "Front camera" : "Street View";
+  const cards = (items) => items.map(({ time, location, file, thumbnail, street, snapshot, camera, cameraFix, pano }) => {
     const src = file ?? "data:image/jpeg;base64," + thumbnail.toString("base64");
     const target = file ? `href="${file}"` : clip(time);
-    const reference = street ? `<a class="reference" href="${street}" title="Enlarge comparison"><img loading="lazy" src="${street}" alt="Street View at ${time} s"></a>` : "";
-    const caption = camera ? `<span>${street ? "Street View © Google · " : ""}${camera}</span>` : "";
+    const photo = snapshot?.file ?? street;
+    const reference = photo ? `<a class="reference" href="${photo}" title="Enlarge comparison"><img loading="lazy" src="${photo}" alt="${source} at ${time} s"></a>` : "";
+    const caption = snapshot ? `<span>Front camera · frame ${snapshot.number}</span>` : camera ? `<span>${street ? "Street View © Google · " : ""}${camera}</span>` : "";
     const jump = file && time >= start && Math.round((time - start) * o.fps) < frames ? `<a ${clip(time)}>Seek</a>` : "";
     return `<figure><div class="views"><a ${target}><img loading="lazy" src="${src}" alt="${title} at ${time} s"></a>${reference}</div>
       <figcaption><b>${Number(time.toFixed(4))} s</b>${caption} ${jump} ${o.links ? mapLinks(location, { cameraFix, pano }) : ""}</figcaption></figure>`;
@@ -140,9 +142,9 @@ p,footer{color:#b4bdca;font-size:.9rem;line-height:1.6}a{color:#94caff;text-unde
 main{display:grid;align-items:start;gap:1.5rem;margin:1.5rem 0}
 section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,${compare ? 570 : frames ? 235 : 295}px),1fr));gap:1rem}
 .samples{grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr))}main>div{min-width:0}
-.views{display:grid;grid-template-columns:${o.width / o.height}fr 1.77778fr;gap:.5rem;align-items:center}
+.views{display:grid;grid-template-columns:${o.width / o.height}fr ${o.roadcam ? 4 / 3 : 1.77778}fr;gap:.5rem;align-items:center}
 .views a:only-child{grid-column:1/-1}.views a{min-width:0}figcaption span{color:#c0cce0}
-.views img{aspect-ratio:auto ${o.width}/${o.height}}.views .reference img{aspect-ratio:auto 16/9;cursor:zoom-in}
+.views img{aspect-ratio:auto ${o.width}/${o.height}}.views .reference img{aspect-ratio:auto ${o.roadcam ? "4/3" : "16/9"};cursor:zoom-in}
 ${compare ? ".views a:only-child img{max-height:min(42vh,360px)}" : ""}
 figure{margin:0}figcaption{padding:.65rem .2rem;font-size:.88rem}b{margin-right:auto}
 button{background:#242d3b;border:1px solid #485565;color:inherit;border-radius:6px;padding:.45rem .8rem;cursor:pointer;font:inherit}
@@ -164,7 +166,7 @@ video{max-height:68vh;margin-bottom:.8rem}#map,aside p{text-align:center}
 </style><header><h1>${title}</h1><a href="sheet.jpg">Contact sheet</a>${frames ? '<a href="clip.webm">Video</a>' : ""}</header>
 <p>${o.width} × ${o.height} · ${o.background} · ${o.detail} · ${theme} · ${o.scenery ? "Online scenery" : "No online scenery"}
 ${frames ? ` · ${o.fps} fps` : ""}${o.links ? "<br>Private GPS links open Google Maps. Compare satellite loads imagery from Esri for the selected frame. Switch to SWISSIMAGE to request Swiss aerial imagery from swisstopo." : ""}
-${compare ? "<br>Click a Street View image to enlarge the pair. Use ← and → to browse. Offsets follow the recorded heading. Check for side streets and older imagery." : ""}</p>
+${o.roadcam ? "<br>Front camera · matched by UTC. Click a picture to enlarge the pair. Use ← and → to browse the available snapshots. Keep these images private." : compare ? "<br>Click a Street View image to enlarge the pair. Use ← and → to browse. Offsets follow the recorded heading. Check for side streets and older imagery." : ""}</p>
 <main>${frames ? `<aside><video controls playsinline src="clip.webm"></video>
 <nav><button id="prev" aria-label="Previous frame">←</button><output></output><button id="next" aria-label="Next frame">→</button></nav>
 <p id="map"></p>${jumps.length ? `<p>Largest frame changes<br>${jumps.map(({ time }) => `<a ${clip(time)}>${time.toFixed(3)} s</a>`).join(" · ")}</p>` : ""}
