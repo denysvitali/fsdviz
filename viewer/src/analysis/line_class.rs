@@ -153,9 +153,11 @@ impl ShortDashes {
 
     /// The share of a line `left` of the car that was.
     pub fn share(&self, left: f64) -> f64 {
-        if left.abs() > BESIDE { return 0.; }
+        if !(-BESIDE..=BESIDE).contains(&left) { return 0.; }
         let middle = ((left * FINE).floor() + 0.5 * BINS as f64) as usize;
-        let [short, all] = self.bins[middle - 2..=middle + 2].iter().fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        // The bin at +3.5 m has only one neighbour to its right.
+        let window = &self.bins[middle - 2..(middle + 3).min(BINS)];
+        let [short, all] = window.iter().fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
         if short < 20 { 0. } else { f64::from(short) / f64::from(all) }
     }
 
@@ -168,6 +170,16 @@ impl ShortDashes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_dash_window_at_the_limits_of_the_histogram() {
+        let dashes = ShortDashes { bins: [[20, 40]; BINS] };
+        for left in [-BESIDE, BESIDE] {
+            assert_eq!(dashes.share(left), 0.5);
+            assert_eq!(dashes.share(left * 1.01), 0.);
+        }
+        assert!(!dashes.at(f64::NAN));
+    }
 
     /// A line at `x` from `from` metres ahead to the far end, in short pieces.
     fn line(x: f64, ahead: std::ops::Range<i32>, dash: f64) -> Vec<Line> {
