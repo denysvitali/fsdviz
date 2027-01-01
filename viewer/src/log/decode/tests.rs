@@ -841,7 +841,7 @@ fn source_tags_parse_in_any_order_and_ignore_garbage() {
 
 #[test]
 fn only_a_valid_supercharger_row_adds_neighbours() {
-    let parse = |s| Tags::parse(s).charger;
+    let parse = |s: &str| Tags::parse(s).charger;
     assert_eq!(parse("host;stalls=2/7;charger=supercharger"), Some(Charger::SuperchargerRow { left: 1, right: 5 }));
     assert_eq!(parse("host;charger=wall;stalls=2/7"), Some(Charger::Wall));
     assert_eq!(parse("host;stalls=1/7"), None);
