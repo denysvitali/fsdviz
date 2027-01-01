@@ -248,6 +248,8 @@ struct Row {
     seen: f64,
     bars: Vec<Stripe>,
     votes: Vec<(Vec<Stripe>, f64)>,
+    /// Scans in a row that show nothing at any bar.
+    blank: u8,
 }
 
 pub(super) fn mid(bars: &[Stripe]) -> [f64; 2] {
@@ -266,13 +268,15 @@ impl Row {
     fn refresh(&mut self, pose: PoseSample, mask: &[u8]) -> bool {
         let age = pose.time - self.seen;
         let to = relative(Some(&self.pose), Some(&pose));
-        // A single fit can mistake transverse dashes for a crossing.
-        // A fresh blank mask can retract it while still in front. Once
+        // A fresh blank mask can retract a row while still in front. Once
         // under the nose of the car the mask no longer tells us.
-        if self.votes.len() < 2 {
-            return age < 1. || self.bars[self.bars.len() / 2].placed(to).z > -6.
-                || supported(&self.bars, mask, to, true) > 0;
-        }
+        let blank = self.bars[self.bars.len() / 2].placed(to).z <= -6. && supported(&self.bars, mask, to, true) == 0;
+        // Traffic blanks a real crossing for a scan or two. Bare road stays
+        // blank, however many scans had taken it for one.
+        self.blank = if blank { self.blank + 1 } else { 0 };
+        if self.blank >= 3 { return false; }
+        // A single fit can mistake transverse dashes for a crossing.
+        if self.votes.len() < 2 { return age < 1. || !blank; }
         if (0. ..=2.).contains(&age) && supported(&self.bars, mask, to, false) * 5 >= self.bars.len() * 4 {
             self.seen = pose.time;
         }
@@ -354,10 +358,19 @@ impl Moments {
     }
 }
 
+/// Flood-fill marks of cells to look at again. An unrelated strong island
+/// cannot become a new crossing on a later pass.
+const JOINED: u8 = 2;
+const ACROSS: u8 = 3;
+const STRONG: u8 = 160;
+
 enum MaskPass {
     Averaged,
     Single { traced: bool },
+    /// The strong cores of islands the single pass rejected.
     Split,
+    /// Their stretches straight across the car's way.
+    Across,
 }
 
 /// Reusable flood-fill buffers (two raster-sized arrays, kept between scans).
@@ -451,7 +464,7 @@ impl Crossings {
                 row.vote(bars.iter().map(|p| p.placed(back)).collect(), distance);
                 row.seen = pose.time;
             } else {
-                let mut row = Row { pose, seen: pose.time, bars: bars.to_vec(), votes: vec![] };
+                let mut row = Row { pose, seen: pose.time, bars: bars.to_vec(), votes: vec![], blank: 0 };
                 row.vote(bars.to_vec(), distance);
                 self.rows.push(row);
             }
@@ -528,7 +541,9 @@ impl Crossings {
     fn observed(&mut self, log: &Log, packet: Option<u32>, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
         let traced = packet.is_some_and(|i| log.points.packets.items(i as usize).iter().any(|g| g.kind == 14));
         let (mut out, joined) = self.fit(mask, lines, MaskPass::Single { traced });
-        if joined && traced {
+        if !joined { return out; }
+        let across = self.across(mask, lines);
+        if traced {
             let (cores, _) = self.fit(mask, lines, MaskPass::Split);
             for row in cores.chunk_by(same_row) {
                 if out.iter().any(|p| row.iter().any(|q| p.covers(q))) { continue; }
@@ -537,7 +552,27 @@ impl Crossings {
                 }
             }
         }
+        for row in across.chunk_by(same_row) {
+            if !out.iter().any(|p| row.iter().any(|q| p.covers(q))) { out.extend_from_slice(row); }
+        }
         out
+    }
+
+    /// A crossing that meets the one over a side street at a corner makes an
+    /// L without a gap, and the strong core of an L is an L as well. Keep only
+    /// the cells with enough of the core to either side of them, which leaves
+    /// out the other arm. Such a stretch needs no traced edges if the mask is
+    /// all but certain of it.
+    fn across(&mut self, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
+        let run = |a: &usize, b: &usize| b - a == 1 && b % WIDTH != 0;
+        let joined: Vec<usize> = (0..COUNT).filter(|&i| self.seen[i] == JOINED && mask[i] >= STRONG).collect();
+        for cells in joined.chunk_by(run).filter(|cells| cells.len() as f64 >= 5. * SCALE) {
+            for &i in cells { self.seen[i] = ACROSS; }
+        }
+        let rows = self.fit(mask, lines, MaskPass::Across).0;
+        // The other pass looks at the same islands.
+        for i in joined { self.seen[i] = JOINED; }
+        rows
     }
 
     fn fit(&mut self, mask: &[u8], lines: &[Line], pass: MaskPass) -> (Vec<Stripe>, bool) {
@@ -545,19 +580,18 @@ impl Crossings {
         if mask.len() < COUNT {
             return (out, false);
         }
-        // Reuse the flood-fill marks so a strong core of an unrelated
-        // island cannot become a new crossing on the second pass.
-        const JOINED: u8 = 2;
-        const STRONG: u8 = 160;
         const MIN_CELLS: usize = 84;
         const ASPECT: f64 = 1.42;
         const HALF_WIDTH: f64 = 5.6;
         // At three cells per metre, at least eight of nine cells per
         // square metre must be present to infer a nearly square crossing.
         const DENSE: f64 = 8.;
-        let split = matches!(pass, MaskPass::Split);
+        /// Mean of a stretch that needs no other evidence.
+        const CERTAIN: f64 = 210.;
+        let across = matches!(pass, MaskPass::Across);
+        let split = across || matches!(pass, MaskPass::Split);
         let (eligible, threshold, support) = if split {
-            (JOINED, STRONG, 64)
+            (if across { ACROSS } else { JOINED }, STRONG, 64)
         } else {
             self.seen.fill(0);
             (0, 34, 34)
@@ -641,7 +675,10 @@ impl Crossings {
                 }
                 continue;
             }
-            if !(span >= 1.8 && (5.0..=30.0).contains(&length) && island.n >= length * span * 5.0) {
+            if !(span >= 1.8 && (5.0..=30.0).contains(&length) && island.n >= length * span * if across { DENSE } else { 5. }) {
+                continue;
+            }
+            if across && self.queue[..n].iter().map(|&p| f64::from(mask[p as usize])).sum::<f64>() < CERTAIN * n as f64 {
                 continue;
             }
             let (cx, cz) = (island.x / island.n, island.z / island.n);
@@ -1130,6 +1167,46 @@ mod tests {
         assert!(seen.observed(&log, Some(4), &mask, &[]).is_empty());
         assert!(confirmed(&bars, &[], Relative::default(), 0.2, false, |_| true).is_empty());
         assert_eq!(confirmed(&bars, &mask, Relative::default(), 0.2, false, |_| true), bars);
+    }
+
+    #[test]
+    fn a_certain_crossing_that_meets_another_at_a_corner_needs_no_edges() {
+        // Ours, 10 m across and 14 m ahead, and one over the side street
+        // on the left joined to its end all the way.
+        let corner = |level: u8| {
+            let mut mask = vec![0; COUNT];
+            blob(&mut mask, 112..142, 282..293);
+            blob(&mut mask, 100..112, 282..320);
+            for cell in &mut mask { if *cell > 0 { *cell = level; } }
+            mask
+        };
+        let (log, mut seen) = (Log::default(), Crossings::default());
+        let bars = seen.observed(&log, None, &corner(240), &[]);
+        assert!(bars.len() >= 10, "{bars:?}");
+        assert!(bars.iter().all(|b| b.c > 0.95 && (b.z + 14.).abs() < 0.8 && b.x < 5.), "{bars:?}");
+        assert!(seen.observed(&log, None, &corner(200), &[]).is_empty());
+        // Nothing runs on straight across a square or a street painted all over.
+        let mut square = vec![0; COUNT];
+        blob(&mut square, 112..142, 270..300);
+        for cell in &mut square { if *cell > 0 { *cell = 240; } }
+        assert!(seen.observed(&log, None, &square, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_row_goes_once_three_scans_show_bare_road() {
+        use super::super::pose::test_pose;
+        let pose = |time: f64| test_pose(time, 0., 0., 0., false);
+        let bars: Vec<_> = (0..8).map(|i| Stripe { x: f64::from(i) - 3.5, z: -20., c: 1., s: 0., span: 3. }).collect();
+        let mut painted = vec![0; COUNT];
+        let v = (ROW - 20. * SCALE) as usize;
+        blob(&mut painted, 112..142, v - 5..v + 5);
+        let bare = vec![0; COUNT];
+        let mut row = Row { pose: pose(0.), seen: 0., bars: bars.clone(), votes: vec![(bars.clone(), 1.), (bars, 1.)], blank: 0 };
+        // A vehicle hides it for two scans.
+        for (i, mask) in [&bare, &bare, &painted, &bare, &bare].into_iter().enumerate() {
+            assert!(row.refresh(pose(0.2 * i as f64), mask), "{i}");
+        }
+        assert!(!row.refresh(pose(1.), &bare));
     }
 
     #[test]
