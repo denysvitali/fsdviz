@@ -263,7 +263,9 @@ test("front-camera pairs use individual UTC clocks across gaps and omit source p
     const o = options("--roadcam", path);
     expect(o.offline && !o.scenery && o.background === "map").toBe(true);
     expect(() => options("--roadcam", path, "--streetview")).toThrow();
-    expect(() => options("--roadcam", path, "--at", "4")).toThrow();
+    const extra = options("--roadcam", path, "--at", "4,0.5,0");
+    const times = snapshotTimes(path, 10_000_000_000n);
+    expect([...plan(extra, 30, times).steps()].map((s) => s.time)).toEqual([0, 0.5, 4, 16.25]);
     const shot = { time: 0.5, file: "frame-0.5.png", snapshot: { number: 1, file: "roadcam-1.jpg" } };
     const html = reviewPage(o, plan(o, 30), [shot], [], []);
     expect(html).toContain('src="roadcam-1.jpg"');

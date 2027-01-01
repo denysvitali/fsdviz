@@ -91,7 +91,7 @@ export function parse(args) {
   if (!["full", "compact", "unshadowed", "fast"].includes(values.detail)) throw Error("Choose --detail full, compact, unshadowed or fast");
   if (values.night && values.day) throw Error("Choose one of --day and --night");
   if (values.roadcam != null) {
-    if (!values.roadcam || values.streetview || at.length) throw Error("Use --roadcam with an MP4 instead of --streetview or --at");
+    if (!values.roadcam || values.streetview) throw Error("Use --roadcam with an MP4 instead of --streetview");
     values.offline = true;
   }
   if (values.streetview && values.offline) throw Error("--streetview needs network access. Remove --offline or use --links instead.");
@@ -107,7 +107,8 @@ export function parse(args) {
 
 // Merge the stills and video in time order. Step from the origin for each
 // frame to avoid accumulating floating-point error in a long movie.
-export function plan({ at, video, fps }, duration) {
+export function plan({ at, video, fps }, duration, snapshots) {
+  if (snapshots) at = [...new Set([...at, ...snapshots])].sort((a, b) => a - b);
   if (!at.length && !video)
     at = [...new Set(Array.from({ length: 9 }, (_, i) => Math.floor((i + 0.5) * duration * 1000 / 9) / 1000))];
   const limit = Number(duration.toFixed(9));

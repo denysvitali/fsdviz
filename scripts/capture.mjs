@@ -148,7 +148,7 @@ async function capture(o) {
       width, height, roadcam: !!o.roadcam, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, maps: !!o.maps, links: !!(o.links || o.streetview),
     });
     const photos = o.roadcam && roadcam(o.roadcam, out, startNs, duration);
-    const schedule = plan(photos ? { ...o, at: [...photos.keys()] } : o, duration);
+    const schedule = plan(o, duration, photos?.keys());
     console.log(`${duration.toFixed(3)} s recording · ${schedule.stills} PNGs · ${schedule.frames} video frames`);
     const partial = join(out, "clip.partial.webm");
     const shots = [], jumps = [], points = [];

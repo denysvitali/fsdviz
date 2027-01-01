@@ -69,7 +69,9 @@ window.openCapture = async ({ width, height, roadcam, view, driven, background, 
   window.capture = async ({ time, png, video }) => {
     // Warm the rolling geometry, models and map before a discontinuous shot.
     // The synthetic display clock also lets a first frame at zero settle.
-    const span = Math.min(2.4, time - previous);
+    // Sparse camera pictures still belong to a continuous drive. Skipping
+    // a long stop between them can discard the accumulated street fit.
+    const span = roadcam && Number.isFinite(previous) ? time - previous : Math.min(2.4, time - previous);
     const count = Math.ceil(span * 20 - 1e-9);
     for (let i = count - 1; i > 0; i--) {
       const t = time - span * i / count;
