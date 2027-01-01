@@ -101,6 +101,7 @@ What newer software no longer lists still shows in the edge returns, `20.7` of t
 
 - **Data sources** shows unsupported messages, gaps and sample age.
 - **First raster gap** finds type 21 gaps over 1 s.
+- Area and crossing layers can arrive before or after the pixels. Keep one pending packet of each kind for the next scan and require the same frame ID within 100 ms.
 - Pair each raster with the closest type 23 observation within 100 ms. Live and default replay wait until that interval has closed.
 - Repeated type 23 frame IDs can hide stale paint. It expires after 500 ms.
 - **Estimated road** uses lanes, motion and nearby traffic.

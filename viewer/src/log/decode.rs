@@ -36,6 +36,7 @@ struct Frames {
     poses: HashMap<String, (f64, Transform)>,
     tiles: HashMap<u128, Blob>,
     rasters: HashMap<u128, Blob>,
+    early: [Option<road::Early>; 2],
 }
 
 fn image(index: &mut HashMap<u128, Blob>, bytes: &[u8], store: impl FnOnce() -> Blob) -> Blob {

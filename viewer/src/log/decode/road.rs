@@ -39,6 +39,15 @@ fn stage_lanes(lanes: &mut Lanes, t: &Table) -> Option<()> {
     Some(())
 }
 
+/// An area or crossing layer that beat its pixels. Keep at most one of
+/// each until the next scan. Orphans never enter the log's byte arena.
+pub(super) struct Early {
+    frame: u16,
+    time: f64,
+    record: Option<Blob>,
+    bytes: Vec<u8>,
+}
+
 pub(super) fn birdseye<S: Sink>(log: &mut Log, mode: &mut Mode, time: f64, b: &[u8], t: &Table, s: &mut S) -> Option<()> {
     let color = t.u8(10);
     // Field 3 is the layer enum; older captures only have the colour byte.
@@ -61,31 +70,33 @@ pub(super) fn birdseye<S: Sink>(log: &mut Log, mode: &mut Mode, time: f64, b: &[
     }
     let (start, count) = t.vector(5, 1, 1_000_000)?;
     let frame = t.or_zero(6, Table::u16_at)?;
-    let bytes = &b[start..start + count];
-    let mut raster = || match mode {
-        Mode::Load { frames, record: (offset, size), .. } => {
-            // Keep tiny crosswalk masks (kind 9) in memory for settlement scans;
-            // leave heavy Pixels/Area rasters in the source file behind RasterCache.
-            if frames.file_backed && kind != 9 {
-                let blob = Blob::Record { offset: *offset, size: *size, start: start as u32, len: count as u32 };
-                log.raster_cache.warm(*offset, bytes);
-                blob
-            } else {
-                image(&mut frames.rasters, bytes, || log.blobs.add(bytes))
+    if let Mode::Load { frames, record: (offset, size), .. } = mode {
+        let bytes = &b[start..start + count];
+        // Keep tiny crosswalk masks in memory for settlement scans. File
+        // handles always refer to the channel's own record, in either order.
+        let record = (frames.file_backed && kind != 9).then(|| {
+            log.raster_cache.warm(*offset, bytes);
+            Blob::Record { offset: *offset, size: *size, start: start as u32, len: count as u32 }
+        });
+        let mut save = |record: Option<Blob>, bytes: &[u8]| {
+            record.unwrap_or_else(|| image(&mut frames.rasters, bytes, || log.blobs.add(bytes)))
+        };
+        let matches = |id, at| frame == id && (0. ..crate::analysis::terrain::SCAN_CLOSE).contains(&(time - at));
+        if kind == 0 {
+            let mut scan = Scan { frame, value: save(record, bytes), area: None, feature: None };
+            for (pending, slot) in frames.early.iter_mut().zip([&mut scan.area, &mut scan.feature]) {
+                if let Some(p) = pending.take().filter(|p| matches(p.frame, p.time)) {
+                    *slot = Some(save(p.record, &p.bytes));
+                }
             }
-        }
-        Mode::Inspect { .. } => log.blobs.add(bytes),
-    };
-    if kind == 0 {
-        let value = raster();
-        log.raster.push(time, Scan { frame, value, area: None, feature: None });
-    } else if log.raster.last().is_some_and(|(at, scan)| scan.frame == frame && time - at < 0.1) {
-        let blob = raster();
-        let (_, scan) = log.raster.last_mut().unwrap();
-        if kind == 4 {
-            scan.area = Some(blob);
+            log.raster.push(time, scan);
+        } else if let Some((_, scan)) = log.raster.last_mut().filter(|(at, scan)| matches(scan.frame, *at)) {
+            let slot = if kind == 4 { &mut scan.area } else { &mut scan.feature };
+            *slot = Some(save(record, bytes));
         } else {
-            scan.feature = Some(blob);
+            frames.early[usize::from(kind == 9)] = Some(Early {
+                frame, time, record, bytes: if record.is_some() { vec![] } else { bytes.to_vec() },
+            });
         }
     }
     let mut extent = [0.0; 3];

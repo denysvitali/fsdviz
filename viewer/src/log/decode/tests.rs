@@ -221,6 +221,39 @@ fn keeps_rasters_compressed_and_attaches_layers_to_their_scan() {
 }
 
 #[test]
+fn raster_channels_can_precede_pixels_without_leaking_across_frames_or_gaps() {
+    let layer = |kind, frame, value| uisv(21,
+        Tab::new().u8(3, kind).u32(1, 255).u32(2, 384).vector(5, 1, vec![value]).u16(6, frame));
+    let bytes = file(&[
+        (0., compressed(&layer(9, 12, 91))),
+        (0.03, layer(4, 12, 41)),
+        (0.07, layer(0, 12, 1)),
+        (0.18, layer(9, 13, 92)),
+        (0.19, layer(0, 14, 2)), // no matching crossing
+        (0.20, layer(4, 14, 42)),
+        (0.21, layer(0, 13, 3)), // don't carry a mask past another frame
+        (0.40, layer(4, 15, 43)),
+        (0.51, layer(0, 15, 4)), // matching ID but too late
+        (0.62, layer(9, 15, 93)),
+    ]);
+    for mut builder in [LogBuilder::new(), LogBuilder::file_backed()] {
+        for chunk in bytes.chunks(71) { builder.push(chunk); }
+        let log = builder.finish().unwrap();
+        let value = |b: Blob| log.with_blob(b, |bytes| bytes[0]);
+        assert_eq!(log.raster.len(), 4);
+        let scan = log.raster.value(0);
+        assert_eq!(value(scan.value), Some(1));
+        assert_eq!(scan.area.and_then(value), Some(41));
+        assert_eq!(scan.feature.and_then(value), Some(91));
+        assert_eq!(scan.area.unwrap().record().is_some(), scan.value.record().is_some());
+        assert!(scan.feature.unwrap().record().is_none());
+        assert_eq!(log.raster.value(1).area.and_then(value), Some(42));
+        assert!(log.raster.iter().skip(1).all(|(_, s)| s.feature.is_none()));
+        assert!(log.raster.iter().skip(2).all(|(_, s)| s.area.is_none()));
+    }
+}
+
+#[test]
 fn repeated_paint_expires_without_losing_inspector_packets() {
     let packet = |x: i16| {
         let pts = [x, -50, 7, 0].into_iter().flat_map(i16::to_le_bytes).collect();
