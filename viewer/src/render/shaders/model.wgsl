@@ -1324,8 +1324,7 @@ fn grid_position(i: u32, row: u32, grid: vec2u) -> vec2f {
 struct StudioOut {
     @builtin(position) clip: vec4f,
     @location(0) floor_rgb: vec4f,
-    @location(1) dir: vec3f,
-    @location(2) uv: vec2f,
+    @location(1) uv: vec2f,
 }
 
 @vertex
@@ -1333,21 +1332,7 @@ fn vs_studio(@builtin(vertex_index) i: u32, @builtin(instance_index) row: u32) -
     let ndc = grid_position(i, row, vec2u(128, 96));
     let ray = frame.inv_view_proj * vec4f(ndc, 1., 1.);
     let dir = normalize(ray.xyz / ray.w - frame.camera.xyz);
-    return StudioOut(vec4f(ndc, 1., 1.), studio_floor(ndc, dir), dir, ndc * vec2f(0.5, -0.5) + 0.5);
-}
-
-// Distant defocused lights. Vary the height, lens radius and colour
-// along a ring which stays fixed as the camera turns.
-fn studio_bokeh(dir: vec3f, count: f32, elevation: f32) -> vec3f {
-    let x = atan2(dir.x, dir.z) * (count / (2. * PI));
-    let k = floor(x);
-    let seed = cloud_hash(vec2f(k, count));
-    let tint = cloud_hash(vec2f(count, k + 1.));
-    let uv = vec2f((fract(x) - 0.3 - 0.4 * tint) * (2. * PI / count), dir.y - elevation - 0.032 * seed);
-    let d2 = dot(uv, uv) * (250. * count) / (0.44 + tint);
-    let fade = smoothstep(0., 0.26, 0.5 - abs(fract(x) - 0.5));
-    let color = mix(vec3f(1., 0.48, 0.12), vec3f(0.25, 0.63, 1.), smoothstep(0.6, 0.8, seed));
-    return color * tint * fade * (0.74 * (1. - smoothstep(0.25, 1.18, d2)) + 0.25 * exp(-0.18 * d2));
+    return StudioOut(vec4f(ndc, 1., 1.), studio_floor(ndc, dir), ndc * vec2f(0.5, -0.5) + 0.5);
 }
 
 // Bilinear taps on a reduced-resolution, premultiplied image spread the
@@ -1364,7 +1349,7 @@ fn fs_studio(in: StudioOut) -> @location(0) vec4f {
                 textureSample(base_texture, texture_sampler, uv + b) +
                 textureSample(base_texture, texture_sampler, uv - b));
     let grain = fract(52.982 * fract(dot(in.clip.xy, vec2f(0.06711, 0.00584)))) - 0.5;
-    var floor_rgb = in.floor_rgb.rgb;
+    let floor_rgb = in.floor_rgb.rgb;
     if (frame.scenery.y > 0.5) {
         // The map is already tone mapped into the same target format.
         // Defocus just the background, preserving the car's silhouette.
@@ -1380,10 +1365,6 @@ fn fs_studio(in: StudioOut) -> @location(0) vec4f {
         let rim = 1. - 0.33 * smoothstep(0.17, 0.72, length(in.uv - 0.5));
         let floor_color = finish(floor_rgb * (1. - mirror.a) + mirror.rgb);
         return vec4f(mix(floor_color, town * rim, in.floor_rgb.w * (1. - mirror.a)) + 0.006 * grain, 1.);
-    }
-    if (frame.scenery.w > 0. && abs(in.dir.y + 0.027) < 0.05) {
-        let lights = studio_bokeh(in.dir, 216., -0.046) + studio_bokeh(in.dir, 354., -0.052) * 0.35;
-        floor_rgb += lights * (1. - max(studio_blocked(in.dir), frame.scenery.x));
     }
     return vec4f(finish(floor_rgb * (1. - mirror.a + 0.034 * grain) + mirror.rgb), 1.);
 }
