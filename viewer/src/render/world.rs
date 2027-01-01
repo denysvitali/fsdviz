@@ -474,7 +474,7 @@ impl World {
         // What is known of the ground, however coarse: tiles load by distance.
         let height = self.height(car).or_else(|| self.ground.top(car.0, car.1));
         let mut changed = self.load(&Place::new(geo_frame, height.unwrap_or(0.)), r, now);
-        self.hurry(&scene, car, now);
+        if r.parked.is_none() { self.hurry(&scene, car, now); }
         let (known, came) = self.towns.follow(car, |id| self.map.semantic(id));
         if known { self.track(&scene, came); }
         // Before it shows, nothing has moved the car onto its road.
@@ -731,7 +731,14 @@ impl World {
             let ahead = turn.inverse().transform_vector3(r.camera.forward());
             (pose.axes[0] * f64::from(ahead.x) + pose.axes[1] * f64::from(ahead.y) + pose.axes[2] * f64::from(ahead.z)).normalize()
         });
-        view.detail = f64::from(self.renderer.quality.models.max(0.7));
+        if r.parked.is_some() {
+            // A soft street-level backdrop only needs the immediate
+            // neighbourhood. Keep detailed meshes around the car.
+            view.detail = 0.4;
+            view.far = 600.;
+        } else {
+            view.detail = f64::from(self.renderer.quality.models.max(0.7));
+        }
         let selection = self.map.update(&view, now);
         for id in &selection.evicted {
             self.waiting.retain(|t| t.packed.id() != *id);

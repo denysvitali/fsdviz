@@ -146,6 +146,7 @@ impl Renderer {
         self.targets();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.prepare_world(&mut encoder, &mut uniform);
+        if parked { self.prepare_backdrop(&mut encoder, &mut uniform); }
         #[cfg(target_arch = "wasm32")]
         let bloom = self.prepare_post();
         let mut uploaded = uniform;
@@ -424,7 +425,7 @@ impl Renderer {
         }
         if let Some(studio) = &targets.studio {
             pass.set_pipeline(&self.pipelines.studio);
-            pass.set_bind_group(1, &studio.reflection.group, &[]);
+            pass.set_bind_group(1, studio.backdrop.as_ref().map_or(&studio.reflection.group, |map| &map.group), &[]);
             pass.draw(0..2 * (128 + 1), 0..96);
         } else if !drawn {
             pass.set_pipeline(&self.pipelines.sky);

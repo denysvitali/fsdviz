@@ -117,6 +117,7 @@ pub struct Scene {
     #[cfg(target_arch = "wasm32")]
     input: Input,
     ego: Rc<RefCell<Option<ego::Ego>>>,
+    world: crate::render::layers::world::WorldLayer,
     layers: Vec<Box<dyn SceneLayer>>,
     file: RecordFile,
     /// Eases the light between the Layers panel's choices.
@@ -182,6 +183,7 @@ impl Scene {
             charging: Default::default(),
             fps_meter: None,
             ego: Rc::default(),
+            world: Default::default(),
             layers: crate::render::layers::all(),
             file,
             dial: Default::default(),
@@ -250,6 +252,7 @@ impl Scene {
             charging: Default::default(),
             fps_meter: None,
             ego: Rc::default(),
+            world: Default::default(),
             layers: crate::render::layers::all(),
             file: RecordFile::none(),
             chased: None,
@@ -435,6 +438,7 @@ impl Scene {
     /// Failed assets and detailed-traffic loading across the layers.
     pub fn status(&self) -> Status {
         let mut out = Status::default();
+        self.world.status(&mut out);
         for l in &self.layers {
             l.status(&mut out);
         }
@@ -507,7 +511,7 @@ impl Scene {
         let connection = log.charger.sample(f.time).copied()
             .filter(|kind| in_park && *kind != crate::log::model::Charger::Disconnected);
         r.camera.frame_charger(connection.is_some());
-        // The Park studio draws only the ego model and contact patches.
+        // The Park portrait keeps the local map but leaves traffic to the full view.
         let studio = connection.is_none() && f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit && !r.camera.exploring()
             && f.follow.is_none() && self.ego.borrow().is_some();
         let tracks = if studio {
@@ -562,7 +566,8 @@ impl Scene {
         #[cfg(feature = "native")]
         let recorded = None;
         r.set_recorded(recorded);
-        r.light_park(&log, f.time);
+        let garage = !raw && !f.layers.has(frame::Toggle::SignalsOnly) && drive.in_garage(f.time);
+        r.light_park(&log, f.time, garage);
 
         let parked = pose.as_ref().filter(|_| live && !studio)
             .map_or_else(Default::default, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks, !f.live_edge && !raw));
@@ -581,7 +586,6 @@ impl Scene {
         } else { layers };
         // Street-level buildings and aerial imagery can cut through a
         // garage below them. Keep the car's own scans and parking paint.
-        let garage = !raw && !studio && !layers.has(frame::Toggle::SignalsOnly) && drive.in_garage(f.time);
         if r.garage != garage {
             r.garage = garage;
             r.request_redraw();
@@ -620,15 +624,25 @@ impl Scene {
             cursor: f.cursor,
             file: &self.file,
         };
+        // The map goes first in both views. Park keeps a soft image of
+        // it behind the car without updating traffic or road overlays.
+        if r.parked.is_none() {
+            r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
+            r.turn.next_frame(crate::render::now_ms(), (!f.playing && !f.live_edge).then_some(f.time));
+            #[cfg(all(test, feature = "native"))]
+            r.note_change("camera, car or light");
+        }
+        {
+            let _span = trace::span(self.world.name());
+            self.world.update(&mut r, &frame);
+            #[cfg(all(test, feature = "native"))]
+            r.note_change(self.world.name());
+        }
         if r.parked.is_some() {
             // A live host needs every acknowledgement. A paused replay
             // needs only refinements and changes to the car or camera.
             if f.live_edge || f.playing { r.request_redraw(); }
         } else {
-            r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
-            r.turn.next_frame(crate::render::now_ms(), (!f.playing && !f.live_edge).then_some(f.time));
-            #[cfg(all(test, feature = "native"))]
-            r.note_change("camera, car or light");
             for layer in &mut self.layers {
                 let _span = trace::span(layer.name());
                 layer.update(&mut r, &frame);

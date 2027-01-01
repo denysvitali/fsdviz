@@ -26,7 +26,13 @@ import "./timeMachine.css";
 /** Bytes of one of `files`, for the viewer's hooks. */
 export const fileLoader = <Name extends string>(files: Record<Name, string>, init?: RequestInit) => async (name: Name) => {
   if (!files[name]) return undefined;
-  const response = await fetch(files[name], init);
+  // The dashboard embeds landscape and map textures. Its CSP keeps
+  // data URLs out of fetch, so read the bundled bytes directly.
+  const url = files[name];
+  if (url.startsWith("data:image/webp;base64,")) {
+    return Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), c => c.charCodeAt(0)).buffer;
+  }
+  const response = await fetch(url, init);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.arrayBuffer();
 };

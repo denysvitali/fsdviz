@@ -21,6 +21,8 @@ await build({
   resolve: { alias: [{ find: /^\.\.\/viewer\/pkg\//, replacement: bindings + "/" }] },
   build: {
     outDir: out, emptyOutDir: true, modulePreload: false,
+    // Map textures travel with the existing landscape photos in viewer.js.
+    assetsInlineLimit: (file) => file.endsWith(".webp") ? true : undefined,
     rollupOptions: { input: { viewer: "src/car.ts" }, preserveEntrySignatures: "strict", output: names },
   },
   worker: { format: "es", rollupOptions: { output: { entryFileNames: "worker.js" } } },

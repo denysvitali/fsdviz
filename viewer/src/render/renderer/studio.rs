@@ -100,7 +100,63 @@ impl Reflection {
     }
 }
 
+/// A separate depth buffer keeps even a wall between the eye and the
+/// car behind it. Reuse the same view across all the car's subpixel samples.
+pub(super) struct Backdrop {
+    pub stamp: Option<FrameUniform>,
+    pub size: [u32; 2],
+    pub color: wgpu::TextureView,
+    pub msaa: Option<wgpu::TextureView>,
+    pub depth: wgpu::TextureView,
+    pub group: wgpu::BindGroup,
+}
+
+impl Renderer {
+    pub(crate) fn invalidate_backdrop(&mut self) {
+        if let Some(studio) = self.targets.as_mut().and_then(|t| t.studio.as_mut()) {
+            if let Some(map) = &mut studio.backdrop { map.stamp = None; }
+        }
+    }
+
+    pub(super) fn prepare_backdrop(&mut self, encoder: &mut wgpu::CommandEncoder, frame: &mut FrameUniform) {
+        let Some(studio) = self.targets.as_mut().and_then(|t| t.studio.as_mut()) else { return };
+        let (Some(map), Some(world)) = (&mut studio.backdrop, &mut self.world) else { return };
+        frame.scenery[1] = 1.;
+        // Give the map the same sun, but keep its lamps, shadows and
+        // exposure separate from the portrait and its floor lighting.
+        let mut light = *frame;
+        light.zenith[3] = if self.night { 1. } else { -1. };
+        light.clouds = [0.; 4];
+        if map.stamp == Some(light) && !world.unfinished() { return; }
+        map.stamp = Some(light);
+        studio.samples.key = None;
+        let eye = self.camera.eye();
+        let seen = crate::render::world::Seen {
+            forward: self.camera.forward(),
+            fov: self.camera.lens().fov_y(),
+            size: map.size,
+            ground: self.lift.grade.at(glam::Vec2::new(eye.x, eye.z)),
+            focus: Some((glam::Vec3::new(0., 0.8, self.camera.center_z()), 2.6)),
+            climb: 0.,
+        };
+        world.prepare(encoder, &seen, self.lift.grade.tilt(), &mut light);
+        let mut color = color_target(map.msaa.as_ref().unwrap_or(&map.color), wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        if map.msaa.is_some() {
+            color.resolve_target = Some(&map.color);
+            color.ops.store = wgpu::StoreOp::Discard;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("park surroundings"),
+            color_attachments: &[Some(color)],
+            depth_stencil_attachment: depth_target(&map.depth, wgpu::StoreOp::Discard),
+            ..Default::default()
+        });
+        world.renderer.draw(&mut pass);
+    }
+}
+
 pub(super) struct Studio {
+    pub backdrop: Option<Backdrop>,
     pub reflection: Reflection,
     pub samples: Samples,
     pub current: Image,

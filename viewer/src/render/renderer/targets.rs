@@ -41,15 +41,31 @@ impl Renderer {
             let extent = (size.0.div_ceil(5), size.1.div_ceil(9));
             let color = texture(extent, "reflection", wgpu::TextureFormat::Rgba8Unorm, 1, target | wgpu::TextureUsages::TEXTURE_BINDING);
             let depth = texture(extent, "reflection depth", DEPTH, 1, target);
-            let group = self.res.studio_group(device, &color);
+            let group = self.res.studio_group(device, &color, None);
             let image = |label| {
                 let view = texture(size, label, self.gpu.view_format, 1, target | wgpu::TextureUsages::TEXTURE_BINDING);
-                let group = self.res.studio_group(device, &view);
+                let group = self.res.studio_group(device, &view, None);
                 studio::Image { view, group }
             };
             targets.studio = Some(studio::Studio {
+                backdrop: None,
                 reflection: studio::Reflection { color, depth, group, stamp: None },
                 current: image("park sample"), average: image("park average"), samples: Default::default(),
+            });
+        }
+        let Some(studio) = &mut targets.studio else { return };
+        if !self.world.as_ref().is_some_and(|w| w.shown()) {
+            studio.backdrop = None;
+        } else if studio.backdrop.is_none() {
+            let scale = (640. / size.0.max(size.1) as f32).min(0.5);
+            let [w, h] = [size.0, size.1].map(|n| ((n as f32 * scale).round() as u32).max(1));
+            let samples = self.budget.msaa;
+            let color = texture((w, h), "park map", self.gpu.view_format, 1, target | wgpu::TextureUsages::TEXTURE_BINDING);
+            let group = self.res.studio_group(device, &studio.reflection.color, Some(&color));
+            studio.backdrop = Some(studio::Backdrop {
+                color, group, stamp: None, size: [w, h],
+                depth: texture((w, h), "park map depth", DEPTH, samples, target),
+                msaa: (samples > 1).then(|| texture((w, h), "park map msaa", self.gpu.view_format, samples, target)),
             });
         }
     }

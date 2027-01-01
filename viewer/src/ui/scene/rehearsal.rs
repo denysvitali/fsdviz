@@ -328,3 +328,31 @@ fn seeking_across_a_charging_session_rebuilds_the_row() {
         assert_eq!(stage.scene.renderer().charging_bays.is_some(), time == 0.5);
     }
 }
+
+#[test]
+fn park_uses_the_local_map_behind_the_car_and_drops_it_when_disabled() {
+    let mut log = demo();
+    log.gears = Default::default();
+    log.gears.push(0., crate::log::ape::PARK);
+    let mut stage = Stage::new(log, looks()[0]);
+    stage.lay(slope(|_| true));
+    pollster::block_on(ego::load(&stage.scene.renderer, &stage.scene.ego, Asset::Model3, None, None)).unwrap();
+    stage.scene.set_live_detail(LiveDetail {
+        lighting: crate::render::quality::LiveLighting::Unshadowed, scale: 1., replay: false,
+    });
+    stage.scene.live_camera(true, (0., 0.), 1., true);
+    let mut draw = |mode| {
+        stage.now += 1000. / 60.;
+        ledger::set_clock(stage.now);
+        let frame = Frame { layers: stage.layers.show(mode), ..Frame::live(&stage.drive, 1.4) };
+        stage.scene.draw(&frame, &stage.drive, stage.now);
+        ledger::take();
+        let r = stage.scene.renderer();
+        assert!(r.parked.is_some() && !r.mapped());
+        stage.scene.status().mapped
+    };
+    assert!((0..180).any(|_| draw(DisplayMode::Map)));
+    assert!(draw(DisplayMode::Hybrid));
+    assert!(!draw(DisplayMode::Satellite));
+    assert!((0..180).any(|_| draw(DisplayMode::Map)));
+}

@@ -111,6 +111,16 @@ impl LiveScene {
         Ok(updated)
     }
 
+    /// Late tiles and attribution for hosts that pause on still frames.
+    pub fn loading_map(&self) -> bool {
+        self.scene.status().loading_map
+    }
+
+    pub fn map_credits(&self) -> Option<String> {
+        let status = self.scene.status();
+        status.map_credits.filter(|_| status.mapped).map(|s| s.to_string())
+    }
+
     /// Request another animation callback only while a fresh observation
     /// is pending or the car camera is held or easing back.
     pub fn draw(&mut self, now: f64) -> bool {

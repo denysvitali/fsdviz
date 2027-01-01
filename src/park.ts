@@ -49,15 +49,18 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
         <button value="night">Night</button><button value="garage">Garage</button><button value="reverse">Assist</button>
       </nav>
       <div role="status">Loading the 3D model…</div>
+      <small hidden></small>
     </footer>`;
   const [canvas, overlay] = root.querySelectorAll("canvas");
   const image = root.querySelector("img")!;
   const reset = root.querySelector("header button") as HTMLButtonElement;
   const controls = root.querySelector("nav")!;
   const status = root.querySelector("[role=status]")!;
+  const credits = root.querySelector<HTMLElement>("footer small")!;
   const buttons = controls.querySelectorAll("button");
   function fallback(error: unknown) {
     console.error(error);
+    credits.hidden = true;
     image.hidden = false;
     controls.hidden = reset.hidden = true;
     status.textContent = "3D unavailable · Showing the Park reference";
@@ -73,16 +76,34 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
     let remaining = 0;
     let idle = 0;
     let until = 0;
+    let selected = "sunset";
+    let loading = false;
     function draw(now: number) {
       frame = 0;
       try {
-        if (scene.draw(now)) remaining = 10;
+        const moved = scene.draw(now);
+        const pending = scene.loading_map() && now < until;
+        const sources = scene.map_credits();
+        if (credits.textContent !== (sources ?? "")) {
+          credits.textContent = sources ?? "";
+          credits.hidden = !sources;
+        }
+        const place = sources ? "Zurich · many-town" : pending ? "Loading surroundings…" :
+          selected === "garage" ? "Garage" : selected === "reverse" ? "Park assist" : "Local map unavailable";
+        const message = `Drag to rotate · Synthetic scene · ${place}`;
+        if (status.textContent !== message) status.textContent = message;
+        if (moved || (loading && !pending)) remaining = 10;
+        loading = pending;
         if (--remaining > 0) frame = requestAnimationFrame(draw);
-        else if (now < until) idle = window.setTimeout(() => { frame = requestAnimationFrame(draw); }, 300);
+        else if (now < until && selected !== "garage" && (pending || !sources)) {
+          // During a temporary outage many-town backs off between
+          // requests. Keep the still demo awake at a lower rate then.
+          const delay = pending ? 85 : selected === "reverse" ? 300 : 2000;
+          idle = window.setTimeout(() => { frame = requestAnimationFrame(draw); }, delay);
+        }
         if (!image.hidden) {
           image.hidden = true;
           controls.hidden = reset.hidden = false;
-          status.textContent = "Drag to rotate · Synthetic Zurich scene";
         }
       } catch (error) { fallback(error); }
     }
@@ -94,9 +115,12 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
     }
     function choose(button: HTMLButtonElement) {
       for (const item of buttons) item.setAttribute("aria-pressed", String(item === button));
-      // The neighbouring vehicles load asynchronously after the first
-      // Reverse frame. Give them time to arrive on a slow connection.
-      until = button.value === "reverse" ? performance.now() + 10000 : 0;
+      // A fixed sample has no incoming packets to wake it for tiles
+      // or the neighbouring cars. Stop polling even if a request hangs.
+      selected = button.value;
+      const assist = selected === "reverse";
+      until = performance.now() + (assist ? 10000 : 90000);
+      scene.set_background(assist ? "satellite" : "map");
       scene.set_night(button.value === "night");
       scene.set_preview(button.value === "night" ? "park" : button.value);
       wake();

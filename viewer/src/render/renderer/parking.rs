@@ -76,7 +76,7 @@ impl Probe {
     }
 
     pub(super) fn backdrop(self, frame: &mut FrameUniform) {
-        // The studio shares no street lighting or scenery with the map.
+        // Reserve the street-light uniforms for the car's directional shading.
         frame.street[0] = self.blocked;
         frame.scenery[0] = self.cover();
         frame.scenery[3] = f32::from(self.night);
@@ -84,8 +84,16 @@ impl Probe {
 }
 
 impl Renderer {
-    pub(crate) fn light_park(&mut self, log: &Log, time: f64) {
-        let next = self.parked.map(|_| Probe::sample(log, time, self.camera.center_z(), self.night));
+    pub(crate) fn sheltered(&self) -> bool {
+        self.probe.is_some_and(|p| p.cover() >= 0.875)
+    }
+
+    pub(crate) fn light_park(&mut self, log: &Log, time: f64, garage: bool) {
+        let next = self.parked.map(|_| {
+            let mut probe = Probe::sample(log, time, self.camera.center_z(), self.night);
+            if garage { probe.blocked = [1.; 4]; }
+            probe
+        });
         self.dirty |= self.probe != next;
         self.probe = next;
     }

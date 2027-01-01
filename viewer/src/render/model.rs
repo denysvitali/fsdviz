@@ -518,9 +518,9 @@ impl Traits {
 }
 
 impl Resources {
-    // The floor and Park resolve use the material pipeline's base texture and linear sampler.
-    pub(super) fn studio_group(&self, device: &wgpu::Device, image: &wgpu::TextureView) -> wgpu::BindGroup {
-        self.material_group(device, &MaterialParams::default(), image, &self.white_linear)
+    // Park reuses the material sampler. The floor can also sample the map.
+    pub(super) fn studio_group(&self, device: &wgpu::Device, image: &wgpu::TextureView, map: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+        self.material_group(device, &MaterialParams::default(), image, map.unwrap_or(&self.white_linear))
     }
 
     fn material_group(&self, device: &wgpu::Device, params: &MaterialParams, base: &wgpu::TextureView, orm: &wgpu::TextureView) -> wgpu::BindGroup {

@@ -185,7 +185,9 @@ fn footprint_distance(p: vec2f) -> f32 {
     return length(max(d, vec2f(0.))) + min(max(d.x, d.y), 0.);
 }
 
-fn studio_floor(ndc: vec2f, dir: vec3f) -> vec3f {
+// RGB is the floor lighting. W admits the surroundings outside the
+// contact patch, with a softer transition on the pavement near the car.
+fn studio_floor(ndc: vec2f, dir: vec3f) -> vec4f {
     let depth = frame.camera.y / max(0.001, -dir.y);
     let p = frame.camera.xz + dir.xz * depth - vec2f(0., frame.clouds.x);
     let night = frame.scenery.w;
@@ -208,7 +210,13 @@ fn studio_floor(ndc: vec2f, dir: vec3f) -> vec3f {
     let red = vec3f(1., 0.035, 0.013) * (0.018 * frame.clouds.y + 0.14 * frame.clouds.z) * exp(-dot(rear, rear));
     let floor_weight = (1. - smoothstep(13., 24., length(p))) * smoothstep(0., 0.04, -dir.y);
     let falloff = 1. - 0.55 * smoothstep(0.32, 1.38, length(ndc * vec2f(0.76, 1.)));
-    return mix(studio_horizon(dir), (floor_rgb + cool + red) * contact, floor_weight) * falloff;
+    let ground = (floor_rgb + cool + red) * contact;
+    if (frame.scenery.y > 0.5) {
+        let far = smoothstep(2.3, 8.5, length(p));
+        let backdrop = mix(0.32, 0.96, far) * contact * (0.25 + 0.75 * sunlit);
+        return vec4f(ground * falloff, backdrop);
+    }
+    return vec4f(mix(studio_horizon(dir), ground, floor_weight) * falloff, 0.);
 }
 
 // A car reflects dark pavement below the skyline even when the UI
@@ -1315,7 +1323,7 @@ fn grid_position(i: u32, row: u32, grid: vec2u) -> vec2f {
 
 struct StudioOut {
     @builtin(position) clip: vec4f,
-    @location(0) floor_rgb: vec3f,
+    @location(0) floor_rgb: vec4f,
     @location(1) dir: vec3f,
     @location(2) uv: vec2f,
 }
@@ -1356,7 +1364,23 @@ fn fs_studio(in: StudioOut) -> @location(0) vec4f {
                 textureSample(base_texture, texture_sampler, uv + b) +
                 textureSample(base_texture, texture_sampler, uv - b));
     let grain = fract(52.982 * fract(dot(in.clip.xy, vec2f(0.06711, 0.00584)))) - 0.5;
-    var floor_rgb = in.floor_rgb;
+    var floor_rgb = in.floor_rgb.rgb;
+    if (frame.scenery.y > 0.5) {
+        // The map is already tone mapped into the same target format.
+        // Defocus just the background, preserving the car's silhouette.
+        let texel = 1. / vec2f(textureDimensions(orm_texture));
+        let at = clamp(in.uv, 2. * texel, 1. - 2. * texel);
+        let u = texel * vec2f(1.24, 0.53);
+        let v = texel * vec2f(-0.53, 1.24);
+        let town = (textureSampleLevel(orm_texture, texture_sampler, at, 0.).rgb +
+                    textureSampleLevel(orm_texture, texture_sampler, at + u, 0.).rgb +
+                    textureSampleLevel(orm_texture, texture_sampler, at - u, 0.).rgb +
+                    textureSampleLevel(orm_texture, texture_sampler, at + v, 0.).rgb +
+                    textureSampleLevel(orm_texture, texture_sampler, at - v, 0.).rgb) * 0.2;
+        let rim = 1. - 0.33 * smoothstep(0.17, 0.72, length(in.uv - 0.5));
+        let floor_color = finish(floor_rgb * (1. - mirror.a) + mirror.rgb);
+        return vec4f(mix(floor_color, town * rim, in.floor_rgb.w * (1. - mirror.a)) + 0.006 * grain, 1.);
+    }
     if (frame.scenery.w > 0. && abs(in.dir.y + 0.027) < 0.05) {
         let lights = studio_bokeh(in.dir, 216., -0.046) + studio_bokeh(in.dir, 354., -0.052) * 0.35;
         floor_rgb += lights * (1. - max(studio_blocked(in.dir), frame.scenery.x));

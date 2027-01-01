@@ -2,7 +2,7 @@
 // first. Tiles are answered in order, pictures too.
 import { decodeMap, decodePicture, initSync } from "../viewer/pkg/fsd_viewer.js";
 
-self.onmessage = ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | { name: string; picture: Uint8Array }>) => {
+export const unpack = ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | { name: string; picture: Uint8Array }>) => {
   if (data instanceof WebAssembly.Module) {
     initSync({ module: data });
     return;

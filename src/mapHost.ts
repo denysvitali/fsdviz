@@ -8,7 +8,7 @@ import leaves from "../explorer/pictures/leaves.webp?url";
 import relief from "../explorer/pictures/relief.webp?url";
 import shops from "../explorer/pictures/shops.webp?url";
 import turf from "../explorer/pictures/lawn.webp?url";
-import Unpacker from "./map.worker?worker";
+import workerUrl from "./block.worker?worker&url";
 import { fileLoader, type MapHost } from "./viewer";
 
 /** PICTURES in many-town's map-render. */
@@ -19,7 +19,8 @@ const files = fileLoader<string>({
 }, { priority: "low" });
 
 const open = (module: WebAssembly.Module) => {
-  const made = new Unpacker();
+  const made = new Worker(workerUrl, { type: "module" });
+  made.postMessage("map");
   made.postMessage(module);
   return made;
 };

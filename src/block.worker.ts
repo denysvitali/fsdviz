@@ -1,3 +1,4 @@
+import { unpack } from "./map.worker";
 import { inflatePage, type CompressedPage } from "./inflate";
 import type { ParkingScan, Roadside, Terrain } from "./pool";
 // The page transfers one job at a time per worker. No recording-sized
@@ -28,8 +29,14 @@ async function pixels({ bytes, width, height }: Tile) {
 
 let wasmReady = false;
 
-self.onmessage = async ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | Tile | CompressedPage | ParkingScan | Roadside | Terrain>) => {
+self.onmessage = async ({ data }: MessageEvent<"map" | WebAssembly.Module | Uint8Array | Tile | CompressedPage | ParkingScan | Roadside | Terrain>) => {
   try {
+    // The dashboard serves a single worker file. A map worker
+    // receives this once, before its module and first tile.
+    if (data === "map") {
+      self.onmessage = unpack;
+      return;
+    }
     if (data instanceof WebAssembly.Module) {
       initSync({ module: data });
       wasmReady = true;
