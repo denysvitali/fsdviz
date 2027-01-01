@@ -191,6 +191,10 @@ impl Overlay {
     /// each end tinted by its own clearance; unconfirmed ones grey dashes.
     pub fn wall(&mut self, fp: &Footprint, contour: Contour) {
         let lift = |y: f32| Vec3::Y * (DECAL + y);
+        // A vertical quad disappears directly overhead in Reverse. Splay
+        // the rim away from the car, keeping the base on the measured edge.
+        let origin = v3(crate::analysis::parking::CONTOUR_ORIGIN, 0.);
+        let rim = |p: Vec3, d| p + (Vec3::Y + 0.58 * (p - origin).normalize_or_zero()) * fence_height(d);
         let uv = [[0., 0.], [0., 1.], [1., 0.], [1., 1.]];
         let (mut along, mut last) = (0.0, None);
         for (k, [a, b], confirmed) in contour.segments() {
@@ -201,9 +205,8 @@ impl Overlay {
             if confirmed {
                 let (da, db) = (contour.distance(fp, k, a), contour.distance(fp, k + 1, b));
                 let (ca, cb) = (ramp(da), ramp(db));
-                let (ua, ub) = (Vec3::Y * fence_height(da), Vec3::Y * fence_height(db));
                 let (fa, fb) = (fence(ca, da), fence(cb, db));
-                self.quad(Style::Fence, [ga, ga + ua, gb, gb + ub], [fa, fa, fb, fb], uv, 0.);
+                self.quad(Style::Fence, [ga, rim(ga, da), gb, rim(gb, db)], [fa, fa, fb, fb], uv, 0.);
                 self.casing(ga + lift(0.0), gb + lift(0.0), 0.15, 0.32 * ca.w.min(cb.w));
                 self.line(ga + lift(0.004), gb + lift(0.004), 0.1, 0.04, ca, cb);
             } else {

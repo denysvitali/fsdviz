@@ -25,6 +25,15 @@ fn fence_rises_toward_the_stop_band_and_stays_bounded() {
 }
 
 #[test]
+fn overhead_fence_keeps_its_foot_on_the_measured_line() {
+    let mut overlay = Overlay::default();
+    overlay.wall(&CAR, Contour::new(&[145, 150, 146, 150]));
+    let [base, rim, ..] = overlay.vertices.as_slice() else { panic!("missing fence") };
+    assert_eq!(base.position, [-1.5, 0., -1.45]);
+    assert!(rim.position[0] < base.position[0] && rim.position[1] > 0.);
+}
+
+#[test]
 fn ramp_hits_the_band_colours() {
     assert_eq!(ramp(0.1), linear(RED).extend(1.0));
     assert_eq!(ramp(0.7), linear(ORANGE).extend(1.0));

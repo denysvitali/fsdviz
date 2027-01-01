@@ -1,5 +1,5 @@
 //! Fixed poses for the browser preview. Never mix a sample with live records.
-use crate::log::{ape, model::Charger, LogBuilder};
+use crate::log::{ape, model::Charger, Log, LogBuilder, Motion, Track};
 use crate::ui::{car::PARK, model::Drive};
 
 pub(crate) struct Preview {
@@ -31,6 +31,9 @@ impl Preview {
         if let Some(kind) = charger {
             log.charger.push(time, kind);
         }
+        if gear == ape::REVERSE {
+            parking_space(&mut log, time);
+        }
         if name == "sunset" {
             log.start_ms = 1_781_551_200_000; // 2026-06-15 19:20 UTC
         }
@@ -45,6 +48,55 @@ impl Preview {
         }
         let state = if gear != ape::PARK { 0 } else if name == "open" { PARK | 0x3f } else { PARK };
         Ok(Self { drive: Drive::from_log(log), time, state, explore: name == "map" })
+    }
+}
+
+// Replace the forward drive's plan and traffic for this sample only.
+// Cast the same 360 rays as a type 15 contour between two parked cars
+// and a rear boundary. The viewer measures gaps against the loaded model.
+fn parking_space(log: &mut Log, time: f64) {
+    let sides = [1.56_f32, -1.94];
+    log.forecasts = Default::default();
+    log.motion = Default::default();
+    log.motion.push(time, Motion { steering: 96., ..Motion::default() });
+    log.tracks = Default::default();
+    for (i, y) in sides.into_iter().enumerate() {
+        log.tracks.stage(Track {
+            x: 0.35, y: y + 0.95 * y.signum(), yaw: 0., width: 1.9, height: 1.45, length: 4.7,
+            vx: 0., vy: 0., yaw_rate: 0., id: i as u16 + 1, alert: Default::default(), kind: 1, indicator: None,
+        }).unwrap();
+    }
+    log.tracks.commit(time, ());
+    let mut ring = [0; 720];
+    for (k, pair) in ring.chunks_exact_mut(2).enumerate() {
+        let (left, front) = (k as f32).to_radians().sin_cos();
+        let mut range = 7_f32;
+        if left.abs() > 1e-4 {
+            let side = sides[usize::from(left < 0.)] / left;
+            if (-2.0..=2.7).contains(&(1.45 + side * front)) { range = side; }
+        }
+        if front < 0. { range = range.min((-1.9 - 1.45) / front); }
+        pair[0] = (145. + 100. * range * front).round() as i16;
+        pair[1] = (100. * range * left).round() as i16;
+    }
+    log.proximity = Default::default();
+    log.proximity_cm = Default::default();
+    log.proximity.push(time, ring);
+}
+
+#[test]
+fn reverse_sample_reports_two_sides_and_an_intersecting_rear_boundary() {
+    use crate::analysis::clearance::{Arc, Contour, Footprint};
+    let p = Preview::new("reverse").unwrap();
+    let log = p.drive.log();
+    let fp = Footprint::from_bounds(-3.73, 0.97, 1.05, 2.875);
+    let contour = Contour::at(&log, p.time).unwrap();
+    assert!(Contour::at(&log, p.time - 0.01).is_none());
+    assert!(Contour::at(&log, p.time + 0.6).is_none());
+    let arc = Arc::new(ape::REVERSE, log.motion.sample(p.time).unwrap().steering, fp.wheelbase).unwrap();
+    assert!((0.75..1.1).contains(&arc.impact(&fp, contour).unwrap()));
+    for x in [-1.56, 1.94] {
+        assert!(contour.segments().any(|(_, [a, _], _)| (a[0] - x).abs() < 0.01));
     }
 }
 

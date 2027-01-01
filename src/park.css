@@ -34,12 +34,17 @@
 .park .back { width: 44px; padding: 0; }
 .park header button { margin-left: auto; }
 .park nav { padding: 4px; background: #0a1425aa; backdrop-filter: blur(20px); }
-.park nav button { padding: 0 clamp(7px, 3vw, 24px); background: transparent; box-shadow: none; }
+.park nav button { padding: 0 clamp(5px, calc(5vw - 11px), 24px); background: transparent; box-shadow: none; }
 .park nav button[aria-pressed=true] { color: #0d2034; background: #fff; }
 .park [hidden] { display: none; }
 .park [role=status] { text-align: center; text-shadow: 0 1px 4px #000; font-size: 13px; }
 @media (max-aspect-ratio: 1/1) {
   .park img { height: auto; top: 50%; transform: translateY(-50%); }
+}
+@media (max-width: 365px) {
+  .park header { gap: 8px; padding: 12px; }
+  .park header button span { display: none; }
+  .park header strong { font-size: 16px; }
 }
 @media (max-height: 470px) {
   .park header, .park footer { padding: 8px; }

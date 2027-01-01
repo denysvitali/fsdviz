@@ -38,7 +38,9 @@ fn shelter(log: &Log, time: f64, center_z: f32) -> [f32; 4] {
         let (x, z) = (-p.y, -p.x - center_z);
         let d2 = x * x + z * z;
         if !(1.2..100.).contains(&d2) || !(0.7..8.).contains(&p.z) { continue; }
-        let sector = (z.atan2(x) * (8. / std::f32::consts::PI) + 10.) as usize % 16;
+        // Start the right quadrant at −45°. Add a whole turn before
+        // truncation so the negative half of atan2 wraps the same way.
+        let sector = (z.atan2(x) * (8. / std::f32::consts::PI) + 18.) as usize % 16;
         let pair = &mut sectors[sector];
         let slope = ((p.z - 0.7) * 1.9 / d2.sqrt()).min(1.);
         pair[1] = pair[1].max(slope.min(pair[0]));

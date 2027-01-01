@@ -140,8 +140,7 @@ fn studio_light(world: vec3f, r: vec3f, blur: f32) -> vec3f {
     let ridge = smoothstep(0.035 - blur, 0.13 + blur, r.y);
     let dome = mix(frame.horizon.rgb, frame.zenith.rgb, smoothstep(0.1, 0.85, r.y));
     let pavement = mix(vec3f(0.014, 0.02, 0.032), vec3f(0.17, 0.2, 0.24), smoothstep(0.08, 0.6, -r.y));
-    let shine = max(0., dot(r, frame.to_sun.xyz));
-    let sky = dome * 0.74 + frame.sun.rgb * pow(shine, 18.) * 0.68;
+    let sky = dome * 0.74 + frame.sun.rgb * pow(saturate(dot(r, frame.to_sun.xyz)), 18.) * 0.68;
     let panel = mix(vec3f(0.70, 0.85, 1.), vec3f(1., 0.83, 0.65), cover);
     let fill = mix(pavement, sky, ridge * open) * (1. - 0.45 * night);
     return fill + panel * (2. + cover) * key * smoothstep(0., 0.3, r.y)
@@ -155,9 +154,8 @@ fn studio_light(world: vec3f, r: vec3f, blur: f32) -> vec3f {
 fn studio_horizon(dir: vec3f) -> vec3f {
     let night = frame.scenery.w;
     let low = 1. - smoothstep(0.24, 0.52, frame.to_sun.y);
-    let sun = max(0., dot(dir, frame.to_sun.xyz));
     let warm = mix(vec3f(1., 0.72, 0.48), vec3f(1., 0.29, 0.09), low);
-    let glow = pow(sun, 6.) * (0.18 + 0.57 * low);
+    let glow = pow(saturate(dot(dir, frame.to_sun.xyz)), 6.) * (0.18 + 0.57 * low);
     let mist = mix(frame.horizon.rgb * 1.5, vec3f(1.75, 0.68, 0.32), low);
     let sky = mix(mist, frame.zenith.rgb, smoothstep(0.035, 0.26, dir.y));
     let h = dir.y + 0.04;

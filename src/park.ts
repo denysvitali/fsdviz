@@ -41,12 +41,12 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
       <a href="./" class="back" aria-label="Back to FSD Replay"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
         <path d="M9 3 2 10l7 7M2 10h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></a>
       <div><strong>Highland · Park</strong><small>Model by <a href="${studio}">many-town</a></small></div>
-      <button hidden>Reset view</button>
+      <button hidden>Reset<span>&nbsp;view</span></button>
     </header>
     <footer>
       <nav hidden aria-label="Surroundings">
         <button value="park">Day</button><button value="sunset">Sunset</button>
-        <button value="night">Night</button><button value="garage">Garage</button>
+        <button value="night">Night</button><button value="garage">Garage</button><button value="reverse">Assist</button>
       </nav>
       <div role="status">Loading the 3D model…</div>
     </footer>`;
@@ -71,11 +71,14 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
     const scene = await LiveScene.create(canvas, overlay, "Highland", JSON.stringify(finish), false, new Uint8Array());
     let frame = 0;
     let remaining = 0;
+    let idle = 0;
+    let until = 0;
     function draw(now: number) {
       frame = 0;
       try {
         if (scene.draw(now)) remaining = 10;
         if (--remaining > 0) frame = requestAnimationFrame(draw);
+        else if (now < until) idle = window.setTimeout(() => { frame = requestAnimationFrame(draw); }, 300);
         if (!image.hidden) {
           image.hidden = true;
           controls.hidden = reset.hidden = false;
@@ -85,11 +88,15 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
     }
     function wake() {
       // Let the still frame accumulate its subpixel samples, then sleep.
+      clearTimeout(idle);
       remaining = 10;
       if (!frame) frame = requestAnimationFrame(draw);
     }
     function choose(button: HTMLButtonElement) {
       for (const item of buttons) item.setAttribute("aria-pressed", String(item === button));
+      // The neighbouring vehicles load asynchronously after the first
+      // Reverse frame. Give them time to arrive on a slow connection.
+      until = button.value === "reverse" ? performance.now() + 10000 : 0;
       scene.set_night(button.value === "night");
       scene.set_preview(button.value === "night" ? "park" : button.value);
       wake();
