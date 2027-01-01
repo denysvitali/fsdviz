@@ -215,7 +215,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - Clear of roads, footways and buildings. Nothing invented grows within about 4 m of a mapped road: kerbs, driveways and junction mouths are not on the map.
 - What the drawn kerb, a recording's pavement or a vehicle standing beside its road covers goes for good, until a seek. Live, eight more [scans](../viewer/src/analysis/open_road.rs) within 35 m must find open road at a trunk than not (at least 1.6 s). One scan alone errs more often than not. Plants fade in and out, also when a photo or a better tile replaces them. Lane estimates and a lost street match hide nothing.
 - **3D map** and **Hybrid** reach 250 m, 130 m in Fast. Woodland thins out with distance. **Satellite** keeps mapped and photo trees within 115 m.
-- One template of leaf cards for every distance, 44 down to 5 by size on the screen. At most 2160 trees. Crowns between the camera and the car dissolve.
+- One template of leaf cards for every distance, 44 down to 5 by size on the screen. At most 2160 trees. Crowns dissolve where they block the camera's view of the car or, in chase view, the lane immediately ahead.
 - On the web (`tree_vertex`) the cards form eight leaf masses per crown, each lit as its own dome, over a trunk with four main branches. Broadleaves look like planes, limes, maples or birches by their seed, a measured row all like planes. The AP pane keeps its plainer crowns (`canopy_vertex`).
 - In **Satellite** on the AP pane, only Full detail uses plants. It keeps those identified in the imagery within 95 m, with up to 18 cards each. It plants one chunk per frame and keeps contact shade.
 - Sun shadows in Full only, except over the satellite photo on the AP pane.

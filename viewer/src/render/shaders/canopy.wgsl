@@ -59,11 +59,11 @@ struct Corner {
     limbs: vec4f,
 }
 
-// Share of the crown to dissolve where it hides the car from the camera.
-fn hides(centre: vec3f, radius: f32, eye: vec3f, car: vec3f) -> f32 {
-    let ray = eye - car;
-    let t = clamp(dot(centre - car, ray) / dot(ray, ray), 0.0, 1.0);
-    let gap = distance(centre, car + ray * t) - radius;
+// Share of the crown to dissolve where it blocks the camera.
+fn hides(centre: vec3f, radius: f32, eye: vec3f, aim: vec3f) -> f32 {
+    let ray = eye - aim;
+    let t = clamp(dot(centre - aim, ray) / dot(ray, ray), 0.0, 1.0);
+    let gap = distance(centre, aim + ray * t) - radius;
     // Leave no stipple across the car when the crown crosses the sightline.
     return 1.0 - smoothstep(0.3, 1.6, gap);
 }
@@ -336,7 +336,14 @@ fn settle_veil(out: ptr<function, Corner>, centre: vec3f, size: vec3f, foot: vec
     let squeeze = vec3f(1.0, size.x / size.y, 1.0);
     let eye = frame.camera.xyz * squeeze;
     let near = distance(eye, centre * squeeze) - size.x;
-    let veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
+    var veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
+    // A tree on the kerb can clear the roof and still cover the lane.
+    // Protect the short view ahead in chase cameras. Ease out on orbit.
+    let behind = frame.camera.z - abs(frame.camera.x);
+    if (behind > 1.0 && near < 32.0) {
+        let road = hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.3, -16.0) * squeeze);
+        veil = max(veil, road * smoothstep(1.0, 5.0, behind) * (1.0 - smoothstep(24.0, 32.0, near)));
+    }
     // Finish fading before individual leaves turn into isolated pixels.
     (*out).veil = smoothstep(0.0, 0.93, veil);
     if (near < 0.8) { (*out).world = foot; }
