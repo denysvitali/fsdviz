@@ -1,6 +1,6 @@
 //! Light for a real time of day (docs/scenery.md § Light): the sun's
 //! altitude picks the palette, its azimuth and the car's heading aim the
-//! shadows. Replay only. The car's AP pane keeps its fixed display light.
+//! shadows. Used in replay and Park. Drive keeps its display light.
 //! Pure, tested natively.
 use crate::analysis::celestial::{Bearing, Sky};
 use crate::render::light::{linear, Lighting};

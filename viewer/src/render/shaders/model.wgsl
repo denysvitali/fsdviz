@@ -114,6 +114,13 @@ fn softbox(uv: vec2f, blur: f32) -> f32 {
     return 1. / (1. + d * (1. + d)) / (1. + 6. * blur);
 }
 
+// Directional sky visibility from high returns around the car. The
+// blocked fractions are right, back, left, front in car coordinates.
+fn studio_blocked(dir: vec3f) -> f32 {
+    let w = max(vec4f(dir.xz, -dir.xz), vec4f(0.));
+    return dot(w * w, frame.street[0]);
+}
+
 fn studio_light(world: vec3f, r: vec3f, blur: f32) -> vec3f {
     let p = world - vec3f(0., 0., frame.clouds.x);
     let ceiling = p.xz + r.xz * ((4.7 - p.y) / max(0.01, r.y));
@@ -127,37 +134,83 @@ fn studio_light(world: vec3f, r: vec3f, blur: f32) -> vec3f {
     let rim = softbox((back - vec2f(1., 2.4)) / (vec2f(3.4, 1.35) + 3. * blur), blur);
     // Low bounce card opposite the side light catches the wheel faces.
     let card = softbox((wall - vec2f(2.6, 0.64)) / (vec2f(2.8, 0.46) + 1.8 * blur), blur);
-    let room = 0.033 + 0.27 * smoothstep(-0.05, 0.8, r.y) + 0.12 * smoothstep(0.06, 0.58, -r.y);
-    return vec3f(room) + vec3f(2.65, 2.78, 3.0) * key * smoothstep(0., 0.3, r.y)
-        + vec3f(1.42, 1.57, 1.74) * (side + 0.84 * shoulder)
+    let night = frame.scenery.w;
+    let cover = frame.scenery.x;
+    let open = 1. - studio_blocked(r);
+    let ridge = smoothstep(0.035 - blur, 0.13 + blur, r.y);
+    let dome = mix(frame.horizon.rgb, frame.zenith.rgb, smoothstep(0.1, 0.85, r.y));
+    let pavement = mix(vec3f(0.014, 0.02, 0.032), vec3f(0.17, 0.2, 0.24), smoothstep(0.08, 0.6, -r.y));
+    let shine = max(0., dot(r, frame.to_sun.xyz));
+    let sky = dome * 0.74 + frame.sun.rgb * pow(shine, 18.) * 0.68;
+    let panel = mix(vec3f(0.70, 0.85, 1.), vec3f(1., 0.83, 0.65), cover);
+    let fill = mix(pavement, sky, ridge * open) * (1. - 0.45 * night);
+    return fill + panel * (2. + cover) * key * smoothstep(0., 0.3, r.y)
+        + panel * (0.5 + open) * (side + 0.68 * shoulder)
         + vec3f(0.39, 0.43, 0.48) * card
-        + vec3f(1.4, 1.33, 1.25) * rim * smoothstep(0., 0.3, r.z);
+        + vec3f(1.4, 1.13, 0.86) * rim * smoothstep(0., 0.3, r.z);
 }
 
-// Continuous charcoal cyclorama. A broad pool of light on the backdrop
-// fades into a slightly rough floor at the foot of the sweep.
-fn studio_floor(ndc: vec2f) -> vec3f {
-    let ray = frame.inv_view_proj * vec4f(ndc, 1., 1.);
-    let dir = normalize(ray.xyz / ray.w - frame.camera.xyz);
+// A defocused horizon behind the plinth. Only the lighting and occlusion
+// come from the car. No inferred structures in the parking-assist view.
+fn studio_horizon(dir: vec3f) -> vec3f {
+    let night = frame.scenery.w;
+    let low = 1. - smoothstep(0.24, 0.52, frame.to_sun.y);
+    let sun = max(0., dot(dir, frame.to_sun.xyz));
+    let warm = mix(vec3f(1., 0.72, 0.48), vec3f(1., 0.29, 0.09), low);
+    let glow = pow(sun, 6.) * (0.18 + 0.57 * low);
+    let mist = mix(frame.horizon.rgb * 1.5, vec3f(1.75, 0.68, 0.32), low);
+    let sky = mix(mist, frame.zenith.rgb, smoothstep(0.035, 0.26, dir.y));
+    let h = dir.y + 0.04;
+    let a = atan2(dir.x, dir.z + 1e-6);
+    let hills = 0.026 * sin(13. * a) + 0.011 * cos(31. * a) + 0.005 * sin(103. * a);
+    let far = smoothstep(0.057, 0.084, h - hills);
+    let mid = smoothstep(0.029, 0.053, h + 0.52 * hills - 0.004 * cos(139. * a));
+    let near = smoothstep(-0.002, 0.022, h + 0.013 * sin(33. * a) + 0.009 * cos(21. * a));
+    let ridge = mix(vec3f(0.025, 0.054, 0.076), vec3f(0.062, 0.106, 0.18) + mist * 0.09, near);
+    let alps = mix(ridge, vec3f(0.14, 0.22, 0.32) + mist * 0.22, mid);
+    let landscape = mix(alps, sky, far) + warm * (glow + 0.09 * low);
+    let blue = mix(vec3f(0.006, 0.012, 0.034), vec3f(0.058, 0.12, 0.23), exp(-17. * abs(h - 0.024)));
+    let outside = mix(landscape, blue * (0.21 + 0.27 * near + 0.52 * mid), night);
+    // Broad bays of light on the sheltered side. The view and the
+    // reflections turn together as the camera orbits.
+    let bay = 0.5 + 0.5 * cos(30. * a);
+    let light = exp(-12. * abs(h - 0.065)) * bay;
+    let wall = smoothstep(0., 0.17, bay) * smoothstep(-0.05, 0.01, h);
+    let strip = smoothstep(0.65, 0.75, bay) * exp(-125. * abs(h - 0.16));
+    let inside = vec3f(0.012, 0.02, 0.035) + vec3f(0.054, 0.072, 0.088) * wall
+        + vec3f(0.83, 0.58, 0.33) * (light * 0.21 + strip);
+    return mix(outside, inside, max(studio_blocked(dir), frame.scenery.x) * 0.96);
+}
+
+fn footprint_distance(p: vec2f) -> f32 {
+    let d = abs(p) - vec2f(0.61, 1.76);
+    return length(max(d, vec2f(0.))) + min(max(d.x, d.y), 0.);
+}
+
+fn studio_floor(ndc: vec2f, dir: vec3f) -> vec3f {
     let depth = frame.camera.y / max(0.001, -dir.y);
     let p = frame.camera.xz + dir.xz * depth - vec2f(0., frame.clouds.x);
-    let distance = length(p);
-    let wall = vec2f((ndc.x + 0.28) * 1.05, (ndc.y - 0.04) * 1.46);
-    let sweep = vec3f(0.009, 0.012, 0.018) + vec3f(0.156, 0.186, 0.218) * exp(-dot(wall, wall));
-    let pool = p * vec2f(0.25, 0.19);
-    let floor_rgb = vec3f(0.074, 0.084, 0.099) + vec3f(0.08, 0.092, 0.11) * exp(-dot(pool, pool));
-    // Rounded footprint with a soft penumbra beneath the rocker panels.
-    let d = abs(p) - vec2f(0.61, 1.76);
-    let edge = length(max(d, vec2f(0.))) + min(max(d.x, d.y), 0.);
-    let shadow = 0.045 + 0.955 * smoothstep(0.02, 0.94, edge);
+    let night = frame.scenery.w;
+    let pool = p * vec2f(0.21, 0.16);
+    let key = frame.to_sun.xyz;
+    let offset = key.xz / max(key.y, 0.36);
+    // Penumbra widens away from the car. A second, smaller lobe puts
+    // the roof shadow behind the body at low sun angles.
+    let body = footprint_distance(p + 0.48 * offset);
+    let roof = footprint_distance((p + 1.2 * offset) * vec2f(1.16, 1.49));
+    let sunlit = smoothstep(-0.24, 0.86, min(body, roof));
+    let contact = 0.045 + 0.955 * smoothstep(0.02, 0.85, footprint_distance(p));
+    let fill = mix(vec3f(0.093, 0.124, 0.165), vec3f(0.014, 0.025, 0.049), night);
+    let floor_rgb = (fill + frame.sun.rgb * 0.078 * sunlit * (1. - 0.75 * night))
+        * (0.60 + 0.67 * exp(-dot(pool, pool))) * (1. - 0.43 * studio_blocked(dir));
     let q = vec2f(abs(p.x) - 0.72, p.y);
     let front = vec2f(q.x * 1.1, (q.y + 3.6) * 0.65);
     let rear = vec2f(q.x * 1.6, (q.y - 2.65) * 1.35);
-    let cool = vec3f(0.058, 0.073, 0.096) * frame.clouds.y * exp(-dot(front, front));
+    let cool = vec3f(0.088, 0.128, 0.18) * frame.clouds.y * exp(-dot(front, front));
     let red = vec3f(1., 0.035, 0.013) * (0.018 * frame.clouds.y + 0.14 * frame.clouds.z) * exp(-dot(rear, rear));
-    let floor_weight = (1. - smoothstep(4.3, 10., distance)) * smoothstep(0., 0.035, -dir.y);
-    let falloff = 1. - 0.54 * smoothstep(0.34, 1.18, length(ndc * vec2f(0.78, 1.)));
-    return mix(sweep, (floor_rgb + cool + red) * shadow, floor_weight) * falloff;
+    let floor_weight = (1. - smoothstep(13., 24., length(p))) * smoothstep(0., 0.04, -dir.y);
+    let falloff = 1. - 0.55 * smoothstep(0.32, 1.38, length(ndc * vec2f(0.76, 1.)));
+    return mix(studio_horizon(dir), (floor_rgb + cool + red) * contact, floor_weight) * falloff;
 }
 
 // A car reflects dark pavement below the skyline even when the UI
@@ -1229,7 +1282,7 @@ fn fs_mirror(in: VertexOut) -> @location(0) vec4f {
     let mask = textureSample(orm_texture, texture_sampler, in.uv).rgb;
     let shell = material.lamp.surface == 4u;
     let base = select(texel.rgb * material.base.rgb, shell_color(texel.rgb, mask, in.tint), shell);
-    var reflected = base * (0.26 + 0.53 * max(0., dot(n, frame.to_sun.xyz))) + probe * 0.065;
+    var reflected = base * (frame.sky.rgb + frame.sun.rgb * 0.23 * max(0., dot(n, frame.to_sun.xyz))) + probe * 0.065;
     if (material.lamp.surface == 1u) {
         let light = lamp_light(in.local, texel.rgb, in.lamps, 0.018);
         reflected += light.rgb * 0.48;
@@ -1265,13 +1318,30 @@ fn grid_position(i: u32, row: u32, grid: vec2u) -> vec2f {
 struct StudioOut {
     @builtin(position) clip: vec4f,
     @location(0) floor_rgb: vec3f,
-    @location(1) uv: vec2f,
+    @location(1) dir: vec3f,
+    @location(2) uv: vec2f,
 }
 
 @vertex
 fn vs_studio(@builtin(vertex_index) i: u32, @builtin(instance_index) row: u32) -> StudioOut {
-    let ndc = grid_position(i, row, vec2u(64, 80));
-    return StudioOut(vec4f(ndc, 1., 1.), studio_floor(ndc), ndc * vec2f(0.5, -0.5) + 0.5);
+    let ndc = grid_position(i, row, vec2u(128, 96));
+    let ray = frame.inv_view_proj * vec4f(ndc, 1., 1.);
+    let dir = normalize(ray.xyz / ray.w - frame.camera.xyz);
+    return StudioOut(vec4f(ndc, 1., 1.), studio_floor(ndc, dir), dir, ndc * vec2f(0.5, -0.5) + 0.5);
+}
+
+// Distant defocused lights. Vary the height, lens radius and colour
+// along a ring which stays fixed as the camera turns.
+fn studio_bokeh(dir: vec3f, count: f32, elevation: f32) -> vec3f {
+    let x = atan2(dir.x, dir.z) * (count / (2. * PI));
+    let k = floor(x);
+    let seed = cloud_hash(vec2f(k, count));
+    let tint = cloud_hash(vec2f(count, k + 1.));
+    let uv = vec2f((fract(x) - 0.3 - 0.4 * tint) * (2. * PI / count), dir.y - elevation - 0.032 * seed);
+    let d2 = dot(uv, uv) * (250. * count) / (0.44 + tint);
+    let fade = smoothstep(0., 0.26, 0.5 - abs(fract(x) - 0.5));
+    let color = mix(vec3f(1., 0.48, 0.12), vec3f(0.25, 0.63, 1.), smoothstep(0.6, 0.8, seed));
+    return color * tint * fade * (0.74 * (1. - smoothstep(0.25, 1.18, d2)) + 0.25 * exp(-0.18 * d2));
 }
 
 // Bilinear taps on a reduced-resolution, premultiplied image spread the
@@ -1287,7 +1357,13 @@ fn fs_studio(in: StudioOut) -> @location(0) vec4f {
                 textureSample(base_texture, texture_sampler, uv - a) +
                 textureSample(base_texture, texture_sampler, uv + b) +
                 textureSample(base_texture, texture_sampler, uv - b));
-    return vec4f(finish(in.floor_rgb * (1. - mirror.a) + mirror.rgb), 1.);
+    let grain = fract(52.982 * fract(dot(in.clip.xy, vec2f(0.06711, 0.00584)))) - 0.5;
+    var floor_rgb = in.floor_rgb;
+    if (frame.scenery.w > 0. && abs(in.dir.y + 0.027) < 0.05) {
+        let lights = studio_bokeh(in.dir, 216., -0.046) + studio_bokeh(in.dir, 354., -0.052) * 0.35;
+        floor_rgb += lights * (1. - max(studio_blocked(in.dir), frame.scenery.x));
+    }
+    return vec4f(finish(floor_rgb * (1. - mirror.a + 0.034 * grain) + mirror.rgb), 1.);
 }
 
 @vertex

@@ -43,7 +43,6 @@ const MUTED: u32 = 0xaab4c0;
 const WHITE: u32 = 0xffffff;
 const RED: u32 = 0xff2a14;
 const ORANGE: u32 = 0xffa800;
-const FENCE: f32 = 0.4;
 /// Ground overlays float over road paint and parking scans (bay
 /// outlines sit at 10.4 cm), stacked a few mm apart.
 const DECAL: f32 = 0.11;
@@ -75,6 +74,12 @@ pub fn ramp(distance: f64) -> Vec4 {
         _ => orange.lerp(white, t(0.88, CAUTION)),
     };
     rgb.extend(1.0 - 0.75 * t(2.0, 3.0))
+}
+
+// A graphic for proximity. The contour supplies no obstacle height.
+fn fence_height(distance: f64) -> f32 {
+    let near = ((2. - distance) / (2. - STOP)).clamp(0., 1.) as f32;
+    0.16 + 0.36 * near * near
 }
 
 /// The fence rises over near returns only: far ones keep their line
@@ -196,9 +201,9 @@ impl Overlay {
             if confirmed {
                 let (da, db) = (contour.distance(fp, k, a), contour.distance(fp, k + 1, b));
                 let (ca, cb) = (ramp(da), ramp(db));
-                let up = Vec3::Y * FENCE;
+                let (ua, ub) = (Vec3::Y * fence_height(da), Vec3::Y * fence_height(db));
                 let (fa, fb) = (fence(ca, da), fence(cb, db));
-                self.quad(Style::Fence, [ga, ga + up, gb, gb + up], [fa, fa, fb, fb], uv, 0.);
+                self.quad(Style::Fence, [ga, ga + ua, gb, gb + ub], [fa, fa, fb, fb], uv, 0.);
                 self.casing(ga + lift(0.0), gb + lift(0.0), 0.15, 0.32 * ca.w.min(cb.w));
                 self.line(ga + lift(0.004), gb + lift(0.004), 0.1, 0.04, ca, cb);
             } else {

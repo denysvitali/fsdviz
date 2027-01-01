@@ -123,6 +123,8 @@ impl LiveScene {
                 (&live.drive, driving(&log, log.duration))
             }
             Source::Preview(p) => {
+                // Fixed samples have no live feed rate to show.
+                self.scene.fps_meter = None;
                 // The host also wakes us at low frequency for late map tiles.
                 self.clock.redraw();
                 (&p.drive, false)

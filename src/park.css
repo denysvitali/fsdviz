@@ -1,0 +1,48 @@
+.park {
+  position: fixed;
+  inset: 0;
+  background: #0a1422;
+  color: #fff;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+.park canvas, .park img { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+.park canvas { cursor: grab; }
+.park canvas:active { cursor: grabbing; }
+.park canvas + canvas, .park img { pointer-events: none; }
+.park img { object-fit: cover; }
+.park header, .park footer {
+  position: absolute;
+  left: 0; right: 0;
+  padding: clamp(16px, 4vw, 42px);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.park header { top: 0; background: linear-gradient(#07132299, transparent); }
+.park footer { bottom: 0; flex-direction: column; background: linear-gradient(transparent,#071322b8); }
+.park header strong { display: block; font-size: 18px; font-weight: 580; letter-spacing: -.03em; }
+.park header small { color: #edf4ff; }
+.park a { pointer-events: auto; color: inherit; text-underline-offset: 3px; }
+.park button, .park nav, .park .back {
+  display: inline-flex; align-items: center; justify-content: center;
+  pointer-events: auto; font: inherit; font-weight: 520; cursor: pointer; color: inherit;
+  background: #0a142584; border-radius: 32px; box-shadow: inset 0 0 0 1px #fff3;
+  border: 0; height: 44px; padding: 0 16px;
+}
+.park button:hover, .park .back:hover { background: #0a1425bc; }
+.park .back { width: 44px; padding: 0; }
+.park header button { margin-left: auto; }
+.park nav { padding: 4px; background: #0a1425aa; backdrop-filter: blur(20px); }
+.park nav button { padding: 0 clamp(7px, 3vw, 24px); background: transparent; box-shadow: none; }
+.park nav button[aria-pressed=true] { color: #0d2034; background: #fff; }
+.park [hidden] { display: none; }
+.park [role=status] { text-align: center; text-shadow: 0 1px 4px #000; font-size: 13px; }
+@media (max-aspect-ratio: 1/1) {
+  .park img { height: auto; top: 50%; transform: translateY(-50%); }
+}
+@media (max-height: 470px) {
+  .park header, .park footer { padding: 8px; }
+  .park nav, .park button, .park .back { height: 36px; }
+  .park header small, .park nav:not([hidden]) + [role=status] { display: none; }
+}

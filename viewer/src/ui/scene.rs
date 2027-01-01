@@ -562,6 +562,7 @@ impl Scene {
         #[cfg(feature = "native")]
         let recorded = None;
         r.set_recorded(recorded);
+        r.light_park(&log, f.time);
 
         let parked = pose.as_ref().filter(|_| live && !studio)
             .map_or_else(Default::default, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks, !f.live_edge && !raw));

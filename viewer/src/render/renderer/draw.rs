@@ -10,7 +10,6 @@ use crate::render::model::Bound;
 use crate::render::quality::{Budget, LiveLighting, Quality};
 use crate::render::trace;
 use crate::render::uniforms::{FrameUniform, Instance};
-use glam::Vec3;
 
 /// The sun pass only reads the light projection and model transforms.
 /// Reuse its depth texture while the car and all shadow casters are still.
@@ -248,15 +247,7 @@ impl Renderer {
     /// The camera, light and scenery every shader reads.
     fn frame_uniform(&self, budget: &Budget, compact: bool) -> FrameUniform {
         let parked = self.parked.is_some();
-        let mut light = self.lighting;
-        if parked {
-            light = Lighting::daylight(0., false);
-            light.sun_position = Vec3::new(-4., 6., -5.);
-            light.sun_color = Vec3::new(0.95, 0.97, 1.);
-            light.sun_intensity = 1.6;
-            light.sky = Vec3::new(0.38, 0.44, 0.56);
-            light.ground = Vec3::new(0.075, 0.087, 0.12);
-        }
+        let light = self.probe.map_or(self.lighting, |probe| probe.studio());
         let recorded = self.recorded.filter(|_| !parked);
         let mut uniform = if let Some(Recorded { mut day, lamps, time }) = recorded {
             if self.live.is_some() && budget.shadow_map == 0 {
@@ -296,6 +287,7 @@ impl Renderer {
             uniform.fog[3] = 2.;
         }
         if let Some([body, _]) = self.parked {
+            if let Some(probe) = self.probe { probe.backdrop(&mut uniform); }
             // Cloud shadows are off in the studio. Pass the floor origin
             // and actual running/brake channels to the light pools.
             uniform.clouds[0] = self.camera.center_z();
@@ -425,7 +417,7 @@ impl Renderer {
         if let Some(studio) = &targets.studio {
             pass.set_pipeline(&self.pipelines.studio);
             pass.set_bind_group(1, &studio.reflection.group, &[]);
-            pass.draw(0..2 * (64 + 1), 0..80);
+            pass.draw(0..2 * (128 + 1), 0..96);
         } else if !drawn {
             pass.set_pipeline(&self.pipelines.sky);
             pass.draw(0..2 * (24 + 1), 0..32);

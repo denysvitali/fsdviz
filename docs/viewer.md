@@ -174,7 +174,7 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 
 - **Layers → Sensors & parking → Park assist** (on by default) — [`analysis/clearance.rs`](../viewer/src/analysis/clearance.rs), drawn by [`layers/clearance.rs`](../viewer/src/render/layers/clearance.rs) and [`park.wgsl`](../viewer/src/render/shaders/park.wgsl).
 - Full in Reverse, at 8 km/h or slower, or when speed is unknown. From there only the zone washes show, gone by 12 km/h. The firmware fades them until 32 (`rb_vel_fade_*_kph`), but without their distances they read as smeared road paint.
-- Contour: a ground line on a dark casing, with a 40 cm gradient fence over near returns. The colour follows the firmware's stops: red to 30 cm, orange 64–88 cm, white from 112 cm, faded past 3 m.
+- The contour has a dark casing and a translucent band over confirmed returns. It rises from 16 cm to 52 cm as clearance shrinks. Its height indicates proximity. The colour follows the firmware's stops: red to 30 cm, orange 64–88 cm, white from 112 cm, faded past 3 m.
 - Distances use the car's own per-point clearance from type 15 (`log.proximity_cm`). Without it they fall back to the model's bounds: rounded corners, mirrors 12 cm proud.
 - The contour shows only while reversing, parked or correcting after Reverse. In ordinary traffic it would read as road paint, and the washes warn without it.
 - Points with the firmware flag clear are drawn as grey dashes, only then, and never measured. The firmware hides them, but recordings flag real obstacles that way too.

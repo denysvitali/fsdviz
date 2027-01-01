@@ -29,6 +29,7 @@ use super::x11::Window as Canvas;
 
 mod body;
 mod draw;
+mod parking;
 mod pipelines;
 #[cfg(target_arch = "wasm32")]
 mod post;
@@ -200,6 +201,7 @@ pub struct Renderer {
     #[cfg(target_arch = "wasm32")]
     post: Option<post::Post>,
     pub parked: Option<[ModelId; 2]>,
+    probe: Option<parking::Probe>,
     /// Which layer does heavy work this frame.
     pub turn: Turn,
     /// Real scenery tiles and geographic registration, shared by layers.
@@ -317,6 +319,7 @@ impl Renderer {
             #[cfg(target_arch = "wasm32")]
             post: None,
             parked: None,
+            probe: None,
             turn: Turn::default(),
             // The AP pane fetches through the controller (ui/native.rs).
             #[cfg(target_arch = "wasm32")]
@@ -419,6 +422,7 @@ impl Renderer {
         }
         self.body = None;
         self.parked = None;
+        self.probe = None;
         self.targets = None;
         self.shadow_at = None;
         self.slow_frames = FrameBudget::default();

@@ -16,7 +16,7 @@ impl Preview {
         let (gear, charger) = match name {
             "drive" => (ape::DRIVE, None),
             "reverse" => (ape::REVERSE, None),
-            "park" | "map" | "open" => (ape::PARK, None),
+            "park" | "sunset" | "garage" | "map" | "open" => (ape::PARK, None),
             "wall" => (ape::PARK, Some(Charger::Wall)),
             "supercharger" => (ape::PARK, Some(Charger::SuperchargerRow { left: 1, right: 3 })),
             _ => return Err("Unknown preview state".into()),
@@ -31,6 +31,18 @@ impl Preview {
         if let Some(kind) = charger {
             log.charger.push(time, kind);
         }
+        if name == "sunset" {
+            log.start_ms = 1_781_551_200_000; // 2026-06-15 19:20 UTC
+        }
+        if name == "garage" {
+            log.edges = Default::default();
+            for i in 0..240 {
+                let (x, y) = (i as f32 * std::f32::consts::TAU / 240.).sin_cos();
+                if x < -0.76 { continue; } // opening behind the car
+                log.edges.stage(crate::log::ObsPoint { x: 1.4 + 4. * x, y: 3. * y, z: 3., color: 0 }).unwrap();
+            }
+            log.edges.commit(time, ());
+        }
         let state = if gear != ape::PARK { 0 } else if name == "open" { PARK | 0x3f } else { PARK };
         Ok(Self { drive: Drive::from_log(log), time, state, explore: name == "map" })
     }
@@ -38,7 +50,7 @@ impl Preview {
 
 #[test]
 fn previews_use_complete_synthetic_frames_and_only_park_opens_the_car() {
-    for name in ["drive", "reverse", "park", "open", "map", "wall", "supercharger"] {
+    for name in ["drive", "reverse", "park", "garage", "sunset", "open", "map", "wall", "supercharger"] {
         let p = Preview::new(name).unwrap();
         let log = p.drive.log();
         assert!(log.warning.is_empty() && log.duration >= p.time);

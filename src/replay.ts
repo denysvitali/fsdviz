@@ -19,7 +19,8 @@ import { map } from "./mapHost";
 import { fileLoader, startViewer } from "./viewer";
 
 // The car's host reads these two from the car instead.
-Object.assign(globalThis, { __FSDVIZ_MODEL__: fileLoader({ Generic: car, walking_ped: pedestrian }) });
+const model = fileLoader({ Generic: car, walking_ped: pedestrian });
+Object.assign(globalThis, { __FSDVIZ_MODEL__: model });
 
 // The viewer itself comes first. Every replay needs these two right after it.
 const photo = fileLoader<Photo>({ asphalt, bays, crowns, facades, grass, hills, palazzo, sunset, turf }, { priority: "low" });
@@ -35,7 +36,11 @@ const params = new URLSearchParams(location.search);
 Object.assign(globalThis, { __FSDVIZ_MAPS__: storeUrl(params.get("maps"), location.href) });
 
 const root = document.getElementById("root")!;
-startViewer(wasm, Decoder, take, map)
+const ready = startViewer(wasm, Decoder, take, map);
+if (params.has("park")) {
+  void import("./park").then(({ park }) => park(root, ready, model));
+} else {
   // ?url=<recording> opens one from a server that allows it (CORS).
-  .then((mount) => mount(root, { explorer: true, url: params.get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
-  .catch((e) => { root.textContent = `Could not start replay · ${e}`; });
+  ready.then((mount) => mount(root, { explorer: true, url: params.get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
+    .catch((e) => { root.textContent = `Could not start replay · ${e}`; });
+}

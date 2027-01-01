@@ -17,6 +17,14 @@ fn chip_text_has_glyphs_and_sets_proportionally() {
 }
 
 #[test]
+fn fence_rises_toward_the_stop_band_and_stays_bounded() {
+    assert_eq!(fence_height(0.), fence_height(STOP));
+    assert!(fence_height(STOP) > fence_height(CLOSE));
+    assert!(fence_height(CLOSE) > fence_height(CAUTION));
+    assert_eq!(fence_height(2.), fence_height(9.));
+}
+
+#[test]
 fn ramp_hits_the_band_colours() {
     assert_eq!(ramp(0.1), linear(RED).extend(1.0));
     assert_eq!(ramp(0.7), linear(ORANGE).extend(1.0));

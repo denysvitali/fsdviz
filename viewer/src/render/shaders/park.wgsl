@@ -81,12 +81,13 @@ fn shade(c: vec3f, a: f32, s: vec4f, aa: vec2f) -> vec4f {
         return vec4f(c, (1. - d * d) * (1. - d) * a);
     }
     if (style == FENCE) {
-        // v up the fence (0…1): a gradient that dies out by the top.
+        // v up the fence (0…1): a foot, translucent centre and fine upper edge.
         // Multisampling can ask for it just past an edge.
         let v = saturate(s.y);
-        let body = 0.5 * pow(saturate(1. - s.y), 2.4);
+        let body = 0.09 + 0.42 * (1. - v) * (1. - v);
         let foot = 1. - smoothstep(0., 0.06, v);
-        return vec4f(c, min(1., body + 0.5 * foot) * a);
+        let rim = smoothstep(0.92 - min(0.14, aa.y), 1., v);
+        return vec4f(c, min(1., body + 0.5 * foot + 0.48 * rim) * a);
     }
     if (style == DASH) {
         // u across, v along in metres: 18 cm dashes every 30 cm.
