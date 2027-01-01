@@ -55,7 +55,16 @@
 .rp .rp-empty p { color:#b6c3d4; margin:8px 0 24px; font-size:15px; }
 .rp-empty button { background:#2178ea; color:white; padding:13px 20px; font-weight:600; font-size:15px; border-radius:13px; }
 .rp-empty button:hover { background:#1364d4; }
-.rp-empty .rp-example { margin-top:10px; background:#ffffff12; }
+.rp-demos { display:grid; width:min(100%, 340px); gap:6px; margin-top:24px; }
+.rp-demos strong { color:var(--muted); font-size:12px; margin-bottom:4px; }
+.rp-empty .rp-example {
+  display:grid; grid-template-columns:74px 1fr auto; text-align:left; white-space:normal;
+  background:#ffffff12; padding:11px 14px; font-size:14px;
+}
+.rp-example span { font-size:12px; color:#b6c3d4; }
+.rp-example .rp-real { color:#77e2bc; }
+.rp-example time { font-size:13px; font-weight:400; color:#b6c3d4; }
+.rp-example:disabled { opacity:.6; cursor:wait; }
 .rp-empty .rp-example:hover { background:#ffffff24; }
 .rp-empty small { margin-top:18px; color:var(--muted); font-size:12px; }
 /* The canvas spans the stage. Float the bottom controls above the actual

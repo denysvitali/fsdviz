@@ -1,6 +1,6 @@
 # Replay a drive
 
-- Drop a `.fsdv2` file, or try the Zurich demo. `?url=<file>` opens one from a server that allows it (CORS).
+- Drop a `.fsdv2` file or choose a demo. **Real** drives retain the recorded route and traffic, with the ends trimmed, timestamps changed and destinations removed. **Zurich** is simulated. `?url=<file>` opens one from a server that allows it (CORS).
 - **Layers → Car → Use my own 3D model** replaces the car with your own `.glb`. It stays in this browser.
 - **Stop** preserves loaded data.
 

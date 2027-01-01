@@ -375,10 +375,21 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
                                 <Icon icon=icons::BOX size=19 />
                                 "Explore the 3D map"
                             </a>
-                            <button class="rp-example" disabled=move || busy.get() title="A simulated drive through Zurich's city centre"
-                                on:click=move |_| open(Source::Remote(Remote::Url(url.clone())))>
-                                "Try the Zurich demo"
-                            </button>
+                            <div class="rp-demos" role="group" aria-label="Demo drives">
+                                <strong>"Demo drives"</strong>
+                                {[
+                                    ("Real", "Stop-and-go", "2:41", "./examples/real-1.fsdv2".to_owned()),
+                                    ("Real", "Continuous drive", "2:44", "./examples/real-2.fsdv2".to_owned()),
+                                    ("Simulated", "Zurich", "3:15", url),
+                                ].into_iter().map(|(kind, label, duration, path)| view! {
+                                    <button class="rp-example" disabled=move || busy.get()
+                                        on:click=move |_| open(Source::Remote(Remote::Url(path.clone())))>
+                                        <span class:rp-real={kind == "Real"}>{kind}</span>
+                                        {label}
+                                        <time>{duration}</time>
+                                    </button>
+                                }).collect_view()}
+                            </div>
                         })}
                         <small>"Your file stays in this browser. Map services see which area it covers."</small>
                     </section>

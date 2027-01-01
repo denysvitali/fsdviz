@@ -12,7 +12,8 @@ Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a
 - **[Ride along Riva Vincenzo Vela](https://denysvitali.github.io/fsdviz/?map&street)** — a street-level model of the Lugano waterfront, built from surveys before publishing.
 - **[Explore the 3D map](https://denysvitali.github.io/fsdviz/?explore)** — ride through streets built from open geodata or zoom out for a bird’s-eye view. [How it is made](https://github.com/denysvitali/many-town/blob/main/docs/maps.md).
 - **Private** — recordings and your own car model stay in your browser. Map services see which area a drive covers.
-- **Try it** — the Zurich demo is a simulated drive. Nobody recorded it.
+- **Real demos** — [Stop-and-go](https://denysvitali.github.io/fsdviz/?url=examples/real-1.fsdv2) (2:41) and [Continuous drive](https://denysvitali.github.io/fsdviz/?url=examples/real-2.fsdv2) (2:44) are trimmed FSD recordings with fictional timestamps and destinations removed.
+- **Simulated demo** — [Zurich](https://denysvitali.github.io/fsdviz/?url=examples/zurich.fsdv2) shows invented traffic on real streets.
 - **Your car** — a generic model by default. **Layers → Car** takes your own `.glb`.
 - **Google imagery** — optional, with your own key.
 
