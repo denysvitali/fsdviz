@@ -213,8 +213,8 @@ fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, fragmented
         // A transverse row spanning the approach lane. Ignore short blobs,
         // side streets and diagonal hatching during a parking manoeuvre.
         // A long crossing on the exit of a turn is still oblique.
-        // Allow that angle only when turning towards its normal.
-        let turning = row[0].c >= 0.72 && row[0].s * yaw_rate < -0.1;
+        // Allow up to 45° only when turning towards its normal.
+        let turning = row[0].c >= row[0].s.abs() && row[0].s * yaw_rate < -0.1;
         if (row.len() < 5 && !edges(row)) || (!turning && row[0].c.abs() < 0.8)
             || !row.iter().any(|p| p.x.abs() < 1.8 && (0. ..=45.).contains(&-p.z)) {
             continue;
@@ -251,15 +251,23 @@ impl Row {
     /// Shifts below this are noise, metres.
     const STILL: f64 = 0.4;
 
-    /// At a red light the mask can still cover the crossing long after its
-    /// edges stop fitting a rectangle. Renew a confirmed row in place, only
-    /// while it is current. This cannot place bars or change a vote.
-    fn refresh(&mut self, pose: PoseSample, mask: &[u8]) {
-        if !(0. ..=2.).contains(&(pose.time - self.seen)) || self.votes.len() < 2 { return; }
+    /// Whether to retain the row. At a red light the mask can still cover
+    /// the crossing long after its edges stop fitting a rectangle. Renew
+    /// the row in place without moving any bars or changing a vote.
+    fn refresh(&mut self, pose: PoseSample, mask: &[u8]) -> bool {
+        let age = pose.time - self.seen;
         let to = relative(Some(&self.pose), Some(&pose));
-        if supported(&self.bars, mask, to, false) * 5 >= self.bars.len() * 4 {
+        // A single fit can mistake transverse dashes for a crossing.
+        // A fresh blank mask can retract it while still in front. Once
+        // under the nose of the car the mask no longer tells us.
+        if self.votes.len() < 2 {
+            return age < 1. || self.bars[self.bars.len() / 2].placed(to).z > -6.
+                || supported(&self.bars, mask, to, true) > 0;
+        }
+        if (0. ..=2.).contains(&age) && supported(&self.bars, mask, to, false) * 5 >= self.bars.len() * 4 {
             self.seen = pose.time;
         }
+        true
     }
 
     /// `bars` in this row's frame, reported from `distance` metres.
@@ -334,7 +342,7 @@ impl Crossings {
         if !feature(scan.raster, mask) {
             return self.hold(pose, &[]);
         }
-        for row in &mut self.rows { row.refresh(pose, mask); }
+        self.rows.retain_mut(|row| row.refresh(pose, mask));
         let bars = self.observed(log, scan.points, mask, lines);
         let mut fresh = vec![];
         if let Some(prev) = witness(tl, key) {
@@ -765,7 +773,8 @@ mod tests {
     fn an_oblique_crossing_needs_a_turn_towards_it_and_eight_witnesses() {
         let bars: Vec<_> = (-5..=5).map(|i| {
             let d = i as f64;
-            Stripe { x: 0.75 * d, z: -14. + 0.661 * d, c: 0.75, s: 0.661, span: 3. }
+            let c = std::f64::consts::FRAC_1_SQRT_2;
+            Stripe { x: c * d, z: -14. + c * d, c, s: c, span: 3. }
         }).collect();
         let shift = Relative { s: -0.08, c: 0.997, ..Default::default() };
         let mut other = vec![0; COUNT];
@@ -777,6 +786,8 @@ mod tests {
         assert!(confirmed(&bars, &other, shift, -0.2, false, |_| false).is_empty());
         assert!(confirmed(&bars, &other, shift, 0., false, |_| false).is_empty());
         assert!(confirmed(&bars[..7], &other, shift, 0.2, false, |_| false).is_empty());
+        let along: Vec<_> = bars.iter().map(|b| Stripe { c: 0.69, s: 0.724, ..*b }).collect();
+        assert!(confirmed(&along, &other, shift, 0.2, false, |_| false).is_empty());
     }
 
     #[test]
@@ -795,6 +806,23 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_mask_can_retract_a_single_fit_still_in_view() {
+        use super::super::pose::test_pose;
+        let pose = |time, x| test_pose(time, x, 0., 0., false);
+        let bar = Stripe { x: 0., z: -10., c: 1., s: 0., span: 3. };
+        let mut crossings = Crossings::default();
+        crossings.hold(pose(0., 0.), &[bar]);
+        let mut mask = vec![0; COUNT];
+        let row = &mut crossings.rows[0];
+        assert!(row.refresh(pose(0.8, 0.), &mask));
+        assert!(!row.refresh(pose(1., 0.), &mask));
+        assert!(row.refresh(pose(1., 6.), &mask));
+        mask[js_round(ROW - 10. * SCALE) as usize * WIDTH + COL as usize] = 128;
+        assert!(row.refresh(pose(1., 0.), &mask));
+        assert_eq!(row.seen, 0.);
+    }
+
+    #[test]
     fn a_stopped_crossing_can_keep_its_place_without_a_new_outline() {
         use super::super::pose::test_pose;
         let pose = |time, x| test_pose(time, x, 0., 0., false);
@@ -809,11 +837,11 @@ mod tests {
             mask[js_round(ROW - 10. * SCALE) as usize * WIDTH + (COL + bar.x * SCALE) as usize] = 200;
         }
         let row = &mut crossings.rows[0];
-        row.refresh(pose(1., 0.), &mask);
+        assert!(row.refresh(pose(1., 0.), &mask));
         assert_eq!(row.seen, 0.2, "the car has not moved to the mask yet");
-        for t in 1..=12 { row.refresh(pose(f64::from(t), 5.), &mask); }
+        for t in 1..=12 { assert!(row.refresh(pose(f64::from(t), 5.), &mask)); }
         assert_eq!((row.seen, row.votes.len()), (12., 2));
-        row.refresh(pose(15., 5.), &mask);
+        assert!(row.refresh(pose(15., 5.), &mask));
         assert_eq!(row.seen, 12., "a lone late mask cannot revive an expired row");
         assert_eq!(crossings.hold(pose(13., 5.), &[]).len(), bars.len());
         assert!(crossings.hold(pose(15., 5.), &[]).is_empty());
