@@ -308,6 +308,12 @@ struct Bar {
     index: i32,
 }
 
+enum MaskPass {
+    Averaged,
+    Single,
+    Split,
+}
+
 /// Reusable flood-fill buffers (two raster-sized arrays, kept between scans).
 pub struct Crossings {
     seen: Vec<u8>,
@@ -467,16 +473,16 @@ impl Crossings {
     /// (the scan's markings) crossing a bar shortens it, so a projected stop
     /// line keeps its recorded position.
     pub fn stripes(&mut self, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
-        self.fit(mask, lines, false).0
+        self.fit(mask, lines, MaskPass::Averaged).0
     }
 
     /// Several crossings can touch at a junction. Split only the rejected
     /// islands, and require both observed edges of each recovered crossing.
     /// These rows still need a separate witness scan in `live`.
     fn observed(&mut self, log: &Log, packet: Option<u32>, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
-        let (mut out, joined) = self.fit(mask, lines, false);
+        let (mut out, joined) = self.fit(mask, lines, MaskPass::Single);
         if joined && packet.is_some_and(|i| log.points.packets.items(i as usize).iter().any(|g| g.kind == 14)) {
-            let (cores, _) = self.fit(mask, lines, true);
+            let (cores, _) = self.fit(mask, lines, MaskPass::Split);
             for row in cores.chunk_by(same_row) {
                 if out.iter().any(|p| row.iter().any(|q| p.covers(q))) { continue; }
                 if edged(log, packet, row) || edge_support(log, packet, row, true) {
@@ -487,7 +493,7 @@ impl Crossings {
         out
     }
 
-    fn fit(&mut self, mask: &[u8], lines: &[Line], split: bool) -> (Vec<Stripe>, bool) {
+    fn fit(&mut self, mask: &[u8], lines: &[Line], pass: MaskPass) -> (Vec<Stripe>, bool) {
         let mut out = vec![];
         if mask.len() < COUNT {
             return (out, false);
@@ -495,6 +501,7 @@ impl Crossings {
         // Reuse the flood-fill marks so a strong core of an unrelated
         // island cannot become a new crossing on the second pass.
         const JOINED: u8 = 2;
+        let split = matches!(pass, MaskPass::Split);
         let (eligible, threshold, support) = if split {
             (JOINED, 160, 64)
         } else {
@@ -546,7 +553,10 @@ impl Crossings {
                 }
                 i += 1;
             }
-            if n < 84 {
+            // Two scans can share a faint halo across the approach to a
+            // junction. Require a peak above the mask midpoint on the
+            // island itself. A weaker scan can still confirm a strong one.
+            if n < 84 || (matches!(pass, MaskPass::Single) && !self.queue[..n].iter().any(|&p| mask[p as usize] > 128)) {
                 continue;
             }
             let mut nf = n as f64;
@@ -980,6 +990,26 @@ mod tests {
         bars = vec![observed];
         crossings.fill_mapped(&[z], &car, &scan, Some(&area), &mut bars);
         assert_eq!(bars, [observed]);
+    }
+
+    #[test]
+    fn a_faint_island_can_confirm_but_not_start_a_live_crossing() {
+        let mut weak = vec![0; COUNT];
+        for v in 265..274 {
+            weak[v * WIDTH + 114..v * WIDTH + 141].fill(112);
+        }
+        // Confidence at another place in the same scan doesn't count.
+        weak[260 * WIDTH + 127] = 255;
+        let log = Log::default();
+        let mut crossings = Crossings::default();
+        let averaged = crossings.stripes(&weak, &[]);
+        assert!(!averaged.is_empty());
+        assert!(crossings.observed(&log, None, &weak, &[]).is_empty());
+        let mut clear = weak.clone();
+        clear[269 * WIDTH + 124..269 * WIDTH + 131].fill(200);
+        let row = crossings.observed(&log, None, &clear, &[]);
+        assert_eq!(row, averaged);
+        assert_eq!(confirmed(&row, &weak, Relative::default(), 0.2, false, |_| false), row);
     }
 
     #[test]
