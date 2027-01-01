@@ -10,6 +10,7 @@ import (
 	"html"
 	"image/jpeg"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -206,7 +207,21 @@ func findPanorama(endpoint string, p point, radius int) (panorama, error) {
 	if err != nil {
 		return panorama{}, fmt.Errorf("panorama search: %w", err)
 	}
-	return parsePanorama(data, radius)
+	match, err := parsePanorama(data, radius)
+	// A successful search can still put the camera on a distant street.
+	// Check the returned coordinates before fetching a comparison image.
+	if err == nil && p.distance(match.camera) > float64(radius) {
+		return panorama{}, fmt.Errorf("no Street View panorama within %d m (returned camera too far away)", radius)
+	}
+	return match, err
+}
+
+func (p point) distance(q point) float64 {
+	const rad = math.Pi / 180
+	lat := math.Sin((q.lat - p.lat) * rad / 2)
+	lon := math.Sin((q.lon - p.lon) * rad / 2)
+	h := lat*lat + math.Cos(p.lat*rad)*math.Cos(q.lat*rad)*lon*lon
+	return 2 * 6371000 * math.Asin(math.Sqrt(math.Min(1, h)))
 }
 
 func parsePanorama(data []byte, radius int) (panorama, error) {

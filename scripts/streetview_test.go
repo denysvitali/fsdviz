@@ -45,6 +45,16 @@ func TestInvalidCoordinates(t *testing.T) {
 	}
 }
 
+func TestDistantPanorama(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `[[0],[[1],[2,"demo"],null,null,null,[[[1],[[null,null,47.3664,8.53365]]]]]]`)
+	}))
+	defer server.Close()
+	if _, err := findPanorama(server.URL, point{47.36607, 8.533636}, 25); err == nil || !strings.Contains(err.Error(), "25 m") {
+		t.Errorf("expected to reject a camera more than 25 m away, got %v", err)
+	}
+}
+
 func TestMissingPanorama(t *testing.T) {
 	if _, err := parsePanorama([]byte(`[[5,"generic","Search returned no images."]]`), 15); err == nil || !strings.Contains(err.Error(), "15 m") {
 		t.Errorf("expected no coverage in the search radius, got %v", err)
