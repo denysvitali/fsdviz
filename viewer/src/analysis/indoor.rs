@@ -202,6 +202,67 @@ impl Indoor {
     }
 }
 
+/// A covered parking aisle can run directly under a street. Suppress the
+/// surface map only on sustained, almost all-round, dense returns at low
+/// speed. An open bay or a pair of tunnel walls is not enough evidence.
+/// Unlike covered_spans this decision is causal, including at the exit.
+#[derive(Clone, Copy, Default)]
+struct Aisle {
+    since: Option<f64>,
+    last: Option<f64>,
+    inside: bool,
+}
+
+impl Aisle {
+    fn observe(&mut self, time: f64, sample: Sample, kmh: Option<f32>) {
+        // The overlap of two live windows may contain the same scan.
+        if self.last.is_some_and(|last| time <= last) { return; }
+        if self.last.is_some_and(|last| time - last > BREAK_GAP) {
+            *self = Self::default();
+        }
+        self.last = Some(time);
+        let speed = kmh.map(f32::abs);
+        if speed.is_none_or(|v| !v.is_finite() || v >= 30.) || sample.enclosed < ENCLOSED_SECTORS {
+            self.inside = false;
+            self.since = None;
+        } else if !self.inside {
+            if sample.dense && sample.enclosed >= SECTORS as u32 - 2 {
+                let start = *self.since.get_or_insert(time);
+                self.inside = time - start >= 2. && speed.is_some_and(|v| v >= 1.);
+            } else {
+                self.since = None;
+            }
+        }
+    }
+}
+
+/// One decision per edge packet. Only the running state crosses a live
+/// rollover. Seeking a replay reads the decision at or before the playhead.
+#[derive(Default)]
+pub struct Garage {
+    state: Aisle,
+    decisions: Vec<bool>,
+}
+
+impl Garage {
+    pub fn at(&mut self, log: &Log, time: f64) -> bool {
+        let edges = &log.edges;
+        let Some(end) = edges.index_at(time) else { return false };
+        for i in self.decisions.len()..=end {
+            let t = edges.time(i);
+            self.state.observe(t, enclosure(edges.items(i)), log.speed.sample(t).copied());
+            self.decisions.push(self.state.inside);
+        }
+        self.decisions[end] && time - edges.time(end) <= BREAK_GAP
+    }
+
+    pub fn inherit(&mut self, old: &mut Self, log: &Log) {
+        old.at(log, log.duration);
+        self.state = old.state;
+        self.decisions.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +303,42 @@ mod tests {
             t += 1.2;
         }
         out
+    }
+
+    fn aisle_scan(log: &mut Log, time: f64, open: usize, speed: f32) {
+        log.speed.push(time, speed);
+        for p in walls(open).repeat(12) { log.edges.stage(p).unwrap(); }
+        log.edges.commit(time, ());
+        log.duration = time;
+    }
+
+    #[test]
+    fn parking_aisle_survives_rollover_without_seeing_the_exit_early() {
+        let mut log = Log::default();
+        for t in [0., 1.2, 2.4] { aisle_scan(&mut log, t, 1, 8.); }
+        let mut garage = Garage::default();
+        assert!(!garage.at(&log, 1.5));
+        let mut next = Garage::default();
+        next.inherit(&mut garage, &log);
+        assert!(garage.at(&log, 2.5));
+        assert!(!garage.at(&log, 1.5));
+        let mut overlap = Log::default();
+        aisle_scan(&mut overlap, 2.4, 1, 8.);
+        aisle_scan(&mut overlap, 3.6, 9, 0.);
+        aisle_scan(&mut overlap, 4.8, 20, 10.);
+        assert!(next.at(&overlap, 4.7));
+        assert!(!next.at(&overlap, 4.8));
+        assert!(next.at(&overlap, 3.7));
+        assert!(!garage.at(&log, 6.));
+    }
+
+    #[test]
+    fn open_parking_standing_still_and_fast_roads_keep_their_map() {
+        for (open, speed) in [(5, 8.), (0, 0.), (0, 55.)] {
+            let mut log = Log::default();
+            for t in [0., 1., 2., 3.] { aisle_scan(&mut log, t, open, speed); }
+            assert!(!Garage::default().at(&log, 3.));
+        }
     }
 
     #[test]

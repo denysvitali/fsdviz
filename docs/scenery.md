@@ -48,6 +48,8 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 
 ## The live road
 
+- In a [covered parking aisle](../viewer/src/analysis/indoor.rs) the viewer hides surface streets, buildings, aerial imagery and terrain. Dense tall returns must surround the car in at least 34 of 36 directions for two seconds at low speed, with motion to confirm entry. The decision survives live window changes and stops. Open surroundings, a three-second scan gap or road speed restore the selected background. This is an estimate. Walls beside a ramp can delay the exit.
+
 - Lane lines are [pooled from the last scans](../viewer/src/render/layers/live_lanes.rs) and smoothed, like those of a laid road but from past scans only. A new fit eases over the last one in 0.18 s. A single scan's trace would wander.
 - The roadside memory hands over to the mapped kerbs between 15 and 27 m ahead: farther out each batch of returns puts a kerb somewhere else. The map is off by a metre or two, so they first move by what was measured near that end, each side on its own ([`Carry`](../viewer/src/render/layers/barriers/onward.rs), `carried` in [`aerial.wgsl`](../viewer/src/render/shaders/aerial.wgsl)). It holds for 40 m and is gone after 140 m. Without it every kerb has a jog that travels ahead of the car. On a mapped street the predicted lane adds no more than the car's width, or the kerb would swing with it.
 - Satellite draws the streets from the map as well, up to 110–180 m, wherever the car is on one. The photo shows beside them.
