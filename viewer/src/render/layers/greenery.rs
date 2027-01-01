@@ -303,10 +303,12 @@ mod layer {
                     }
                 };
                 let paved = r.pavement.as_ref().filter(|_| map);
+                let lanes = paved.and_then(|p| Some((p.outline.as_ref()?, p.placement)));
                 let look = Look {
                     log: f.log, pose: &pose, time: f.time, paused, streets: map.then_some(&r.street_map),
                     laid: paved.and_then(Pavement::laid), trunks: paved.and_then(|p| p.course.as_ref()).map_or(&[], |c| &c.trunks), built: &r.built, rails: &r.rails,
                     spanned: &|p, reach| r.lift.spanned(p, reach),
+                    lanes: &|p| lanes.and_then(|(outline, placement)| crate::render::layers::street_map::seen::beyond(outline, placement, p.to_array())),
                 };
                 self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
                 let mapped = borders.len();

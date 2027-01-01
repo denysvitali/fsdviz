@@ -165,17 +165,24 @@ fn taper(level: &mut [u16], path: &[[f32; 2]]) {
     }
 }
 
+fn texel([c, s, dx, dz]: [f32; 4], [x, z]: [f32; 2]) -> [f32; 2] {
+    [COL as f32 + SCALE as f32 * (x * c + z * s + dx), ROW as f32 + SCALE as f32 * (z * c - x * s + dz)]
+}
+
+/// Metres from the outline to scene (x, z), less than zero on a lane the
+/// car has seen. None off the tile.
+pub fn beyond(distances: &[u8], placement: [f32; 4], at: [f32; 2]) -> Option<f32> {
+    let [u, v] = texel(placement, at);
+    let inside = (0. ..WIDTH as f32).contains(&u) && (0. ..HEIGHT as f32).contains(&v);
+    inside.then(|| (127.5 - f32::from(distances[(v as usize * WIDTH + u as usize) * 4])) * (4. / 127.5))
+}
+
 /// Where the outline runs out along `path` (scene x, z, away from the car,
 /// ahead or behind): half widths left and right of its direction and metres
 /// from the car. The map tapers from there instead of stepping.
 pub fn handover(distances: &[u8], placement: [f32; 4], path: &[[f32; 2]]) -> Option<[f32; 3]> {
-    let [c, s, dx, dz] = placement;
-    let texel = |[x, z]: [f32; 2]| [COL as f32 + SCALE as f32 * (x * c + z * s + dx), ROW as f32 + SCALE as f32 * (z * c - x * s + dz)];
-    let paved = |p: [f32; 2]| {
-        let [u, v] = texel(p);
-        let inside = (0. ..WIDTH as f32).contains(&u) && (0. ..HEIGHT as f32).contains(&v);
-        inside && distances[(v as usize * WIDTH + u as usize) * 4] > 127
-    };
+    let texel = |p| texel(placement, p);
+    let paved = |p| beyond(distances, placement, p).is_some_and(|d| d < 0.);
     // Metre by metre up to where the shader starts fading the tile.
     // Rows left before the tile's border on the way there.
     let ahead = path.last()?[1] < path.first()?[1];

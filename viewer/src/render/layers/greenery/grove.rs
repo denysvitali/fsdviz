@@ -81,6 +81,10 @@ pub struct Look<'a> {
     /// Whether one of our own bridges lies within a reach. They have railings,
     /// and nothing grows through them.
     pub spanned: &'a dyn Fn(Vec2, f32) -> bool,
+    /// Metres past the lanes the car has seen, which the ground layer paves
+    /// even where the map has no road. They err, and for a moment reach over
+    /// a verge, so they vote like scans and only against what was made up.
+    pub lanes: &'a dyn Fn(Vec2) -> Option<f32>,
 }
 
 #[derive(Default)]
@@ -281,12 +285,21 @@ impl Grove {
         if look.laid.is_none() {
             let (chunks, pull_in) = (&mut self.chunks, self.pull_in);
             self.open.each(look.log, look.time, |scan| {
-                let vote = |root: &mut Root, p: Vec2, gap: f32, plant: bool| {
+                let vote = |root: &mut Root, p: Vec2, gap: f32, plant: bool, made_up: bool| {
                     if root.fate != Fate::Stands { return; }
                     let distance = p.length();
                     let near = distance <= TRUSTED;
                     let ahead = plant && p.y < LENGTH[0] && distance <= APPROACH;
-                    if !near && !ahead { root.preview = 0; return; }
+                    if made_up && (look.lanes)(p).is_some_and(|d| d < 0.) {
+                        root.observe(Some(true), false);
+                        return;
+                    }
+                    if !near && !ahead {
+                        root.preview = 0;
+                        // Only lanes vote out here.
+                        root.votes = root.votes.saturating_sub(1);
+                        return;
+                    }
                     if near && over_parking(pull_in, p, gap) {
                         root.observe(Some(true), false);
                         return;
@@ -299,8 +312,8 @@ impl Grove {
                 for c in chunks.iter_mut() {
                     let model = models.at(c.id);
                     if place(&model, c.middle()).length() > APPROACH + c.id.width_m() as f32 { continue; }
-                    for p in &mut c.plants { let gap = gap(p); vote(&mut p.root, place(&model, p.at), gap, true); }
-                    for p in &mut c.pieces { vote(&mut p.root, place(&model, (p.a + p.b) * 0.5), 0.3, false); }
+                    for p in &mut c.plants { let gap = gap(p); vote(&mut p.root, place(&model, p.at), gap, true, !p.placed); }
+                    for p in &mut c.pieces { vote(&mut p.root, place(&model, (p.a + p.b) * 0.5), 0.3, false, false); }
                 }
             });
         }
@@ -582,7 +595,7 @@ mod tests {
         use crate::analysis::{geo::Registration, pose::{pose_at, poses_at}};
         let pose = pose_at(&log.poses, time).unwrap();
         let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, time), Some(&pose), time).unwrap();
-        let look = Look { log, pose: &pose, time, paused, streets: None, laid: None, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false };
+        let look = Look { log, pose: &pose, time, paused, streets: None, laid: None, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false, lanes: &|_| None };
         let mut seen = vec![];
         grove.presence = 1.;
         grove.visit(&geo, &look, |_, p, shown| seen.push((p.at, shown)), |_, _, _, _| {});
@@ -684,6 +697,44 @@ mod tests {
     }
 
     #[test]
+    fn what_was_made_up_yields_to_a_lane_seen_for_a_while() {
+        use crate::analysis::{geo::Registration, open_road::tests::scans, pose::{pose_at, poses_at}, route::{add_fix, geographic}};
+        let plan = wood();
+        // The scans never call the lane open.
+        let mut log = scans(12., |_, _| false);
+        for i in 0..=120 {
+            let (lat, lon) = geographic(CHUNK.center(), f64::from(i) - 60., 0.);
+            add_fix(&mut log.route, f64::from(i) * 0.1, lat, lon, 0.);
+        }
+        let grown = |time: f64, placed: bool, lanes: &dyn Fn(Vec2) -> Option<f32>| {
+            let pose = pose_at(&log.poses, time).unwrap();
+            let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, time), Some(&pose), time).unwrap();
+            let mut grove = Grove { presence: 1., ..Grove::default() };
+            while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &Nearby::default(), false, 0.) {}
+            grove.chunks.iter_mut().flat_map(|c| &mut c.plants).for_each(|p| p.placed = placed);
+            let look = Look { lanes, log: &log, pose: &pose, time, paused: true, streets: None, laid: None, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false };
+            let mut seen = vec![];
+            grove.visit(&geo, &look, |at, _, shown| if shown > 0. { seen.push(at) }, |_, _, _, _| {});
+            seen
+        };
+        let before = grown(6., false, &|_| None);
+        // Farther than scans are trusted. The wood ends just ahead.
+        let goal = Vec2::new(15., 45.);
+        let middle = *before.iter().min_by(|a, b| a.distance(goal).total_cmp(&b.distance(goal))).unwrap();
+        assert!(middle.length() > TRUSTED);
+        let lane = |p: Vec2| Some(p.distance(middle) - 8.);
+        let after: Vec<Vec2> = before.iter().copied().filter(|p| p.distance(middle) >= 8.).collect();
+        assert!(after.len() < before.len());
+        assert_eq!(grown(6., false, &lane), after);
+        // A surveyed tree outweighs an estimated lane.
+        assert_eq!(grown(6., true, &lane), grown(6., true, &|_| None));
+        // One seen for five scans may be wrong.
+        let paved = |_| Some(-1.);
+        assert_eq!(grown(1.2, false, &paved), grown(1.2, false, &|_| None));
+        assert!(grown(2.4, false, &paved).len() < grown(2.4, false, &|_| None).len());
+    }
+
+    #[test]
     fn replanting_keeps_what_stays_and_eases_the_rest() {
         let plan = wood();
         let mut plants = plant(CHUNK, &Site { plan: &plan, details: &[], canopy: None }, &Photo::default()).0;
@@ -718,7 +769,7 @@ mod tests {
             while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &Nearby::default(), false, 0.) {}
             let pose = pose_at(&log.poses, 6.).unwrap();
             let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, 6.), Some(&pose), 6.).unwrap();
-            let look = Look { log: &log, pose: &pose, time: 6., paused: true, streets: None, laid, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false };
+            let look = Look { log: &log, pose: &pose, time: 6., paused: true, streets: None, laid, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false, lanes: &|_| None };
             let mut seen = vec![];
             grove.presence = 1.;
             grove.visit(&geo, &look, |at, _, shown| if shown > 0. { seen.push(at) }, |_, _, _, _| {});
@@ -754,7 +805,7 @@ mod tests {
         let mut grove = Grove { presence: 1., ..Grove::default() };
         let mut seen = |time, trunks: &[Trunk], laid: bool| {
             let laid = laid.then_some(Seen { course: &course, placement: [1., 0., 0., 0.] });
-            let look = Look { log: &log, pose: &pose, time, paused: false, streets: None, laid, trunks, built: &built, rails: &[], spanned: &|_, _| false };
+            let look = Look { log: &log, pose: &pose, time, paused: false, streets: None, laid, trunks, built: &built, rails: &[], spanned: &|_, _| false, lanes: &|_| None };
             let mut seen = vec![];
             grove.visit(&geo, &look, |at, p, shown| if shown > 0. { seen.push((at, p.radius)) }, |_, _, _, _| {});
             seen
