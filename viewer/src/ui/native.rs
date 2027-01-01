@@ -297,13 +297,15 @@ mod tests {
             let shown: Vec<_> = r.shown().map(<[_]>::to_vec).collect();
             (shown, r.plugged().map_or(0., |p| p.phase), r.charging_bays.map_or(0., |[lo, hi]| hi.x - lo.x))
         };
-        let [first, second] = [400., 500.].map(|now| draw(&mut scene, 0., now));
+        draw(&mut scene, 0., 400.);
+        // The flap has opened by then.
+        let [first, second] = [800., 900.].map(|now| draw(&mut scene, 0., now));
         assert!(first.0 == second.0 && first.1 != second.1);
-        for (time, now) in [(0.5, 550.), (1., 600.), (2., 1000.)] { draw(&mut scene, time, now); }
+        for (time, now) in [(0.5, 950.), (1., 1000.), (2., 1400.)] { draw(&mut scene, time, now); }
         scene.live_camera(true, (0., 0.), 2., false);
-        let [row, single] = [0., 0.5].map(|time| draw(&mut scene, time, 1100.).2);
+        let [row, single] = [0., 0.5].map(|time| draw(&mut scene, time, 1500.).2);
         assert!(single > 2. && (row - 7. * single).abs() < 0.001);
-        for time in [1., 2.] { draw(&mut scene, time, 1200.); }
+        for time in [1., 2.] { draw(&mut scene, time, 1600.); }
         scene.live_camera(true, (0., 0.), 1., true);
 
         // Half a minute of the demo, in every look the controller can ask for,

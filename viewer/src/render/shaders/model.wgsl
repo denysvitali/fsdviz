@@ -1317,7 +1317,7 @@ fn fs_cable(in: VertexOut) -> @location(0) vec4f {
 fn current(cable: vec2f) -> f32 {
     let along = cable.x / max(cable.y, 0.002);
     let behind = fract(frame.compass.z - 1.5 * along);
-    let wave = pow(1. - behind, 3.) * smoothstep(0., 0.06, behind);
+    let wave = pow(max(1. - behind, 0.), 3.) * smoothstep(0., 0.06, behind);
     return cable.y * (0.1 + 0.9 * wave) * smoothstep(0., 0.07, min(along, 1. - along));
 }
 
