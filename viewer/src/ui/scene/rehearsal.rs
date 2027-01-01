@@ -251,6 +251,29 @@ fn the_map_is_the_world_where_there_is_one() {
 }
 
 #[test]
+fn live_loads_and_keeps_the_same_map_through_lighting_and_size_changes() {
+    use crate::render::quality::LiveLighting::{Compact, Full, Unshadowed};
+    let mut stage = Stage::new(demo(), looks()[0]);
+    stage.lay(slope(|_| true));
+    stage.scene.live_camera(false, (0., 0.), 1., true);
+    let mut draw = |lighting, scale, mode| {
+        stage.now += 1000. / 60.;
+        ledger::set_clock(stage.now);
+        stage.scene.set_live_detail(LiveDetail { lighting, scale, replay: false });
+        let frame = Frame { layers: stage.layers.show(mode), ..Frame::live(&stage.drive, 31.) };
+        stage.scene.draw(&frame, &stage.drive, stage.now);
+        ledger::take();
+        stage.scene.renderer().mapped()
+    };
+    // Even a pane that never reaches Full must be able to load its first tile.
+    assert!((0..180).any(|_| draw(Unshadowed, 0.75, DisplayMode::Map)));
+    for (lighting, scale) in [(Compact, 1.), (Full, 1.), (Unshadowed, 1.), (Unshadowed, 0.625)] {
+        assert!(draw(lighting, scale, DisplayMode::Map));
+    }
+    assert!(!draw(Full, 1., DisplayMode::Satellite));
+}
+
+#[test]
 fn a_map_that_ends_hands_over_to_the_layers() {
     let mut stage = Stage::new(demo(), looks()[0]);
     // Only terrain here: no streets to stand on.

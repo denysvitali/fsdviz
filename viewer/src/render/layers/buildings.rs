@@ -86,6 +86,7 @@ struct Signature {
     radius: f64,
     quality: Quality,
     live: bool,
+    behind_map: bool,
     generation: u64,
     /// `Nearby::revision` and `loaded`.
     details: [u64; 3],
@@ -333,10 +334,6 @@ impl SceneLayer for RealBuildings {
         }
         // The mode decides how much slow frames may drop.
         let (mode, hybrid_mix) = (f.layers.render_mode(), f.layers.hybrid_mix());
-        if r.display_mode != mode || r.hybrid_mix != hybrid_mix {
-            (r.display_mode, r.hybrid_mix) = (mode, hybrid_mix);
-            r.request_redraw();
-        }
         let detail = r.scenery_detail();
         let on = f.layers.has(Toggle::RealBuildings) && detail != SceneryDetail::Off && r.parked.is_none();
         // A paused frame can still acquire a snap or a manual correction.
@@ -355,6 +352,7 @@ impl SceneLayer for RealBuildings {
             detail,
             quality: f.quality,
             live: r.live.is_some(),
+            behind_map: !f.seekable && r.mapped(),
             generation: r.scenery.generation(),
             details: [r.scenery.details.revision, r.scenery.details.loaded, r.scenery.details.canopy.revision],
             alignment,
@@ -575,7 +573,7 @@ impl SceneLayer for RealBuildings {
         }
 
         // Keep the live satellite view close and grounded in the image.
-        if BROWSER_DETAIL || mapped || (signature.aerial && detail == SceneryDetail::Full) {
+        if !signature.behind_map && (BROWSER_DETAIL || mapped || (signature.aerial && detail == SceneryDetail::Full)) {
             #[cfg(target_arch = "wasm32")]
             let ready = |t: &&Tile| t.ready(f.quality);
             #[cfg(not(target_arch = "wasm32"))]
@@ -723,6 +721,13 @@ impl SceneLayer for RealBuildings {
         r.built.set(facades, if drawn { self.overpasses.soffits(&pose) } else { vec![] });
         r.built.enclose(tubes);
 
+        // The junction camera and measured walls still need the street
+        // network and footprints above. Only build GPU meshes for a painter
+        // the scene can use.
+        if signature.behind_map {
+            p.visible = false;
+            return;
+        }
         self.mesh_nearby(&mut p, &signature, car);
         p.visible = drawn;
         let lanes = aerial::half_widths(f.log, f.time).unwrap_or([crate::analysis::world::DRIVEN_HALF_WIDTH; 2]);

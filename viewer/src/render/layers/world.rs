@@ -3,7 +3,7 @@
 use crate::analysis::forecast::{current_forecast, samples};
 use crate::render::camera::Lens;
 use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
-use crate::render::quality::{Quality, SceneryDetail};
+use crate::render::quality::{LiveLighting, Quality};
 use crate::render::renderer::Renderer;
 use crate::render::world::{Moment, Opening};
 use glam::Vec2;
@@ -27,6 +27,17 @@ enum Detail {
 }
 
 impl Detail {
+    // Lower the cost of the map itself. Withdrawing the position here would
+    // stop tile loading and switch the whole scene on each lighting probe.
+    fn live(light: LiveLighting) -> Self {
+        match light {
+            LiveLighting::Full => Self::Full,
+            LiveLighting::Compact => Self::Balanced,
+            LiveLighting::Unshadowed => Self::Low,
+            LiveLighting::Fast => Self::Off,
+        }
+    }
+
     fn quality(self) -> map_render::Quality {
         use map_render::Quality as MapQuality;
         match self {
@@ -103,10 +114,18 @@ impl SceneLayer for WorldLayer {
         let now = crate::render::now_ms();
         let passed = r.world.as_ref().map_or(0., |w| w.passed());
         self.patience.watch(f.seekable && f.playing && r.mapped() && r.constrained(), passed, now);
-        // Software draws the plain layers of Fast, or nothing would move. The
-        // pane decides anew with every step of its budget: the map is the first
-        // thing it gives up (`LiveBudget`).
-        let able = f.quality == Quality::Full && if f.seekable { self.patience.level != Detail::Off } else { r.scenery_detail() == SceneryDetail::Full };
+        let detail = match r.live {
+            Some(d) if !f.seekable => Detail::live(d.lighting),
+            _ => self.patience.level,
+        };
+        let able = f.quality == Quality::Full && detail != Detail::Off;
+        // This is the first layer. Even the first frame after a background
+        // change must agree with the road and the map.
+        let (mode, mix) = (f.layers.render_mode(), f.layers.hybrid_mix());
+        if r.display_mode != mode || r.hybrid_mix != mix {
+            (r.display_mode, r.hybrid_mix) = (mode, mix);
+            r.request_redraw();
+        }
         let on = able && r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings) && !f.layers.has(Toggle::SignalsOnly) && r.parked.is_none();
         if r.world.as_ref().is_some_and(|w| !w.fits(r)) {
             (r.world, self.opening) = Default::default();
@@ -129,7 +148,7 @@ impl SceneLayer for WorldLayer {
             return;
         };
         self.opening.dress(&mut world);
-        world.set_quality(self.patience.level.quality());
+        world.set_quality(detail.quality());
         let astray = r.scenery.astray();
         let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray, lanes: &f.log.lanes, speed: f.log.speed.sample(f.time).map(|v| f64::from(*v) / 3.6), known: f.seekable && !cfg!(feature = "capture") });
         let mut changed = world.update(r, scene, now);

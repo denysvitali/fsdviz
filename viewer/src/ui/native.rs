@@ -78,7 +78,7 @@ fn measure_draw(preflight: bool, ms: f64, since: &mut Option<f64>) -> bool {
 
 fn prepare(mut scene: Scene, model: &str, finish: &str) -> Result<(Scene, Clock), String> {
     scene.set_view(View::Follow);
-    let clock = Clock::new(scene.quality());
+    let clock = Clock::native(scene.quality());
     scene.set_live_detail(clock.budget.detail());
     pollster::block_on(scene.set_live_model(model, finish, crate::render::assets::plate()?))?;
     let live = Window::default();
@@ -237,6 +237,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             // deliberate frame pacing, and time blocked on the controller.
             let (w, h) = scene.draw_size();
             let draw_ms = now_ms() - ms;
+            if !preflight { health.submitted(&scene); }
             let mut reply = [0; 16];
             reply[0] = LiveBudget::TARGET_HZ;
             reply[1..3].copy_from_slice(&(w as u16).to_le_bytes());

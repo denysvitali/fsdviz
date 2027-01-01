@@ -379,6 +379,27 @@ impl SceneLayer for Aerial {
         let (Some(pose), Some(geo)) = (pose, geo.filter(|g| if r.display_mode.uses_map() { g.presence } else { g.quality } > 0.0)) else {
             return self.hide(r, &mut p);
         };
+        let now = crate::render::now_ms();
+        // A paused map seek has a short preparation window. Keep all
+        // four agreement checks and let newly decoded tiles participate.
+        let preparing = r.display_mode.uses_map() && r.scenery.snap().preparing();
+        let interval = if preparing { 40. } else if r.display_mode.uses_map() && r.scenery.snap().acquiring() { 80. } else { SNAP_EVERY };
+        let due = now - self.snapped >= interval || now < self.snapped;
+        let measure = due && r.turn.may(Job::Snap);
+        // Many-town owns the ground. Live still registers its lane lines at
+        // the same cadence, without building an invisible second ground mesh
+        // or fetching and decoding photos for it.
+        if !f.seekable && r.mapped() {
+            r.scenery.road = r.world.as_ref().and_then(|w| w.estimate());
+            let observation = if measure {
+                self.snapped = now;
+                Observation::measured(None, r.scenery.road)
+            } else { Observation::Between };
+            if r.scenery.step_snap(f.time, now, geo.presence, observation, Clock::Replay) {
+                r.request_redraw();
+            }
+            return self.hide(r, &mut p);
+        }
         let (lat, lon) = geo.car();
         let max_zoom = if f.quality == Quality::Fast { FAST_ZOOM } else { MAX_ZOOM };
         let radius = detail.radius().min(REACH);
@@ -435,13 +456,6 @@ impl SceneLayer for Aerial {
         // The map stays useful a few metres off, a photo does not.
         let trusted = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
         let (mut leaves, mut keys, mut groups, mut esri) = (vec![], vec![], vec![], false);
-        let now = crate::render::now_ms();
-        // A paused map seek has a short preparation window. Keep all
-        // four agreement checks and let newly decoded tiles participate.
-        let preparing = r.display_mode.uses_map() && r.scenery.snap().preparing();
-        let interval = if preparing { 40. } else if r.display_mode.uses_map() && r.scenery.snap().acquiring() { 80. } else { SNAP_EVERY };
-        let due = now - self.snapped >= interval || now < self.snapped;
-        let measure = due && r.turn.may(Job::Snap);
         // Match against GPS alone so auto alignment never cancels a manual nudge.
         let raw = geo.corrected(0., 0., 0.);
         let mut photos = Photos::default();

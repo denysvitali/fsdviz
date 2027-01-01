@@ -51,6 +51,30 @@ impl Source {
     }
 }
 
+impl World {
+    /// The journal leaves out the tile IDs and coordinates in web status().
+    pub(crate) fn map_state(&self) -> &'static str {
+        use map_runtime::State;
+        if self.shown { return "shown"; }
+        if self.looked.is_nan() { return "no position"; }
+        match self.map.state() {
+            State::Loading => "loading",
+            State::Incompatible => "incompatible snapshot",
+            State::Absent => "missing snapshot",
+            State::Unavailable => "unavailable",
+            State::Ready if self.ends => "outside coverage",
+            State::Ready if self.hidden => "ground obstructs view",
+            State::Ready if self.matched.as_ref().is_some_and(|m| m.lost) => "lost alignment",
+            State::Ready if self.busy() => "loading tiles",
+            State::Ready => "waiting for coverage or alignment",
+        }
+    }
+
+    pub(crate) fn map_stats(&self) -> &map_runtime::Stats {
+        self.map.stats()
+    }
+}
+
 #[test]
 fn has_the_pictures_the_map_wants() {
     assert_eq!(pictures().count(), map_render::PICTURES.len());

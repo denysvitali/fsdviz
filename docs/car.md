@@ -50,9 +50,14 @@ On the 3D map the pane [draws it](map.md), channel
 `FSDVIZ_MAPS_CACHE` add a host and a cache, with a look-ahead along the road
 ([hosting.md](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md)). For [GitHub Releases](https://github.com/denysvitali/many-town/blob/main/docs/hosting.md#seekable-releases),
 set the URL to the full `rolling.fsdmap` address and allow HTTPS to GitHub and
-its release asset CDN. Where it has no streets, or drawing
-it takes too long, the pane looks as without it. This is scenery:
-what the car sees still comes first.
+its release asset CDN. The pane uses [lighter map settings](map.md) when frames run long.
+
+The optional five-second counters include `map_frames` (visible submissions in
+Map or Hybrid outside the studio) and `map_shown` (those using many-town).
+Both are cumulative. `map_state` describes the last such frame, including after
+returning to Park. The store reports bytes received (`map_bytes`), failed
+requests (`map_failed`) and corrupt data (`map_corrupt`) separately from the
+older scenery cache. These counters contain no positions or tile IDs.
 
 ## Contents
 

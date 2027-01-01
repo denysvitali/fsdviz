@@ -165,10 +165,17 @@ impl LiveDetail {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    Live,
+    Drive,
+    Replay,
+}
+
 /// Adjust live rendering without rebuilding pipelines. Samples are active
 /// browser callbacks or time spent drawing and presenting on native EGL.
 pub struct LiveBudget {
-    replay: bool,
+    pace: Pace,
     top: usize,
     pixels: f64,
     level: usize,
@@ -213,9 +220,8 @@ impl LiveBudget {
     pub(crate) const FRAME_MS: f64 = 1000. / Self::MIN_HZ;
     // A 50 FPS floor leaves 20 ms including scheduling and input work.
     const MAX_DRAW_MS: f64 = 19.5;
-    // A replay can spend a little over a refresh interval on scheduling
-    // jitter, but shouldn't settle for the native pane's 50 Hz floor.
-    const REPLAY_MS: f64 = 1000. / Self::TARGET_HZ as f64 + 0.5;
+    // Allow half a millisecond for scheduling jitter around display refresh.
+    const REFRESH_MS: f64 = 1000. / Self::TARGET_HZ as f64 + 0.5;
     const MIN_PIXELS: f64 = 800. * 600.;
     const COST_MARGIN: f64 = 1.04;
     // Half size on a wide pane still holds at least an 800×600 image's
@@ -228,19 +234,26 @@ impl LiveBudget {
     const REPLAY: [f64; 7] = [1., 0.94, 0.875, 0.8, 0.75, 0.625, 0.5];
 
     pub fn new(quality: Quality) -> Self {
-        Self::starting(quality, false)
+        Self::starting(quality, Pace::Live)
+    }
+
+    /// Native Drive measures through presentation. On hardware aim for
+    /// refresh, keeping the 50 Hz floor for software and the Park studio.
+    #[cfg(any(test, feature = "native"))]
+    pub fn driving(quality: Quality) -> Self {
+        Self::starting(quality, if quality == Quality::Full { Pace::Drive } else { Pace::Live })
     }
 
     /// Car mode in a replay.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub fn replay(quality: Quality) -> Self {
-        Self::starting(quality, true)
+        Self::starting(quality, Pace::Replay)
     }
 
-    fn starting(quality: Quality, replay: bool) -> Self {
+    fn starting(quality: Quality, pace: Pace) -> Self {
         let top = if quality == Quality::Full { 0 } else { 2 };
         Self {
-            replay,
+            pace,
             top,
             pixels: 0.,
             level: top,
@@ -258,7 +271,7 @@ impl LiveBudget {
     }
 
     pub fn detail(&self) -> LiveDetail {
-        if self.replay && self.top == 0 {
+        if self.pace == Pace::Replay && self.top == 0 {
             return LiveDetail { lighting: LiveLighting::Full, scale: Self::REPLAY[self.level], replay: true };
         }
         let lighting = match self.level {
@@ -267,7 +280,7 @@ impl LiveBudget {
             _ if self.top == 0 => LiveLighting::Unshadowed,
             _ => LiveLighting::Fast,
         };
-        LiveDetail { lighting, scale: Self::SCALES[self.level], replay: self.replay }
+        LiveDetail { lighting, scale: Self::SCALES[self.level], replay: self.pace == Pace::Replay }
     }
 
     /// Learn the effective panel area from the last draw. A window change
@@ -279,7 +292,7 @@ impl LiveBudget {
         if self.pixels == 0. {
             self.pixels = pixels;
         } else if !(0.75..=1.25).contains(&(pixels / self.pixels)) {
-            *self = Self::starting(if self.top == 0 { Quality::Full } else { Quality::Fast }, self.replay);
+            *self = Self::starting(if self.top == 0 { Quality::Full } else { Quality::Fast }, self.pace);
             self.pixels = pixels;
         }
     }
@@ -289,6 +302,10 @@ impl LiveBudget {
     fn probe_budget(&self) -> (f64, f64) {
         let base = self.retry[self.level].before_probe.max(1000. / f64::from(Self::TARGET_HZ));
         (base, (1000. - Self::MIN_HZ * base).max(0.))
+    }
+
+    fn limit(&self) -> f64 {
+        if self.pace == Pace::Live { Self::MAX_DRAW_MS } else { Self::REFRESH_MS }
     }
 
     pub fn observe(&mut self, ms: f64) {
@@ -334,7 +351,7 @@ impl LiveBudget {
             if worst > Self::FRAME_MS {
                 let wait = self.waits[self.samples - draws.len()..self.samples].iter().sum::<f64>();
                 let paced = mean + wait / count;
-                if paced > Self::MAX_DRAW_MS {
+                if paced > self.limit() {
                     return paced;
                 }
             }
@@ -343,11 +360,11 @@ impl LiveBudget {
         // Two 25 ms frames and a third over budget already put the
         // first second behind pace. A trial has its own delay limit.
         let group = &self.draws[self.samples.saturating_sub(8)..self.samples];
-        let overloaded = self.samples == 3 && !self.probe && !self.replay
+        let overloaded = self.samples == 3 && !self.probe && self.pace != Pace::Replay
             && group.iter().all(|&t| t > Self::MAX_DRAW_MS)
             && group.iter().filter(|&&t| t >= 1.25 * Self::FRAME_MS).count() >= 2;
         let recent = cost(group);
-        let limit = if self.samples == 3 || self.replay { 2. * Self::FRAME_MS } else { Self::FRAME_MS };
+        let limit = if self.samples == 3 || self.pace == Pace::Replay { 2. * Self::FRAME_MS } else { Self::FRAME_MS };
         let adapting = self.settled.is_none_or(|stable| self.probe && recent > stable.ceiling);
         let mean = if adapting && (overloaded || recent > limit) {
             recent
@@ -373,12 +390,18 @@ impl LiveBudget {
     }
 
     fn adapt(&mut self, mean: f64) {
-        let limit = if self.replay { Self::REPLAY_MS } else { Self::MAX_DRAW_MS };
-        let quick = if self.replay { 17. } else { 18. };
+        let limit = self.limit();
+        // A map shadow upgrade reallocates the atlas. Wait for sustained
+        // spare draw time instead of probing from a barely steady 60 Hz.
+        let quick = match self.pace {
+            Pace::Drive => 15.,
+            Pace::Replay => 17.,
+            Pace::Live => 18.,
+        };
         // A new street or photo takes a replay a few slow frames to load.
         // Unless it crawls, wait for a second slow window in a row.
         let again = std::mem::replace(&mut self.missed, mean > limit);
-        if self.replay && !self.probe && self.missed && !again && mean < 2. * Self::FRAME_MS {
+        if self.pace == Pace::Replay && !self.probe && self.missed && !again && mean < 2. * Self::FRAME_MS {
             (self.healthy, self.quick) = (0, 0);
             return;
         }
@@ -436,7 +459,7 @@ impl LiveBudget {
                 let retry = &mut self.retry[self.level];
                 retry.costly = retry.backoff != 0 && mean - base >= spare;
                 // In a replay each trial shows as a change in sharpness.
-                retry.backoff = if self.replay { (2 * retry.backoff).clamp(16, 128) } else { (retry.backoff + 8).min(24) };
+                retry.backoff = if self.pace == Pace::Replay { (2 * retry.backoff).clamp(16, 128) } else { (retry.backoff + 8).min(24) };
             } else {
                 self.cost[self.level] = mean;
             }
@@ -464,8 +487,12 @@ impl LiveBudget {
             let retry = &mut self.retry[self.level - 1];
             let lighter = mean <= 0.75 * retry.before_probe;
             let spare = mean < 13. && (retry.backoff == 0 || lighter);
-            let wait = if self.replay { retry.backoff.max(8) } else { 2 + retry.backoff };
-            let ready = self.quick >= wait || (retry.backoff == 0 && self.healthy >= 8);
+            let wait = match self.pace {
+                Pace::Drive => 5 + retry.backoff,
+                Pace::Replay => retry.backoff.max(8),
+                Pace::Live => 2 + retry.backoff,
+            };
+            let ready = self.quick >= wait || (self.pace != Pace::Drive && retry.backoff == 0 && self.healthy >= 8);
             if spare || (ready && (!retry.costly || lighter)) {
                 retry.before_probe = mean;
                 self.level -= 1;

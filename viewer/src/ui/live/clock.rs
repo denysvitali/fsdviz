@@ -31,6 +31,11 @@ impl Clock {
         }
     }
 
+    #[cfg(any(test, feature = "native"))]
+    pub fn native(quality: Quality) -> Self {
+        Self { budget: LiveBudget::driving(quality), ..Self::new(quality) }
+    }
+
     /// Car mode in a replay, which keeps its scenery on slow frames.
     #[cfg(target_arch = "wasm32")]
     pub fn for_replay(quality: Quality) -> Self {
@@ -197,13 +202,38 @@ mod tests {
     }
 
     #[test]
+    fn drive_holds_a_sustainable_setting_without_repeated_shadow_probes() {
+        let mut c = Clock::native(Quality::Full);
+        let mut done = 0_f64;
+        let mut draw = |c: &mut Clock, ms: f64| {
+            let start = done.max(c.deadline);
+            c.receive(start / 1000., start);
+            assert!(c.tick(start).is_some());
+            c.native_draw((740, 1100), start, ms, true);
+            done = start + ms;
+        };
+        // The worst frame alone cannot force a lighting change.
+        draw(&mut c, 100.);
+        for _ in 1..24 { draw(&mut c, 16.); }
+        assert_eq!(c.budget.detail().lighting, LiveLighting::Full);
+        // Under 20 ms but only 53 FPS.
+        for _ in 0..24 { draw(&mut c, 18.8); }
+        for _ in 0..480 {
+            assert_eq!(c.budget.detail().lighting, LiveLighting::Compact);
+            draw(&mut c, 16.);
+        }
+        for _ in 0..120 { draw(&mut c, 14.); }
+        assert_eq!(c.budget.detail().lighting, LiveLighting::Full);
+    }
+
+    #[test]
     fn recurring_overruns_count_both_display_slots_and_the_yield_to_qtcar() {
         // 17 and 21.8 ms average 19.4 ms, but yielding after the
         // second draw leaves only 45 Hz. Even counting that yield,
         // 8 and 25.6 ms appear to fit (8 + 32 ms). Waiting for the
         // next display slot makes it 16.7 + 32 ms, or just 41 Hz.
         for pair in [[17., 21.8], [8., 25.6]] {
-            let mut c = Clock::new(Quality::Full);
+            let mut c = Clock::native(Quality::Full);
             let mut done = 0_f64;
             for i in 0..8 {
                 let start = done.max(c.deadline);
