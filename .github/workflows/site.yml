@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Everything, whatever changed: the scope below may have skipped too much.
+  schedule:
+    - cron: "47 3 * * *"
   # A release passes the same checks (car.yml).
   workflow_call:
 
@@ -36,7 +39,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           # Compare the actual PR merge or push range. Run everything on tags,
-          # manual runs and pushes whose base isn't in the shallow checkout.
+          # nightly and manual runs and pushes whose base isn't in the shallow checkout.
           replay=true explore=true tools=true
           if [[ "$GITHUB_REF" != refs/tags/* && -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             git diff --no-renames --name-only -z "$BASE" HEAD > "$RUNNER_TEMP/changes"
@@ -78,7 +81,12 @@ jobs:
             viewer
             explorer
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm run wasm
+      # `pnpm run wasm`, with both at once: rustc takes one core for the viewer.
+      - name: Build the viewer and the explorer
+        run: |
+          node scripts/wasm.mjs --explorer &
+          node scripts/wasm.mjs
+          wait $!
       - run: pnpm test
       - run: pnpm run build
         env:
@@ -114,8 +122,16 @@ jobs:
     needs: [sources, build]
     if: needs.sources.outputs.replay == 'true'
     concurrency:
-      group: site-browser-${{ github.ref }}
+      group: site-browser-${{ github.ref }}-${{ matrix.api }}
       cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    # Software drawing is slow, so each API gets a machine.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: WebGPU
+          - api: WebGL2
+            flags: --auto
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -137,11 +153,10 @@ jobs:
           curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
       # Runners have no GPU: this times the page's own work per frame, not drawing.
       - name: Keep up with 60 fps in 500 MB
+        if: matrix.api == 'WebGPU'
         run: node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 30 12 --min-fps=60 --max-mb=500
       - name: Render a paused replay and survive a GPU crash
-        run: |
-          node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2
-          node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2 --auto
+        run: node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2 ${{ matrix.flags }}
 
   # Capture builds its own offline bindings and never reads the Pages artifact.
   capture:
@@ -243,13 +258,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The features the car ships with. `capture` changes what is drawn.
+          # The scenes take longer than all other tests.
           - name: Test
+            cache: Test
             run: |
-              cargo test --locked --features native,capture
+              cargo test --locked --features native -- --skip ui::scene::rehearsal::
               cd ..
               pnpm install --frozen-lockfile --ignore-scripts
               pnpm exec playwright install --with-deps chromium-headless-shell
               pnpm run check:shaders
+          - name: Test (scenes)
+            cache: Test
+            run: cargo test --locked --features native --lib ui::scene::rehearsal::
+          # Only these need `capture`. Finding none is a failure too.
+          - name: Test (audit)
+            cache: Test
+            run: |
+              cargo test --locked --features native,capture --lib audit | tee "$RUNNER_TEMP/audit"
+              grep -q 'test result: ok. [1-9]' "$RUNNER_TEMP/audit"
           - name: Lint (native)
             run: cargo clippy --locked --features native,capture --all-targets -- -D warnings
           - name: Lint (WebAssembly)
@@ -264,8 +291,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: viewer
-          key: ${{ matrix.name }}
+          key: ${{ matrix.cache || matrix.name }}
+          # The tests share one, and only this job builds all that is in it.
+          save-if: ${{ !matrix.cache || matrix.name == 'Test' }}
       - run: ${{ matrix.run }}
+        shell: bash # with pipefail
         working-directory: viewer
 
   # Not part of the site, but what its maps and comparisons are made with.

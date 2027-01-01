@@ -9,9 +9,9 @@ on:
 permissions:
   contents: read
 
+# A build that runs finishes. Of those waiting only the newest is kept.
 concurrency:
   group: car-${{ github.ref }}
-  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,10 +35,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: github.ref == 'refs/heads/main'
         with:
-          shared-key: car
+          shared-key: car-build
           workspaces: viewer
-      - run: cargo test --locked --features native
-        working-directory: viewer
+      # site.yml tests the same features. A release waits for it (`checks`).
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build:car
       - run: pnpm run check:private dist-car/files

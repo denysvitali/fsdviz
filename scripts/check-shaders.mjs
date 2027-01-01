@@ -16,7 +16,7 @@ let modules;
 try {
   // These tests know all modules, and write them to the directory.
   for (const [manifest, ...test] of [
-    ["viewer/Cargo.toml", "--features", "native,capture", "--lib", "--", "--exact", "render::shader::tests::every_module_validates"],
+    ["viewer/Cargo.toml", "--features", "native", "--lib", "--", "--exact", "render::shader::tests::every_module_validates"],
     [join(manyTown("viewer/Cargo.toml"), "crates/map-render/Cargo.toml"), "--target-dir", "viewer/target", "--all-features", "--lib", "--", "--exact", "pipelines::hands_its_shaders_to_chrome"],
   ]) {
     const before = readdirSync(dir).length;
