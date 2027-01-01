@@ -288,13 +288,12 @@ impl Scenery {
     fn steady(&self, poses: Poses<'_>, pose: Option<&PoseSample>, time: f64, current: GeoFrame) -> GeoFrame {
         let (Some(((t, ..), Some(before))), Poses::Local(local), Some(p)) = (self.last, poses, pose) else { return current };
         if self.solved() || p.gap || time <= t || time - t > 0.25 { return current; }
-        if !self.leaving_stop {
-            let then = local.partition_point(|q| q.time <= p.time - 0.25);
-            if then == 0 { return current; }
-            let q = &local[then - 1];
-            if p.meters - q.meters >= crate::analysis::geo::MOVING * (p.time - q.time) { return current; }
-        }
-        current.leaving_stop(before, time - t)
+        let then = local.partition_point(|q| q.time <= p.time - 0.25);
+        if then == 0 { return current; }
+        let q = &local[then - 1];
+        let speed = (p.meters - q.meters) / (p.time - q.time);
+        if !self.leaving_stop && speed >= crate::analysis::geo::MOVING { return current; }
+        current.leaving_stop(before, time - t, speed)
     }
 
     /// Moves the map to where we are on it, gently or at once. True when that

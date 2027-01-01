@@ -138,7 +138,7 @@ impl GeoFrame {
     /// GPS pairs ageing out of the fit can turn a whole street while the
     /// wheels are stopped. Spend corrections in proportion to travel in
     /// the *local* plane. Keep the current pose and quality in all cases.
-    pub(crate) fn leaving_stop(self, previous: Self, dt: f64) -> Self {
+    pub(crate) fn leaving_stop(self, previous: Self, dt: f64, speed: f64) -> Self {
         if self.presence.min(previous.presence) < 0.3 { return self; }
         let travel = (self.car.0 - previous.car.0).hypot(self.car.1 - previous.car.1);
         // A visible map can still have no reliable heading. In that
@@ -154,11 +154,14 @@ impl GeoFrame {
         let (dx, dy) = (self.car.0 - x, self.car.1 - y);
         let angle0 = previous.sin.atan2(previous.cos);
         let turn = angle(self.sin.atan2(self.cos) - angle0);
-        // Walk back into the fit as it becomes reliable. Limit the
-        // release per metre at parking speeds and per second above
-        // 6 m/s, including when a queued packet arrives all at once.
-        let budget = travel.min(6. * dt) * f64::from(self.quality);
+        // How many metres of travel it would take to recover at parking
+        // speed. After a GPS outage that can be several blocks. As we
+        // accelerate, catch up faster until the last few metres of error.
         let needed = (dx.hypot(dy) / 0.09).max(turn.abs() / 0.002);
+        let catch_up = super::terrain::smoothstep(speed, MOVING, 6.)
+            * super::terrain::smoothstep(needed, 20., 50.);
+        // Cap queued motion even if it arrives in one packet.
+        let budget = travel.min(6. * dt) * f64::from(self.quality) * (1. + 2. * catch_up);
         if needed <= budget { return self; }
         let share = budget / needed;
         let (sin, cos) = (angle0 + turn * share).sin_cos();

@@ -241,7 +241,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     let mut fit = GeoFrame { anchor, sin, cos, tx: x + 1., ty: y - 0.2, quality: 0.6, ..first };
     let mut shown = first;
     for _ in 0..300 {
-        shown = fit.leaving_stop(shown, 1. / 60.);
+        shown = fit.leaving_stop(shown, 1. / 60., 0.);
         assert_eq!(shown.to_scene(mark.0, mark.1), first.to_scene(mark.0, mark.1));
         assert_eq!(shown.quality, 0.6);
     }
@@ -250,7 +250,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     let mut creep = GeoFrame { quality: 0., ..fit };
     for i in 1..=100 {
         creep.car.0 = first.car.0 + f64::from(i) * 0.01;
-        let held = creep.leaving_stop(shown, 1. / 60.);
+        let held = creep.leaving_stop(shown, 1. / 60., 0.6);
         assert_eq!(held.car, creep.car);
         assert_eq!(held.plane(mark.0, mark.1), first.plane(mark.0, mark.1));
         assert_eq!(held.map_rotation(), first.map_rotation());
@@ -260,7 +260,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     for i in 1..=300 {
         let travel: f64 = if i <= 60 { 0.02 } else { 0.12 };
         fit.car.0 += travel;
-        let next = fit.leaving_stop(shown, 1. / 60.);
+        let next = fit.leaving_stop(shown, 1. / 60., travel * 60.);
         let budget = travel.min(0.1) * f64::from(fit.quality);
         // Compare at the same point under the current GPS fix. The
         // displayed car position also changes as the map turns.
@@ -272,7 +272,27 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
         shown = next;
     }
     assert_eq!(shown, fit);
-    assert_eq!(first.leaving_stop(GeoFrame { presence: 0., ..fit }, 0.1), first);
+    assert_eq!(first.leaving_stop(GeoFrame { presence: 0., ..fit }, 0.1, 0.), first);
+}
+
+#[test]
+fn a_large_gps_recovery_catches_up_once_clear_of_parking_speed() {
+    let (poses, route) = drive(30., 0.);
+    let first = frame(&mut Registration::default(), &poses, &route, 29.).unwrap();
+    let mut fit = GeoFrame { quality: 1., ..first.moved(0., 12.) };
+    let mut shown = first;
+    for i in 0..140 {
+        let speed = if i < 10 { 1. } else { 10. };
+        fit.car.0 += speed * 0.1;
+        let next = fit.leaving_stop(shown, 0.1, speed);
+        let (lat, lon) = fit.car();
+        let (x, y) = shown.plane(lat, lon);
+        let (u, v) = next.plane(lat, lon);
+        let limit = if i < 10 { 0.009 } else { 0.162 };
+        assert!((x - u).hypot(y - v) <= limit + 1e-6);
+        shown = next;
+    }
+    assert_eq!(shown, fit);
 }
 
 #[test]
