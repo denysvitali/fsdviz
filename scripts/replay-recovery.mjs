@@ -10,14 +10,16 @@ const args = process.argv.slice(2);
 const [url, recording] = args.filter((a) => !a.startsWith("--"));
 if (!url || !recording) throw Error("Expected http://localhost:4173/ recording.fsdv2 [--auto]");
 const view = options(args);
-const replay = await openReplay(url, recording, view);
+// Every pixel is drawn in software. A small scene crashes and recovers the same.
+const replay = await openReplay(url, recording, view, { viewport: { width: 640, height: 400 } });
 const { browser, page, scene, check, forgive } = replay;
 
 async function checkPicture() {
   // One flat colour compresses to almost nothing.
   const picture = (await scene.screenshot()).length;
   check();
-  if (picture < 100_000) throw Error(`The scene stayed blank (${picture} bytes)`);
+  console.log(`The picture takes ${picture} bytes`);
+  if (picture < 25_000) throw Error(`The scene stayed blank (${picture} bytes)`);
 }
 
 try {
