@@ -581,10 +581,15 @@ impl Scene {
         } else { layers };
         // Street-level buildings and aerial imagery can cut through a
         // garage below them. Keep the car's own scans and parking paint.
-        let garage = !raw && !studio && drive.in_garage(f.time);
+        let garage = !raw && !studio && !layers.has(frame::Toggle::SignalsOnly) && drive.in_garage(f.time);
+        if r.garage != garage {
+            r.garage = garage;
+            r.request_redraw();
+        }
         let layers = if garage {
             use super::layers::Layer::*;
             layers.with(RealBuildings, false).with(Buildings, false).with(Aerial, false).with(Hills, false)
+                .with(Scenery, false).with(Surroundings, false)
         } else { layers };
         let frame = frame::Frame {
             time: f.time,

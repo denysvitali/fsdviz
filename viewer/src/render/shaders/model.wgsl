@@ -1371,6 +1371,9 @@ fn vs_gradient(@builtin(vertex_index) i: u32, @builtin(instance_index) row: u32)
     let dir = normalize(far.xyz / far.w - frame.camera.xyz);
     // Meet the ground haze below the vanishing point. A hard change
     // from pale blue to grey here looks like a wall across the road.
+    if (frame.ground.w > 0.5) {
+        return Gradient(clip, finish(mix(frame.fog.rgb, frame.zenith.rgb, smoothstep(0., 0.38, dir.y))));
+    }
     if (recorded_light()) {
         return Gradient(clip, finish(heavens(dir)));
     }

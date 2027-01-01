@@ -278,7 +278,11 @@ impl Renderer {
             (uniform.street, uniform.city) = (self.street_light.placement, self.street_light.city);
         }
         if !parked {
-            uniform.enclose(self.world.as_ref().filter(|_| self.mapped()).map_or(self.enclosed, |w| w.enclosed()));
+            if self.garage {
+                uniform.parking_light();
+            } else {
+                uniform.enclose(self.world.as_ref().filter(|_| self.mapped()).map_or(self.enclosed, |w| w.enclosed()));
+            }
             uniform.hills = self.lift.placement;
             uniform.hollow = self.lift.hollow;
             uniform.grade = self.lift.grade.rows;
@@ -410,10 +414,14 @@ impl Renderer {
         }
         // The sky after opaque geometry: depth rejects it under the scene.
         let mut drawn = false;
-        for painter in &painters {
-            drawn |= painter.sky(&mut pass);
+        // Covered parking uses the short-range gradient. It has no
+        // landscape, so the fast road is also drawn in the opaque pass.
+        if !self.garage {
+            for painter in &painters {
+                drawn |= painter.sky(&mut pass);
+            }
+            drawn |= mapped && !recorded;
         }
-        drawn |= mapped && !recorded;
         if let Some(studio) = &targets.studio {
             pass.set_pipeline(&self.pipelines.studio);
             pass.set_bind_group(1, &studio.reflection.group, &[]);

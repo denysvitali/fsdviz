@@ -224,6 +224,8 @@ pub struct Renderer {
     pub mapped_before: bool,
     /// How far inside a mapped tunnel the car is, 0 to 1.
     pub enclosed: f32,
+    /// Measured parking enclosure, independent of the surface map.
+    pub garage: bool,
     /// The pose's east, north and heading: pins procedural materials.
     pub anchor: [f32; 3],
 }
@@ -336,6 +338,7 @@ impl Renderer {
             map_lamps: false,
             mapped_before: false,
             enclosed: 0.,
+            garage: false,
             anchor: [0.; 3],
         }
     }

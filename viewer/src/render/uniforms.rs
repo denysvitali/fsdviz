@@ -160,6 +160,15 @@ impl FrameUniform {
         self.city[3] = share;
     }
 
+    /// Use the existing indoor haze on the open scan floor. A garage has
+    /// no sun shadows, and its lamps work the same at noon and midnight.
+    pub fn parking_light(&mut self) {
+        self.enclose(1.);
+        self.camera[3] = 0.;
+        self.ground[3] = 1.;
+        self.tint[..3].fill(1.);
+    }
+
     /// Without what changes on every frame of a drive but hardly shows on
     /// the car, so the cached body image survives, on the slope below it.
     pub fn for_body(mut self, grade: [[f32; 4]; 3]) -> Self {
@@ -325,6 +334,19 @@ mod tests {
         assert_eq!(full.sun[3], 1.0 / 2048.0);
         // The renderer opens the haze only where real scenery is drawn.
         assert_eq!((fast.scenery, full.scenery), ([0.0; 4], [0.0; 4]));
+    }
+
+    #[test]
+    fn parking_light_preserves_the_camera_and_lamps_but_suppresses_sun_shadows() {
+        let rig = CameraRig::new(View::Follow, 1.);
+        let mut frame = FrameUniform::live(&rig, false, &Quality::Full.budget(), false);
+        frame.glow[3] = 0.8;
+        let before = frame;
+        frame.parking_light();
+        assert_eq!(frame.view_proj, before.view_proj);
+        assert_eq!(frame.glow[3], 0.8);
+        assert_eq!(frame.sun[..3], [0.; 3]);
+        assert_eq!((frame.camera[3], frame.ground[3]), (0., 1.));
     }
 
     #[test]
