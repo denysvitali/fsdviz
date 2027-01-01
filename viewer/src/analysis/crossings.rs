@@ -308,9 +308,55 @@ struct Bar {
     index: i32,
 }
 
+/// Pixel sums for an island of the mask or its high-confidence core.
+#[derive(Default)]
+struct Moments {
+    n: f64,
+    x: f64,
+    z: f64,
+    xx: f64,
+    xz: f64,
+    zz: f64,
+}
+
+impl Moments {
+    fn add(&mut self, u: usize, v: usize) {
+        let (x, z) = (u as f64, v as f64);
+        self.n += 1.;
+        self.x += x;
+        self.z += z;
+        self.xx += x * x;
+        self.xz += x * z;
+        self.zz += z * z;
+    }
+
+    fn join(&mut self, other: Self) {
+        self.n += other.n;
+        self.x += other.x;
+        self.z += other.z;
+        self.xx += other.xx;
+        self.xz += other.xz;
+        self.zz += other.zz;
+    }
+
+    fn distance(&self, other: &Self) -> f64 {
+        (self.x / self.n - other.x / other.n).hypot(self.z / self.n - other.z / other.n)
+    }
+
+    /// Major axis in the scan plane, then the two dimensions in metres.
+    fn rectangle(&self) -> (f64, f64, f64, f64) {
+        let Self { n: nf, x, z, xx, xz, zz } = *self;
+        let angle = (2.0 * (xz - (x * z) / nf)).atan2(xx - zz - (x * x - z * z) / nf) / 2.0;
+        let (c, s) = (angle.cos(), angle.sin());
+        let along = (xx - (x * x) / nf) * c * c + (zz - (z * z) / nf) * s * s + 2.0 * (xz - (x * z) / nf) * c * s;
+        let across = xx + zz - (x * x + z * z) / nf - along;
+        (c, s, ((12.0 * along) / nf).sqrt() / SCALE, ((12.0 * across) / nf).sqrt() / SCALE)
+    }
+}
+
 enum MaskPass {
     Averaged,
-    Single,
+    Single { traced: bool },
     Split,
 }
 
@@ -480,8 +526,9 @@ impl Crossings {
     /// islands, and require both observed edges of each recovered crossing.
     /// These rows still need a separate witness scan in `live`.
     fn observed(&mut self, log: &Log, packet: Option<u32>, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
-        let (mut out, joined) = self.fit(mask, lines, MaskPass::Single);
-        if joined && packet.is_some_and(|i| log.points.packets.items(i as usize).iter().any(|g| g.kind == 14)) {
+        let traced = packet.is_some_and(|i| log.points.packets.items(i as usize).iter().any(|g| g.kind == 14));
+        let (mut out, joined) = self.fit(mask, lines, MaskPass::Single { traced });
+        if joined && traced {
             let (cores, _) = self.fit(mask, lines, MaskPass::Split);
             for row in cores.chunk_by(same_row) {
                 if out.iter().any(|p| row.iter().any(|q| p.covers(q))) { continue; }
@@ -501,24 +548,22 @@ impl Crossings {
         // Reuse the flood-fill marks so a strong core of an unrelated
         // island cannot become a new crossing on the second pass.
         const JOINED: u8 = 2;
+        const STRONG: u8 = 160;
+        const MIN_CELLS: usize = 84;
+        const ASPECT: f64 = 1.42;
+        const HALF_WIDTH: f64 = 5.6;
+        // At three cells per metre, at least eight of nine cells per
+        // square metre must be present to infer a nearly square crossing.
+        const DENSE: f64 = 8.;
         let split = matches!(pass, MaskPass::Split);
         let (eligible, threshold, support) = if split {
-            (JOINED, 160, 64)
+            (JOINED, STRONG, 64)
         } else {
             self.seen.fill(0);
             (0, 34, 34)
         };
         let mut joined = false;
-        struct Half {
-            n: f64,
-            x: f64,
-            z: f64,
-            xx: f64,
-            xz: f64,
-            zz: f64,
-            size: f64,
-        }
-        let mut halves: Vec<Half> = vec![];
+        let mut halves: Vec<(Moments, f64)> = vec![];
         let supported = |u: f64, v: f64| {
             let (i, j) = (js_round(u), js_round(v));
             i >= 0.0 && i < WIDTH as f64 && j >= 0.0 && j < HEIGHT as f64 && mask[j as usize * WIDTH + i as usize] >= support
@@ -528,19 +573,14 @@ impl Crossings {
                 continue;
             }
             let mut n = 1usize;
-            let (mut x, mut z, mut xx, mut xz, mut zz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            let mut island = Moments::default();
             self.seen[start] = 1;
             self.queue[0] = start as u32;
             let mut i = 0;
             while i < n {
                 let p = self.queue[i] as usize;
                 let (u, v) = (p % WIDTH, p / WIDTH);
-                let (uf, vf) = (u as f64, v as f64);
-                x += uf;
-                z += vf;
-                xx += uf * uf;
-                xz += uf * vf;
-                zz += vf * vf;
+                island.add(u, v);
                 for a in v.saturating_sub(1)..=(v + 1).min(HEIGHT - 1) {
                     for b in u.saturating_sub(1)..=(u + 1).min(WIDTH - 1) {
                         let j = a * WIDTH + b;
@@ -556,46 +596,55 @@ impl Crossings {
             // Two scans can share a faint halo across the approach to a
             // junction. Require a peak above the mask midpoint on the
             // island itself. A weaker scan can still confirm a strong one.
-            if n < 84 || (matches!(pass, MaskPass::Single) && !self.queue[..n].iter().any(|&p| mask[p as usize] > 128)) {
+            let single = matches!(pass, MaskPass::Single { .. });
+            if n < MIN_CELLS || (single && !self.queue[..n].iter().any(|&p| mask[p as usize] > 128)) {
                 continue;
             }
-            let mut nf = n as f64;
-            let fit = |nf: f64, x: f64, z: f64, xx: f64, xz: f64, zz: f64| {
-                let angle = (2.0 * (xz - (x * z) / nf)).atan2(xx - zz - (x * x - z * z) / nf) / 2.0;
-                let (c, s) = (angle.cos(), angle.sin());
-                let along = (xx - (x * x) / nf) * c * c + (zz - (z * z) / nf) * s * s + 2.0 * (xz - (x * z) / nf) * c * s;
-                let across = xx + zz - (x * x + z * z) / nf - along;
-                (c, s, ((12.0 * along) / nf).sqrt() / SCALE, ((12.0 * across) / nf).sqrt() / SCALE)
-            };
-            let (mut c, mut s, mut length, mut span) = fit(nf, x, z, xx, xz, zz);
+            let (mut c, mut s, mut length, mut span) = island.rectangle();
             // Combine nearly square halves across a refuge for orientation
             // only. Clip the actual bars against the original mask.
-            if span >= 2.5 && length <= 5.6 && length < span * 1.42 {
-                let pair = halves.iter().position(|h| {
-                    let d = (h.x / h.n - x / nf).hypot(h.z / h.n - z / nf) / SCALE;
-                    (h.size - span).abs() < 1.0 && d >= h.size.max(span) && d <= (span + h.size) / 2.0 + 3.0
+            if span >= 2.5 && length <= HALF_WIDTH && length < span * ASPECT {
+                let pair = halves.iter().position(|(half, size)| {
+                    let d = half.distance(&island) / SCALE;
+                    (size - span).abs() < 1.0 && d >= size.max(span) && d <= (span + size) / 2.0 + 3.0
                 });
                 let Some(i) = pair else {
-                    halves.push(Half { n: nf, x, z, xx, xz, zz, size: span });
+                    halves.push((island, span));
                     continue;
                 };
-                let h = halves.remove(i);
-                nf += h.n;
-                x += h.x;
-                z += h.z;
-                (c, s, length, span) = fit(nf, x, z, xx + h.xx, xz + h.xz, zz + h.zz);
+                island.join(halves.remove(i).0);
+                (c, s, length, span) = island.rectangle();
+            } else if matches!(pass, MaskPass::Single { traced: false }) && length > HALF_WIDTH && span <= 6.
+                && length < span * ASPECT && island.n >= length * span * DENSE
+            {
+                // Some raised crossings report no edge traces. A faint
+                // rim can make their masks almost square. Trust the core
+                // only if it is dense, elongated, covers half the island,
+                // and lies within two cells of its centre facing the same way.
+                // Keep the measured road width. Only shorten the bars.
+                let mut core = Moments::default();
+                for &p in &self.queue[..n] {
+                    let p = p as usize;
+                    if mask[p] >= STRONG { core.add(p % WIDTH, p / WIDTH); }
+                }
+                if core.n * 2. >= island.n && core.n >= MIN_CELLS as f64 && core.distance(&island) <= 2. {
+                    let (cc, ss, l, w) = core.rectangle();
+                    if l >= w * ASPECT && cc >= 0.9 && core.n >= l * w * DENSE && c * cc + s * ss >= 0.95 {
+                        (c, s, span) = (cc, ss, w);
+                    }
+                }
             }
-            if n > 1600 || span > 6.0 || length < span * 1.42 {
+            if n > 1600 || span > 6.0 || length < span * ASPECT {
                 if !split && length >= 5.0 {
                     for &p in &self.queue[..n] { self.seen[p as usize] = JOINED; }
                     joined = true;
                 }
                 continue;
             }
-            if !(span >= 1.8 && (5.0..=30.0).contains(&length) && nf >= length * span * 5.0) {
+            if !(span >= 1.8 && (5.0..=30.0).contains(&length) && island.n >= length * span * 5.0) {
                 continue;
             }
-            let (cx, cz) = (x / nf, z / nf);
+            let (cx, cz) = (island.x / island.n, island.z / island.n);
             // A projected stop line can fall inside a noisy mask. Keep its
             // recorded position and shorten just the intersecting stripes.
             let borders: Vec<&Line> = lines
@@ -1010,6 +1059,33 @@ mod tests {
         let row = crossings.observed(&log, None, &clear, &[]);
         assert_eq!(row, averaged);
         assert_eq!(confirmed(&row, &weak, Relative::default(), 0.2, false, |_| false), row);
+    }
+
+    #[test]
+    fn a_dense_transverse_core_resolves_a_broad_mask_without_narrowing_the_road() {
+        let log = Log::default();
+        let mut seen = Crossings::default();
+        let mut mask = vec![0; COUNT];
+        for v in 260..277 { mask[v * WIDTH + 117..v * WIDTH + 137].fill(80); }
+        let row = |u, v| {
+            let mut sample = mask.clone();
+            blob(&mut sample, u, v);
+            sample
+        };
+        // An undifferentiated square, a thin band and a longitudinal
+        // marking are all ambiguous even at high confidence.
+        for sample in [row(117..137, 260..277), row(118..136, 267..271), row(121..133, 260..277)] {
+            assert!(seen.observed(&log, None, &sample, &[]).is_empty());
+        }
+        let clear = row(118..136, 263..274);
+        assert!(seen.stripes(&clear, &[]).is_empty());
+        assert!(seen.fit(&clear, &[], MaskPass::Single { traced: true }).0.is_empty());
+        let bars = seen.observed(&log, None, &clear, &[]);
+        assert_eq!(bars.len(), 6);
+        assert!(bars.iter().all(|b| b.c > 0.99 && (2.5..3.6).contains(&b.span)));
+        assert_eq!(confirmed(&bars, &mask, Relative::default(), 0.2, false, |_| false), bars);
+        mask.fill(0);
+        assert!(confirmed(&bars, &mask, Relative::default(), 0.2, false, |_| false).is_empty());
     }
 
     #[test]
