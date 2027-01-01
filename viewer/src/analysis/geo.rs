@@ -70,7 +70,7 @@ const REACH: f64 = 200.0;
 /// Expected errors (metres at [`REACH`]) between which the map fades out.
 const LOST: [f64; 2] = [18.0, 30.0];
 /// Moving: headings are independent from this speed (m/s).
-pub(crate) const MOVING: f64 = 2.0;
+const MOVING: f64 = 2.0;
 /// Pair each GPS fix with the distance travelled in this many seconds.
 const SPEED_SPAN: f64 = 0.5;
 /// Some receivers report a filtered course this far behind the fix, seconds.
@@ -134,19 +134,11 @@ impl GeoFrame {
         self.sin.atan2(self.cos) + self.fix.sin.atan2(self.fix.cos)
     }
 
-    /// The displayed map during continuous driving, before the road snap.
-    /// GPS pairs ageing out of the fit can turn a whole street while the
-    /// wheels are stopped. Spend corrections in proportion to travel in
-    /// the *local* plane. Keep the current pose and quality in all cases.
-    pub(crate) fn leaving_stop(self, previous: Self, dt: f64, speed: f64) -> Self {
+    /// Spend GPS corrections in proportion to local travel when creeping
+    /// or catching up. A newly recovered fix can also shift a moving car's
+    /// map by many metres during one knot. Give it the same motion cap.
+    pub(crate) fn follow(self, previous: Self, dt: f64, speed: f64, catching_up: bool) -> Self {
         if self.presence.min(previous.presence) < 0.3 { return self; }
-        let travel = (self.car.0 - previous.car.0).hypot(self.car.1 - previous.car.1);
-        // A visible map can still have no reliable heading. In that
-        // case odometry alone carries it through the manoeuvre.
-        if travel == 0. || self.quality == 0. {
-            return Self { anchor: previous.anchor, cos: previous.cos, sin: previous.sin,
-                tx: previous.tx, ty: previous.ty, ..self };
-        }
         // Compare both fits at the same geographic point, under the
         // current car. Their tangent-plane origins can be far apart.
         let anchor = self.car();
@@ -154,10 +146,21 @@ impl GeoFrame {
         let (dx, dy) = (self.car.0 - x, self.car.1 - y);
         let angle0 = previous.sin.atan2(previous.cos);
         let turn = angle(self.sin.atan2(self.cos) - angle0);
+        let distance = dx.hypot(dy);
+        if !catching_up && speed >= MOVING && distance <= SCALE * dt / KNOT && turn.abs() <= HEADING_NOISE * dt / KNOT {
+            return self;
+        }
+        let travel = (self.car.0 - previous.car.0).hypot(self.car.1 - previous.car.1);
+        // A visible map can still have no reliable heading. In that
+        // case odometry alone carries it through the manoeuvre.
+        if travel == 0. || self.quality == 0. {
+            return Self { anchor: previous.anchor, cos: previous.cos, sin: previous.sin,
+                tx: previous.tx, ty: previous.ty, ..self };
+        }
         // How many metres of travel it would take to recover at parking
         // speed. After a GPS outage that can be several blocks. As we
         // accelerate, catch up faster until the last few metres of error.
-        let needed = (dx.hypot(dy) / 0.09).max(turn.abs() / 0.002);
+        let needed = (distance / 0.09).max(turn.abs() / 0.002);
         let catch_up = super::terrain::smoothstep(speed, MOVING, 6.)
             * super::terrain::smoothstep(needed, 20., 50.);
         // Cap queued motion even if it arrives in one packet.
@@ -294,6 +297,11 @@ struct Pair {
 }
 
 impl Pair {
+    fn residual(&self, c: f64, s: f64, t: (f64, f64)) -> f64 {
+        let (x, y) = self.a;
+        (c * x - s * y + t.0 - self.b.0).hypot(s * x + c * y + t.1 - self.b.1)
+    }
+
     /// A fix and its distance along one continuous local pose segment.
     /// Position, speed and antenna offset always belong to the fix time.
     fn local(poses: &[LocalPose], f: &Fix, a: (f64, f64), weight: f64) -> Option<(Self, f64)> {
@@ -402,7 +410,7 @@ fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
         let t = (b.0 - (c * a.0 - s * a.1), b.1 - (s * a.0 + c * a.1));
         let mut sq = 0.0;
         for (p, r) in pairs.iter().zip(robust.iter_mut()) {
-            let res = (c * p.a.0 - s * p.a.1 + t.0 - p.b.0).hypot(s * p.a.0 + c * p.a.1 + t.1 - p.b.1);
+            let res = p.residual(c, s, t);
             sq += p.weight * *r * res * res;
             *r = 1.0 / (1.0 + (res / SCALE).powi(2));
         }
@@ -426,6 +434,31 @@ fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
     result
 }
 
+/// After a GPS outage the old track can still outvote a sustained run of
+/// good fixes. If recent motion independently supports the shorter fit,
+/// limit the pull of the old translation to one position noise scale.
+fn recovery(pairs: &[Pair], long: &Fit, recent: &Fit) -> f64 {
+    use super::terrain::smoothstep;
+    let shift = (recent.t.0 - long.t.0).hypot(recent.t.1 - long.t.1);
+    if shift <= SCALE { return 0.; }
+    let (s, c) = recent.theta.sin_cos();
+    let (s, c) = (s / recent.scale, c / recent.scale);
+    // Newest first. After reweighting, a weight of 1/e marks one
+    // tracking time constant. A GPS jump cannot add local travel.
+    let mut moving = pairs.iter().take_while(|p| p.weight >= (-1_f64).exp()).filter(|p| p.moving);
+    let Some(first) = moving.next() else { return 0. };
+    let mut square = first.residual(c, s, recent.t).powi(2);
+    let (mut count, mut reach) = (1, 0_f64);
+    for p in moving {
+        reach = reach.max((p.b.0 - first.b.0).hypot(p.b.1 - first.b.1));
+        square += p.residual(c, s, recent.t).powi(2);
+        count += 1;
+    }
+    if count < 4 { return 0.; }
+    let noise = (square / f64::from(count)).sqrt();
+    (1. - SCALE / shift) * smoothstep(reach, LEVER, 2. * LEVER) * (1. - smoothstep(noise, 0.5 * SCALE, SCALE))
+}
+
 /// Estimate distance over a long baseline. Refit at that scale with
 /// recent evidence so a bend or heading drift does not drag the map.
 /// At low speed the short baseline cannot reliably determine rotation.
@@ -440,8 +473,8 @@ fn track(pairs: &mut [Pair]) -> Option<Fit> {
     // reliable as a long drive. Keep the long fit until the positions
     // themselves carry more leverage than a heading. Measure that in
     // local odometry so a GPS jump cannot manufacture a baseline.
-    let k = super::terrain::smoothstep(recent.quality, 0.5, 0.9)
-        * super::terrain::smoothstep(recent.baseline, LEVER, PRIOR_METRES);
+    let spread = super::terrain::smoothstep(recent.baseline, LEVER, PRIOR_METRES);
+    let k = super::terrain::smoothstep(recent.quality, 0.5, 0.9) * spread.max(recovery(pairs, &long, &recent));
     let mix = |a: f64, b: f64| a + k * (b - a);
     Some(Fit {
         theta: long.theta + k * angle(recent.theta - long.theta),

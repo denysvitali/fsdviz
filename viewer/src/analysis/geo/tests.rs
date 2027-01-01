@@ -183,6 +183,40 @@ fn a_short_burst_of_biased_headings_cannot_turn_a_slow_street() {
 }
 
 #[test]
+fn sustained_motion_can_outvote_an_old_position_offset() {
+    let mut pairs: Vec<_> = (0..600).map(|i| {
+        let age = f64::from(i) / 10.;
+        let x = -6. * age;
+        Pair {
+            a: (x - if age > 8. { 20. } else { 0. }, 0.), b: (x, 0.),
+            heading: Some([0.; 2]), moving: true, weight: (-age / TAU).exp(),
+        }
+    }).collect();
+    let long = fit(&pairs, None).unwrap();
+    assert!(long.t.0 > 10.);
+    let now = track(&mut pairs).unwrap();
+    assert!(now.t.0.abs() < 5., "{now:?}");
+    assert_eq!(now.scale, long.scale);
+}
+
+#[test]
+fn a_gps_jump_cannot_supply_its_own_motion_or_confirmation() {
+    let mut pairs: Vec<_> = (0..21).map(|i| {
+        let x = -f64::from(i);
+        Pair { a: (x, 0.), b: (x, 0.), heading: Some([0.; 2]), moving: true, weight: 1. }
+    }).collect();
+    let recent = fit(&pairs, Some(1.)).unwrap();
+    let old = Fit { t: (12., 0.), ..recent };
+    let vote = |p: &[Pair]| recovery(p, &old, &recent);
+    assert!((vote(&pairs) - 2. / 3.).abs() < 1e-6);
+    assert_eq!(vote(&[pairs[0], pairs[10], pairs[20]]), 0.);
+    pairs[0].a.0 += 25.;
+    assert_eq!(vote(&pairs), 0.);
+    for p in &mut pairs { p.a.0 = 0.; p.b.0 = 0.; }
+    assert_eq!(vote(&pairs), 0.);
+}
+
+#[test]
 fn recent_motion_tracks_accumulating_heading_error() {
     let mut pairs = vec![];
     // Straight GPS track, local heading drifts by 0.05° per second.
@@ -241,7 +275,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     let mut fit = GeoFrame { anchor, sin, cos, tx: x + 1., ty: y - 0.2, quality: 0.6, ..first };
     let mut shown = first;
     for _ in 0..300 {
-        shown = fit.leaving_stop(shown, 1. / 60., 0.);
+        shown = fit.follow(shown, 1. / 60., 0., true);
         assert_eq!(shown.to_scene(mark.0, mark.1), first.to_scene(mark.0, mark.1));
         assert_eq!(shown.quality, 0.6);
     }
@@ -250,7 +284,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     let mut creep = GeoFrame { quality: 0., ..fit };
     for i in 1..=100 {
         creep.car.0 = first.car.0 + f64::from(i) * 0.01;
-        let held = creep.leaving_stop(shown, 1. / 60., 0.6);
+        let held = creep.follow(shown, 1. / 60., 0.6, true);
         assert_eq!(held.car, creep.car);
         assert_eq!(held.plane(mark.0, mark.1), first.plane(mark.0, mark.1));
         assert_eq!(held.map_rotation(), first.map_rotation());
@@ -260,7 +294,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     for i in 1..=300 {
         let travel: f64 = if i <= 60 { 0.02 } else { 0.12 };
         fit.car.0 += travel;
-        let next = fit.leaving_stop(shown, 1. / 60., travel * 60.);
+        let next = fit.follow(shown, 1. / 60., travel * 60., true);
         let budget = travel.min(0.1) * f64::from(fit.quality);
         // Compare at the same point under the current GPS fix. The
         // displayed car position also changes as the map turns.
@@ -272,7 +306,7 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
         shown = next;
     }
     assert_eq!(shown, fit);
-    assert_eq!(first.leaving_stop(GeoFrame { presence: 0., ..fit }, 0.1, 0.), first);
+    assert_eq!(first.follow(GeoFrame { presence: 0., ..fit }, 0.1, 0., true), first);
 }
 
 #[test]
@@ -284,7 +318,7 @@ fn a_large_gps_recovery_catches_up_once_clear_of_parking_speed() {
     for i in 0..140 {
         let speed = if i < 10 { 1. } else { 10. };
         fit.car.0 += speed * 0.1;
-        let next = fit.leaving_stop(shown, 0.1, speed);
+        let next = fit.follow(shown, 0.1, speed, true);
         let (lat, lon) = fit.car();
         let (x, y) = shown.plane(lat, lon);
         let (u, v) = next.plane(lat, lon);
@@ -293,6 +327,22 @@ fn a_large_gps_recovery_catches_up_once_clear_of_parking_speed() {
         shown = next;
     }
     assert_eq!(shown, fit);
+}
+
+#[test]
+fn a_large_new_correction_is_paced_even_at_road_speed() {
+    let (poses, route) = drive(30., 0.);
+    let first = frame(&mut Registration::default(), &poses, &route, 29.).unwrap();
+    let mut fit = GeoFrame { quality: 1., ..first };
+    fit.car.0 += 1.;
+    // An ordinary refinement while driving still passes straight through.
+    let small = fit.moved(0., 0.1);
+    assert_eq!(small.follow(first, 0.1, 10., false), small);
+    let large = fit.moved(0., 10.);
+    let next = large.follow(first, 0.1, 10., false);
+    let (x, y, _) = next.relative(&fit);
+    assert!((0.16..=0.162_001).contains(&x.hypot(y)));
+    assert_ne!(next, large);
 }
 
 #[test]

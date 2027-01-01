@@ -103,7 +103,7 @@ pub struct Scenery {
     loading: (DriveSource, u32),
     solutions: u64,
     last: Option<((f64, u64, u64), Option<GeoFrame>)>,
-    leaving_stop: bool,
+    catching_up: bool,
     /// How far GPS is off by the road we must be on, metres east and north,
     /// and how much of that is in [`Self::geo`].
     astray: [glam::Vec2; 2],
@@ -161,7 +161,7 @@ impl Scenery {
             loading: Default::default(),
             solutions: 0,
             last: None,
-            leaving_stop: false,
+            catching_up: false,
             astray: Default::default(),
             snap: snap::Snap::default(),
             street: None,
@@ -269,7 +269,7 @@ impl Scenery {
                 let frame = raw.map(|current| self.steady(poses, pose, time, current));
                 let passed = self.last.map_or(f64::INFINITY, |((then, ..), _)| time - then);
                 self.astray[1] = if (0. ..0.5).contains(&passed) { self.astray[1] + (self.astray[0] - self.astray[1]).clamp_length_max(FOLLOWS * passed as f32) } else { self.astray[0] };
-                self.leaving_stop = frame != raw;
+                self.catching_up = frame != raw;
                 self.last = Some((key, frame));
                 if let Some(p) = pose.filter(|p| p.heading.is_finite()) {
                     self.snap.advance(p.heading, p.meters);
@@ -283,8 +283,9 @@ impl Scenery {
     }
 
     /// Use local odometry to bound GPS drift while stopped or creeping.
-    /// Judge speed over several packets as positions often repeat. Once
-    /// behind, keep the cap through departure until the fits agree.
+    /// Estimate speed over several packets as positions often repeat.
+    /// A large correction can also start at speed. Keep the cap until
+    /// the displayed map catches up.
     fn steady(&self, poses: Poses<'_>, pose: Option<&PoseSample>, time: f64, current: GeoFrame) -> GeoFrame {
         let (Some(((t, ..), Some(before))), Poses::Local(local), Some(p)) = (self.last, poses, pose) else { return current };
         if self.solved() || p.gap || time <= t || time - t > 0.25 { return current; }
@@ -292,8 +293,7 @@ impl Scenery {
         if then == 0 { return current; }
         let q = &local[then - 1];
         let speed = (p.meters - q.meters) / (p.time - q.time);
-        if !self.leaving_stop && speed >= crate::analysis::geo::MOVING { return current; }
-        current.leaving_stop(before, time - t, speed)
+        current.follow(before, time - t, speed, self.catching_up)
     }
 
     /// Moves the map to where we are on it, gently or at once. True when that
