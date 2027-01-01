@@ -3,7 +3,7 @@
 use super::crowns::Canopy;
 use super::plant::{plant, spot, street_tree, Fate, Photo, Piece, PieceKind, Plant, Root, Site, CELLS, CHUNK_ZOOM};
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::open_road::{agreed, OpenRoad, TRUSTED};
+use crate::analysis::open_road::{OpenRoad, TRUSTED};
 use crate::analysis::pose::PoseSample;
 use crate::analysis::route::local_position;
 use crate::log::Log;
@@ -44,6 +44,9 @@ const TRUNK: f32 = 0.3;
 const TWICE: f32 = 3.5;
 /// Seconds to grow in or go.
 const EASE: f64 = 0.7;
+/// Sample a wider margin of clear ground just outside the trusted range.
+/// At 10 m/s this gives the fade another half second.
+const APPROACH: f32 = TRUSTED + 5.;
 
 struct Chunk {
     id: TileId,
@@ -257,7 +260,10 @@ impl Grove {
         self.share = (self.share + 1) % SHARES;
         if std::mem::take(&mut self.recount) || jumped {
             self.open.restart();
-            self.chunks.iter_mut().flat_map(Chunk::roots).for_each(|r| if jumped { *r = Root::default() } else { r.votes = 0 });
+            for root in self.chunks.iter_mut().flat_map(Chunk::roots) {
+                if jumped { *root = Root::default(); }
+                else { root.votes = 0; root.preview = 0; }
+            }
         }
         let rows = look.streets.map(|s| (s, s.placement(geo)));
         let models = Models::of(&self.chunks, geo);
@@ -275,17 +281,26 @@ impl Grove {
         if look.laid.is_none() {
             let (chunks, pull_in) = (&mut self.chunks, self.pull_in);
             self.open.each(look.log, look.time, |scan| {
-                let vote = |root: &mut Root, p: Vec2, gap: f32| {
-                    if root.fate != Fate::Stands || p.length() > TRUSTED { return; }
-                    let (e, n) = to_world(look.pose, p.x.into(), p.y.into());
-                    let open = over_parking(pull_in, p, gap).then_some(true).or_else(|| scan.at([e, n]));
-                    if open.is_some_and(|open| agreed(&mut root.votes, open)) { root.fate = Fate::Cleared; }
+                let vote = |root: &mut Root, p: Vec2, gap: f32, plant: bool| {
+                    if root.fate != Fate::Stands { return; }
+                    let distance = p.length();
+                    let near = distance <= TRUSTED;
+                    let ahead = plant && p.y < LENGTH[0] && distance <= APPROACH;
+                    if !near && !ahead { root.preview = 0; return; }
+                    if near && over_parking(pull_in, p, gap) {
+                        root.observe(Some(true), false);
+                        return;
+                    }
+                    let point = to_world(look.pose, p.x.into(), p.y.into()).into();
+                    if let Some(open) = scan.at(point) {
+                        root.observe(near.then_some(open), ahead && open && scan.interior(point));
+                    }
                 };
                 for c in chunks.iter_mut() {
                     let model = models.at(c.id);
-                    if place(&model, c.middle()).length() > TRUSTED + c.id.width_m() as f32 { continue; }
-                    for p in &mut c.plants { let gap = gap(p); vote(&mut p.root, place(&model, p.at), gap); }
-                    for p in &mut c.pieces { vote(&mut p.root, place(&model, (p.a + p.b) * 0.5), 0.3); }
+                    if place(&model, c.middle()).length() > APPROACH + c.id.width_m() as f32 { continue; }
+                    for p in &mut c.plants { let gap = gap(p); vote(&mut p.root, place(&model, p.at), gap, true); }
+                    for p in &mut c.pieces { vote(&mut p.root, place(&model, (p.a + p.b) * 0.5), 0.3, false); }
                 }
             });
         }
@@ -319,7 +334,10 @@ impl Grove {
             }
             // A new chunk is far away, where nothing has grown yet.
             let step = if first { 1. } else { step };
-            for root in c.roots() { root.grow(step); }
+            for root in c.roots() {
+                if look.laid.is_some() { root.preview = 0; }
+                root.grow(step);
+            }
         }
         self.measure(&models, look, jumped, past, |p| covered(p, TRUNK));
         for (_, p) in &mut self.measured { p.root.grow(step); }
@@ -617,6 +635,55 @@ mod tests {
     }
 
     #[test]
+    fn distant_scans_can_only_prepare_a_reversible_fade() {
+        let mut trunk = Root { shown: 1., ..Root::default() };
+        for _ in 0..20 {
+            trunk.observe(None, true);
+            trunk.grow(1.);
+        }
+        assert_eq!((trunk.votes, trunk.shown), (0, 1.));
+        for _ in 0..4 { trunk.observe(Some(true), true); }
+        trunk.grow(1.);
+        assert_eq!((trunk.fate, trunk.votes, trunk.shown), (Fate::Stands, 4, 0.));
+        trunk.observe(Some(true), false);
+        trunk.grow(0.25);
+        assert_eq!(trunk.shown, 0.);
+        trunk.observe(Some(false), false);
+        trunk.grow(0.25);
+        assert_eq!(trunk.shown, 0.25);
+    }
+
+    #[test]
+    fn a_trunk_on_wide_open_ground_starts_fading_before_the_last_vote() {
+        let mut trunk = Root { shown: 1., ..Root::default() };
+        let mut edge = trunk;
+        for i in 1..=8 {
+            trunk.observe(Some(true), true);
+            edge.observe(Some(true), false);
+            if i == 5 {
+                let mut doubt = trunk;
+                doubt.grow(0.2);
+                assert!(doubt.shown < 1.);
+                doubt.observe(Some(false), false);
+                doubt.grow(0.2);
+                assert_eq!((doubt.fate, doubt.shown), (Fate::Stands, 1.));
+            }
+            for _ in 0..4 {
+                trunk.grow(0.05 / EASE as f32);
+                edge.grow(0.05 / EASE as f32);
+            }
+            if i < 8 {
+                assert_eq!((trunk.fate, edge.fate), (Fate::Stands, Fate::Stands));
+                assert!(trunk.shown > 0.);
+                assert_eq!(edge.shown, 1.);
+            }
+        }
+        assert_eq!((trunk.fate, edge.fate), (Fate::Cleared, Fate::Cleared));
+        assert_eq!(trunk.shown, 0.);
+        assert!(edge.shown > 0.);
+    }
+
+    #[test]
     fn replanting_keeps_what_stays_and_eases_the_rest() {
         let plan = wood();
         let mut plants = plant(CHUNK, &Site { plan: &plan, details: &[], canopy: None }, &Photo::default()).0;
@@ -629,7 +696,7 @@ mod tests {
         renew(&plants, &mut next, same, |p| &mut p.root);
         assert_eq!(next.len(), plants.len() + 1);
         assert_eq!((next[0].root.fate, next[1].root.shown, next[plants.len() - 1].root.shown), (Fate::Cleared, 1., 0.));
-        assert_eq!(next.last().unwrap().root, Root { fate: Fate::Dropped, votes: 0, shown: 1. });
+        assert_eq!(next.last().unwrap().root, Root { fate: Fate::Dropped, shown: 1., ..Root::default() });
         // It comes back with the next map, and a cleared one doesn't.
         let mut again = plants.clone();
         renew(&next, &mut again, same, |p| &mut p.root);

@@ -4,6 +4,7 @@
 use super::crowns::Canopy;
 use super::needles::{self, grows, stand};
 use crate::analysis::geometry::foot;
+use crate::analysis::open_road::{agreed, ENOUGH};
 use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::{winds, Plan};
 use crate::scenery::details::{Class, Details, Fence};
@@ -65,21 +66,41 @@ pub struct Plant {
     pub root: Root,
 }
 
-/// What became of something planted (grove.rs). It never comes back from
-/// the road, and never changes at once.
+/// What became of something planted (grove.rs). Once cleared it never
+/// comes back. While the scans are still voting it can recover.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Root {
     pub fate: Fate,
     /// Scans that saw open road here, less those that did not.
     pub votes: u8,
+    /// Run of scans with clear ground well beyond the trunk, held while
+    /// a narrower view still agrees the trunk itself is on open ground.
+    pub(super) preview: u8,
     /// Drawn now, 0..1, on the way to its fate.
     pub shown: f32,
 }
 
 impl Root {
+    // A wide patch can start the fade while the usual votes arrive.
+    // Distant scans alone never change the tree. A narrower view on the
+    // approach holds an ongoing fade until a scan contradicts it.
+    pub(super) fn observe(&mut self, near: Option<bool>, interior: bool) {
+        if near.is_some_and(|open| agreed(&mut self.votes, open)) {
+            self.fate = Fate::Cleared;
+        }
+        if interior {
+            let cap = if near.is_some() { ENOUGH } else { ENOUGH / 2 };
+            self.preview = (self.preview + 1).min(cap);
+        } else if near != Some(true) || self.preview <= ENOUGH / 2 {
+            self.preview = 0;
+        }
+    }
+
     pub fn grow(&mut self, step: f32) {
-        let to = if self.fate == Fate::Stands { step } else { -step };
-        self.shown = (self.shown + to).clamp(0., 1.);
+        let to = if self.fate == Fate::Stands {
+            (f32::from(ENOUGH - self.preview) / f32::from(ENOUGH / 2)).min(1.)
+        } else { 0. };
+        self.shown += (to - self.shown).clamp(-step, step);
     }
 }
 

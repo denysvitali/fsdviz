@@ -52,19 +52,34 @@ impl OpenRoad {
         }
     }
 
-    /// Whether a point of the pose plane has open road all around it in
-    /// the current scan. None where that didn't look.
-    pub fn at(&self, [east, north]: [f64; 2]) -> Option<bool> {
+    fn around(&self, [east, north]: [f64; 2]) -> impl Fn(f64, f64) -> Option<bool> + '_ {
         let (e, n) = (east - self.pose.east, north - self.pose.north);
         let (s, c) = self.pose.heading.sin_cos();
         let (x, z) = (e * s - n * c, -e * c - n * s);
-        let open = |dx: f64, dz: f64| {
+        move |dx: f64, dz: f64| {
             let (u, v) = ((COL + SCALE * (x + dx)).round(), (ROW + SCALE * (z + dz)).round());
             let inside = (0. ..WIDTH as f64).contains(&u) && (0. ..HEIGHT as f64).contains(&v);
             inside.then(|| self.area[v as usize * WIDTH + u as usize] < DRIVABLE)
-        };
+        }
+    }
+
+    /// Whether a point of the pose plane has open road all around it in
+    /// the current scan. None where that didn't look.
+    pub fn at(&self, position: [f64; 2]) -> Option<bool> {
+        let open = self.around(position);
         [(0., 0.), (-ROOM, 0.), (ROOM, 0.), (0., -ROOM), (0., ROOM)].iter()
             .try_fold(true, |all, &(dx, dz)| Some(all && open(dx, dz)?))
+    }
+
+    /// Extra evidence for a trunk already on open ground. Require a full
+    /// lane of clearance around it, checking inside the rim as well.
+    pub(crate) fn interior(&self, position: [f64; 2]) -> bool {
+        let open = self.around(position);
+        const D: f64 = 3. * std::f64::consts::FRAC_1_SQRT_2;
+        [-1., 1.].into_iter().all(|s| {
+            [(1.5, 0.), (0., 1.5), (3., 0.), (0., 3.), (D, D), (D, -D)]
+                .into_iter().all(|(x, z)| open(s * x, s * z) == Some(true))
+        })
     }
 }
 
@@ -97,6 +112,17 @@ pub mod tests {
             push_raster(&mut log, i as f64 * 0.2, &area, Some(&area));
         }
         log
+    }
+
+    #[test]
+    fn the_edge_of_the_road_is_open_but_not_well_inside_it() {
+        let log = scans(2., |right, _| right.abs() < 4.);
+        let mut open = OpenRoad::default();
+        open.each(&log, 2., |_| {});
+        assert_eq!(open.at([25., 2.]), Some(true));
+        assert!(open.interior([25., 0.]));
+        assert!(!open.interior([25., 2.]));
+        assert!(!open.interior([900., 0.]));
     }
 
     #[test]
