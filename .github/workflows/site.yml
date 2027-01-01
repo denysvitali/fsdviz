@@ -132,6 +132,7 @@ jobs:
           - api: WebGPU
           - api: WebGL2
             flags: --auto
+    name: browser (${{ matrix.api }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

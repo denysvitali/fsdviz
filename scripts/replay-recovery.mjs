@@ -18,8 +18,7 @@ async function checkPicture() {
   // One flat colour compresses to almost nothing.
   const picture = (await scene.screenshot()).length;
   check();
-  console.log(`The picture takes ${picture} bytes`);
-  if (picture < 25_000) throw Error(`The scene stayed blank (${picture} bytes)`);
+  if (picture < 100_000) throw Error(`The scene stayed blank (${picture} bytes)`);
 }
 
 try {

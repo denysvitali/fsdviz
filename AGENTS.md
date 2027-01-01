@@ -25,7 +25,7 @@ Run `mise exec -- pnpm run check:private` on sources. It skips ignored files. Ex
 
 ## Setup and checks
 
-Always run tests in CI, not locally. Check the GitHub Actions results after pushing. Site selects checks by changed paths. Manual Site runs and release tags run the full suite.
+Always run tests in CI, not locally. Check the GitHub Actions results after pushing. Site selects checks by changed paths. Nightly and manual Site runs and release tags run the full suite.
 
 - On a fresh checkout run `mise install` and `mise exec -- pnpm install --frozen-lockfile --ignore-scripts`.
 - From the repo root run `mise exec -- pnpm run wasm` before `mise exec -- pnpm run dev`. Rebuild wasm after Rust changes.
