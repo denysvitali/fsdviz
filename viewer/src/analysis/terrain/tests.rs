@@ -72,7 +72,9 @@ fn live_blends_registered_scans_after_publication_and_expires() {
     tl.scans[1].gap = true;
     let pair = tl.live_brackets(&log, 0.55, pose.as_ref()).unwrap();
     assert_eq!(pair.a, pair.b);
-    assert!(tl.live_brackets(&log, 0.8, pose.as_ref()).is_none());
+    // Taken at 0.2 s, received at 0.36 s. The next one can be late.
+    assert_eq!(tl.live_brackets(&log, 0.85, pose.as_ref()).unwrap().b.first, 1);
+    assert!(tl.live_brackets(&log, 0.87, pose.as_ref()).is_none());
 }
 
 #[test]

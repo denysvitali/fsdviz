@@ -36,6 +36,8 @@ pub const SCALE: f64 = 3.0;
 /// Only compensate when a local pose is available. Never delay traffic.
 pub const LAG: f64 = 0.16;
 pub(crate) const SCAN_CLOSE: f64 = 0.1;
+/// Without another scan for this long, the road no longer shows the last one.
+const FRESH: f64 = 0.5;
 
 /// JavaScript `Math.round` (halves round up).
 pub fn js_round(x: f64) -> f64 {
@@ -333,14 +335,15 @@ impl Timeline {
     /// time without poses). `pose` defaults to [`Self::pose_at`].
     pub fn brackets(&self, log: &Log, time: f64, pose: Option<&PoseSample>) -> Option<Brackets> {
         let poses = poses_at(&log.poses, &log.route, if self.closed { time } else { f64::INFINITY });
-        with_poses!(poses, route => self.brackets_on(route, time, pose))
+        let latest = self.keys[route_index(&self.keys, time)?];
+        // A scan is a quarter of a second old when it first shows live. Count
+        // from its receipt like any stream, or a late successor blanks the road.
+        let since = if self.closed { log.raster.time(self.scans[latest.last as usize].raster as usize) } else { latest.end };
+        if time - since >= FRESH { return None; }
+        with_poses!(poses, route => self.brackets_on(route, latest, time, pose))
     }
 
-    fn brackets_on<P: Pose>(&self, route: &[P], time: f64, pose: Option<&PoseSample>) -> Option<Brackets> {
-        let latest = self.keys[route_index(&self.keys, time)?];
-        if time - latest.end >= 0.5 {
-            return None;
-        }
+    fn brackets_on<P: Pose>(&self, route: &[P], latest: Key, time: f64, pose: Option<&PoseSample>) -> Option<Brackets> {
         if self.scan(&latest).pose.is_some()
             && time > latest.end
             && crosses_pose_gap(route, route_index(route, latest.end), route_index(route, time))
