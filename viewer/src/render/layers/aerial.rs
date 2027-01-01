@@ -353,6 +353,22 @@ fn recent_traffic(log: &Log, time: f64, mut half: [f64; 2]) -> [f64; 2] {
     half
 }
 
+/// Metres from the car's line to the left, were the `middle` of its lane
+/// straight: how far `p` is off it, and it off the car.
+fn beside(middle: &[crate::log::LanePoint], p: &crate::log::LanePoint) -> Option<f64> {
+    let at = |p: &crate::log::LanePoint| glam::Vec2::new(p.x, p.y);
+    let start = middle.iter().min_by(|a, b| a.x.abs().total_cmp(&b.x.abs())).filter(|m| m.x.abs() <= 8.)?;
+    let (p, mut best) = (at(p), (f32::INFINITY, 0.));
+    for w in middle.windows(2) {
+        let (a, b) = (at(&w[0]), at(&w[1]));
+        // Past either end the line goes straight on.
+        let off = p - crate::analysis::geometry::foot(p, a, b);
+        let d = off.length_squared();
+        if d < best.0 { best = (d, (b - a).normalize_or_zero().perp_dot(p - a)); }
+    }
+    best.0.is_finite().then(|| f64::from(best.1 + start.y))
+}
+
 /// Perceived road half-widths (left, right) from the lane edges within
 /// [`HALF_REACH`] of the car over the last two seconds, at least the driven lane;
 /// None without lanes at parking speed.
@@ -360,11 +376,16 @@ pub(super) fn half_widths(log: &Log, time: f64) -> Option<[f64; 2]> {
     let mut half: Option<[f64; 2]> = None;
     for t in [time, time - 1.0, time - 2.0] {
         let Some(i) = log.lanes.packets.sample(t) else { continue };
-        for lane in log.lanes.packets.items(i) {
+        let lanes = log.lanes.packets.items(i);
+        // Through a bend the far end of a lane lies metres to the side. Only
+        // what it is off our own lane there widens the road.
+        let middle = lanes.iter().find(|l| l.ego).map_or(&[][..], |l| log.lanes.lines(l)[0]);
+        for lane in lanes {
             for p in log.lanes.lines(lane)[1..].iter().flat_map(|l| l.iter()).filter(|p| p.x.abs() <= HALF_REACH) {
                 let h = half.get_or_insert([DRIVEN_HALF_WIDTH; 2]);
-                h[0] = h[0].max(f64::from(p.y));
-                h[1] = h[1].max(f64::from(-p.y));
+                let y = beside(middle, p).unwrap_or(f64::from(p.y));
+                h[0] = h[0].max(y);
+                h[1] = h[1].max(-y);
             }
         }
     }

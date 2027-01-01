@@ -449,3 +449,31 @@ fn credit_spells_every_letter() {
     assert!(width > 20.0 && width < 40.0, "{width}");
     assert!(tris.iter().all(|p| p[1] >= -1.0 && p[1] <= 11.0));
 }
+
+#[test]
+fn a_bend_does_not_widen_the_road_along_it() {
+    use crate::log::{Lane, LanePoint};
+    // Two lanes of 3.4 m about a curve of 50 m radius to the right. The car
+    // is 0.3 m left of the middle of its own.
+    let radius = 50f32;
+    let widths = |bend: f32| {
+        let mut log = Log::default();
+        let line = |off: f32| (0..=12).map(move |i| {
+            let (s, c) = (i as f32 * 5. / radius).sin_cos();
+            let r = radius + off;
+            if bend > 0. { LanePoint { x: r * s, y: r * c - radius - 0.3, dx: c, dy: -s } } else { LanePoint { x: i as f32 * 5., y: off - 0.3, dx: 1., dy: 0. } }
+        });
+        for (ego, middle) in [(true, 0.), (false, 3.4)] {
+            let start = log.lanes.points.len() as u32;
+            for off in [0., 1.7, -1.7] {
+                for p in line(middle + off) { log.lanes.points.push(p); }
+            }
+            log.lanes.packets.stage(Lane { ego, styles: [0; 2], start, len: [13; 3] }).unwrap();
+        }
+        log.lanes.packets.commit(0., ());
+        half_widths(&log, 0.).unwrap()
+    };
+    let (straight, bend) = (widths(0.), widths(1.));
+    assert!((straight[0] - 4.8).abs() < 0.01 && straight[1] == DRIVEN_HALF_WIDTH, "{straight:?}");
+    for side in 0..2 { assert!((straight[side] - bend[side]).abs() < 0.1, "{straight:?} {bend:?}"); }
+}
