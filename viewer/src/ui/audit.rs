@@ -11,6 +11,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SECOND: i64 = 1_000_000_000;
 const LENGTH: i64 = 5 * SECOND;
 const STEP: i64 = SECOND / 10;
+/// Kerbs ease over from scan to scan within a fifth of a second. Only steps
+/// as fine as a display's tell a jump from that.
+const FINE: i64 = 6;
 
 // Uniform start within each equal-duration stratum, including the last
 // valid nanosecond. Adding another drive doesn't change existing samples.
@@ -114,10 +117,15 @@ pub fn measure(mut file: File, count: usize, seed: &str) -> Result<Value> {
         let warmup = (start / STEP).min(10);
         for i in -warmup..50 {
             let t = start + i * STEP;
-            replay.advance(origin + t)?;
-            if replay.live.take_rollover() { geo.reset_history(); }
-            let drive = &replay.live.drive;
-            let log = drive.log();
+            for back in (0..if i > 0 { FINE } else { 1 }).rev() {
+                let now = origin + t - back * STEP / FINE;
+                replay.advance(now)?;
+                if replay.live.take_rollover() { geo.reset_history(); }
+                let drive = &replay.live.drive;
+                let log = drive.log();
+                if i >= 0 && seconds(now - replay.previous) <= 0.5 { curbs.push(&log, log.duration, &mut drive.roadside.borrow_mut()); }
+            }
+            let log = replay.live.drive.log();
             let age = seconds(origin + t - replay.previous);
             let mut frame = if age <= 0.5 {
                 json!(geo.frame(&log, log.duration))
@@ -128,7 +136,6 @@ pub fn measure(mut file: File, count: usize, seed: &str) -> Result<Value> {
             frame["t"] = json!(seconds(t));
             frame["age"] = json!(age);
             frames.push(frame);
-            if age <= 0.5 { curbs.push(&log, log.duration, &mut drive.roadside.borrow_mut()); }
         }
         windows.push(json!({"start":seconds(start), "frames":frames, "curbs":curbs.finish()}));
     }

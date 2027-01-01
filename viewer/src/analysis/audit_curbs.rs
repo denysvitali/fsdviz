@@ -219,6 +219,27 @@ mod tests {
     }
 
     #[test]
+    fn an_eased_move_is_no_jump_but_a_snap_is() {
+        let car = PoseSample { heading: std::f64::consts::FRAC_PI_2, ..PoseSample::default() };
+        let play = |hz: f64, ease: f64| {
+            let mut c = Curbs::default();
+            for i in 0..=(hz * 0.5) as i32 {
+                let t = f64::from(i) / hz;
+                let w = ((t - 0.1) / ease).clamp(0., 1.) as f32;
+                c.frame(t, car, [Some((edge(4., 0.), 1. - w)), Some((edge(5.5, 0.), w))]);
+            }
+            (c.jumps.len(), c.peak)
+        };
+        // A metre and a half over one scan interval, as the audit steps and
+        // as it once did.
+        let (jumps, peak) = play(60., EASE);
+        assert!(jumps == 0 && peak < 0.2, "{jumps} {peak}");
+        assert!(play(10., EASE).0 > 0);
+        // Without the ease it is one, at any rate.
+        assert_eq!(play(60., 1e-6), (1, 1.5));
+    }
+
+    #[test]
     fn gradual_reversal_jump_then_gap() {
         let car = PoseSample { heading: std::f64::consts::FRAC_PI_2, ..PoseSample::default() };
         let mut c = Curbs::default();
