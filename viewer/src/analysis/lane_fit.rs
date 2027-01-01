@@ -678,7 +678,9 @@ fn parting(curves: &[Curve], i: usize, head: bool) -> Option<Vec<Node>> {
     let rest = if on { main.len() - 1 - k } else { k };
     // Starts out with the slope it has and ends along the other line.
     let steps = over((2.0 * gap.abs() / slope).clamp(3.0, WELD)).min(rest);
-    if steps < over(3.0) { return None; }
+    // A short parallel fragment can converge by chance. Never invent
+    // more of the branch than we saw (n nodes span n - 1 steps).
+    if steps < over(3.0) || steps >= n { return None; }
     Some((1..=steps).map(|s| {
         let q = &main[if on { k + s } else { k - s }];
         let left = gap * (1.0 - s as f64 / steps as f64).powi(2);

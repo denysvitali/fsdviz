@@ -117,8 +117,13 @@ fn a_branch_starts_on_the_line_it_parts_from() {
         assert!(nearest < 0.02 && curves[1].len() > branch.len() + 4, "{nearest}");
         assert!(turn(&curves[1]) < 0.05, "{}", turn(&curves[1]));
     }
-    // A double line and one that crosses stay as they are.
-    for other in [line(&|_| 1.2, 20, 45), line(&|m| 1.8 - 0.4 * (m - 20.), 20, 45)] {
+    // A double line, a crossing and a short trace whose proposed join
+    // would be longer than the entire trace stay as they are.
+    for other in [
+        line(&|_| 1.2, 20, 45),
+        line(&|m| 1.8 - 0.4 * (m - 20.), 20, 45),
+        line(&|m| 2.5 + 0.065 * (m - 20.), 20, 28),
+    ] {
         let mut curves = vec![main.clone(), other.clone()];
         weld(&mut curves);
         assert!(curves[1] == other);
