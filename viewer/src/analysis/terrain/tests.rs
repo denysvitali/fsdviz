@@ -312,3 +312,25 @@ fn prefetches_the_same_bytes_and_isolates_a_late_result_from_the_tail() {
     assert!(!cached.has(ScanChannel::Pixels, &replacement));
     assert!(average(&mut cached, ScanChannel::Pixels, &log, &tl, &replacement)[100] > pixels[100]);
 }
+
+#[test]
+fn paint_waits_for_its_scan_without_borrowing_an_adjacent_frame() {
+    let mut log = Log::default();
+    for t in [0., 0.2, 0.29, 0.5, 0.7] {
+        push_raster(&mut log, t, &raster(0, None), None);
+    }
+    for t in [0.002, 0.242, 0.291, 0.81] {
+        points(&mut log, t, Some(12));
+    }
+    let mut tl = Timeline::default();
+    tl.update_at(&log, 0.23);
+    assert_eq!(tl.scans.len(), 1);
+    tl.update_at(&log, 0.31);
+    assert_eq!(tl.scans[1].points, Some(1));
+    tl.update_at(&log, 1.);
+    let pairs = |t: &Timeline| t.scans.iter().map(|s| s.points).collect::<Vec<_>>();
+    assert_eq!(pairs(&tl), [Some(0), Some(1), Some(2), None, None]);
+    assert_eq!(pairs(&tl), pairs(&Timeline::new(&log)));
+    tl.update_at(&log, 0.23);
+    assert_eq!(pairs(&tl), [Some(0)]);
+}

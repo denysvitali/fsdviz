@@ -264,11 +264,16 @@ impl Timeline {
                 None => true,
             };
             prev_index = index;
-            // The same scan's paint is repeated between raster updates. Take
-            // exactly one observation, including the few ms of packet skew.
+            // Paint and raster travel in separate packets. Choose the closest
+            // one by the scan deadline. Taking the last packet in that
+            // interval can steal the next scan during a burst.
             let packets = &log.points.packets;
-            let points =
-                packets.index_at(received + 0.015).filter(|&g| received - packets.time(g) < 0.5).map(|g| g as u32);
+            let before = packets.index_at(received);
+            let after = before.map_or(0, |g| g + 1);
+            let points = before.into_iter().chain((after < packets.len()).then_some(after))
+                .filter(|&g| (packets.time(g) - received).abs() <= SCAN_CLOSE)
+                .min_by(|&a, &b| (packets.time(a) - received).abs().total_cmp(&(packets.time(b) - received).abs()))
+                .map(|g| g as u32);
             let n = self.scans.len() as u32;
             let scan = ScanRef { time, pose, raster: i as u32, points, gap };
             // Check cumulative motion from the anchor so slow creeping cannot
