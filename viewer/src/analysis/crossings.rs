@@ -168,23 +168,32 @@ pub fn framed(curves: &[Curve], mask: &[u8], path: &[[f64; 2]]) -> Vec<Vec<Strip
 /// Class 14 points trace the ends of zebra bars. Require observations
 /// spread along both edges of the mask before trusting a narrow crossing.
 pub(crate) fn edged(log: &Log, packet: Option<u32>, bars: &[Stripe]) -> bool {
+    edge_support(log, packet, bars, false)
+}
+
+fn edge_support(log: &Log, packet: Option<u32>, bars: &[Stripe], inset: bool) -> bool {
     let Some(i) = packet else { return false };
     if bars.len() < 4 { return false; }
     let [x, z] = mid(bars);
     let Stripe { c, s, span, .. } = bars[0];
     if !(2.2..=5.5).contains(&span) { return false; }
-    let mut edges = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    // The strong core of a merged mask can end one cell inside the
+    // measured edge. Accept that gap only with a longer, denser trace
+    // at both ends. The fitted bars themselves stay inside the core.
+    let (outside, points, spread) = if inset { (0.6 + 1. / SCALE, 4, 2.25) } else { (0.6, 2, 1.5) };
+    let mut edges = [(f64::INFINITY, f64::NEG_INFINITY, 0); 2];
     for g in log.points.packets.items(i as usize).iter().filter(|g| g.kind == 14) {
         for p in log.points.points(g) {
             let (dx, dz) = (-f64::from(p.y) * 0.01 - x, -f64::from(p.x) * 0.01 - z);
             let (u, v) = (dx * c + dz * s, dz * c - dx * s);
-            if u.abs() > bars.len() as f64 / 2. + 0.5 || (v.abs() - span / 2.).abs() > 0.6 { continue; }
-            let [lo, hi] = &mut edges[usize::from(v > 0.)];
+            if u.abs() > bars.len() as f64 / 2. + 0.5 || !(-0.6..=outside).contains(&(v.abs() - span / 2.)) { continue; }
+            let (lo, hi, count) = &mut edges[usize::from(v > 0.)];
             *lo = lo.min(u);
             *hi = hi.max(u);
+            *count += 1;
         }
     }
-    edges.iter().all(|[lo, hi]| hi - lo >= 1.5)
+    edges.into_iter().all(|(lo, hi, count)| count >= points && hi - lo >= spread)
 }
 
 fn supported(row: &[Stripe], mask: &[u8], to: Relative, fragmented: bool) -> usize {
@@ -469,7 +478,8 @@ impl Crossings {
         if joined && packet.is_some_and(|i| log.points.packets.items(i as usize).iter().any(|g| g.kind == 14)) {
             let (cores, _) = self.fit(mask, lines, true);
             for row in cores.chunk_by(same_row) {
-                if edged(log, packet, row) && !out.iter().any(|p| row.iter().any(|q| p.covers(q))) {
+                if out.iter().any(|p| row.iter().any(|q| p.covers(q))) { continue; }
+                if edged(log, packet, row) || edge_support(log, packet, row, true) {
                     out.extend_from_slice(row);
                 }
             }
@@ -988,7 +998,17 @@ mod tests {
                 log.points.points.push(BevPoint { x, y, direction: 0, score: 200 });
             }
         }
-        for (time, start, len) in [(0., 0, 2), (0.2, 0, 4), (0.4, 4, 4)] {
+        // A strong core can be inset from both measured edges.
+        // Compare evenly spaced points with four bunched on one side.
+        for x in [1040, 1560] {
+            for y in [-200, -100, 100, 200] {
+                log.points.points.push(BevPoint { x, y, direction: 0, score: 200 });
+            }
+        }
+        for y in [-40, -20, 20, 40] {
+            log.points.points.push(BevPoint { x: 1040, y, direction: 0, score: 200 });
+        }
+        for (time, start, len) in [(0., 0, 2), (0.2, 0, 4), (0.4, 4, 4), (0.6, 8, 8), (0.8, 12, 8)] {
             log.points.packets.stage(PointGroup { kind: 14, color: 0, start, len }).unwrap();
             log.points.packets.commit(time, ());
         }
@@ -999,6 +1019,9 @@ mod tests {
         let bars = seen.observed(&log, Some(1), &mask, &[]);
         assert_eq!(bars.len(), 8);
         assert!(bars.iter().all(|b| b.c > 0.99 && (b.z + 13.).abs() < 0.1));
+        assert!(!edged(&log, Some(3), &bars));
+        assert_eq!(seen.observed(&log, Some(3), &mask, &[]), bars);
+        assert!(seen.observed(&log, Some(4), &mask, &[]).is_empty());
         assert!(confirmed(&bars, &[], Relative::default(), 0.2, false, |_| true).is_empty());
         assert_eq!(confirmed(&bars, &mask, Relative::default(), 0.2, false, |_| true), bars);
     }
