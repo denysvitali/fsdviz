@@ -250,6 +250,10 @@ struct Row {
     votes: Vec<(Vec<Stripe>, f64)>,
     /// Scans in a row that show nothing at any bar.
     blank: u8,
+    /// The longest report whose every bar the latest mask still covers.
+    whole: Option<Vec<Stripe>>,
+    /// The latest mask says nothing against the width shown.
+    fits: bool,
 }
 
 pub(super) fn mid(bars: &[Stripe]) -> [f64; 2] {
@@ -261,6 +265,8 @@ impl Row {
     const VOTES: usize = 24;
     /// Shifts below this are noise, metres.
     const STILL: f64 = 0.4;
+    /// A report this many bars short of another misses a part of the crossing.
+    const PART: usize = 3;
 
     /// Whether to retain the row. At a red light the mask can still cover
     /// the crossing long after its edges stop fitting a rectangle. Renew
@@ -270,11 +276,15 @@ impl Row {
         let to = relative(Some(&self.pose), Some(&pose));
         // A fresh blank mask can retract a row while still in front. Once
         // under the nose of the car the mask no longer tells us.
-        let blank = self.bars[self.bars.len() / 2].placed(to).z <= -6. && supported(&self.bars, mask, to, true) == 0;
+        let ahead = self.bars[self.bars.len() / 2].placed(to).z <= -6.;
+        let covered = supported(&self.bars, mask, to, true);
+        let blank = ahead && covered == 0;
+        self.fits = !ahead || covered == self.bars.len();
         // Traffic blanks a real crossing for a scan or two. Bare road stays
         // blank, however many scans had taken it for one.
         self.blank = if blank { self.blank + 1 } else { 0 };
         if self.blank >= 3 { return false; }
+        self.whole = self.votes.iter().map(|v| &v.0).filter(|b| supported(b, mask, to, true) == b.len()).max_by_key(|b| b.len()).cloned();
         // A single fit can mistake transverse dashes for a crossing.
         if self.votes.len() < 2 { return age < 1. || !blank; }
         if (0. ..=2.).contains(&age) && supported(&self.bars, mask, to, false) * 5 >= self.bars.len() * 4 {
@@ -285,6 +295,9 @@ impl Row {
 
     /// `bars` in this row's frame, reported from `distance` metres.
     fn vote(&mut self, bars: Vec<Stripe>, distance: f64) {
+        // At a refuge the mask of one crossing breaks in some scans and not
+        // in others. Our side alone is no vote for a shorter crossing.
+        let bars = self.whole.take().filter(|w| w.len() >= bars.len() + Self::PART).unwrap_or(bars);
         if self.votes.len() == Self::VOTES { self.votes.remove(0); }
         self.votes.push((bars, 1. / (1. + (distance / 10.).powi(2))));
         let median = |value: &dyn Fn(&[Stripe]) -> f64| {
@@ -296,6 +309,8 @@ impl Row {
         let count = median(&|b| b.len() as f64) as usize;
         let [x, z] = [median(&|b| mid(b)[0]), median(&|b| mid(b)[1])];
         let old = mid(&self.bars);
+        // Votes near a tie would have its end come and go.
+        if count < self.bars.len() && self.fits { return; }
         if count == self.bars.len() && (x - old[0]).hypot(z - old[1]) < Self::STILL { return; }
         // The latest report with this many bars keeps its angle and refuge.
         let Some((bars, _)) = self.votes.iter().rev().find(|(b, _)| b.len() == count) else { return };
@@ -464,7 +479,7 @@ impl Crossings {
                 row.vote(bars.iter().map(|p| p.placed(back)).collect(), distance);
                 row.seen = pose.time;
             } else {
-                let mut row = Row { pose, seen: pose.time, bars: bars.to_vec(), votes: vec![], blank: 0 };
+                let mut row = Row { pose, seen: pose.time, bars: bars.to_vec(), votes: vec![], blank: 0, whole: None, fits: false };
                 row.vote(bars.to_vec(), distance);
                 self.rows.push(row);
             }
@@ -1201,12 +1216,46 @@ mod tests {
         let v = (ROW - 20. * SCALE) as usize;
         blob(&mut painted, 112..142, v - 5..v + 5);
         let bare = vec![0; COUNT];
-        let mut row = Row { pose: pose(0.), seen: 0., bars: bars.clone(), votes: vec![(bars.clone(), 1.), (bars, 1.)], blank: 0 };
+        let mut row = Row { pose: pose(0.), seen: 0., bars: bars.clone(), votes: vec![(bars.clone(), 1.), (bars, 1.)], blank: 0, whole: None, fits: false };
         // A vehicle hides it for two scans.
         for (i, mask) in [&bare, &bare, &painted, &bare, &bare].into_iter().enumerate() {
             assert!(row.refresh(pose(0.2 * i as f64), mask), "{i}");
         }
         assert!(!row.refresh(pose(1.), &bare));
+    }
+
+    /// From afar only our side of a refuge fits. Close up the mask is whole in
+    /// every other scan, and breaks at the refuge in the rest.
+    #[test]
+    fn a_crossing_reaches_past_its_refuge_while_the_mask_does() {
+        use super::super::pose::test_pose;
+        let pose = |time: f64| test_pose(time, 0., 0., 0., false);
+        let row = |from: i32, to: i32| (from..to).map(|i| Stripe { x: f64::from(i) + 0.5, z: -12., c: 1., s: 0., span: 3. }).collect::<Vec<_>>();
+        let (ours, whole) = (row(-4, 5), row(-13, 5));
+        let v = (ROW - 12. * SCALE) as usize;
+        let painted = |from: f64| {
+            let mut mask = vec![0; COUNT];
+            blob(&mut mask, (COL + from * SCALE) as usize..(COL + 5. * SCALE) as usize + 1, v - 5..v + 5);
+            mask
+        };
+        let (wide, narrow) = (painted(-13.), painted(-4.));
+        let fresh = |bars: &[Stripe]| Row { pose: pose(0.), seen: 0., bars: bars.to_vec(), votes: vec![], blank: 0, whole: None, fits: false };
+        let mut r = fresh(&ours);
+        for _ in 0..5 { r.vote(ours.clone(), 30.); }
+        let widths: Vec<_> = (0..8).map(|i| {
+            assert!(r.refresh(pose(0.2 * f64::from(i)), &wide));
+            r.vote(if i % 2 == 0 { whole.clone() } else { ours.clone() }, 12.);
+            r.bars.len()
+        }).collect();
+        assert!(widths.is_sorted() && widths[3..].iter().all(|&n| n == whole.len()), "{widths:?}");
+        // One long report doesn't outlast a mask that ends at our side.
+        let mut r = fresh(&whole);
+        r.vote(whole.clone(), 30.);
+        for i in 1..4 {
+            assert!(r.refresh(pose(0.2 * f64::from(i)), &narrow));
+            r.vote(ours.clone(), 12.);
+        }
+        assert_eq!(r.bars.len(), ours.len());
     }
 
     #[test]
