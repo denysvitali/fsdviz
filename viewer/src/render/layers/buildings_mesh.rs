@@ -244,6 +244,7 @@ impl Plan {
                 road.line.iter_mut().for_each(|p| *p = local(p));
                 registration(&mut plan.streets, road);
             }
+            plan.bridges = super::bridges::Way::tile(&frame, overhead(&details.roads));
         }
         plan.find_passages();
         Some(plan)
@@ -508,6 +509,39 @@ impl Plan {
         let mut rings = self.rings[self.parts[id as usize].rings.clone()].iter().map(|r| winds(&self.points[r.clone()], p));
         rings.next().unwrap_or(false) && !rings.any(|hole| hole)
     }
+}
+
+/// The bridges among a survey's `roads`, for want of a base map. It leaves
+/// out tunnels and marks what is a bridge or off the ground, not which: a
+/// marked road that crosses one on the ground passes over it, and what it is
+/// joined to goes along. Of two marked ones either can be on top.
+fn overhead(roads: &[Road]) -> Vec<mvt::Bridge> {
+    let points = |r: &Road| r.line.iter().map(|&p| Vec2::from(p)).collect::<Vec<_>>();
+    let span = |l: &[Vec2]| l.iter().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let (up, ground): (Vec<_>, Vec<_>) = roads.iter().filter(|r| r.line.len() > 1).map(|r| (r, points(r))).partition(|(r, _)| r.structure);
+    let ground: Vec<_> = ground.into_iter().filter(|(r, _)| r.class >= Class::Service).map(|(_, l)| (span(&l), l)).collect();
+    // Within both pieces: a road that ends on another only meets it.
+    let crosses = |a: &[Vec2], b: &[Vec2]| {
+        let (d, e) = (a[1] - a[0], b[1] - b[0]);
+        let (turn, by) = (d.perp_dot(e), b[0] - a[0]);
+        let inner = |t: f32| (0.02..=0.98).contains(&t);
+        turn.abs() > 0.3 * d.length() * e.length() && inner(by.perp_dot(e) / turn) && inner(by.perp_dot(d) / turn)
+    };
+    let mut over: Vec<bool> = up.iter().map(|(_, line)| {
+        let (lo, hi) = span(line);
+        ground.iter().filter(|((from, to), _)| lo.cmple(*to).all() && from.cmple(hi).all())
+            .any(|(_, other)| line.windows(2).any(|a| other.windows(2).any(|b| crosses(a, b))))
+    }).collect();
+    let mut next: Vec<usize> = (0..up.len()).filter(|&i| over[i]).collect();
+    while let Some(i) = next.pop() {
+        let ends = |k: usize| [up[k].1[0], up[k].1[up[k].1.len() - 1]];
+        let joined: Vec<_> = (0..up.len()).filter(|&k| !over[k] && ends(i).iter().any(|p| ends(k).contains(p))).collect();
+        for k in joined { over[k] = true; next.push(k); }
+    }
+    up.iter().zip(over).filter(|(_, over)| *over).map(|((r, _), _)| mvt::Bridge {
+        line: r.line.clone(), half_width: super::street_map::network::half(r), layer: 1,
+        railway: false, path: r.class < Class::Service, oneway: r.oneway,
+    }).collect()
 }
 
 fn registration(streets: &mut Vec<Line>, road: &Road) {

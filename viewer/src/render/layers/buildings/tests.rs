@@ -58,6 +58,29 @@ fn region_without_basemap_registers_roads_and_places_land_in_tile_metres() {
 }
 
 #[test]
+fn a_region_without_basemap_carries_marked_roads_over_those_on_the_ground() {
+    let id = zurich();
+    let mut details = surveyed(blocks(&[(0.2, 19.)]));
+    let street = details.roads[0].clone();
+    let mut marked = |line: &[[f32; 2]]| details.roads.push(Road { line: line.to_vec(), structure: true, width: 8., ..street.clone() });
+    marked(&[[0.3, 0.5], [0.3, 0.6]]);
+    // It goes on, beyond the street. One only meets the street, one passes
+    // below or above another marked one, and one is nowhere near.
+    marked(&[[0.3, 0.6], [0.3, 0.65]]);
+    marked(&[[0.2, 0.55], [0.2, 0.6]]);
+    marked(&[[0.25, 0.63], [0.35, 0.63]]);
+    marked(&[[0.1, 0.1], [0.2, 0.1]]);
+    let plan = Plan::regional(id, None, &details).unwrap();
+    let frame = TileFrame::new(id);
+    let decks: Vec<_> = plan.bridges.iter().flat_map(|b| b.pieces()).collect();
+    let at = |x, y| glam::Vec2::from(frame.local(x, y));
+    assert_eq!(decks, [([at(0.3, 0.5), at(0.3, 0.6)], 4.), ([at(0.3, 0.6), at(0.3, 0.65)], 4.)]);
+    // The base map knows better.
+    let base = Plan::regional(id, None, &surveyed(Buildings::default())).unwrap();
+    assert!(Plan::regional(id, Some(base), &details).unwrap().bridges.is_empty());
+}
+
+#[test]
 fn regional_bridge_trams_survive_a_base_network_without_duplication() {
     use crate::scenery::mvt::ground::TrackBed;
     let id = zurich();
