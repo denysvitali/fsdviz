@@ -164,6 +164,8 @@ impl FrameUniform {
     /// no sun shadows, and its lamps work the same at noon and midnight.
     pub fn parking_light(&mut self) {
         self.enclose(1.);
+        self.fog[..3].copy_from_slice(&[0.057, 0.063, 0.074]);
+        self.zenith[..3].copy_from_slice(&[0.12, 0.13, 0.15]);
         self.camera[3] = 0.;
         self.ground[3] = 1.;
         self.tint[..3].fill(1.);

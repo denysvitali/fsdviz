@@ -271,7 +271,10 @@ fn paving(world: vec3f, grain: f32, shade: f32, s: Sample) -> vec3f {
         let depth = smoothstep(13., 101., reach);
         mist = depth * (0.57 + 0.43 * depth);
     }
-    mist = scenery_haze(mist, reach);
+    // The flat scan floor also runs under the garage camera. Finish the
+    // fade before the mesh ends, in the same colour as the backdrop.
+    let covered = frame.ground.w > 0.5;
+    mist = select(scenery_haze(mist, reach), smoothstep(5., 36., reach), covered);
     if (road.blend.w > 0.5) {
         let estimated = road.mode.w > 0.5;
         // Flat estimates store filtered coverage in R (layer_sample
@@ -287,7 +290,12 @@ fn paving(world: vec3f, grain: f32, shade: f32, s: Sample) -> vec3f {
         var paving = select(vec3f(0.0823, 0.0953, 0.1170), vec3f(0.0369, 0.0467, 0.0666), night);
         var reflection = select(vec3f(0.2542, 0.2831, 0.3231), vec3f(0.0865, 0.1119, 0.1620), night);
         var shoulder = select(mix(vec3f(0.4735, 0.5210, 0.6038), vec3f(0.6376, 0.6724, 0.7379), sheen), mix(outer, centre, sheen), night);
-        if (live_view()) {
+        if (covered) {
+            // Diffuse concrete, without a reflected strip of sky at grazing angles.
+            paving = vec3f(0.12, 0.125, 0.135);
+            reflection = vec3f(0.17, 0.18, 0.19);
+            shoulder = vec3f(0.19, 0.20, 0.21);
+        } else if (live_view()) {
             let key = smoothstep(-0.30, 0.52, ray.x);
             paving = select(vec3f(0.082, 0.088, 0.098), vec3f(0.010, 0.015, 0.023), night);
             reflection = select(vec3f(0.14, 0.21, 0.31), vec3f(0.012, 0.032, 0.068), night);
@@ -348,7 +356,7 @@ fn paving(world: vec3f, grain: f32, shade: f32, s: Sample) -> vec3f {
         base *= mix(vec3f(0.57, 0.63, 0.73), vec3f(1.), shade);
     }
     base = base * frame.tint.rgb + vec3f(0.115, 0.118, 0.124) * headlights(world, vec3f(0., 1., 0.));
-    return mix(base, air(world), mist);
+    return mix(base, select(air(world), frame.fog.rgb, covered), mist);
 }
 
 // The mip chain filters the aggregate and its lighting together.
@@ -374,7 +382,9 @@ fn vs_paving(@location(0) xz: vec2f) -> PavingOut {
 @fragment
 fn fs_paving(in: PavingOut) -> @location(0) vec4f {
     if (sunk_at(in.at) > 0.03) { discard; }
-    return vec4f(in.color * road_detail(in.uv), 1.);
+    var grain = road_detail(in.uv);
+    if (frame.ground.w > 0.5) { grain = mix(grain, 1., smoothstep(12., 36., length(in.at))); }
+    return vec4f(in.color * grain, 1.);
 }
 
 fn recorded_road(world: vec3f) -> vec4f {
@@ -409,7 +419,8 @@ fn fs_live_road(in: RoadOut) -> @location(0) vec4f {
     let color = finish(paving(in.world, 0., shade, scan));
     let grain = (aggregate.a * (255. / 180.) - 1.) * 0.88;
     let gain = 1. + grain + 0.55 * clamp(large - 0.355, -0.12, 0.18);
-    let fade = smoothstep(32., 80., length(in.world.xz));
+    let range = length(in.world.xz);
+    let fade = select(smoothstep(32., 80., range), smoothstep(12., 36., range), frame.ground.w > 0.5);
     return vec4f(color * select(1., mix(gain, 1., fade), road.blend.w > 0.5), 1.);
 }
 
