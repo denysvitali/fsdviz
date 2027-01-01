@@ -19,7 +19,7 @@ use super::laid::{self, Laid};
 use super::live_lanes::Fit;
 use crate::analysis::junction_paint::GiveWay;
 use crate::analysis::lane_fit;
-use crate::analysis::lane_strokes::{paint, Setting};
+use crate::analysis::lane_strokes::{self, Setting};
 use crate::analysis::crossings::{Crossings, Stripe, Zebra};
 use crate::analysis::parking::{marks::Mark, tracer::Trace};
 use crate::analysis::markings::{cycle_lanes, seams, strokes, trace_packet, Line, LineMatch, Paint, Stroke, SEAM_REACH};
@@ -353,19 +353,18 @@ pub struct Pooled<'a> {
 }
 
 impl Pooled<'_> {
-    fn strokes(&self, rules: PaintRules, motorway: bool, area: Option<&[u8]>) -> Vec<Stroke> {
+    fn strokes(&self, rules: PaintRules, motorway: bool, area: Option<&[u8]>, log: &Log, tl: &Timeline) -> Vec<Stroke> {
         let Fit { curves, origin, .. } = self.fit;
         let whole: Vec<_> = curves.curves.iter().collect();
-        let area = area.filter(|_| rules.yellow_cycle_lanes && !motorway);
-        let mut out = paint(&curves.curves, &Setting { rules, motorway, meters: origin.meters, area, dashes: self.dashes, bicycles: &[], whole: &whole });
-        let Some(before) = self.before else { return out };
-        for s in &mut out {
+        let set = Setting { rules, motorway, meters: origin.meters, area, dashes: self.dashes, bicycles: &[], whole: &whole };
+        let scans = self.fit.key.map_or(&[][..], |k| &tl.scans[..=k.first as usize]);
+        lane_strokes::live(&curves.curves, &set, log, scans, |s| {
+            let Some(before) = self.before else { return };
             let ends = [(s.a, s.normals[0]), (s.b, s.normals[1])].map(|(p, n)| self.fit.shift(before, p, n));
             // The weight goes up to a half (vs_paint).
             s.shift = ends.map(|d| 2. * d.unwrap_or_default());
             s.fade = [f64::from(u8::from(ends == [None; 2])); 2];
-        }
-        out
+        })
     }
 }
 
@@ -570,7 +569,7 @@ impl PaintSlot {
         if points.is_some() {
             let meters = origin.map_or(0.0, |o| o.meters);
             let mut strokes = if let Some(p) = fitted {
-                p.strokes(rules, motorway, area)
+                p.strokes(rules, motorway, area, log, tl)
             } else {
                 strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live)
             };

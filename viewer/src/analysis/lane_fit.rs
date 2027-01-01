@@ -17,9 +17,9 @@ const fn over(metres: f64) -> usize {
     (metres / STEP) as usize
 }
 /// Another scan's trace of the same stripe lies this close.
-const SAME: f64 = 0.45;
+pub(super) const SAME: f64 = 0.45;
 /// A lesser line running this close beside a longer one is its ghost.
-const GHOST: f64 = 0.8;
+pub(super) const GHOST: f64 = 0.8;
 /// Both widen this much per metre beyond 20 m: scans disagree further out,
 /// and sooner across the road than along it. Lanes stay well apart.
 const SPREAD: f64 = 0.045;

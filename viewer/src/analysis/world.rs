@@ -7,6 +7,7 @@ use super::pose::{pose_at, poses_at, with_poses, PoseSample, Poses, Relative};
 use super::route::{route_index, Pose};
 use crate::log::Log;
 use lanes::{lane_frames, lane_votes, Frame};
+pub(crate) use lanes::lane_lines;
 use std::collections::{HashMap, VecDeque};
 use traffic::{traffic, Observations};
 mod lanes;

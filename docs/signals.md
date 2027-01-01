@@ -109,6 +109,8 @@ What newer software no longer lists still shows in the edge returns, `20.7` of t
 ## Road markings
 
 - Where BEV paint has expired, a shared type 4 edge with style 5 on both sides can indicate a double divider. The registered road requires at least three paired observations and 70% of the weighted votes. Stripe spacing is illustrative.
+- In live view and default replay, a single solid BEV trace can also hide two stripes. The viewer checks up to five recent type 4 reports along the fitted trace. At least three distinct packets and 70% agreement over 8 m are required. A second visible trace keeps its own shape.
+- On white-lined roads without yellow cycle lanes, an outer type 4 edge with style 6 and a narrow strip to the kerb can indicate short white dashes. The same agreement rule applies. The 1 m dashes and gaps are illustrative.
 - Near an approach, three aligned reports of class 13 can locate a row of yield triangles. Class 11 can extend the row. Class 14 can corroborate both ends of a zebra already visible in the crossing mask.
 - **Signals only** uses the reported colour classes for detection points. Unknown colours stay cyan. The voxel overlay sizes each box from the reported grid and extent.
 - Type 23 point groups report colour classes 1 (white) and 2 (yellow). The same white divider can get either code, so [regional rules](scenery.md) also guide the displayed colour.

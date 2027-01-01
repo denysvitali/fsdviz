@@ -58,15 +58,19 @@ pub(super) struct Frame {
     pub(super) packet: usize,
 }
 
-fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: impl FnMut(f64, Kind)) {
-    let t = to.relative(&f.axes);
+fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, emit: impl FnMut(f64, Kind)) {
+    lane_lines::<EDGES>(log, f.packet, to.relative(&f.axes), z, emit);
+}
+
+/// Lane centres and boundaries across one row in the caller's frame.
+pub(crate) fn lane_lines<const EDGES: bool>(log: &Log, packet: usize, t: Relative, z: f64, mut emit: impl FnMut(f64, Kind)) {
     if t.c < 0.7 {
         return;
     }
     // A single style 5 also occurs at ordinary edges. Only a left and
     // right report from different lanes can describe a shared divider.
     let mut dividers = [[None; 2]; 10];
-    for (i, l) in log.lanes.packets.items(f.packet).iter().take(10).enumerate() {
+    for (i, l) in log.lanes.packets.items(packet).iter().take(10).enumerate() {
         let [mid, left, right] = log.lanes.lines(l);
         if let Some(x) = crossing(mid, t, z) {
             emit(x, Kind::Centre)

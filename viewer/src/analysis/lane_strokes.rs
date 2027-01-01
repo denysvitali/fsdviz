@@ -4,6 +4,10 @@ use super::lane_fit::{lines, Curve, Look, Node, STEP};
 use super::line_class::ShortDashes;
 use super::markings::{fitted_cycle_lanes, Line, Paint, Stroke, Style, CYCLE_LINE};
 use super::road_paint::PaintRules;
+use super::terrain::ScanRef;
+use crate::log::Log;
+use edges::Edge;
+mod edges;
 
 /// Drawn wider than the 12-15 cm of real paint so it still reads on a phone.
 const WIDEN: f64 = 1.25;
@@ -54,17 +58,30 @@ struct End {
 
 /// Quads for the fitted curves. No spatial index is needed after clipping.
 pub fn paint(curves: &[Curve], set: &Setting) -> Vec<Stroke> {
+    paint_with(curves, set, &[], |_| {})
+}
+
+/// Live paint and default replay. Match the original centre line to the
+/// previous fit before separating the two strokes of a double divider.
+pub fn live(curves: &[Curve], set: &Setting, log: &Log, scans: &[ScanRef], shift: impl FnMut(&mut Stroke)) -> Vec<Stroke> {
+    let votes = edges::observed(log, scans, curves, set);
+    paint_with(curves, set, &votes, shift)
+}
+
+fn paint_with(curves: &[Curve], set: &Setting, votes: &[Vec<Option<Edge>>], mut shift: impl FnMut(&mut Stroke)) -> Vec<Stroke> {
     let bikes = bike_runs(curves, set);
     let mut out = vec![];
-    for (curve, bike) in curves.iter().zip(bikes) {
+    for (index, (curve, bike)) in curves.iter().zip(bikes).enumerate() {
         let look = |i: usize| {
             let Look { style, yellow } = curve[i].look;
             if let Some(broken) = bike {
-                (if broken { CYCLE_LINE } else { SOLID }, true)
+                (if broken { CYCLE_LINE } else { SOLID }, true, false)
             } else if set.motorway && style.dash == 3.0 && style.gap == 6.0 {
-                (Style { dash: 6.0, gap: 12.0, width: 0.15 }, yellow && set.rules.yellow_lines)
+                (Style { dash: 6.0, gap: 12.0, width: 0.15 }, yellow && set.rules.yellow_lines, false)
             } else {
-                (style, yellow && set.rules.yellow_lines)
+                let edge = votes.get(index).and_then(|v| v.get(i)).copied().flatten().filter(|_| style.dash == 0.);
+                let style = if edge == Some(Edge::Broken) { Style { dash: 1., gap: 1., ..style } } else { style };
+                (style, yellow && set.rules.yellow_lines, edge == Some(Edge::Double))
             }
         };
         let ends: Vec<End> = curve.iter().map(|n| End { p: n.p, normal: [n.dir[1], -n.dir[0]], alpha: n.alpha }).collect();
@@ -75,10 +92,10 @@ pub fn paint(curves: &[Curve], set: &Setting) -> Vec<Stroke> {
             while j + 1 < curve.len() && look(j) == kind {
                 j += 1;
             }
-            let (style, yellow) = kind;
+            let (style, yellow, double) = kind;
             let mut quad = |a: End, b: End| {
                 if a.alpha.max(b.alpha) > 0.01 && a.p != b.p {
-                    out.push(Stroke {
+                    let mut stroke = Stroke {
                         a: a.p,
                         b: b.p,
                         normals: [a.normal, b.normal],
@@ -87,7 +104,16 @@ pub fn paint(curves: &[Curve], set: &Setting) -> Vec<Stroke> {
                         shift: [0.0; 2],
                         fade: [0.0; 2],
                         alpha: [a.alpha, b.alpha],
-                    });
+                    };
+                    shift(&mut stroke);
+                    if double {
+                        for side in [-0.15, 0.15] {
+                            let offset = |end: End| [0, 1].map(|k| end.p[k] + side * end.normal[k]);
+                            out.push(Stroke { a: offset(a), b: offset(b), ..stroke });
+                        }
+                    } else {
+                        out.push(stroke);
+                    }
                 }
             };
             if style.dash == 0.0 {
@@ -143,7 +169,7 @@ fn dashes(run: &[End], style: Style, phase: f64, mut quad: impl FnMut(End, End))
 /// kerb votes beyond this band's own paint: a bay or a side street beside a
 /// single band is not a strip.
 fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<Option<bool>> {
-    let strips = set.area.filter(|_| !set.dashes.is_empty()).map_or(vec![], |area| strips(set.whole, area));
+    let strips = set.area.filter(|_| set.rules.yellow_cycle_lanes && !set.motorway && !set.dashes.is_empty()).map_or(vec![], |area| strips(set.whole, area));
     curves.iter().enumerate().map(|(i, c)| {
         let own: Vec<f64> = shown(c).map(|l| l.mid().0).collect();
         if own.len() < 3 { return None; }
@@ -183,6 +209,73 @@ mod tests {
 
     fn set(meters: f64) -> Setting<'static> {
         Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: &[], bicycles: &[], whole: &[] }
+    }
+
+    // Two adjacent lanes can both report the edge at x = 1.5.
+    fn reports(styles: [u8; 2]) -> (Log, [ScanRef; 5]) {
+        use crate::analysis::pose::PoseSample;
+        use crate::log::{Lane, LanePoint};
+        let mut log = Log::default();
+        let scans = std::array::from_fn(|i| {
+            let time = i as f64 * 0.2;
+            for (side, style) in styles.into_iter().enumerate() {
+                if style == 0 { continue; }
+                let mut lane = Lane { ego: side == 1, styles: [0; 2], start: log.lanes.points.len() as u32, len: [0; 3] };
+                lane.styles[side] = style;
+                lane.len[side + 1] = 2;
+                for x in [-10., 20.] {
+                    log.lanes.points.push(LanePoint { x, y: -1.5, dx: 30., dy: 0. });
+                }
+                log.lanes.packets.stage(lane).unwrap();
+            }
+            log.lanes.packets.commit(time, ());
+            ScanRef { time, pose: Some(PoseSample { time, ..Default::default() }), raster: 0, points: None, gap: false }
+        });
+        (log, scans)
+    }
+
+    #[test]
+    fn only_a_persistent_shared_divider_splits_a_single_trace() {
+        let (log, mut scans) = reports([5, 5]);
+        let solid = Look { style: SOLID, yellow: false };
+        let curve = [line(10., 50, 1.5, solid)];
+        let setting = set(0.);
+        let plain = paint(&curve, &setting);
+        let pieces = live(&curve, &setting, &log, &scans, |s| s.shift = [s.a[0]; 2]);
+        let near: Vec<_> = pieces.iter().filter(|s| s.a[1] == -8.).collect();
+        assert_eq!(near.len(), 2);
+        assert!(((near[0].a[0] - near[1].a[0]).abs() - 0.3).abs() < 1e-6);
+        assert!(near.iter().all(|s| s.shift == [1.5; 2]));
+        assert!(pieces.iter().filter(|s| s.a[1] < -22.).all(|s| s.a[0] == 1.5));
+
+        let pair = [line(10., 50, 1.35, solid), line(10., 50, 1.65, solid)];
+        assert_eq!(live(&pair, &setting, &log, &scans, |_| {}), paint(&pair, &setting));
+        assert_eq!(live(&curve, &setting, &reports([0, 5]).0, &scans, |_| {}), plain);
+        assert_eq!(live(&curve, &setting, &log, &scans[..2], |_| {}), plain);
+        assert_eq!(live(&curve, &setting, &log, &[scans[0]; 5], |_| {}), plain);
+        scans[3].gap = true;
+        assert_eq!(live(&curve, &setting, &log, &scans, |_| {}), plain);
+    }
+
+    #[test]
+    fn a_broken_outer_edge_needs_a_strip_before_the_kerb() {
+        use crate::analysis::terrain::{COL, COUNT, SCALE, WIDTH};
+        let (log, scans) = reports([0, 6]);
+        let curve = [line(10., 50, 1.5, Look { style: SOLID, yellow: false })];
+        let mut area = vec![0; COUNT];
+        for row in area.chunks_mut(WIDTH) { row[(COL + 3. * SCALE) as usize..].fill(200); }
+        let mut setting = Setting { whole: &[&curve[0]], ..set(0.) };
+        setting.rules.yellow_lines = false;
+        let draw = |s: &Setting| live(&curve, s, &log, &scans, |_| {});
+        assert_eq!(draw(&setting), paint(&curve, &setting));
+        setting.area = Some(&area);
+        let pieces = draw(&setting);
+        assert!(pieces.iter().all(|s| s.paint == Paint::White));
+        let runs = spans(&pieces, 0.);
+        assert!(runs.contains(&[6., 7.]) && runs.contains(&[8., 9.]));
+        assert!(!runs.iter().any(|s| s[0] < 8. && s[1] > 7.));
+        setting.rules.yellow_cycle_lanes = true;
+        assert_eq!(draw(&setting), paint(&curve, &setting));
     }
 
     /// Paint start and end along the road, in ground coordinates.
