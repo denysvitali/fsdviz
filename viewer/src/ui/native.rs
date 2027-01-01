@@ -106,12 +106,16 @@ fn prepare(mut scene: Scene, model: &str, finish: &str) -> Result<(Scene, Clock)
 /// Compile the studio and articulated body before starting capture. The first
 /// batch selects the actual Park or Drive camera.
 fn rehearse_park(scene: &mut Scene, live: &Window) {
-    scene.live_camera(true, (0., 0.), 1., true);
-    // Warm the cable and illuminated parts before the pane is visible.
+    // Warm the charger before the pane is visible: its bays as seen from
+    // afar, then the studio with the current in the cable.
     let mut log = Log::default();
     log.charger.push(0., crate::log::Charger::SuperchargerRow { left: 0, right: 1 });
     let plugged = super::model::Drive::from_log(log);
-    scene.draw(&Frame::live(&plugged, 0.), &plugged, 0.);
+    for zoom in [2., 1.] {
+        scene.live_camera(true, (0., 0.), 1., true);
+        scene.live_camera(true, (0., 0.), zoom, false);
+        scene.draw(&Frame::live(&plugged, 0.), &plugged, 0.);
+    }
     scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 360.);
 }
 
@@ -227,7 +231,8 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             continue;
         }
         startup = false;
-        let detail = clock.budget.detail();
+        let still = scene.rests(ms);
+        let detail = clock.detail(still);
         scene.set_live_detail(detail);
         scene.set_collapse(collapse.step(collapsed, ms));
         scene.settle(&mut settle, ms, driving(&live.drive.log(), time));
@@ -248,7 +253,8 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             let view = if preflight { 0 } else if clock.parked { 0x40 } else { 0x80 };
             reply[13] = view | detail.lighting as u8;
             reply[14..].copy_from_slice(&((draw_ms * 10.).round() as u16).to_le_bytes());
-            clock.native_draw((w, h), ms, draw_ms, measure_draw(preflight, ms, &mut preflight_since));
+            let measured = measure_draw(preflight, ms, &mut preflight_since) && !still && scene.telling();
+            clock.native_draw((w, h), ms, draw_ms, measured);
             out.write_all(&reply).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }
     }
@@ -274,8 +280,8 @@ mod tests {
         assert_eq!(scene.renderer().never_drawn(&ready), [""; 0]);
         scene.set_scenery(Box::new(Town::default()));
 
-        // Plugging in leaves the studio and animates even at a fixed
-        // observation time. Unplugging restores the original Park view.
+        // The charger joins the car in the studio, where only the current
+        // moves. Pinching out puts both in the bays of the site.
         let mut log = Log::default();
         log.charger.push(0., crate::log::Charger::SuperchargerRow { left: 1, right: 5 });
         log.charger.push(0.5, crate::log::Charger::Supercharger);
@@ -284,17 +290,21 @@ mod tests {
         let drive = super::super::model::Drive::from_log(log);
         let draw = |scene: &mut Scene, time, now| {
             scene.draw(&Frame::live(&drive, time), &drive, now);
-            assert_eq!(scene.renderer().parked.is_some(), time >= 2.);
-            assert_eq!(scene.renderer().charging_bays.is_some(), time < 1.);
-            scene.renderer().shown().map(<[_]>::to_vec).collect::<Vec<_>>()
+            let r = scene.renderer();
+            assert_eq!(r.parked.is_none(), r.camera.exploring());
+            assert_eq!(r.plugged().is_some(), time < 2.);
+            assert_eq!(r.charging_bays.is_some(), r.camera.exploring() && time < 1.);
+            let shown: Vec<_> = r.shown().map(<[_]>::to_vec).collect();
+            (shown, r.plugged().map_or(0., |p| p.phase), r.charging_bays.map_or(0., |[lo, hi]| hi.x - lo.x))
         };
-        assert_ne!(draw(&mut scene, 0., 400.), draw(&mut scene, 0., 500.));
-        let [lo, hi] = scene.renderer().charging_bays.unwrap();
-        draw(&mut scene, 0.5, 550.);
-        let [a, b] = scene.renderer().charging_bays.unwrap();
-        assert!(((hi.x - lo.x) - 7. * (b.x - a.x)).abs() < 0.001);
-        draw(&mut scene, 1., 600.);
-        draw(&mut scene, 2., 1000.);
+        let [first, second] = [400., 500.].map(|now| draw(&mut scene, 0., now));
+        assert!(first.0 == second.0 && first.1 != second.1);
+        for (time, now) in [(0.5, 550.), (1., 600.), (2., 1000.)] { draw(&mut scene, time, now); }
+        scene.live_camera(true, (0., 0.), 2., false);
+        let [row, single] = [0., 0.5].map(|time| draw(&mut scene, time, 1100.).2);
+        assert!(single > 2. && (row - 7. * single).abs() < 0.001);
+        for time in [1., 2.] { draw(&mut scene, time, 1200.); }
+        scene.live_camera(true, (0., 0.), 1., true);
 
         // Half a minute of the demo, in every look the controller can ask for,
         // then up a hill on the map: switching looks starts it over.

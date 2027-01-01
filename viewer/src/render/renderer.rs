@@ -124,6 +124,24 @@ impl Pavement {
     }
 }
 
+/// The charger at the parked car's port. The studio draws it once, with the
+/// car, and only the current in its cable in every frame.
+pub struct Plugged {
+    pub models: Vec<ModelId>,
+    /// Never drawn itself. The current glows wherever it would show.
+    pub cable: ModelId,
+    /// The corners of a box around the cable.
+    pub reach: [glam::Vec3; 2],
+    /// How far the current has run, 0..1.
+    pub phase: f32,
+}
+
+impl Plugged {
+    fn shows(&self, id: ModelId) -> bool {
+        self.cable == id || self.models.contains(&id)
+    }
+}
+
 pub struct Renderer {
     pub gpu: Gpu,
     canvas: Canvas,
@@ -201,6 +219,8 @@ pub struct Renderer {
     #[cfg(target_arch = "wasm32")]
     post: Option<post::Post>,
     pub parked: Option<[ModelId; 2]>,
+    plugged: Option<Plugged>,
+    samples: studio::Samples,
     probe: Option<parking::Probe>,
     /// Which layer does heavy work this frame.
     pub turn: Turn,
@@ -321,6 +341,8 @@ impl Renderer {
             #[cfg(target_arch = "wasm32")]
             post: None,
             parked: None,
+            plugged: None,
+            samples: Default::default(),
             probe: None,
             turn: Turn::default(),
             // The AP pane fetches through the controller (ui/native.rs).
@@ -525,17 +547,45 @@ impl Renderer {
     pub fn model_mut(&mut self, id: ModelId) -> &mut GpuModel {
         self.dirty = true;
         // Instance updates include hinge motion, wheels and lamp channels.
-        if let Some(studio) = self.targets.as_mut().and_then(|t| t.studio.as_mut()) {
-            studio.samples.invalidate(id);
-            if studio.reflection.stamp.as_ref().is_some_and(|(body, _)| *body == id) {
-                studio.reflection.stamp = None;
-            }
+        if self.parked.is_some_and(|ids| ids.contains(&id)) || self.plugged.as_ref().is_some_and(|p| p.shows(id)) {
+            self.invalidate_studio();
         }
         let m = &mut self.models[id];
         if self.shadow_at.is_some() && m.materials.iter().any(|m| m.params.casts_shadow) {
             self.shadow_at = None;
         }
         m
+    }
+
+    pub fn plugged(&self) -> Option<&Plugged> {
+        self.plugged.as_ref()
+    }
+
+    /// Only another charger changes the studio's picture, not its current.
+    pub fn plug(&mut self, next: Option<Plugged>) {
+        let stands = |p: &Option<Plugged>| p.as_ref().map(|p| (p.cable, p.models.clone()));
+        if stands(&self.plugged) != stands(&next) {
+            self.dirty = true;
+            self.invalidate_studio();
+        }
+        self.plugged = next;
+    }
+
+    fn invalidate_studio(&mut self) {
+        self.samples.invalidate();
+        if let Some(studio) = self.targets.as_mut().and_then(|t| t.studio.as_mut()) { studio.invalidate(); }
+    }
+
+    /// Whether Park only repeats a picture that stands still. Even a slow GPU
+    /// does that at full size.
+    pub fn rests(&self, now: f64) -> bool {
+        self.parked.is_some() && !self.samples.moving(now)
+    }
+
+    /// Whether the last draw tells what motion costs. The samples that refine
+    /// a still picture don't, nor does repeating it.
+    pub fn telling(&self) -> bool {
+        self.parked.is_none() || self.samples.fresh
     }
 
     pub fn model(&self, id: ModelId) -> &GpuModel {
@@ -769,7 +819,7 @@ impl Renderer {
     pub fn tick(&mut self, now: f64) -> bool {
         self.prepare(now);
         if !self.dirty && self.parked.is_some() {
-            self.dirty = self.targets.as_mut().and_then(|t| t.studio.as_mut()).is_none_or(|s| s.samples.due(now));
+            self.dirty = self.targets.as_ref().is_none_or(|t| t.studio.is_none()) || self.samples.due(now);
         }
         if !self.dirty {
             return false;

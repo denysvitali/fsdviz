@@ -1,5 +1,5 @@
 //! When the live view draws, and at what detail.
-use crate::render::quality::{LiveBudget, Quality};
+use crate::render::quality::{LiveBudget, LiveDetail, Quality};
 
 /// Coalesce arrivals until the next display slot. Arrival and presentation
 /// share a monotonic clock in ms. Scene times are in log seconds.
@@ -99,16 +99,24 @@ impl Clock {
     }
 
     /// At rest the studio can refine one full-size image at its own pace.
-    /// Alternating idle callbacks and slow samples would keep changing
+    /// Alternating cheap frames and slow samples would keep changing
     /// resolution and discarding the average. Save the budget for motion.
+    pub fn detail(&self, still: bool) -> LiveDetail {
+        let detail = self.budget.detail();
+        if still { LiveDetail { scale: 1., ..detail } } else { detail }
+    }
+
+    /// Until the next callback passes no time that motion should learn from.
     #[cfg(any(test, target_arch = "wasm32"))]
-    pub fn still_park(&mut self, now: f64) -> Option<crate::render::quality::LiveDetail> {
-        self.pending = true;
+    pub fn skip(&mut self) {
         self.last_callback = None;
-        self.tick(now)?;
-        let mut detail = self.budget.detail();
-        detail.scale = 1.;
-        Some(detail)
+    }
+
+    /// [`Self::callback`] for a picture that stands still.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn still(&mut self, now: f64) -> Option<f64> {
+        self.skip();
+        self.tick(now)
     }
 
     // Browser GPU work is asynchronous. Sample active display callbacks
@@ -149,11 +157,11 @@ impl Clock {
     // Hidden warm-up costs time but must not bias steady-state quality.
     #[cfg(any(test, feature = "native"))]
     pub fn native_draw(&mut self, size: (u32, u32), start: f64, draw_ms: f64, measure: bool) {
-        self.budget.drawn(size);
         // A slow draw also costs the mandatory yield. Otherwise a mix of
         // fast and slow frames can look sustainable while missing 50 Hz.
         let cost = self.spent(start, draw_ms);
         if measure {
+            self.budget.drawn(size);
             self.budget.observe_paced(cost, self.deadline - start);
         }
     }
@@ -320,8 +328,11 @@ mod tests {
         let full = LiveBudget::replay(Quality::Full).detail();
         for i in 0..60 {
             let t = 4000. + f64::from(i) * 200.;
-            assert_eq!(clock.still_park(t), Some(full));
-            assert_eq!(clock.still_park(t + 2.), None);
+            clock.receive(t / 1000., t);
+            assert!(clock.still(t).is_some());
+            assert_eq!(clock.detail(true), full);
+            clock.receive(t / 1000., t + 2.);
+            assert_eq!(clock.still(t + 2.), None);
         }
         assert!(clock.replay(16000., true, true).is_some());
         assert_eq!(clock.budget.detail(), moving);

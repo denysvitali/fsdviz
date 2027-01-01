@@ -144,10 +144,11 @@ impl LiveScene {
         if camera {
             self.clock.redraw();
         }
-        let Some(time) = self.clock.callback(now) else {
+        let still = self.scene.rests(now);
+        let Some(time) = (if still { self.clock.still(now) } else { self.clock.callback(now) }) else {
             return true;
         };
-        self.scene.draw_live(&Frame { layers: self.layers, ..Frame::live(drive, time) }, drive, now, &mut self.clock);
+        self.scene.draw_live(&Frame { layers: self.layers, ..Frame::live(drive, time) }, drive, now, &mut self.clock, still);
         self.clock.pending() || camera
     }
 }

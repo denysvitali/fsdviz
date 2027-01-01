@@ -47,13 +47,24 @@ impl Renderer {
                 let group = self.res.studio_group(device, &view, None);
                 studio::Image { view, group }
             };
+            self.samples.restart();
             targets.studio = Some(studio::Studio {
                 backdrop: None,
-                reflection: studio::Reflection { color, depth, group, stamp: None },
-                current: image("park sample"), average: image("park average"), samples: Default::default(),
+                cable: None,
+                reflection: studio::Sketch { color, depth, group, stamp: None },
+                current: image("park sample"), average: image("park average"),
             });
         }
         let Some(studio) = &mut targets.studio else { return };
+        if self.plugged.is_none() {
+            studio.cable = None;
+        } else if studio.cable.is_none() {
+            // The glow is soft: half the size will do.
+            let extent = (size.0.div_ceil(2), size.1.div_ceil(2));
+            let color = texture(extent, "cable", wgpu::TextureFormat::Rgba8Unorm, 1, target | wgpu::TextureUsages::TEXTURE_BINDING);
+            let group = self.res.studio_group(device, &color, None);
+            studio.cable = Some(studio::Sketch { depth: texture(extent, "cable depth", DEPTH, 1, target), color, group, stamp: None });
+        }
         if !self.world.as_ref().is_some_and(|w| w.shown()) {
             studio.backdrop = None;
         } else if studio.backdrop.is_none() {

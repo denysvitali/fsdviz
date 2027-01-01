@@ -47,6 +47,7 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
       <nav hidden aria-label="Surroundings">
         <button value="park">Day</button><button value="sunset">Sunset</button>
         <button value="night">Night</button><button value="garage">Garage</button><button value="reverse">Assist</button>
+        <button value="supercharger">Charge</button>
       </nav>
       <div role="status">Loading the 3D model…</div>
       <small hidden></small>
@@ -94,7 +95,8 @@ export async function park(root: HTMLElement, ready: Promise<unknown>, model: (n
         if (status.textContent !== message) status.textContent = message;
         if (moved || (loading && !pending)) remaining = 10;
         loading = pending;
-        if (--remaining > 0) frame = requestAnimationFrame(draw);
+        // The current never rests. Everything else holds its picture.
+        if (--remaining > 0 || selected === "supercharger") frame = requestAnimationFrame(draw);
         else if (now < until && selected !== "garage" && (pending || !sources)) {
           // During a temporary outage many-town backs off between
           // requests. Keep the still demo awake at a lower rate then.

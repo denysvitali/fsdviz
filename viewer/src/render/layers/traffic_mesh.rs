@@ -101,6 +101,11 @@ impl Mesh {
         Mesh::default()
     }
 
+    /// Positions, normals and triangles of what is [`Ink::Paint`].
+    pub fn painted(&self) -> (&[[f32; 3]], &[[f32; 3]], &[u32]) {
+        (&self.paint.positions, &self.paint.normals, &self.paint.indices)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.solid.indices.is_empty() && self.paint.indices.is_empty()
     }

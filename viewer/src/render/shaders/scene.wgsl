@@ -21,7 +21,7 @@ struct Frame {
     moon: vec4f,     // toward the moon, illuminated share
     glow: vec4f,     // light scattered around the sun, headlight power
     beam: vec4f,     // ego front and rear z, running and brake lights
-    compass: vec4f,  // cos/sin of the heading, seconds, ground draped (aerial)
+    compass: vec4f,  // cos/sin of the heading, seconds (in the Park studio how far the charging current has run, 0..1), ground draped (aerial)
     tint: vec4f,     // unlit palettes relative to midday, 1 without recorded light
     street: array<vec4f, 2>, // scene x,z,1 -> light field u, v; lamp power, field span
     city: vec4f,     // toward the built-up area (x, z), its size, how far inside a tunnel

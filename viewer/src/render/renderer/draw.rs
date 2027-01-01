@@ -5,7 +5,7 @@ use super::{body, studio, ModelId, Recorded, Renderer};
 use super::post;
 use crate::render::gpu::{color_target, depth_target};
 use crate::render::light::Lighting;
-use crate::render::material::{Alpha, Lamp};
+use crate::render::material::{Alpha, Lamp, Role};
 use crate::render::model::Bound;
 use crate::render::quality::{Budget, LiveLighting, Quality};
 use crate::render::trace;
@@ -151,12 +151,14 @@ impl Renderer {
         let bloom = self.prepare_post();
         let mut uploaded = uniform;
         let mut updated = true;
-        if let (Some(ids), Some(studio), Some(now)) = (self.parked, self.targets.as_mut().and_then(|t| t.studio.as_mut()), present_at) {
-            if let Some(offset) = studio.samples.next(ids, uniform, now) {
+        if let (Some(ids), Some(now)) = (self.parked, present_at) {
+            if let Some(offset) = self.samples.next(ids, uniform, now) {
                 studio::Studio::jitter(&mut uploaded, offset, self.draw_size);
             } else {
                 updated = false;
             }
+            // Past the comparison above: it moves over the finished picture.
+            uploaded.compass[2] = self.plugged.as_ref().map_or(0., |p| p.phase);
         }
         crate::render::gpu::write_buffer(&self.gpu.queue, &self.frame_buffer, 0, bytemuck::bytes_of(&uploaded));
         let span = trace::span("cull");
@@ -174,7 +176,20 @@ impl Renderer {
 
         let targets = self.targets.as_mut().expect("targets created");
         if let (Some([body, _]), Some(studio)) = (self.parked, &mut targets.studio) {
-            studio.reflection.capture(&mut encoder, &self.pipelines.mirror, &self.frame_group, &self.models[body], (body, uniform));
+            let charger = self.plugged.iter().flat_map(|p| &p.models);
+            let solid: Vec<_> = std::iter::once(&body).chain(charger).map(|&id| &self.models[id]).collect();
+            studio.reflection.capture(&mut encoder, &self.frame_group, uniform, |pass| {
+                pass.set_pipeline(&self.pipelines.mirror);
+                studio::draw_solid(pass, &solid, |p| !matches!(p.role, Role::Interior | Role::Ground));
+            });
+            if let (Some(cable), Some(plugged)) = (&mut studio.cable, &self.plugged) {
+                cable.capture(&mut encoder, &self.frame_group, uniform, |pass| {
+                    pass.set_pipeline(&self.pipelines.hides);
+                    studio::draw_solid(pass, &solid, |_| true);
+                    pass.set_pipeline(&self.pipelines.cable);
+                    studio::draw_solid(pass, &[&self.models[plugged.cable]], |_| true);
+                });
+            }
         }
         let targets = self.targets.as_ref().expect("targets created");
         #[cfg(target_arch = "wasm32")]
@@ -184,7 +199,7 @@ impl Renderer {
         let mut blended = std::mem::take(&mut self.blended);
         if let Some(studio) = &targets.studio {
             if updated {
-                self.draw_scene(&mut encoder, studio.target(), None, false, &mut blended);
+                self.draw_scene(&mut encoder, studio.target(&self.samples), None, false, &mut blended);
             }
             studio.composite(&mut encoder, self, &view, updated);
         } else {
@@ -234,7 +249,7 @@ impl Renderer {
             size: [self.draw_size.0, self.draw_size.1],
             ground: self.lift.grade.at(glam::Vec2::new(eye.x, eye.z)),
             // The charging shot includes the post and cable behind the rear bumper.
-            focus: self.camera.subject().map(|at| (at, if self.camera.charging() { 5.8 } else { 2.6 })),
+            focus: self.camera.subject().map(|at| (at, if self.plugged.is_some() { 5.8 } else { 2.6 })),
             climb: self.world.as_ref().map_or(0., |w| self.lift.grade.at(glam::Vec2::new(w.path.x, w.path.y))),
         };
         let Some(world) = &mut self.world else { return };
@@ -375,7 +390,7 @@ impl Renderer {
         let fast = !parked && self.live.is_some() && self.quality == Quality::Fast;
         let mut ghosts = vec![];
         for (mi, m) in self.models.iter().enumerate() {
-            if !m.visible || m.instances().is_empty() || self.parked.is_some_and(|ids| !ids.contains(&mi)) {
+            if !m.visible || m.instances().is_empty() || self.parked.is_some_and(|ids| !ids.contains(&mi) && !self.plugged.as_ref().is_some_and(|p| p.shows(mi))) {
                 continue;
             }
             let saved = cached.filter(|_| self.ego == Some(mi));

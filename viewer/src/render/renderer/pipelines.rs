@@ -27,6 +27,9 @@ pub(super) enum Kind {
     /// Blended, unlit, pulled toward the camera (contact shadows on the ground).
     Decal,
     Mirror,
+    /// What hides the charging cable, and the cable: how far along it is.
+    Hides,
+    Cable,
     /// A copy that fades: its depth first, then its colour wherever that is
     /// the nearest, so it shows the scene behind it and none of its inside.
     Hull,
@@ -67,6 +70,9 @@ pub(super) struct Pipelines {
     blend: [Pipeline; 2],
     decal: Pipeline,
     pub mirror: Pipeline,
+    pub hides: Pipeline,
+    pub cable: Pipeline,
+    pub current: Pipeline,
     pub studio: Pipeline,
     shell: Pipeline,
     sign: Pipeline,
@@ -90,15 +96,15 @@ impl Pipelines {
         move |kind: Kind| {
             let (double, blend) = match kind {
                 Kind::Opaque { double } | Kind::Painted { double } | Kind::Recorded { double } | Kind::Matte { double } => (double, None),
-                Kind::Shell | Kind::Sign | Kind::Mirror => (false, None),
+                Kind::Shell | Kind::Sign | Kind::Mirror | Kind::Cable => (false, None),
                 Kind::Blend { double } => (double, Some(premultiplied)),
                 Kind::Decal | Kind::Footprint | Kind::Ghost { .. } => (true, Some(premultiplied)),
-                Kind::Hull => (true, None),
+                Kind::Hull | Kind::Hides => (true, None),
             };
             let mut targets = vec![Some(wgpu::ColorTargetState {
-                format: if kind == Kind::Mirror { wgpu::TextureFormat::Rgba8Unorm } else { view_format },
+                format: if matches!(kind, Kind::Mirror | Kind::Hides | Kind::Cable) { wgpu::TextureFormat::Rgba8Unorm } else { view_format },
                 blend,
-                write_mask: if kind == Kind::Hull { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
+                write_mask: if matches!(kind, Kind::Hull | Kind::Hides) { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
             })];
             if cache {
                 targets.push(Some(wgpu::TextureFormat::R32Uint.into()));
@@ -119,7 +125,8 @@ impl Pipelines {
                 (false, Kind::Decal) => "fs_decal",
                 (false, Kind::Shell) => "fs_shell",
                 (false, Kind::Sign | Kind::Ghost { sign: true }) => "fs_sign",
-                (false, Kind::Hull) => "fs_shadow",
+                (false, Kind::Hull | Kind::Hides) => "fs_shadow",
+                (false, Kind::Cable) => "fs_cable",
                 (false, Kind::Matte { .. }) => "fs_matte",
                 (false, Kind::Footprint) => "fs_footprint",
                 (false, _) => "fs_main",
@@ -134,7 +141,7 @@ impl Pipelines {
                     bias: match kind {
                         Kind::Decal | Kind::Footprint => wgpu::DepthBiasState { constant: -4, slope_scale: -2.0, clamp: 0.0 },
                         // Two pipelines may round the same vertex differently.
-                        Kind::Hull => wgpu::DepthBiasState { constant: 2, slope_scale: 1.0, clamp: 0.0 },
+                        Kind::Hull | Kind::Hides => wgpu::DepthBiasState { constant: 2, slope_scale: 1.0, clamp: 0.0 },
                         _ => Default::default(),
                     },
                     ..depth_test(DEPTH, blend.is_none())
@@ -199,7 +206,11 @@ impl Pipelines {
             let (screen, layout) = (screen.clone(), layout.clone());
             OnDemand::new(move || screen(label, vertex, fragment, blend, Some(&layout), overlay))
         };
-        let reflected = Self::model(gpu, res, shader, 1, false);
+        let sketched = Rc::new(Self::model(gpu, res, shader, 1, false));
+        let sketch = |kind| {
+            let sketched = sketched.clone();
+            OnDemand::new(move || sketched(kind))
+        };
         Pipelines {
             resolve: flat("resolve", "vs_sky", "fs_resolve",
                 Some(wgpu::BlendState { color: average, alpha: wgpu::BlendComponent::REPLACE }), &studio_layout, true),
@@ -209,7 +220,10 @@ impl Pipelines {
             matte: sides(|double| Kind::Matte { double }),
             blend: sides(|double| Kind::Blend { double }),
             decal: scene(Kind::Decal),
-            mirror: OnDemand::new(move || reflected(Kind::Mirror)),
+            mirror: sketch(Kind::Mirror),
+            hides: sketch(Kind::Hides),
+            cable: sketch(Kind::Cable),
+            current: flat("current", "vs_sky", "fs_current", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &studio_layout, true),
             studio: flat("studio", "vs_studio", "fs_studio", None, &studio_layout, false),
             shell: scene(Kind::Shell),
             sign: scene(Kind::Sign),
@@ -238,6 +252,8 @@ impl Pipelines {
             Kind::Blend { double } => &self.blend[usize::from(double)],
             Kind::Decal => &self.decal,
             Kind::Mirror => &self.mirror,
+            Kind::Hides => &self.hides,
+            Kind::Cable => &self.cable,
             Kind::Shell => &self.shell,
             Kind::Sign => &self.sign,
             Kind::Footprint => &self.footprint,

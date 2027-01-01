@@ -50,6 +50,9 @@ mod rest;
 #[cfg(all(test, feature = "native"))]
 pub(super) mod rehearsal;
 
+/// The flap over the charge port in `Scene.state`. A cable holds it open.
+const PORT: u16 = 1 << 6;
+
 /// What the player asks the scene to draw this animation frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
@@ -313,16 +316,29 @@ impl Scene {
         self.live_camera(parked, (0., 0.), 1., false);
     }
 
-    /// Draws in the live look at the clock's detail and feeds back the
-    /// drawn size. Returns whether it drew.
+    /// Draws in the live look at the clock's detail and, unless the picture
+    /// stands `still`, feeds back what it learns. Returns whether it drew.
     #[cfg(target_arch = "wasm32")]
-    pub fn draw_live(&mut self, f: &Frame, drive: &Drive, now: f64, clock: &mut Clock) -> bool {
-        self.set_live_detail(clock.budget.detail());
+    pub fn draw_live(&mut self, f: &Frame, drive: &Drive, now: f64, clock: &mut Clock, still: bool) -> bool {
+        self.set_live_detail(clock.detail(still));
         let drew = self.draw(f, drive, now);
-        if drew {
+        if drew && !still {
             clock.budget.drawn(self.draw_size());
         }
+        if !self.renderer.borrow().telling() {
+            clock.skip();
+        }
         drew
+    }
+
+    /// Whether Park only repeats its picture ([`Renderer::rests`]).
+    pub fn rests(&self, now: f64) -> bool {
+        self.renderer.borrow().rests(now)
+    }
+
+    #[cfg(feature = "native")]
+    pub fn telling(&self) -> bool {
+        self.renderer.borrow().telling()
     }
 
     /// Replay's car mode: the live look, car input and the car camera
@@ -510,9 +526,8 @@ impl Scene {
         let in_park = if f.live_edge { r.camera.view() == View::Orbit } else { log.gear_at(f.time) == crate::log::ape::PARK };
         let connection = log.charger.sample(f.time).copied()
             .filter(|kind| in_park && *kind != crate::log::model::Charger::Disconnected);
-        r.camera.frame_charger(connection.is_some());
         // The Park portrait keeps the local map but leaves traffic to the full view.
-        let studio = connection.is_none() && f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit && !r.camera.exploring()
+        let studio = f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit && !r.camera.exploring()
             && f.follow.is_none() && self.ego.borrow().is_some();
         let tracks = if studio {
             std::borrow::Cow::Borrowed(&[][..])
@@ -541,7 +556,7 @@ impl Scene {
 
         let bumps = self.bumps.at(&log.landmarks, poses, f.time, pose.as_ref());
         let placed = self.ego.borrow_mut().as_mut()
-            .map(|car| car.place(&mut r, &moment, view, target.is_some(), self.state, &bumps)).unwrap_or_default();
+            .map(|car| car.place(&mut r, &moment, view, target.is_some(), self.state | if connection.is_some() { PORT } else { 0 }, &bumps)).unwrap_or_default();
         let seconds = if f.reduced_motion { 0. } else if f.live_edge { now * 0.001 } else { f.time };
         self.charging.place(&mut r, connection, placed.port, seconds);
 

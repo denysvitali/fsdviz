@@ -34,7 +34,7 @@
 .park .back { width: 44px; padding: 0; }
 .park header button { margin-left: auto; }
 .park nav { padding: 4px; background: #0a1425aa; backdrop-filter: blur(20px); }
-.park nav button { padding: 0 clamp(5px, calc(5vw - 11px), 24px); background: transparent; box-shadow: none; }
+.park nav button { padding: 0 clamp(4px, calc(5vw - 12px), 24px); background: transparent; box-shadow: none; }
 .park nav button[aria-pressed=true] { color: #0d2034; background: #fff; }
 .park footer small {
   color: #edf4ff; font-size: 10px; text-align: center; text-shadow: 0 1px 4px #000;

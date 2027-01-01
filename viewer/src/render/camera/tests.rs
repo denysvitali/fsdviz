@@ -141,27 +141,6 @@ fn camera_presets() {
 }
 
 #[test]
-fn connection_frames_the_port_once_and_unplugging_restores_park() {
-    for aspect in [0.55, 1., 1.75] {
-        let mut rig = CameraRig::new(View::Orbit, aspect);
-        rig.frame_live(aspect);
-        let studio = rig.eye();
-        rig.frame_charger(true);
-        assert!(rig.eye().x < 0. && rig.eye().z > 0.);
-        for point in [Vec3::new(-1.36, 2.04, 3.98), Vec3::new(-0.9, 0.8, 1.9), Vec3::new(0.91, 0.6, -2.35)] {
-            let clip = rig.view_projection().project_point3(point);
-            assert!(clip.x.abs() < 1. && clip.y.abs() < 1.);
-        }
-        rig.jump(|o| o.rotate(100., 20., 1100.));
-        let moved = rig.eye();
-        rig.frame_charger(true);
-        assert_eq!(rig.eye(), moved);
-        rig.frame_charger(false);
-        assert_eq!(rig.eye(), studio);
-    }
-}
-
-#[test]
 fn park_frames_the_car_under_the_controls_and_keeps_drag_across_scaling() {
     let aspect = 1920. / 1100.;
     let mut rig = CameraRig::new(View::Orbit, aspect);
@@ -173,6 +152,7 @@ fn park_frames_the_car_under_the_controls_and_keeps_drag_across_scaling() {
             (Vec3::new(0., 0.77, -2.), 0.323, 0.479), // frunk
             (Vec3::new(0., 1.44, 0.), 0.530, 0.325), // roof lock
             (Vec3::new(0., 1., 2.), 0.682, 0.400), // trunk
+            (Vec3::new(-0.9, 0.82, 1.9), 0.754, 0.433), // charge port
         ] {
             let p = rig.view_projection().project_point3(point);
             assert!(((1. + p.x) * 0.5 - x).abs() < 0.02);
@@ -772,15 +752,6 @@ fn explore_only_from_park_and_leave_it_on_reset_or_drive() {
     assert!((rig.target().distance(start) - 180.).abs() < 0.001);
     rig.reset_live();
     assert!(!rig.exploring() && !rig.trailing());
-    rig.frame_charger(true);
-    let connected = rig.eye();
-    rig.jump(|o| o.dolly(2.));
-    assert!(rig.exploring());
-    rig.frame_charger(false);
-    assert!(rig.exploring());
-    rig.frame_charger(true);
-    rig.reset_live();
-    assert_eq!(rig.eye(), connected);
     rig.jump(|o| o.dolly(2.));
     assert!(rig.exploring());
     rig.set_view(View::Follow);

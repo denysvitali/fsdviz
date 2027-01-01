@@ -3,16 +3,19 @@
 mod bay;
 
 use crate::log::model::Charger;
+use crate::render::glb::Part;
 use crate::render::layers::traffic_mesh::{contact_shadow, hex, matte, set_instances, unlit, Ink, Mesh};
-use crate::render::renderer::{ModelId, Renderer};
+use crate::render::model::{GpuModel, Uploader};
+use crate::render::renderer::{ModelId, Plugged, Renderer};
 use crate::render::uniforms::Instance;
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 #[derive(Default)]
 pub(super) struct Charging {
     models: Option<(Charger, [ModelId; 4])>,
     row: Option<Row>,
-    layout: Option<(Charger, Vec3)>,
+    /// What stands there, where the port is, and whether that is in the studio.
+    layout: Option<(Charger, Vec3, bool)>,
 }
 
 struct Row {
@@ -175,7 +178,7 @@ fn equipment(kind: Charger) -> (Mesh, Mesh) {
     } else {
         pedestal(kind, &mut body, &mut lights);
     }
-    let curve: Vec<_> = (0..=80).map(|i| (cable(kind, i as f32 / 80.), 0.023)).collect();
+    let curve: Vec<_> = (0..=SAMPLES).map(|i| (cable(kind, i as f32 / SAMPLES as f32), 0.023)).collect();
     body.tube(&curve, 14, trim);
     let grip = Ink::Gloss(0x232932);
     body.tube(&[
@@ -189,14 +192,34 @@ fn equipment(kind: Charger) -> (Mesh, Mesh) {
     (body, lights)
 }
 
+const SAMPLES: usize = 80;
+
+/// A skin just over the cable whose texture coordinate runs along it, 0 at the
+/// post. The studio finds the current by it (`fs_cable`).
+fn skin(up: &Uploader, kind: Charger) -> GpuModel {
+    const SIDES: u32 = 14;
+    let mut mesh = Mesh::new();
+    let curve: Vec<_> = (0..=SAMPLES).map(|i| (cable(kind, i as f32 / SAMPLES as f32), 0.0255)).collect();
+    mesh.tube(&curve, SIDES, Ink::Paint);
+    let (positions, normals, indices) = mesh.painted();
+    // The tube closes both ends with two smaller rings.
+    let along = |i: usize| (i as f32 / SIDES as f32).floor() - 2.;
+    let uvs: Vec<_> = (0..positions.len()).map(|i| [(along(i) / SAMPLES as f32).clamp(0., 1.), 0.]).collect();
+    let mut model = GpuModel::from_parts(up, &[(Part::from_arrays(positions, normals, &uvs, indices), unlit(false))], None);
+    model.visible = false;
+    model
+}
+
 impl Charging {
     pub fn place(&mut self, r: &mut Renderer, connection: Option<Charger>, port: Option<Vec3>, seconds: f64) {
-        let layout = connection.zip(port);
+        let studio = r.parked.is_some();
+        let layout = connection.zip(port).map(|(kind, port)| (kind, port, studio));
         let changed = self.layout != layout;
         self.layout = layout;
-        let Some((reported, socket)) = layout else {
+        let Some((reported, socket, _)) = layout else {
             if changed {
                 r.charging_bays = None;
+                r.plug(None);
                 if let Some(row) = &self.row { row.place(r, &[], &[]); }
                 if let Some((_, ids)) = self.models {
                     for id in ids { set_instances(r, id, &[]); }
@@ -204,22 +227,20 @@ impl Charging {
             }
             return;
         };
-        let (kind, left, right) = match reported {
-            Charger::SuperchargerRow { left, right } => (Charger::Supercharger, left, right),
-            other => (other, 0, 0),
+        let kind = match reported {
+            Charger::SuperchargerRow { .. } => Charger::Supercharger,
+            other => other,
         };
         let ids = match self.models {
             Some((old, ids)) if old == kind => ids,
             _ => {
                 let up = r.uploader();
                 let (body, lights) = equipment(kind);
-                let mut pulse = Mesh::new();
-                pulse.cylinder(Mat4::IDENTITY, [0.0245; 2], 1., 12, Ink::Paint, false);
                 let models = [
                     body.upload(&up, matte(0.47), matte(0.47)),
                     lights.upload(&up, unlit(true), unlit(true)),
-                    pulse.upload(&up, unlit(true), unlit(true)),
                     contact_shadow(&up, 0.57),
+                    skin(&up, kind),
                 ];
                 let ids = if let Some((_, ids)) = self.models {
                     for (id, model) in ids.into_iter().zip(models) { r.replace_model(id, model); }
@@ -231,66 +252,57 @@ impl Charging {
                 ids
             }
         };
+        let [body, lights, shade, skin] = ids;
         let port = Vec3::new(socket.x, 0., socket.z);
         let basis = Mat4::from_translation(port) * Mat4::from_scale(Vec3::new(1., socket.y / 0.82, 1.));
-        let base = Instance::new(basis);
-        set_instances(r, ids[0], &[base]);
-        set_instances(r, ids[1], &[base]);
-        let period = if kind == Charger::Supercharger { 1.25 } else { 2.25 };
-        let phase = (seconds / period).rem_euclid(1.) as f32;
-        // A single luminous sweep fades into the rubber. Short segments
-        // follow the jacket without changing its silhouette.
-        let pulses: [_; 32] = std::array::from_fn(|i| {
-            let t = phase * 1.25 - i as f32 / 128.;
-            let sample = |u: f32| basis.transform_point3(cable(kind, u.clamp(0., 1.)));
-            let a = sample(t);
-            let b = sample(t + 1. / 128.);
-            let length = (b - a).length();
-            let axis = Quat::from_rotation_arc(Vec3::Y, (b - a).normalize_or(Vec3::Y));
-            let mut light = Instance::new(Mat4::from_scale_rotation_translation(
-                Vec3::new(1., length + 0.001, 1.), axis, (a + b) * 0.5,
-            ));
-            let glow = (1. - i as f32 / 32.).powi(2) * (t.min(1. - t) * 14.).clamp(0., 1.);
-            light.tint = [0.008 + glow * 0.12, 0.012 + glow * 0.94, 0.018 + glow * 0.62, 1.];
-            light
-        });
-        set_instances(r, ids[2], &pulses);
-        // The pulse moves every frame. The site stays still until the
-        // connection, vehicle or row changes.
+        if kind == Charger::Supercharger && self.row.is_none() { self.row = Some(Row::new(r)); }
+        let row = self.row.as_ref().filter(|_| kind == Charger::Supercharger);
+        let period = if kind == Charger::Supercharger { 1.1 } else { 2.2 };
+        let reach = (0..=SAMPLES).map(|i| basis.transform_point3(cable(kind, i as f32 / SAMPLES as f32)))
+            .fold([Vec3::INFINITY, Vec3::NEG_INFINITY], |[lo, hi], p| [lo.min(p), hi.max(p)]);
+        r.plug(Some(Plugged {
+            models: [body, lights, shade].into_iter().chain(row.into_iter().flat_map(|row| [row.idle, row.lettering])).collect(),
+            cable: skin,
+            reach,
+            phase: (seconds / period).rem_euclid(1.) as f32,
+        }));
+        // The site stays still until the connection, vehicle or row changes.
         if !changed { return; }
-        let shade = |at: Vec3, w, d| Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(w, 1., d)));
+        let base = Instance::new(basis);
+        for id in [body, lights, skin] { set_instances(r, id, &[base]); }
+        let dark = |at: Vec3, w, d| Instance::new(Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(w, 1., d)));
         let foot = port + POST + Vec3::Y * 0.026;
         let mut shadows = vec![
-            shade(foot, 1.19, 0.94), shade(foot, 1.6, 1.22),
-            shade(foot + Vec3::Z * 0.22, 0.81, 1.25),
-            shade(port + Vec3::new(-0.55, 0.026, 0.5), 0.28, 0.94),
+            dark(foot, 1.19, 0.94), dark(foot, 1.6, 1.22),
+            dark(foot + Vec3::Z * 0.22, 0.81, 1.25),
+            dark(port + Vec3::new(-0.55, 0.026, 0.5), 0.28, 0.94),
         ];
-        if kind == Charger::Supercharger {
-            let row = self.row.get_or_insert_with(|| Row::new(r));
-            let mut pavement = vec![];
-            let mut posts = vec![];
+        if let Some(row) = row {
+            let (left, right) = match reported {
+                Charger::SuperchargerRow { left, right } => (i32::from(left), i32::from(right)),
+                // No site has a single stall. The studio makes no claim about
+                // the place, elsewhere it would stand in real surroundings.
+                _ if studio => (1, 2),
+                _ => (0, 0),
+            };
             // Keep the outside edge of the mounting pad on the end bay.
             let centre = (foot.x + bay::WIDTH * 0.5 - 0.57).min(0.);
-            let start = -i32::from(left);
-            let end = i32::from(right);
-            for index in start..=end {
-                let x = index as f32 * bay::WIDTH;
-                pavement.push(Instance::new(Mat4::from_translation(Vec3::new(centre + x, 0., foot.z))));
-                if index != 0 {
-                    let offset = Vec3::X * x;
-                    posts.push(Instance::new(Mat4::from_translation(offset) * basis));
-                    shadows.push(shade(foot + offset, 1.4, 1.1));
-                }
-            }
+            let bays: Vec<_> = (-left..=right).map(|i| i as f32 * bay::WIDTH).collect();
+            let idle = bays.iter().filter(|x| **x != 0.).map(|&x| Vec3::X * x);
+            let posts: Vec<_> = idle.clone().map(|by| Instance::new(Mat4::from_translation(by) * basis)).collect();
+            shadows.extend(idle.map(|by| dark(foot + by, 1.4, 1.1)));
+            // The studio has a floor of its own.
+            let pavement: Vec<_> = bays.iter().filter(|_| !studio)
+                .map(|x| Instance::new(Mat4::from_translation(Vec3::new(centre + x, 0., foot.z)))).collect();
             row.place(r, &pavement, &posts);
-            r.charging_bays = Some([
-                Vec2::new(centre + (start as f32 - 0.5) * bay::WIDTH, foot.z + bay::FRONT),
-                Vec2::new(centre + (end as f32 + 0.5) * bay::WIDTH, foot.z + bay::BACK),
+            r.charging_bays = (!studio).then(|| [
+                Vec2::new(centre - (left as f32 + 0.5) * bay::WIDTH, foot.z + bay::FRONT),
+                Vec2::new(centre + (right as f32 + 0.5) * bay::WIDTH, foot.z + bay::BACK),
             ]);
         } else {
             r.charging_bays = None;
             if let Some(row) = &self.row { row.place(r, &[], &[]); }
         }
-        set_instances(r, ids[3], &shadows);
+        set_instances(r, shade, &shadows);
     }
 }

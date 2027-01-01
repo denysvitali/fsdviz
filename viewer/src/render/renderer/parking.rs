@@ -55,6 +55,16 @@ impl Probe {
         Self { light, blocked: shelter(log, time, center_z), night }
     }
 
+    /// Keeps the shade of `last` while no side changed by more than a step.
+    /// Every other scan of a car in the next bay would dim the studio a little,
+    /// and each time it starts its picture over.
+    fn steady(mut self, last: Option<Self>) -> Self {
+        if let Some(last) = last.filter(|last| last.blocked.iter().zip(self.blocked).all(|(a, b)| (a - b).abs() <= 0.25)) {
+            self.blocked = last.blocked;
+        }
+        self
+    }
+
     fn cover(self) -> f32 {
         ((self.blocked.iter().sum::<f32>() - 1.) * 0.5).clamp(0., 1.)
     }
@@ -92,7 +102,7 @@ impl Renderer {
         let next = self.parked.map(|_| {
             let mut probe = Probe::sample(log, time, self.camera.center_z(), self.night);
             if garage { probe.blocked = [1.; 4]; }
-            probe
+            probe.steady(self.probe)
         });
         self.dirty |= self.probe != next;
         self.probe = next;
@@ -117,6 +127,14 @@ mod tests {
         log.start_ms = 0;
         assert!(sky_light(&log, 1., false).is_none());
         assert_ne!(Probe::sample(&log, 1., 0., true).studio(), Probe::sample(&log, 1., 0., false).studio());
+    }
+
+    #[test]
+    fn a_flickering_edge_leaves_the_shade_alone() {
+        let probe = |blocked| Probe { light: Lighting::live(false), blocked, night: false };
+        let first = probe([0.5, 0., 0., 0.]).steady(None);
+        assert_eq!(probe([0.75, 0.25, 0., 0.]).steady(Some(first)).blocked, first.blocked);
+        assert_eq!(probe([1., 0., 0., 0.]).steady(Some(first)).blocked, [1., 0., 0., 0.]);
     }
 
     #[test]

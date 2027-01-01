@@ -347,7 +347,6 @@ pub struct CameraRig {
     /// Visible share of the surface width, centred (1 = all of it). QtCar
     /// keeps the AP surface full width and crops it when the pane collapses.
     crop: f32,
-    charging: bool,
     /// How far live Follow has eased into the park view (0…1).
     park: ParkView,
     /// How far it pulls out for a junction, less what the user's zoom does.
@@ -385,7 +384,6 @@ impl CameraRig {
             overview: None,
             live_aspect: None,
             crop: 1.,
-            charging: false,
             park: ParkView::default(),
             junction: JunctionView::default(),
             glide: 0.,
@@ -397,8 +395,6 @@ impl CameraRig {
     pub fn view(&self) -> View {
         self.view
     }
-
-    pub fn charging(&self) -> bool { self.charging }
 
     pub fn exploring(&self) -> bool {
         self.orbit.framing == Framing::Explore
@@ -608,28 +604,7 @@ impl CameraRig {
         self.orbit = next;
     }
 
-    /// Reframe on connection changes only, so drags and zoom survive a refresh.
-    pub fn frame_charger(&mut self, connected: bool) {
-        if self.charging != connected {
-            self.charging = connected;
-            if let Some(full) = self.live_aspect.filter(|_| self.view == View::Orbit && !self.exploring()) {
-                self.orbit = self.park_preset(full);
-                self.lag = Lag::default();
-            }
-        }
-    }
-
     fn park_preset(&self, full: f32) -> Orbit {
-        if self.charging {
-            let (aspect, zoom) = self.cropped(full);
-            let target = Vec3::new(-0.35, 0.69, 0.62);
-            let distance = (3.94 / Lens::half_width(aspect)).max(6.35) * 1.52;
-            let eye = target + Vec3::new(-1., 0.77, 0.78).normalize() * distance;
-            let mut shot = Shot::new(eye.into(), target.into());
-            shot.focus = target;
-            shot.zoom = 1.52 * zoom;
-            return Orbit { framing: Framing::Park, ..Orbit::framed(&shot, View::Orbit, full, 1.) };
-        }
         // Low front three-quarter view, nose left and trunk right,
         // under QtCar's fixed Park controls. Fit narrow panes too.
         // Preserve horizontal coverage through the portrait FOV transition.
@@ -728,9 +703,9 @@ impl CameraRig {
 
     /// Back to the live framing of the view, in a short glide.
     pub fn reset_live(&mut self) {
-        let (old, caught, park, junction, charging) = (self.trailed(), self.caught, self.park, self.junction, self.charging);
+        let (old, caught, park, junction) = (self.trailed(), self.caught, self.park, self.junction);
         self.set_view(self.view);
-        (self.park, self.junction, self.charging) = (park, junction, charging);
+        (self.park, self.junction) = (park, junction);
         self.frame_live(old.lens.aspect);
         self.caught = caught;
         if old.framing != Framing::Explore {

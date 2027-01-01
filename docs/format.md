@@ -39,7 +39,7 @@ For offline sanitization and review see [Private replay review](privacy.md).
 - Bits 4–6 — hood, liftgate, charge port. Bit 7 stays clear. APE supplies gear.
 - High byte — liftgate travel (1–255). Zero means binary pose.
 - `;charger=generic|supercharger|wall|off` — physical cable connection. Send on changes and refresh every second. Expires after 2.5 s. Opening the flap alone does not imply a connection.
-- Optional `;stalls=2/7` on the same record as `;charger=supercharger` places the connected car in the second of seven bays, counted left to right from the driver’s seat. Repeat on refresh. The viewer illustrates a straight row with standard spacing. Omit when unknown. Invalid positions and counts above 64 fall back to one bay.
+- Optional `;stalls=2/7` on the same record as `;charger=supercharger` places the connected car in the second of seven bays, counted left to right from the driver’s seat. Repeat on refresh. The viewer illustrates a straight row with standard spacing. Omit when unknown: Park then shows a few stalls for the look, the full scene just one bay. Invalid positions and counts above 64 count as unknown.
 - `;omit=N` — the recorder left out N parking slices since the last such tag. The viewer does not count them as missing sequence IDs.
 
 [Signals](signals.md) · [Map service](map-service.md) · [Viewer](viewer.md)

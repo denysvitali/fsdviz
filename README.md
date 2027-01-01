@@ -8,7 +8,7 @@ Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a
 
 <sub>Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), swisstopo, Cantone Ticino, GIS-ZH, Kanton Zürich, Federal Statistical Office and Mapterhorn.</sub>
 
-- **[See the Highland in Park](https://denysvitali.github.io/fsdviz/?park)** — rotate around the car with Zurich streets in the background. Try daylight, sunset, night or a garage. Select **Assist** to see the clearance while reversing. The [many-town vehicle studio](https://denysvitali.github.io/many-town-superchargers/cars/) supplies the white Highland for this demo.
+- **[See the Highland in Park](https://denysvitali.github.io/fsdviz/?park)** — rotate around the car with Zurich streets in the background. Try daylight, sunset, night or a garage. Select **Assist** to see the clearance while reversing, or **Charge** for a Supercharger. The [many-town vehicle studio](https://denysvitali.github.io/many-town-superchargers/cars/) supplies the white Highland for this demo.
 - **[Ride along Riva Vincenzo Vela](https://denysvitali.github.io/fsdviz/?map&street)** — a street-level model of the Lugano waterfront, built from surveys before publishing.
 - **[Explore the 3D map](https://denysvitali.github.io/fsdviz/?explore)** — ride through streets built from open geodata or zoom out for a bird’s-eye view. [How it is made](https://github.com/denysvitali/many-town/blob/main/docs/maps.md).
 - **Private** — recordings and your own car model stay in your browser. Map services see which area a drive covers.

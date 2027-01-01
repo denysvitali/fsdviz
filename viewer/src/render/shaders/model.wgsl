@@ -1306,6 +1306,39 @@ fn fs_resolve(in: SkyOut) -> @location(0) vec4f {
     return textureSample(base_texture, texture_sampler, uv);
 }
 
+// How far along the charging cable a pixel lies, times its share of the cable.
+@fragment
+fn fs_cable(in: VertexOut) -> @location(0) vec4f {
+    return vec4f(in.uv.x, 1., 0., 1.);
+}
+
+// The current at `cable` (from fs_cable): waves that run to the car, each with
+// a bright front and a long tail, over a faint steady glow.
+fn current(cable: vec2f) -> f32 {
+    let along = cable.x / max(cable.y, 0.002);
+    let behind = fract(frame.compass.z - 1.5 * along);
+    let wave = pow(1. - behind, 3.) * smoothstep(0., 0.06, behind);
+    return cable.y * (0.1 + 0.9 * wave) * smoothstep(0., 0.07, min(along, 1. - along));
+}
+
+// Over the finished picture, so that only the cable's pixels cost anything
+// while the car charges. The wide taps spill light on what is around it.
+@fragment
+fn fs_current(in: SkyOut) -> @location(0) vec4f {
+    let uv = in.ndc * vec2f(0.5, -0.5) + 0.5;
+    let texel = 1. / vec2f(textureDimensions(base_texture));
+    var spill = vec2f(0.);
+    for (var i = 0u; i < 12u; i++) {
+        let a = 2.4 * f32(i);
+        let at = vec2f(cos(a), sin(a)) * (1.5 + 0.75 * f32(i));
+        spill += textureSampleLevel(base_texture, texture_sampler, uv + at * texel, 0.).rg;
+    }
+    let light = current(textureSampleLevel(base_texture, texture_sampler, uv, 0.).rg);
+    let glow = clamp(light + 0.55 * current(spill / 12.), 0., 1.);
+    let mint = mix(vec3f(0.03, 0.83, 0.49), vec3f(0.62, 1., 0.86), light * light);
+    return vec4f(finish(mint) * glow, glow);
+}
+
 // The built-in sky is a smooth gradient. Interpolate its display
 // colours on a grid instead of unprojecting, normalizing, tone mapping
 // and encoding each pixel of the background.
