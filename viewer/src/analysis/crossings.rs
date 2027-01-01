@@ -564,7 +564,7 @@ impl Crossings {
     /// out the other arm. Such a stretch needs no traced edges if the mask is
     /// all but certain of it.
     fn across(&mut self, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
-        let run = |a: &usize, b: &usize| b - a == 1 && b % WIDTH != 0;
+        let run = |a: &usize, b: &usize| b - a == 1 && !b.is_multiple_of(WIDTH);
         let joined: Vec<usize> = (0..COUNT).filter(|&i| self.seen[i] == JOINED && mask[i] >= STRONG).collect();
         for cells in joined.chunk_by(run).filter(|cells| cells.len() as f64 >= 5. * SCALE) {
             for &i in cells { self.seen[i] = ACROSS; }
