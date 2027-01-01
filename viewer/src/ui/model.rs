@@ -16,7 +16,6 @@ use crate::analysis::autopilot::{self, Autopilot, Span};
 use crate::analysis::barriers::memory::Memory;
 use crate::analysis::continuity::Continuity;
 use crate::analysis::forecast::{self, ForecastPoint, RecordedPoint};
-use crate::analysis::indoor::Garage;
 use crate::analysis::journey::{self, Chapter};
 use crate::analysis::route::{self, Fix};
 use crate::analysis::traffic_body::{following_gap, TrafficTurns};
@@ -140,7 +139,6 @@ pub struct Drive {
     traffic_turns: RefCell<TrafficTurns>,
     /// Follows the log on demand (render/layers/barriers.rs).
     pub roadside: RefCell<Memory>,
-    garage: RefCell<Garage>,
     continuity: RefCell<Continuity>,
 }
 
@@ -187,7 +185,6 @@ impl Drive {
             turns: RefCell::default(),
             traffic_turns: RefCell::default(),
             roadside: RefCell::default(),
-            garage: RefCell::default(),
             continuity: RefCell::default(),
         }
     }
@@ -227,7 +224,6 @@ impl Drive {
         self.turns.take();
         self.traffic_turns.take();
         self.roadside.take();
-        self.garage.take();
         self.continuity.take();
         *self.source.borrow_mut() = Source::Done(Box::new(log));
     }
@@ -371,16 +367,15 @@ impl Drive {
     }
 
     pub(super) fn in_garage(&self, time: f64) -> bool {
-        self.garage.borrow_mut().at(&self.log(), time)
+        self.roadside.borrow_mut().in_garage(&self.log(), time)
     }
 
     /// What the live window before this one knew and can't be read again.
     #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
     pub(super) fn inherit(&self, old: &Drive) {
         let mut roadside = old.roadside.take();
-        roadside.follow(&old.log(), old.duration());
+        roadside.finish_window(&old.log());
         *self.roadside.borrow_mut() = roadside;
-        self.garage.borrow_mut().inherit(&mut old.garage.borrow_mut(), &old.log());
         self.inherit_turns(old);
     }
 

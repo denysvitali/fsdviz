@@ -499,7 +499,7 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
 /// Moves a boundary onto the lip its returns show. Second, a high face that
 /// stands back from it across a pavement or a parking bay, if there is one.
 /// Third, what is high farther behind.
-fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 3] {
+fn fit(line: Vec<Vec2>, returns: &Hash, garage: bool, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 3] {
     let looped = closed(&line);
     let Front { line, normal, rise: kerb, mut lip } = front(line, returns, sure);
     // Straightening can collapse a plausible island into a sliver. Its
@@ -529,21 +529,28 @@ fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Ve
     // Behind the front row returns are a height map a metre apart. What
     // stands there begins where most of the next metre is high.
     const HALF_STRIP: f32 = 0.8;
+    const ROW: f32 = 0.5;
+    const CLOSE: f32 = FAR[0] - ROW;
+    let from = if garage { CLOSE } else { FAR[0] };
     // Search the box containing the rotated strip, with a millimetre
     // of slack for the unit normal. The exact test below is unchanged.
-    let reach = Vec2::new(0.5 * (FAR[1] - FAR[0]), HALF_STRIP).length() + 0.001;
+    let reach = Vec2::new(0.5 * (FAR[1] - from), HALF_STRIP).length() + 0.001;
+    let middle = 0.5 * (from + FAR[1]);
     let far: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
-        const ROW: f32 = 0.5;
-        let middle = 0.5 * (FAR[0] + FAR[1]);
-        let mut rows = [[0.; 4]; ((FAR[1] - FAR[0]) / ROW) as usize];
+        let mut rows = [[0.; 4]; ((FAR[1] - CLOSE) / ROW) as usize];
         returns.near(p + out * middle, reach, |r| {
             let (d, aside) = ((r.at - p).dot(out), (r.at - p).perp_dot(out).abs());
-            if aside > HALF_STRIP || !(FAR[0]..FAR[1]).contains(&d) { return; }
-            let row = &mut rows[((d - FAR[0]) / ROW) as usize];
+            if aside > HALF_STRIP || !(from..FAR[1]).contains(&d) { return; }
+            let row = &mut rows[((d - CLOSE) / ROW) as usize];
             row[0] += r.weight;
             if r.height > RAIL { for (sum, v) in row[1..].iter_mut().zip([1., d, r.height]) { *sum += r.weight * v; } }
         });
-        let deep = rows.windows(2).map(|w| [0, 1, 2, 3].map(|k| w[0][k] + w[1][k])).find(|[all, high, ..]| *all > 0.8 && *high > 0.75 * all);
+        // A garage wall can stand just half a metre behind the kerb.
+        // A dense kerb can outvote it in the front row. Try the closer
+        // strip last so that it never shifts an established wall inwards.
+        let strips = rows[1..].windows(2).chain(garage.then_some(&rows[..2]));
+        let deep = strips.map(|w| [0, 1, 2, 3].map(|k| w[0][k] + w[1][k]))
+            .find(|[all, high, ..]| *all > 0.8 && *high > 0.75 * all);
         deep.map_or((0., 0., 0.), |[_, high, d, h]| (d / high, h / high, 1.))
     }).collect();
     let far = set_back(&line, |i| (far[i].0, far[i].2), &normal, [0.5, 0.9]).map_or(vec![], |(line, even)| {
@@ -701,6 +708,7 @@ fn trust(weight: f32) -> f32 {
 
 /// An outline in the making.
 pub struct Fitting {
+    garage: bool,
     /// Of each cell, how much is no road.
     share: Vec<f32>,
     returns: Hash,
@@ -713,9 +721,13 @@ pub struct Fitting {
 
 impl Fitting {
     pub fn new(evidence: &Evidence) -> Self {
+        Self::for_scan(evidence, false)
+    }
+
+    pub(super) fn for_scan(evidence: &Evidence, garage: bool) -> Self {
         let share: Vec<f32> = evidence.cells.iter().map(|[w, v]| if *w < KNOWN { f32::NAN } else { v / w }).collect();
         let left = trace(&share).iter().rev().map(|l| even(l)).filter(|l| l.len() > 2).collect();
-        Self { share, returns: Hash::new(&evidence.returns), left, lines: vec![], back: [vec![], vec![]] }
+        Self { garage, share, returns: Hash::new(&evidence.returns), left, lines: vec![], back: [vec![], vec![]] }
     }
 
     /// The share around `p` and the first of its cells.
@@ -756,7 +768,7 @@ impl Fitting {
         };
         let returns = &self.returns;
         let speck = speck(&line);
-        let [mut lip, mut face, mut behind] = fit(line, returns, |p, out| if speck { 0. } else { sure(p, out) });
+        let [mut lip, mut face, mut behind] = fit(line, returns, self.garage, |p, out| if speck { 0. } else { sure(p, out) });
         for wall in [&mut lip, &mut face, &mut behind] { mend(wall, &evidence.parked, returns); }
         tell(&mut lip, returns, strip);
         if !face.is_empty() { tell(&mut face, returns, strip); }

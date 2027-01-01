@@ -15,6 +15,7 @@ use super::evidence::{metres, Clear, Evidence, SIZE};
 use super::outline::{Fitting, Outline};
 use super::profile::{Recent, SCANS};
 use super::off_tracks;
+use crate::analysis::indoor::Garage;
 use crate::analysis::pose::{pose_at, through, PoseSample};
 use crate::analysis::route::LocalPose;
 use crate::analysis::terrain::{smoothstep, unpack_channel, RasterError, ScanChannel, COUNT, LAG, SCAN_CLOSE};
@@ -94,6 +95,7 @@ fn approach(metres: f64, heading: f64, speed: f64, yaw: f64) -> f64 {
 
 #[derive(Default)]
 pub struct Memory {
+    garage: Garage,
     stretches: VecDeque<Stretch>,
     /// Packets received up to here have been looked at.
     until: Option<f64>,
@@ -184,6 +186,19 @@ pub fn gather(log: &Log, centre: &PoseSample, reach: f32, [after, until]: [f64; 
 }
 
 impl Memory {
+    /// Share the same per-scan decision with the background at display time.
+    pub fn in_garage(&mut self, log: &Log, time: f64) -> bool {
+        self.garage.at(log, time)
+    }
+
+    /// Keep the roadside and enclosure through a live log rollover. Edge
+    /// indices restart in the next window, even where the packets overlap.
+    pub fn finish_window(&mut self, log: &Log) {
+        self.follow(log, log.duration);
+        let mut old = std::mem::take(&mut self.garage);
+        self.garage.inherit(&mut old, log);
+    }
+
     /// Adds what has arrived by `time`, or starts over from the packets that
     /// still count. Stops short at a raster that has yet to load.
     pub fn follow(&mut self, log: &Log, time: f64) {
@@ -323,7 +338,7 @@ impl Memory {
         sum.reset(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
         sum.unpark(&mut self.covered);
-        self.fitting = Some((Fitting::new(sum), s.pose, s.time));
+        self.fitting = Some((Fitting::for_scan(sum, self.garage.at(log, s.time)), s.pose, s.time));
     }
 
     /// Goes on with the state of the last scan, by lines of so many `points`.

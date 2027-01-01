@@ -330,6 +330,12 @@ mod tests {
         assert!(!next.at(&overlap, 4.8));
         assert!(next.at(&overlap, 3.7));
         assert!(!garage.at(&log, 6.));
+
+        let mut roadside = crate::analysis::barriers::memory::Memory::default();
+        assert!(!roadside.in_garage(&log, 1.5));
+        roadside.finish_window(&log);
+        assert!(!roadside.in_garage(&overlap, 4.8));
+        assert!(roadside.in_garage(&overlap, 3.7));
     }
 
     #[test]

@@ -551,6 +551,30 @@ fn a_wall_well_behind_the_kerb_is_kept_apart() {
 }
 
 #[test]
+fn a_dense_kerb_can_hide_a_garage_wall_but_a_bay_stays_open() {
+    let mut evidence = Evidence::default();
+    for (i, c) in evidence.cells.iter_mut().enumerate() {
+        *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 32.) * 0.8).clamp(0., 1.)];
+    }
+    for k in 0..160 {
+        let y = 12. + k as f32 * 0.25;
+        let point = |x, height| Return { at: Vec2::new(x, y), height, weight: 0.9, kind: Kind::Solid };
+        evidence.returns.extend([point(32., 0.14); 4]);
+        if k % 2 == 0 && !(27. ..37.).contains(&y) {
+            evidence.returns.push(point(32.75, 1.5));
+        }
+    }
+    assert!(outline(&evidence).far.is_empty());
+    let mut fitting = Fitting::for_scan(&evidence, true);
+    fitting.step(&evidence, usize::MAX);
+    let inside = fitting.finish(&evidence);
+    for y in [-12., 12.] {
+        assert!(inside.far.iter().flatten().any(|p| p.at.distance(Vec2::new(0.75, y)) < 0.5 && p.height > 1.2));
+    }
+    assert!(inside.far.iter().flatten().all(|p| p.at.y.abs() > 3.));
+}
+
+#[test]
 fn a_wall_seen_in_passing_outlasts_many_looks_back() {
     // Alongside it shows its height. From 11 m away only its foot returns.
     let mut evidence = Evidence::default();
