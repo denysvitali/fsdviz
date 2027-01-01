@@ -187,20 +187,24 @@ pub(crate) fn edged(log: &Log, packet: Option<u32>, bars: &[Stripe]) -> bool {
     edges.iter().all(|[lo, hi]| hi - lo >= 1.5)
 }
 
-/// In the live pane, only show a crossing ahead that also occupies the
-/// same part of a second scan. Keep or reject a row of bars together.
-fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, fragmented: bool, edges: impl Fn(&[Stripe]) -> bool) -> Vec<Stripe> {
-    let supported = |p: &Stripe| {
+fn supported(row: &[Stripe], mask: &[u8], to: Relative, fragmented: bool) -> usize {
+    row.iter().filter(|p| {
+        if p.span < 2.2 { return false; }
         let q = p.placed(to);
         let (u, v) = (js_round(COL + q.x * SCALE), js_round(ROW + q.z * SCALE));
         if !(0. ..WIDTH as f64).contains(&u) || !(0. ..HEIGHT as f64).contains(&v) { return false; }
         let (x, y) = (u as usize, v as usize);
-        let hit = |x: usize, y: usize| other.get(y * WIDTH + x).is_some_and(|&n| n >= 64);
+        let hit = |x: usize, y: usize| mask.get(y * WIDTH + x).is_some_and(|&n| n >= 64);
         // The centre texel can be a hole in a fragmented witness. One
         // cell is less than half the spacing between adjacent bars.
         hit(x, y) || fragmented && (y.saturating_sub(1)..=(y + 1).min(HEIGHT - 1))
             .any(|v| (x.saturating_sub(1)..=(x + 1).min(WIDTH - 1)).any(|u| hit(u, v)))
-    };
+    }).count()
+}
+
+/// In the live pane, only show a crossing ahead that also occupies the
+/// same part of a second scan. Keep or reject a row of bars together.
+fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, fragmented: bool, edges: impl Fn(&[Stripe]) -> bool) -> Vec<Stripe> {
     // The witness can come before or after this scan. The signed
     // interval gives the same turning direction in either case.
     let yaw_rate = if dt.abs() >= 0.05 { to.s / dt } else { 0. };
@@ -215,7 +219,7 @@ fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, fragmented
             || !row.iter().any(|p| p.x.abs() < 1.8 && (0. ..=45.).contains(&-p.z)) {
             continue;
         }
-        let n = row.iter().filter(|p| p.span >= 2.2 && supported(p)).count();
+        let n = supported(row, other, to, fragmented);
         if (row[0].c.abs() >= 0.8 && n * 5 >= row.len() * 4) || (turning && n >= 8 && n * 10 >= row.len() * 7) {
             out.extend_from_slice(row);
         }
@@ -246,6 +250,17 @@ impl Row {
     const VOTES: usize = 24;
     /// Shifts below this are noise, metres.
     const STILL: f64 = 0.4;
+
+    /// At a red light the mask can still cover the crossing long after its
+    /// edges stop fitting a rectangle. Renew a confirmed row in place, only
+    /// while it is current. This cannot place bars or change a vote.
+    fn refresh(&mut self, pose: PoseSample, mask: &[u8]) {
+        if !(0. ..=2.).contains(&(pose.time - self.seen)) || self.votes.len() < 2 { return; }
+        let to = relative(Some(&self.pose), Some(&pose));
+        if supported(&self.bars, mask, to, false) * 5 >= self.bars.len() * 4 {
+            self.seen = pose.time;
+        }
+    }
 
     /// `bars` in this row's frame, reported from `distance` metres.
     fn vote(&mut self, bars: Vec<Stripe>, distance: f64) {
@@ -319,7 +334,8 @@ impl Crossings {
         if !feature(scan.raster, mask) {
             return self.hold(pose, &[]);
         }
-        let bars = self.stripes(mask, lines);
+        for row in &mut self.rows { row.refresh(pose, mask); }
+        let bars = self.observed(log, scan.points, mask, lines);
         let mut fresh = vec![];
         if let Some(prev) = witness(tl, key) {
             if bars.is_empty() {
@@ -434,11 +450,40 @@ impl Crossings {
     /// (the scan's markings) crossing a bar shortens it, so a projected stop
     /// line keeps its recorded position.
     pub fn stripes(&mut self, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
+        self.fit(mask, lines, false).0
+    }
+
+    /// Several crossings can touch at a junction. Split only the rejected
+    /// islands, and require both observed edges of each recovered crossing.
+    /// These rows still need a separate witness scan in `live`.
+    fn observed(&mut self, log: &Log, packet: Option<u32>, mask: &[u8], lines: &[Line]) -> Vec<Stripe> {
+        let (mut out, joined) = self.fit(mask, lines, false);
+        if joined && packet.is_some_and(|i| log.points.packets.items(i as usize).iter().any(|g| g.kind == 14)) {
+            let (cores, _) = self.fit(mask, lines, true);
+            for row in cores.chunk_by(same_row) {
+                if edged(log, packet, row) && !out.iter().any(|p| row.iter().any(|q| p.covers(q))) {
+                    out.extend_from_slice(row);
+                }
+            }
+        }
+        out
+    }
+
+    fn fit(&mut self, mask: &[u8], lines: &[Line], split: bool) -> (Vec<Stripe>, bool) {
         let mut out = vec![];
         if mask.len() < COUNT {
-            return out;
+            return (out, false);
         }
-        self.seen.fill(0);
+        // Reuse the flood-fill marks so a strong core of an unrelated
+        // island cannot become a new crossing on the second pass.
+        const JOINED: u8 = 2;
+        let (eligible, threshold, support) = if split {
+            (JOINED, 160, 64)
+        } else {
+            self.seen.fill(0);
+            (0, 34, 34)
+        };
+        let mut joined = false;
         struct Half {
             n: f64,
             x: f64,
@@ -451,10 +496,10 @@ impl Crossings {
         let mut halves: Vec<Half> = vec![];
         let supported = |u: f64, v: f64| {
             let (i, j) = (js_round(u), js_round(v));
-            i >= 0.0 && i < WIDTH as f64 && j >= 0.0 && j < HEIGHT as f64 && mask[j as usize * WIDTH + i as usize] >= 34
+            i >= 0.0 && i < WIDTH as f64 && j >= 0.0 && j < HEIGHT as f64 && mask[j as usize * WIDTH + i as usize] >= support
         };
         for start in 0..COUNT {
-            if self.seen[start] != 0 || mask[start] < 34 {
+            if self.seen[start] != eligible || mask[start] < threshold {
                 continue;
             }
             let mut n = 1usize;
@@ -474,7 +519,7 @@ impl Crossings {
                 for a in v.saturating_sub(1)..=(v + 1).min(HEIGHT - 1) {
                     for b in u.saturating_sub(1)..=(u + 1).min(WIDTH - 1) {
                         let j = a * WIDTH + b;
-                        if self.seen[j] == 0 && mask[j] >= 34 {
+                        if self.seen[j] == eligible && mask[j] >= threshold {
                             self.seen[j] = 1;
                             self.queue[n] = j as u32;
                             n += 1;
@@ -483,7 +528,7 @@ impl Crossings {
                 }
                 i += 1;
             }
-            if !(84..=1600).contains(&n) {
+            if n < 84 {
                 continue;
             }
             let mut nf = n as f64;
@@ -512,7 +557,14 @@ impl Crossings {
                 z += h.z;
                 (c, s, length, span) = fit(nf, x, z, xx + h.xx, xz + h.xz, zz + h.zz);
             }
-            if !((1.8..=6.0).contains(&span) && length >= (span * 1.42).max(5.0) && length <= 30.0 && nf >= length * span * 5.0) {
+            if n > 1600 || span > 6.0 || length < span * 1.42 {
+                if !split && length >= 5.0 {
+                    for &p in &self.queue[..n] { self.seen[p as usize] = JOINED; }
+                    joined = true;
+                }
+                continue;
+            }
+            if !(span >= 1.8 && (5.0..=30.0).contains(&length) && nf >= length * span * 5.0) {
                 continue;
             }
             let (cx, cz) = (x / nf, z / nf);
@@ -542,7 +594,9 @@ impl Crossings {
                 if !filled(0.0) {
                     continue;
                 }
-                let limit = 2f64.min(span * 0.44) * SCALE;
+                // The strong core is already inset. Trace each bar to
+                // its fitted edge while the mask still supports it.
+                let limit = if split { (span * 0.5).min(2.25) } else { (span * 0.44).min(2.) } * SCALE;
                 let (mut lo, mut hi) = (0.0f64, 0.0f64);
                 while lo - 0.5 >= -limit && filled(lo - 0.5) {
                     lo -= 0.5;
@@ -602,7 +656,7 @@ impl Crossings {
                 });
             }
         }
-        out
+        (out, joined)
     }
 }
 
@@ -741,6 +795,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_crossing_can_keep_its_place_without_a_new_outline() {
+        use super::super::pose::test_pose;
+        let pose = |time, x| test_pose(time, x, 0., 0., false);
+        let bars: Vec<_> = (-3..=3).map(|x| Stripe { x: f64::from(x), z: -15., c: 1., s: 0., span: 3. }).collect();
+        let mut crossings = Crossings::default();
+        crossings.hold(pose(0., 0.), &bars);
+        crossings.hold(pose(0.2, 0.), &bars);
+        let mut mask = vec![0; COUNT];
+        // Ten metres ahead, each bar still has a return, but the
+        // isolated cells cannot give a fresh fit.
+        for bar in &bars {
+            mask[js_round(ROW - 10. * SCALE) as usize * WIDTH + (COL + bar.x * SCALE) as usize] = 200;
+        }
+        let row = &mut crossings.rows[0];
+        row.refresh(pose(1., 0.), &mask);
+        assert_eq!(row.seen, 0.2, "the car has not moved to the mask yet");
+        for t in 1..=12 { row.refresh(pose(f64::from(t), 5.), &mask); }
+        assert_eq!((row.seen, row.votes.len()), (12., 2));
+        row.refresh(pose(15., 5.), &mask);
+        assert_eq!(row.seen, 12., "a lone late mask cannot revive an expired row");
+        assert_eq!(crossings.hold(pose(13., 5.), &[]).len(), bars.len());
+        assert!(crossings.hold(pose(15., 5.), &[]).is_empty());
+    }
+
+    #[test]
     fn lines_on_a_crossing_or_along_its_ends_belong_to_it() {
         let bar = Stripe { x: 1., z: -10., c: 1., s: 0., span: 3. };
         assert!(bar.absorbs([1.2, -11.], [1.2, -9.5]), "a lane through the bars");
@@ -863,6 +942,37 @@ mod tests {
         bars = vec![observed];
         crossings.fill_mapped(&[z], &car, &scan, Some(&area), &mut bars);
         assert_eq!(bars, [observed]);
+    }
+
+    #[test]
+    fn touching_crossings_need_two_edges_and_another_scan() {
+        use crate::log::{BevPoint, PointGroup};
+        let mut mask = vec![0; COUNT];
+        blob(&mut mask, 114..141, 285..297);
+        blob(&mut mask, 142..154, 257..284);
+        mask[284 * WIDTH + 141] = 70;
+        for row in [284, 297] { mask[row * WIDTH + 114..row * WIDTH + 141].fill(80); }
+        let mut seen = Crossings::default();
+        assert!(seen.stripes(&mask, &[]).is_empty());
+        let mut log = Log::default();
+        for x in [1100, 1500, 1040, 1560] {
+            for y in [-200, 200] {
+                log.points.points.push(BevPoint { x, y, direction: 0, score: 200 });
+            }
+        }
+        for (time, start, len) in [(0., 0, 2), (0.2, 0, 4), (0.4, 4, 4)] {
+            log.points.packets.stage(PointGroup { kind: 14, color: 0, start, len }).unwrap();
+            log.points.packets.commit(time, ());
+        }
+        assert!(seen.observed(&log, Some(0), &mask, &[]).is_empty());
+        // Do not extend the core into a weak halo to reach two
+        // unrelated transverse traces outside the fitted rectangle.
+        assert!(seen.observed(&log, Some(2), &mask, &[]).is_empty());
+        let bars = seen.observed(&log, Some(1), &mask, &[]);
+        assert_eq!(bars.len(), 8);
+        assert!(bars.iter().all(|b| b.c > 0.99 && (b.z + 13.).abs() < 0.1));
+        assert!(confirmed(&bars, &[], Relative::default(), 0.2, false, |_| true).is_empty());
+        assert_eq!(confirmed(&bars, &mask, Relative::default(), 0.2, false, |_| true), bars);
     }
 
     #[test]

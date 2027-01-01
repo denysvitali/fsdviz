@@ -81,9 +81,31 @@ fn only_evenly_spaced_double_lines_survive_pooling() {
     for n in &mut main { n.p[0] = 0.; }
     for (slope, count) in [(0., 2), (0.006, 1), (0.02, 1)] {
         let mut curves = vec![main.clone(), line(slope)];
-        prune(&mut curves);
+        prune(&mut curves, &[]);
         assert_eq!(curves.len(), count);
     }
+}
+
+#[test]
+fn a_distant_merge_cannot_erase_a_measured_parallel_run() {
+    let stripe = |x| (0..=82).map(|i| Node {
+        p: [x, -f64::from(i)], dir: [0., -1.], alpha: 1.,
+        look: Look { style: SOLID, yellow: false },
+    }).collect::<Curve>();
+    let lines = |x| polyline(&(3..=23).map(|i| [x, -f64::from(i)]).collect::<Vec<_>>(), SOLID);
+    let both = [lines(1.8), lines(3.2)].concat();
+    let kept = |other| {
+        let mut curves = vec![stripe(1.8), stripe(3.2)];
+        prune(&mut curves, &sources(vec![both.clone(), other]));
+        curves
+    };
+    assert_eq!(kept(lines(1.8)).len(), 1);
+    let pair = kept(both.clone());
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0], stripe(1.8));
+    assert!(pair[1].len() > over(12.));
+    assert!(pair[1].iter().all(|n| n.p[0] == 3.2 && (-24. ..=-2.).contains(&n.p[1])));
+    assert_eq!(pair[1][0].alpha, 0.);
 }
 
 #[test]

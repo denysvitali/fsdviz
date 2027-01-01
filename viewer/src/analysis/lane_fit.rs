@@ -288,7 +288,7 @@ impl Fitting {
             Stage::Finish(_) => (0, Stage::Prune),
             Stage::Prune => {
                 let mut curves = std::mem::take(&mut self.curves);
-                prune(&mut curves);
+                prune(&mut curves, &self.sources);
                 weld(&mut curves);
                 return (curves.iter().map(Vec::len).sum(), Some(curves));
             }
@@ -592,16 +592,55 @@ fn settle(line: &[Sample]) -> Vec<Look> {
     }).collect()
 }
 
+/// Two stripes beside the road can merge in the distance. Keep only
+/// the nearby stretch where two scans resolve both lines separately.
+fn parallel(curve: &mut Curve, kept: &Taken, sources: &[Source]) -> bool {
+    if curve.len() <= over(12.) || sources.len() < 2 { return false; }
+    let paired = |n: &Node| {
+        if n.alpha < 0.6 || n.dir[1].abs() < 0.8 || n.p[0].abs() > 8. || n.p[1].abs() > 30. { return None; }
+        let gap = kept.gap(n.p, n.dir, 2.5)?;
+        // The two search windows must not overlap.
+        if gap.abs() < 1.0 { return None; }
+        let q = [n.p[0] + gap * n.dir[1], n.p[1] - gap * n.dir[0]];
+        let mut witnesses = sources.iter().filter(|s| {
+            let dir = turned(&s.back, n.dir);
+            !s.trail && [n.p, q].iter().all(|&p| s.scan.field.at(moved(&s.back, p), dir, SAME).is_some())
+        });
+        witnesses.nth(1).map(|_| gap)
+    };
+    // Break at a gap or a change of side. A crossing or a branch of
+    // another line must not contribute to the same run.
+    let mut best = 0..0;
+    let mut start = 0;
+    let mut previous = 0.;
+    for (i, node) in curve.iter().enumerate() {
+        let Some(gap) = paired(node) else { start = i + 1; continue };
+        if (gap - previous).abs() > 0.25 { start = i; }
+        previous = gap;
+        if i + 1 - start > best.len() { best = start..i + 1; }
+    }
+    if best.len() <= over(12.) { return false; }
+    curve.truncate(best.end);
+    curve.drain(..best.start);
+    let last = curve.len() - 1;
+    for (i, n) in curve.iter_mut().enumerate() {
+        n.alpha *= super::terrain::smoothstep(i.min(last - i) as f64 * STEP, 0., 2.);
+    }
+    true
+}
+
 /// Drops ghosts beside a longer line and lone fragments.
-fn prune(curves: &mut Vec<Curve>) {
+fn prune(curves: &mut Vec<Curve>, sources: &[Source]) {
     curves.sort_by_key(|c| std::cmp::Reverse(c.len()));
     let mut kept = Taken::default();
-    curves.retain(|c| {
+    curves.retain_mut(|c| {
         let beside = c.iter().filter(|n| kept.near(n.p, n.dir, widened(GHOST, n.p, 1.9))).count();
         // Joining fragments from different scans can create a second
         // curve that wanders across the first. Apply the same spacing
         // check as for a double line in one scan.
-        if beside * 2 > c.len() && !evenly_spaced(over(12.0).max(c.len() * 9 / 10 + 1), c.iter().filter_map(|n| kept.gap(n.p, n.dir, SAME))) {
+        if beside * 2 > c.len()
+            && !evenly_spaced(over(12.0).max(c.len() * 9 / 10 + 1), c.iter().filter_map(|n| kept.gap(n.p, n.dir, SAME)))
+            && !parallel(c, &kept, sources) {
             return false;
         }
         for n in c {
