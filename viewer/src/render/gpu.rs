@@ -248,7 +248,7 @@ impl Gpu {
         // A canvas can only take one context type. Probe WebGPU before
         // binding it. On SwiftShader, WebGL2 starts faster and keeps up
         // with more incoming observations.
-        let web = Self::instance(wgpu::Backends::BROWSER_WEBGPU);
+        let web = wgpu::Instance::new(Self::browser_descriptor(wgpu::Backend::BrowserWebGpu));
         let adapter = web
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -278,16 +278,29 @@ impl Gpu {
         self.device_lost.load(Ordering::Relaxed) || self.gl.as_ref().is_some_and(|gl| gl.is_context_lost())
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn instance(backends: wgpu::Backends) -> wgpu::Instance {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn browser_descriptor(backend: wgpu::Backend) -> wgpu::InstanceDescriptor {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = backends;
-        wgpu::Instance::new(desc)
+        desc.backends = backend.into();
+        if backend == wgpu::Backend::Gl {
+            // WebGL has copied the bytes when submit returns. A sync can't
+            // signal until we yield to the browser, so keeping staging buffers
+            // until then stacks every mesh part and mip in the Wasm heap.
+            // Only WebGPU uses completion callbacks or mapped readbacks here.
+            desc.backend_options.gl.fence_behavior = wgpu::GlFenceBehavior::AutoFinish;
+        }
+        desc
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn browser_features(backend: wgpu::Backend, available: wgpu::Features) -> wgpu::Features {
+        // Timer uses a WebGL query directly and checks its actual availability.
+        if backend == wgpu::Backend::BrowserWebGpu { available & wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() }
     }
 
     #[cfg(target_arch = "wasm32")]
     fn gl_surface(canvas: &HtmlCanvasElement) -> Result<(wgpu::Instance, wgpu::Surface<'static>), String> {
-        let gl = Self::instance(wgpu::Backends::GL);
+        let gl = wgpu::Instance::new(Self::browser_descriptor(wgpu::Backend::Gl));
         let surface = gl.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
         Ok((gl, surface))
     }
@@ -339,7 +352,7 @@ impl Gpu {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 #[cfg(target_arch = "wasm32")]
-                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+                required_features: Self::browser_features(info.backend, adapter.features()),
                 // WebGL2 parity everywhere; only sizes grow to what the adapter allows.
                 required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
@@ -469,4 +482,20 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         self.present(frame);
     }
+}
+
+#[test]
+fn webgl_reuses_staging_without_mapped_timestamp_readback() {
+    use wgpu::{Backend, Features};
+    let timestamps = Features::TIMESTAMP_QUERY;
+    let gl = Gpu::browser_descriptor(Backend::Gl);
+    assert_eq!(gl.backends, wgpu::Backends::GL);
+    assert!(gl.backend_options.gl.fence_behavior.is_auto_finish());
+    assert!(Gpu::browser_features(Backend::Gl, timestamps).is_empty());
+
+    let web = Gpu::browser_descriptor(Backend::BrowserWebGpu);
+    assert_eq!(web.backends, wgpu::Backends::BROWSER_WEBGPU);
+    assert!(web.backend_options.gl.fence_behavior.is_normal());
+    assert_eq!(Gpu::browser_features(Backend::BrowserWebGpu, timestamps), timestamps);
+    assert!(Gpu::browser_features(Backend::BrowserWebGpu, Features::empty()).is_empty());
 }
