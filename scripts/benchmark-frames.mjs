@@ -10,7 +10,8 @@
 // --idle=N measures N extra seconds paused before starting playback.
 // --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
-// second falls below one, --max-mb when the page's memory peaks above one.
+// second falls below one, --max-mb when the page's memory stays above one
+// for three samples. Garbage can lift a single one by 40 MB.
 // --zoom scrolls the camera out N wheel steps.
 // --wooded plants a made-up wood over the whole map, between houses and roads.
 // --tiles answers map requests from a folder, which it fills on the way: runs
@@ -81,9 +82,12 @@ const sampleUsage = async (browser, intervalMs = 500) => {
     running = false;
     await loop;
     const [first, last] = [samples[0], samples.at(-1)];
+    // The most that three samples in a row reach.
+    const held = (mb) => Math.max(...mb.slice(0, Math.max(1, mb.length - 2)).map((_, i) => Math.min(...mb.slice(i, i + 3))));
     const memory = (type) => ({
       startMB: Math.round(first[type].mb), endMB: Math.round(last[type].mb),
       peakMB: Math.round(Math.max(...samples.map((s) => s[type].mb))),
+      heldMB: Math.round(held(samples.map((s) => s[type].mb))),
     });
     // Software rendering stretches virtual playback, so CPU counts against the
     // time played, not the time taken. 100% is one core. Without the draws,
@@ -491,7 +495,8 @@ try {
   }
   if (result.p95Ms > maxP95 || result.maxMs > max) throw Error(`Over the limit: p95 ${result.p95Ms} ms, max ${result.maxMs} ms`);
   if (result.slowestFps < minFps) throw Error(`The slowest second sustains ${result.slowestFps} fps, below ${minFps}`);
-  if (result.usage.page.peakMB > maxMB) throw Error(`The page peaks at ${result.usage.page.peakMB} MB, above ${maxMB}`);
+  const { heldMB, peakMB } = result.usage.page;
+  if (heldMB > maxMB) throw Error(`The page holds ${heldMB} MB, above ${maxMB}, and peaks at ${peakMB}`);
 } finally {
   await browser.close();
 }
