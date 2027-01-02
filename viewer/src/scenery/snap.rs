@@ -7,6 +7,8 @@
 //!
 //! Along-track offsets stay unobservable from parallel stripes (the same
 //! limit as `analysis::world`): the snap leaves them to the nudge.
+use crate::analysis::terrain::smoothstep;
+
 pub mod photo;
 
 /// Correction bounds, metres and radians (3°).
@@ -86,6 +88,9 @@ const HOLD: f64 = 30.0;
 const ARRIVED: f64 = 1e-6;
 /// Nothing measures along the road: that part of the correction expires.
 const DRIFT: f64 = 60.0;
+/// A street this far off may be another lane, metres. Once it is not, twice
+/// the pace brings the map back.
+const LANE: f64 = 1.5;
 /// A replay jump larger than this (seek, pose gap) starts over.
 const JUMP: f64 = 2.0;
 /// Cached tiles align within a few frames of a seek. Never leave the scene
@@ -184,6 +189,15 @@ impl Tracking {
                 e.right += right;
                 next.right += right;
             }
+        }
+    }
+
+    /// A street far from the last. It was matched over 20 m and more, so a
+    /// few in a row are proof enough.
+    fn moved(self, e: Estimate) -> Tracking {
+        match self.next(Some(e)) {
+            Tracking::Locked(_, Some((e, LOCK..))) => Tracking::Locked(e, None),
+            next => next,
         }
     }
 
@@ -318,7 +332,7 @@ impl Snap {
             // Follow gradual changes through a bend. Defend a lock
             // against abrupt shifts to another lane as for photo fixes.
             Observation::Street(e) => match self.tracking {
-                Tracking::Locked(t, _) | Tracking::Held(t) if (t.right - e.right).abs() > 1.5 => self.tracking.next(Some(e)),
+                Tracking::Locked(t, _) | Tracking::Held(t) if (t.right - e.right).abs() > LANE => self.tracking.moved(e),
                 _ => Tracking::Locked(e, None),
             },
         };
@@ -344,7 +358,7 @@ impl Snap {
                         (delta * (1. - (-elapsed / ease).exp())).clamp(-limit, limit)
                     }
                 };
-                self.right = (self.right + approach(e.right - self.right, 0.7)).clamp(-MAX_LATERAL, MAX_LATERAL);
+                self.right = (self.right + approach(e.right - self.right, 0.7 * (1. + smoothstep((e.right - self.right).abs(), LANE, 4.)))).clamp(-MAX_LATERAL, MAX_LATERAL);
                 if self.solved {
                     self.forward += approach(-self.forward, 0.7);
                 } else {

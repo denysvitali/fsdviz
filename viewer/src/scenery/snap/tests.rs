@@ -84,10 +84,11 @@ fn a_late_match_uses_the_same_ground_at_rest_and_at_any_refresh_rate() {
         (s.right, s.yaw)
     };
     let (right, yaw) = follow(10);
-    assert!(right > 0. && right <= 0.351 && yaw > 0. && yaw <= 0.00451);
+    assert!(right > 0. && right <= 0.58 && yaw > 0. && yaw <= 0.00451);
     for hz in [30, 60, 120] {
         let (x, angle) = follow(hz);
-        assert!((x - right).abs() < 1e-6 && (angle - yaw).abs() < 1e-6);
+        // The pace follows what is left, so the step matters by a hair.
+        assert!((x - right).abs() < 0.01 && (angle - yaw).abs() < 1e-6);
     }
 }
 
@@ -126,8 +127,25 @@ fn map_places_once_then_moves_only_with_replay_time() {
     let mut moving = Snap::default();
     moving.step(1., 0., 1., Observation::Between, Clock::Replay);
     moving.step(1.1, 100., 1., Observation::Street(road), Clock::Replay);
-    assert!((0.0..0.071).contains(&moving.right));
+    assert!((0.0..0.08).contains(&moving.right));
     assert!((0.0..0.001).contains(&moving.yaw));
+}
+
+#[test]
+fn a_street_that_keeps_saying_so_moves_the_map_within_seconds() {
+    let (held, drifted) = (Estimate { right: 0., yaw: 0., confidence: 0.75 }, Estimate { right: 3., yaw: 0., confidence: 0.75 });
+    let mut s = Snap::default();
+    let mut look = |t: f64, e| { s.step(t, t * 1000., 1., Observation::Street(e), Clock::Replay); s.right };
+    for i in 0..8 { look(f64::from(i) * 0.25, held); }
+    for i in 0..3 { assert_eq!(look(2. + f64::from(i) * 0.25, drifted), 0., "could be another lane"); }
+    assert!(look(2.75, drifted) > 0.);
+    let mut before = 0.;
+    for i in 1..=14 {
+        let right = look(2.75 + f64::from(i) * 0.25, drifted);
+        assert!(right - before < 1.4 * 0.25 + 1e-9 || i == 1, "no jump");
+        before = right;
+    }
+    assert!(before > 2., "{before}");
 }
 
 #[test]

@@ -101,6 +101,9 @@ pub fn plausible(half: [f64; 2]) -> bool {
     (3.0..=16.0).contains(&(half[0] + half[1]))
 }
 
+/// Confidence of a full match, and of one in the offset alone.
+pub const SURE: f64 = 0.75;
+const ASKEW: f64 = 0.5;
 /// Another road this much worse than the best leaves no doubt, metres.
 const CLEAR: f32 = 3.5;
 /// Limit a live residential one-way correction to one lane.
@@ -212,7 +215,7 @@ impl Survey {
         if p.x.abs() > 0.5 || (p.x - f64::from(path_at(trace, 5.)?)).abs() > 0.5 { return None; }
         let street = self.finish(section, half, trace, held)?;
         let e = street.estimate;
-        (street.straight >= 10. && e.right.abs() <= ONE_WAY_LIMIT && e.yaw.abs() < MAX_YAW).then_some(street)
+        (street.straight >= 10. && e.right.abs() <= ONE_WAY_LIMIT && e.confidence >= SURE).then_some(street)
     }
 
     /// Fit the difference between the mapped centre and the local
@@ -267,8 +270,11 @@ impl Survey {
             }
             straight = z;
         }
-        let yaw = f64::from(slope.atan()).clamp(-MAX_YAW, MAX_YAW);
-        let estimate = Estimate { right: f64::from(right), yaw, confidence: 0.75 };
+        // GPS knows the direction better than this. The lanes we see fan out
+        // or the road bends elsewhere than mapped: only the offset counts.
+        let yaw = f64::from(slope.atan());
+        let askew = yaw.abs() > MAX_YAW;
+        let estimate = Estimate { right: f64::from(right), yaw: if askew { 0. } else { yaw }, confidence: if askew { ASKEW } else { SURE } };
         Some(Street { half, straight, twoway: !own.oneway, estimate })
     }
 
@@ -484,6 +490,19 @@ mod tests {
         // Our lane alone would fit too: a held correction in between stays.
         assert!((fit(-4.).estimate.right + 4.).abs() < 0.01);
         assert!((fit(-7.).estimate.right + 5.05).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_line_askew_to_the_lanes_gives_the_offset_but_no_direction() {
+        let fit = |lean: f32| {
+            let mut survey = Survey::default();
+            survey.line(Vec2::new(-2.8 + 20. * lean, 20.), Vec2::new(-2.8 - 20. * lean, -20.), false, false);
+            survey.finish(town(), [5.4, 1.8], &PATH, 0.).unwrap().estimate
+        };
+        let (along, askew) = (fit(0.03), fit(0.1));
+        assert!((along.yaw.abs() - 0.03).abs() < 0.001 && along.confidence == SURE, "{along:?}");
+        assert!(askew.yaw == 0. && askew.confidence < SURE, "{askew:?}");
+        assert!((along.right - 1.).abs() < 0.05 && (askew.right - 1.).abs() < 0.3, "{askew:?}");
     }
 
     #[test]
