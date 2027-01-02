@@ -233,6 +233,22 @@ fn neighbours_share_a_structure_and_footways_stay_on_it() {
 }
 
 #[test]
+fn a_neighbour_on_one_side_leaves_the_footway_on_the_other() {
+    use super::mesh::{Finish, OPEN};
+    let ways = [way(&[[0., -60.], [0., 60.]], 5.), way(&[[-9., -60.], [-9., 60.]], 5.)];
+    let route = drive(&NORTH);
+    let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &ways, roads: &[road(&[[-200., 0.], [200., 0.]])], land: &Areas::default() };
+    let works = Works::plan(&[source], &route, true);
+    let mesh = works.mesh();
+    let lanes: Vec<_> = mesh.indices[mesh.shade as usize..mesh.laid as usize].chunks(6).map(|f| [f[0], f[1], f[2], f[5]].map(|i| mesh.vertices[i as usize])).collect();
+    assert!(!lanes.is_empty() && lanes.iter().flatten().all(|v| v.kind >> 8 == Finish::Laid as u32));
+    // The shader finds the footway from the width. It may not run from one
+    // side's to the other's across a face.
+    assert!(lanes.iter().all(|face| face.iter().all(|v| (v.size[0] == OPEN) == (face[0].size[0] == OPEN))));
+    assert!(lanes.iter().flatten().any(|v| v.size[0] == OPEN) && lanes.iter().flatten().any(|v| v.size[0] < 10.));
+}
+
+#[test]
 fn neighbours_share_the_shade_without_a_line_between_them() {
     // They touch, or are a slit apart.
     for apart in [9., 9.6] {

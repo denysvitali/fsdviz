@@ -103,7 +103,9 @@ impl Builder<'_> {
     /// height against the surface, seen from their left.
     fn band(&mut self, [s, t]: [&Station; 2], from: impl Fn(&Station) -> [f32; 2], to: impl Fn(&Station) -> [f32; 2], finish: Finish) {
         let corner = |s: &Station, [x, up]: [f32; 2], v: f32| -> Corner {
-            let k = usize::from(x > 0.);
+            // All four are of one side. The seam in the middle overlaps the
+            // other, which may run on into a neighbour.
+            let k = usize::from(from(s)[0] + to(s)[0] > 0.);
             let half = if s.meets[k] { OPEN } else { s.half[k] };
             ((s.at + s.side * x).extend(s.top + up), [s.along, if finish == Finish::Rail { v } else { x }], [half, s.top])
         };
