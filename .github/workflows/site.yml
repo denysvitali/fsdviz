@@ -265,10 +265,6 @@ jobs:
             cache: Test
             run: |
               cargo test --locked --features native -- --skip ui::scene::rehearsal::
-              cd ..
-              pnpm install --frozen-lockfile --ignore-scripts
-              pnpm exec playwright install --with-deps chromium-headless-shell
-              pnpm run check:shaders
           - name: Test (scenes)
             cache: Test
             run: |
@@ -279,6 +275,14 @@ jobs:
             run: |
               cargo test --locked --features native,capture --lib audit | tee "$RUNNER_TEMP/audit"
               grep -q 'test result: ok. [1-9]' "$RUNNER_TEMP/audit"
+          # Apart from the tests, as a slow mirror can hold up the browser.
+          - name: Shaders
+            cache: Test
+            run: |
+              cd ..
+              pnpm install --frozen-lockfile --ignore-scripts
+              pnpm exec playwright install --with-deps chromium-headless-shell
+              pnpm run check:shaders
           - name: Lint (native)
             run: cargo clippy --locked --features native,capture --all-targets -- -D warnings
           - name: Lint (WebAssembly)
@@ -289,13 +293,13 @@ jobs:
       - *checkout
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: ${{ matrix.name == 'Test' && 'rust node pnpm' || 'rust' }}
+          install_args: ${{ matrix.name == 'Shaders' && 'rust node pnpm' || 'rust' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: viewer
           key: ${{ matrix.cache || matrix.name }}
-          # The tests share one, and only this job builds all that is in it.
-          save-if: ${{ !matrix.cache || matrix.name == 'Test' }}
+          # The tests share one. Only Shaders also builds the map's tests.
+          save-if: ${{ !matrix.cache || matrix.name == 'Shaders' }}
       - run: ${{ matrix.run }}
         shell: bash # with pipefail
         working-directory: viewer
