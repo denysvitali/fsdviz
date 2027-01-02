@@ -239,6 +239,8 @@ struct Aisle {
     /// When it last had an [`outlook`].
     out: Option<f64>,
     inside: bool,
+    /// Inside, or still between the walls of the ramp out of it.
+    walled: bool,
 }
 
 impl Aisle {
@@ -253,7 +255,8 @@ impl Aisle {
         // A lorry can hide the light for a moment.
         let open = self.out.is_some_and(|out| time - out <= BRIDGE);
         let speed = kmh.map(f32::abs);
-        if open || speed.is_none_or(|v| !v.is_finite() || v >= 30.) || sample.enclosed < ENCLOSED_SECTORS {
+        let enclosed = speed.is_some_and(|v| v < 30.) && sample.enclosed >= ENCLOSED_SECTORS;
+        if open || !enclosed {
             self.inside = false;
             self.since = None;
         } else if !self.inside {
@@ -264,6 +267,7 @@ impl Aisle {
                 self.since = None;
             }
         }
+        self.walled = enclosed && (self.inside || self.walled);
     }
 }
 
@@ -272,8 +276,9 @@ impl Aisle {
 #[derive(Default)]
 pub struct Garage {
     state: Aisle,
-    decisions: Vec<bool>,
-    /// The last scan inside before these.
+    /// Whether the car was inside, and whether still walled in.
+    decisions: Vec<[bool; 2]>,
+    /// The last scan walled in before these.
     before: Option<f64>,
 }
 
@@ -284,22 +289,23 @@ impl Garage {
         for i in self.decisions.len()..=end {
             let t = edges.time(i);
             self.state.observe(t, sample(log, i), log.speed.sample(t).copied());
-            self.decisions.push(self.state.inside);
+            self.decisions.push([self.state.inside, self.state.walled]);
         }
-        self.decisions[end] && time - edges.time(end) <= BREAK_GAP
+        self.decisions[end][0] && time - edges.time(end) <= BREAK_GAP
     }
 
-    /// When we left the last garage. None inside one.
+    /// When we left the last garage and the walls of its ramp, where GPS is
+    /// no better. None inside one.
     pub fn left(&mut self, log: &Log, time: f64) -> Option<f64> {
         if self.at(log, time) { return None; }
         let end = log.edges.index_at(time).map_or(0, |i| i + 1);
-        self.decisions[..end].iter().rposition(|inside| *inside).map(|i| log.edges.time(i)).or(self.before)
+        self.decisions[..end].iter().rposition(|d| d[1]).map(|i| log.edges.time(i)).or(self.before)
     }
 
     pub fn inherit(&mut self, old: &mut Self, log: &Log) {
         old.at(log, log.duration);
         self.state = old.state;
-        self.before = old.decisions.iter().rposition(|inside| *inside).map(|i| log.edges.time(i)).or(old.before);
+        self.before = old.decisions.iter().rposition(|d| d[1]).map(|i| log.edges.time(i)).or(old.before);
         self.decisions.clear();
     }
 }
@@ -418,6 +424,7 @@ mod tests {
         let street = drive_in(80., 99.);
         // One report alone doesn't count.
         assert_eq!(inside(&street, [14.5, 15.5, 16., 40.]), [true, true, false, false]);
+        assert_eq!(Garage::default().left(&street, 30.5), Some(30.), "still between its walls");
         let mut indoor = Indoor::default();
         let spans = indoor.update(&street);
         assert!(spans.len() == 1 && spans[0].end < 16.);
