@@ -231,7 +231,7 @@ impl Built {
         const KEPT: f64 = 60.;
         let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
         self.carrying.clear();
-        let mut cutting = vec![];
+        let (before, mut cutting) = (&self.cutting, vec![]);
         for line in lines {
             let at = |i: usize| heading(line, i, origin).0;
             if line.iter().all(|p| p.tall == 0.) { continue; }
@@ -241,10 +241,12 @@ impl Built {
                 from = all.end;
                 if run[0].face != Face::Solid || run[0].height <= RAIL { continue; }
                 let bridge: Vec<_> = all.clone().filter(|&i| carries(&line[i])).map(at).collect();
-                for p in all.step_by(PACE).map(at) {
-                    let known = bridge.iter().map(|q| far(p, *q)).chain(self.cutting.iter().filter(|(q, _)| far(p, *q) < RECESS[0]).map(|(q, d)| d + far(p, *q)));
-                    if let Some(d) = known.min_by(f64::total_cmp) { cutting.push((p, d)); }
-                }
+                let places: Vec<_> = all.step_by(PACE).map(at).collect();
+                // Known where it starts, known to its end, however long.
+                let known: Vec<_> = bridge.iter().map(|q| (*q, 0.)).chain(places.iter().flat_map(|&p| {
+                    before.iter().filter(move |(q, _)| far(p, *q) < RECESS[0]).map(move |(q, d)| (p, d + far(p, *q)))
+                })).collect();
+                cutting.extend(places.iter().filter_map(|p| Some((*p, known.iter().map(|(q, d)| d + far(*p, *q)).min_by(f64::total_cmp)?))));
                 self.carrying.extend(bridge);
             }
         }
