@@ -204,10 +204,10 @@ fn studio_floor(ndc: vec2f, dir: vec3f) -> vec4f {
     let floor_rgb = (fill + frame.sun.rgb * 0.078 * sunlit * (1. - 0.75 * night))
         * (0.60 + 0.67 * exp(-dot(pool, pool))) * (1. - 0.43 * studio_blocked(dir));
     let bits = u32(round(frame.clouds.w));
-    let explicit = (bits & 0x3fu) != 0u || frame.clouds.y == 0.;
-    let drl = select(frame.clouds.y, select(0., 1., (bits & 0x01u) != 0u), explicit);
-    let tail = select(frame.clouds.y, select(0., 1., (bits & 0x02u) != 0u), explicit);
-    let low = select(frame.clouds.y, select(0., 1., (bits & 0x04u) != 0u), explicit);
+    let masked = (bits & 0x3fu) != 0u || frame.clouds.y == 0.;
+    let drl = select(frame.clouds.y, select(0., 1., (bits & 0x01u) != 0u), masked);
+    let tail = select(frame.clouds.y, select(0., 1., (bits & 0x02u) != 0u), masked);
+    let low = select(frame.clouds.y, select(0., 1., (bits & 0x04u) != 0u), masked);
     let high = select(0., 1., (bits & 0x08u) != 0u);
     let ffog = select(0., 1., (bits & 0x10u) != 0u);
     let rfog = select(0., 1., (bits & 0x20u) != 0u);
@@ -579,10 +579,10 @@ fn lamp_light(p: vec3f, lens: vec3f, state: vec4f, pixel: f32) -> vec4f {
         let glow = exp(-dot(q, q));
         return vec4f(vec3f(4.5, 0.09, 0.025) * glow, 0.8 * glow);
     }
-    let explicit = (bits & 0x3fu) != 0u || state.z == 0.;
-    let drl = select(state.z > 0., (bits & 0x01u) != 0u, explicit);
-    let tail = select(state.z > 0., (bits & 0x02u) != 0u, explicit);
-    let low_beam = select(state.z > 0., (bits & 0x04u) != 0u, explicit);
+    let masked = (bits & 0x3fu) != 0u || state.z == 0.;
+    let drl = select(state.z > 0., (bits & 0x01u) != 0u, masked);
+    let tail = select(state.z > 0., (bits & 0x02u) != 0u, masked);
+    let low_beam = select(state.z > 0., (bits & 0x04u) != 0u, masked);
     let high_beam = (bits & 0x08u) != 0u;
     let front_fog = (bits & 0x10u) != 0u;
     let rear_fog = (bits & 0x20u) != 0u;
@@ -717,10 +717,10 @@ fn shell_light(p: vec3f, lens: vec3f, mask: f32, state: vec4f) -> vec4f {
     let flash = vec3f(3.4, 1.05, 0.015);
     var light = amber * turn * flash;
     if (ego) {
-        let explicit = (bits & 0x3fu) != 0u || state.z == 0.;
-        let drl = select(state.z > 0., (bits & 0x01u) != 0u, explicit);
-        let tail = select(state.z > 0., (bits & 0x02u) != 0u, explicit);
-        let low_beam = select(state.z > 0., (bits & 0x04u) != 0u, explicit);
+        let masked = (bits & 0x3fu) != 0u || state.z == 0.;
+        let drl = select(state.z > 0., (bits & 0x01u) != 0u, masked);
+        let tail = select(state.z > 0., (bits & 0x02u) != 0u, masked);
+        let low_beam = select(state.z > 0., (bits & 0x04u) != 0u, masked);
         let high_beam = (bits & 0x08u) != 0u;
         let rear_fog = (bits & 0x20u) != 0u;
         if (p.z < 0.) {

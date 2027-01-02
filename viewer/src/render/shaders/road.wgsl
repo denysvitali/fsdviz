@@ -197,10 +197,10 @@ fn road_air(world: vec3f, coords: vec2f) -> vec3f {
 // below markings and the path, even in the driver's seat.
 fn lamp_spill(world: vec2f) -> vec3f {
     let bits = u32(round(road.lamps.w * 255.));
-    let explicit = (bits & 0x3fu) != 0u || road.lamps.z == 0.;
-    let drl = select(road.lamps.z, select(0., 1., (bits & 0x01u) != 0u), explicit);
-    let tail = select(road.lamps.z, select(0., 1., (bits & 0x02u) != 0u), explicit);
-    let low = select(road.lamps.z, select(0., 1., (bits & 0x04u) != 0u), explicit);
+    let masked = (bits & 0x3fu) != 0u || road.lamps.z == 0.;
+    let drl = select(road.lamps.z, select(0., 1., (bits & 0x01u) != 0u), masked);
+    let tail = select(road.lamps.z, select(0., 1., (bits & 0x02u) != 0u), masked);
+    let low = select(road.lamps.z, select(0., 1., (bits & 0x04u) != 0u), masked);
     let high = select(0., 1., (bits & 0x08u) != 0u);
     let ffog = select(0., 1., (bits & 0x10u) != 0u);
     let rfog = select(0., 1., (bits & 0x20u) != 0u);
