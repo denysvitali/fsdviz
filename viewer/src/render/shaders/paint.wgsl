@@ -173,7 +173,7 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     if (!fast) {
         emissive = mix(emissive, in.color * 0.34, flat.paint.w);
     }
-    let lit = env_lit(in.color, vec3f(0.0, 1.0, 0.0), in.world) + emissive;
+    let lit = bare_lit(in.color, vec3f(0.0, 1.0, 0.0), in.world) + emissive;
     let c = finish(mix(lit, air(in.world), haze(in.world)));
     return vec4f(c, 1.0) * (alpha * in.ink.a);
 }

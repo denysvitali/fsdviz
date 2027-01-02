@@ -266,16 +266,28 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - `glow.rs` blends halos, vehicle light pools and the faint streaks that worn asphalt mirrors of them in one instanced draw, also for the lamps of the [new map](map.md). Traffic and the car share `low_beam` (`scene.wgsl`): dipped, reaching farther to the right. Halos blend as the step their light makes on surroundings of the usual brightness (`light_step`): in display space a faint skirt alone would be a bright disc. `renderer/post.rs` adds bloom, local contrast and a slight grade in Full only and stops when the frame budget drops shadows.
 - [`lamps.rs`](../viewer/src/render/layers/lamps.rs) places street lamps in **3D map** and **Hybrid**: mapped ones, or illustrative rows along built-up streets with no mapped lamp within 120 m. Those stand behind the sidewalk, at least 20 m from a junction and never on a median or an island. Up to 160, off every carriageway and the driven path. Positions follow the tiles. One between the camera and the car thins to nothing.
 - Their pools are baked into a 256² ground texture (384 m) in the frame's bind group ([`street_light.rs`](../viewer/src/render/street_light.rs)), so one sample lights roads, walls, trees and cars. Rebuilt after 45 m or on new tiles. Masts on road the car saw are hidden until the next rebuild.
-- `heavens.wgsl` draws the clouds by compass bearing: cumulus in rows that shrink towards the horizon, at most two rows per pixel, under a sheet of cirrus. They are decoration and cast no shadows.
+- `heavens.wgsl` draws the clouds by compass bearing: cumulus in rows that shrink towards the horizon, at most two rows per pixel, under a sheet of cirrus. Their number follows the cloud cover, a closed sheet replaces them (`stratus`). They cast no shadows.
 - The residential streets in the loaded tiles set the direction and strength of the glow on the night horizon.
 - Paint, glass and lenses mirror an illustrative street (`street_reflection` in `model.wgsl`): road, façades as high as the town is dense, sky. Highlights widen with the curvature inside a pixel, so they don't sparkle. Every vehicle keeps the sky off the ground below it (`fs_footprint`), least where the sun reaches.
 - Asphalt has no mirror reflections but the streaks of lamps, only a dull sheen when seen along the road toward the low sky or sun. `road_maps.rs` turns the asphalt photo into a level, crack-free aggregate, because repeated cracks read as lane marks. `env_common.wgsl` adds ground-fixed stains, forked cracks and sealed repair patches. The road and the map share them.
+
+## Weather
+
+[`analysis/weather.rs`](../viewer/src/analysis/weather.rs) (readings), [`render/weather.rs`](../viewer/src/render/weather.rs) (light), [`precipitation.rs`](../viewer/src/render/layers/precipitation.rs) (what falls).
+
+- A choice in the Layers panel goes first, then the host's `;weather=` [tag](format.md#source-tokens), then, in a replay only, [Open-Meteo](../viewer/src/scenery/forecast.rs)'s hourly values, kept since 2022. Without any of them the look is that of a fair day. **Signals only** and the illustrative skies have no weather.
+- It is a function of the drive's time, so a seek shows the same. Only a change of source eases in, over about two seconds.
+- Clouds from 45 % on dim the sun and its shadows and grey the sky. Visibility thickens the haze. Streets stay wet for up to three hours after rain and beside snow.
+- `weathered` (`scene.wgsl`) darkens wet surfaces and lays snow on level ones, roofs included. Roads are mostly cleared. New materials get it through `env_lit` or `asphalt_lit`. `bare_lit` leaves it out, for paint.
+- **many-town's map** gets the light, sky, haze and what falls, but its ground, streets and roofs are drawn by its own shaders and stay dry and green. That needs wet and snow inputs in its `Light`.
+- Drops and flakes are placed by the vertex shader from their number, the clock and the ground below. Driving runs into them, and a paused replay holds them still. Reduced motion, garages and tunnels show none.
 
 ## Privacy
 
 - Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri, Source Cooperative (trees on the map), (with **Real ground height**) Mapterhorn and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, z15 terrain tiles ~0.8 km, z16 canopy tiles ~400 m, imagery tiles ~200 m. A replay asks for the streets and land along its next 500 m, too, and for the canopy within 120 m of them. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
 - Mapterhorn [keeps addresses and tile paths](https://mapterhorn.com/privacy-policy) for up to 30 days.
-- Turn both layers off to send no requests. The AP pane: `fsd viz ours --no-scenery`.
+- With **Weather → Real** a replay sends Open-Meteo the date of the drive, the day before it and a position rounded to 0.1° (about 10 km), once per such square and day.
+- Turn both layers off to send no requests, for the weather neither. The AP pane: `fsd viz ours --no-scenery`.
 - Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Source Cooperative, Esri and Google use memory and the browser HTTP cache only.
 - The dashboard's CSP allows exactly these hosts in `connect-src`, except Mapterhorn and Source Cooperative (`https://data.source.coop`). Until it does, the dashboard stays flat. Trees come from the map alone there.
 

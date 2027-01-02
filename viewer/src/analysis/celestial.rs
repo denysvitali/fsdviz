@@ -20,7 +20,7 @@ pub struct Sky {
 }
 
 /// Recorders start with a clock at 1970 until they get the time.
-const CLOCK_SET: i64 = 1_420_070_400_000; // 2015-01-01
+pub const CLOCK_SET: i64 = 1_420_070_400_000; // 2015-01-01
 
 /// The sky over `lat`/`lon` (radians) at `ms` Unix milliseconds.
 pub fn sky(ms: f64, lat: f64, lon: f64) -> Sky {

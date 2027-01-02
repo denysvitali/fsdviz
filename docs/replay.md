@@ -39,7 +39,8 @@ A replay shows the road and traffic as the car knew them at the time. **Layers �
 
 ## Read the scene
 
-- **Layers → Light → Real** (default) shows the sun, moon and stars where they stood during the drive. **Day**, **Dusk** and **Night** override it. Weather isn't recorded: the clouds are decoration.
+- **Layers → Light → Real** (default) shows the sun, moon and stars where they stood during the drive. **Day**, **Dusk** and **Night** override it.
+- **Layers → Weather → Real** (default) shows the clouds, rain and snow of that place and hour, from [Open-Meteo](https://open-meteo.com/). It is a weather model's hourly estimate, so a single shower can be missing. **Sun**, **Rain** and **Snow** override it. [What is sent](scenery.md#privacy).
 - After dark, headlights, tail lights and traffic lights glow and windows light up. **Headlights & tail lights** turns vehicle lamps off.
 - **Layers → 3D map** (default) draws simplified streets, buildings and trees. **Satellite** shows the photo background.
 - **Layers → Hybrid → Satellite imagery** blends the 3D map (0%) with satellite detail on land and roofs (up to 100%). Streets stay in 3D. Switching views keeps the setting. **Reset** restores 80% and selects **3D map**.

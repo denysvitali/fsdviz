@@ -269,8 +269,9 @@ fn smear(uv: vec2f) -> f32 {
 // would double them and hide detail. Unsure (`aerial.road.z` 0), scene
 // shadows at half strength off our road (`surface` 0) and full on it;
 // sure, none, only a soft contact shadow under our car.
-fn aerial_lit(albedo: vec3f, world: vec3f, surface: f32) -> vec3f {
+fn aerial_lit(photo_albedo: vec3f, world: vec3f, surface: f32) -> vec3f {
     let up = vec3f(0.0, 1.0, 0.0);
+    let albedo = weathered(photo_albedo, up, world, 1.0 - 0.9 * surface);
     let n_dot_l = max(frame.to_sun.y, 0.0);
     let sure = aerial.road.z;
     var shadow = 1.0;
@@ -1076,7 +1077,7 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
                 material = mix(material, flags(in.world.xz, pixel, drive.x), pad);
             }
         }
-        let shade = env_lit(material, upward, in.world);
+        let shade = asphalt_lit(material, upward, in.world, asphalt / solid);
         color += finish(mix(shade, air(in.world), haze(in.world))) * solid;
     }
     color *= 1. - 0.24 * measured.sure * (1. - smoothstep(0., 0.38 + measured.height, abs(kerb)));

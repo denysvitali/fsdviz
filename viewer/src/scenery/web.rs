@@ -221,7 +221,7 @@ async fn request(url: &str, post: Option<&str>, max: usize) -> Result<(u16, Vec<
 }
 
 /// GET without a referrer: (status, body), body capped at `max`.
-async fn get(url: &str, max: usize) -> Result<(u16, Vec<u8>), JsValue> {
+pub(super) async fn get(url: &str, max: usize) -> Result<(u16, Vec<u8>), JsValue> {
     let response = send(url, web_sys::ReferrerPolicy::NoReferrer, None).await?;
     let status = response.status();
     if status != 200 {

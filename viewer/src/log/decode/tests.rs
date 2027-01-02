@@ -875,6 +875,21 @@ fn source_tags_parse_in_any_order_and_ignore_garbage() {
 }
 
 #[test]
+fn the_host_tells_the_weather_and_a_live_window_keeps_it() {
+    let packet = vehicle(1, 0);
+    let mut builder = LogBuilder::new();
+    for (ms, source) in [(0, "sender;weather=90/1.5/0/2"), (900, "sender;weather=bad"), (1000, "sender")] {
+        builder.live_record(frame::Record { offset: 0, time_ns: ms * 1_000_000, source: source.as_bytes(), payload: &packet }).unwrap();
+    }
+    let told = builder.log().weather.sample(1.).copied().unwrap();
+    assert_eq!((told.cloud, told.rain, told.depth), (0.9, 1.5, 2.));
+    let mut next = LogBuilder::new();
+    next.continue_live(&builder);
+    assert_eq!(next.log().weather.sample(1.5), Some(&told));
+    assert_eq!(next.log().weather.sample(3.), None, "the host stopped telling");
+}
+
+#[test]
 fn lights_hold_between_refreshes_expire_when_stale_and_survive_live_rollover() {
     let packet = vehicle(1, 0);
     let mut builder = LogBuilder::new();

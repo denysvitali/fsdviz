@@ -1,6 +1,7 @@
 //! The frame: sun shadow pass (Full), opaque models, sky, then blended
 //! materials back to front, into a multisampled (Full) or direct (Fast)
 //! sRGB target. Draws only when something changed (`request_redraw`).
+use crate::analysis::weather::Weather;
 use crate::render::camera::{CameraRig, Frustum, Lens, Orbit, View};
 use crate::render::gpu::{linear, Gpu, OnDemand, DEPTH};
 use crate::render::light::Lighting;
@@ -186,6 +187,9 @@ pub struct Renderer {
     pub night: bool,
     /// None keeps the display light of the live views.
     pub recorded: Option<Recorded>,
+    weather: Weather,
+    /// Of [`FrameUniform::fall`]: how fast we drive into it, and seconds.
+    falling: [f32; 2],
     /// Lamps lit this frame, gathered by the layers (layers/glow.rs).
     pub emitters: Vec<Emitter>,
     /// Set each frame by the lamp layer, dark without it.
@@ -323,6 +327,8 @@ impl Renderer {
             live: None,
             night: false,
             recorded: None,
+            weather: Weather::default(),
+            falling: [0.; 2],
             emitters: Vec::new(),
             rails: Vec::new(),
             plan_check: Default::default(),
@@ -460,6 +466,23 @@ impl Renderer {
         self.emitters.clear();
         self.dirty |= self.recorded != recorded;
         self.recorded = recorded;
+    }
+
+    /// Sets the weather for the next frame: `speed` in metres a second and the
+    /// clock what falls goes by. Recorded light has taken the clouds in
+    /// already ([`Weather::shade_day`]).
+    pub fn set_weather(&mut self, weather: Weather, speed: f32, seconds: f64) {
+        // As for the sun: invisible steps, so the cached car survives.
+        let step = |v: f32| (v * 200.).round() / 200.;
+        let weather = Weather { cloud: step(weather.cloud), wet: step(weather.wet), cover: step(weather.cover), ..weather };
+        // The Park studio has a roof.
+        let falling = if weather.falling() && self.parked.is_none() { [speed, (seconds % 4096.) as f32] } else { [0.; 2] };
+        self.dirty |= (self.weather, self.falling) != (weather, falling);
+        (self.weather, self.falling) = (weather, falling);
+    }
+
+    pub fn weather(&self) -> Weather {
+        self.weather
     }
 
     /// How far vehicle lamps outshine a recorded daylight, 0..1.
@@ -669,6 +692,7 @@ impl Renderer {
     /// their shadows would swing around with the car.
     fn live_light(&self) -> Lighting {
         let mut light = Lighting::live(self.night);
+        self.weather.shade(&mut light);
         if self.mapped() { light.sun_position = crate::render::daylight::over_town(self.anchor[2].into()) * light.sun_position.length(); }
         light
     }

@@ -19,6 +19,7 @@ use super::pacing::FpsMeter;
 #[cfg(target_arch = "wasm32")]
 use super::{live::Clock, pacing::InFlight, view::overlay::Annotations};
 use crate::analysis::obstacles::Bumps;
+use crate::analysis::weather::{self, Weather};
 use crate::analysis::pose::{with_poses, PoseSample, Poses, Sampling};
 use crate::log::model::{Indicator, Log};
 #[cfg(target_arch = "wasm32")]
@@ -138,6 +139,9 @@ pub struct Scene {
     chased: Option<u32>,
     junctions: camera::Junctions,
     bumps: Bumps,
+    weather: weather::Turn,
+    #[cfg(target_arch = "wasm32")]
+    forecast: crate::scenery::forecast::Forecast,
     #[cfg(target_arch = "wasm32")]
     annotations: Option<Annotations>,
     /// Layers and selection the annotations were drawn for.
@@ -199,6 +203,8 @@ impl Scene {
             chased: None,
             junctions: Default::default(),
             bumps: Bumps::default(),
+            weather: Default::default(),
+            forecast: Default::default(),
             annotations: Annotations::new(overlay),
             annotated: None,
         }
@@ -265,6 +271,7 @@ impl Scene {
             chased: None,
             junctions: Default::default(),
             bumps: Bumps::default(),
+            weather: Default::default(),
         }
     }
 
@@ -564,6 +571,21 @@ impl Scene {
         let seconds = if f.reduced_motion { 0. } else if f.live_edge { now * 0.001 } else { f.time };
         self.charging.place(&mut r, connection, placed.port, seconds);
 
+        // What the host told goes before what a service says.
+        let told = log.weather.sample(f.time).map(|w| w.weather(0.));
+        #[cfg(target_arch = "wasm32")]
+        let told = told.or_else(|| {
+            let fix = log.route.get(crate::analysis::route::route_index(&log.route, f.time).unwrap_or(0))?;
+            (!f.live_edge && f.layers.asks_weather() && log.start_ms > crate::analysis::celestial::CLOCK_SET)
+                .then(|| self.forecast.at((fix.lat, fix.lon), log.start_ms as f64 + f.time * 1000., now, crate::scenery::forecast::Forecast::fetch))?
+        });
+        // Raw signals and the illustrative skies keep their own light.
+        let plain = raw || !f.live_edge && f.layers.render_light() == super::layers::Light::Display && f.layers.light() != super::layers::Light::Display;
+        let weather = self.weather.toward(if plain { Weather::default() } else { f.layers.outside().posed().or(told).unwrap_or_default() }, now);
+        let speed = log.speed.sample(f.time).map_or(0., |kmh| kmh / 3.6) * if log.gear_at(f.time) == crate::log::ape::REVERSE { -1. } else { 1. };
+        // Rain that hangs in the air is worse than none.
+        let shown = if f.reduced_motion { Weather { rain: 0., snow: 0., ..weather } } else { weather };
+        r.set_weather(shown, speed, if f.live_edge { now * 0.001 } else { f.time });
         #[cfg(target_arch = "wasm32")]
         let recorded = {
             use crate::analysis::celestial;
@@ -571,7 +593,11 @@ impl Scene {
             let own = celestial::over(&log.route, log.start_ms, f.time);
             // An unfinished ease draws the next frame by changing the sky.
             self.dial.turn(f.layers.render_light(), own, now).map(|sky| crate::render::renderer::Recorded {
-                day: Daylight::new(&sky, celestial::heading(&log.route, f.time).unwrap_or(0.)),
+                day: {
+                    let mut day = Daylight::new(&sky, celestial::heading(&log.route, f.time).unwrap_or(0.));
+                    r.weather().shade_day(&mut day);
+                    day
+                },
                 lamps: {
                     let lights = crate::ui::lights::effective(
                         f.lights_override,

@@ -173,7 +173,7 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
         let up = vec3f(0.0, 1.0, 0.0);
         let away = normalize(in.world - frame.camera.xyz);
         let sky = sky_reflection(reflect(away, up), 0.4) * 0.35 * track.steel / max(track.cover, 0.001);
-        let lit = env_lit(track.colour, up, in.world) + sky;
+        let lit = bare_lit(track.colour, up, in.world) + sky;
         return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * cover, cover);
     }
     let regional = in.dash.w > 0.0;
@@ -213,7 +213,7 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     // change colour where one takes over from the other.
     let line = mix(vec3f(0.49, 0.48, 0.445), vec3f(0.56, 0.33, 0.036), max(0.0, in.dash.z));
     let ink = select(line, vec3f(0.31, 0.052, 0.042), in.dash.z < -0.5) * (0.90 + 0.2 * worn);
-    var lit = ink * adapted(env_lit(vec3f(1.0), vec3f(0.0, 1.0, 0.0), in.world), 0.75);
+    var lit = ink * adapted(bare_lit(vec3f(1.0), vec3f(0.0, 1.0, 0.0), in.world), 0.75);
     // Glass beads return the beam.
     lit += ink * headlights(in.world, vec3f(0.0, 1.0, 0.0)) * 0.6;
     let c = finish(mix(lit, air(in.world), haze(in.world)));

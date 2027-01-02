@@ -21,6 +21,11 @@ fn lamp_lit(albedo: vec3f, light: vec3f) -> vec3f {
 // Lambert with the scene's sun (shadow map and cloud shadows), hemisphere
 // fill and sky light: the models' material without the specular terms.
 fn env_lit(albedo: vec3f, n: vec3f, world: vec3f) -> vec3f {
+    return bare_lit(weathered(albedo, n, world, 1.0), n, world);
+}
+
+// Out of the weather, or with it in the albedo.
+fn bare_lit(albedo: vec3f, n: vec3f, world: vec3f) -> vec3f {
     let n_dot_l = max(dot(n, frame.to_sun.xyz), 0.0);
     var shadow = 1.0;
     if (n_dot_l > 0.0) {
@@ -128,10 +133,14 @@ fn asphalt_tone(xy: vec2f, d: vec4f) -> f32 {
     return tone * (1.0 - 0.55 * dark * (1.0 - smoothstep(0.12, 0.32, span)));
 }
 
-// `env_lit` for recorded asphalt. Seen along the road its stones line up into
-// a dull mirror of the low sky and sun; `sheen` 0 leaves that out.
-fn asphalt_lit(albedo: vec3f, n: vec3f, world: vec3f, sheen: f32) -> vec3f {
-    if (!recorded_light() || sheen <= 0.0) { return env_lit(albedo, n, world); }
+// `env_lit` for asphalt, which is cleared of snow and shines when wet. By day
+// its stones, seen along the road, line up into a dull mirror of the low sky
+// and sun. `sheen` 0 is the land beside it.
+fn asphalt_lit(dry: vec3f, n: vec3f, world: vec3f, sheen: f32) -> vec3f {
+    let albedo = weathered(dry, n, world, 1.0 - 0.9 * sheen);
+    if (sheen <= 0.0) { return bare_lit(albedo, n, world); }
+    let film = sheen * wet_sheen(world, n);
+    if (!recorded_light()) { return bare_lit(albedo, n, world) + film; }
     let n_dot_l = max(dot(n, frame.to_sun.xyz), 0.0);
     var sun = vec3f(0.0);
     if (n_dot_l > 0.0) { sun = frame.sun.rgb * (n_dot_l * sun_visibility(world, n)); }
@@ -142,7 +151,7 @@ fn asphalt_lit(albedo: vec3f, n: vec3f, world: vec3f, sheen: f32) -> vec3f {
     let middle = normalize(to_eye + frame.to_sun.xyz + vec3f(0.0, 1e-4, 0.0));
     let lobe = pow(max(dot(n, middle), 0.0), 26.0) * (0.04 + 0.96 * schlick(dot(to_eye, middle)));
     let gloss = 0.24 * schlick(dot(n, to_eye)) * low + 0.14 * lobe * sun;
-    return albedo * (sun / PI + sky) + lamp_lit(albedo, headlights(world, n)) + sheen * gloss;
+    return albedo * (sun / PI + sky) + lamp_lit(albedo, headlights(world, n)) + sheen * gloss + film;
 }
 
 // How far the surface scans have settled what is painted at a place in the

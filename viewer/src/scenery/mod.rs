@@ -35,6 +35,8 @@ pub mod cache;
 pub mod canopy;
 pub mod details;
 pub mod elevation;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod forecast;
 pub mod google;
 pub mod mvt;
 pub use mvt::region;

@@ -11,7 +11,7 @@ use crate::ui::car::Camera;
 use crate::render::frame::Status;
 use crate::ui::format::clock;
 use crate::ui::icons;
-use crate::ui::layers::{DisplayMode, Layer, Layers, Light, GROUPS, QUICK};
+use crate::ui::layers::{DisplayMode, Layer, Layers, Light, Outside, GROUPS, QUICK};
 
 #[component]
 pub fn LayersPanel(
@@ -81,6 +81,19 @@ pub fn LayersPanel(
                     </button>
                 }).collect_view()}
             </div>
+            <div class="rp-mode rp-light" role="group" aria-label="Weather">
+                {Outside::CHOICES.into_iter().map(|outside| view! {
+                    <button aria-pressed=move || aria(s.layers.get().outside() == outside)
+                        disabled=move || s.layers.get().render_light() == Light::Display
+                        title=(outside == Outside::Real).then_some("The weather at the place and hour of the drive. Asks Open-Meteo with the date and a position rounded to about 10 km.")
+                        on:click=move |_| s.layers.update(|l| *l = l.with_outside(outside))>
+                        {outside.label()}
+                    </button>
+                }).collect_view()}
+            </div>
+            <Show when=move || s.layers.get().asks_weather()>
+                <small><a href=crate::scenery::forecast::SOURCE target="_blank" rel="noreferrer">{crate::scenery::forecast::CREDIT}</a>" (CC BY 4.0)"</small>
+            </Show>
             <Show when=move || s.layers.get().mode() == DisplayMode::Hybrid>
                 <div class="rp-imagery-mix">
                     <label for="rp-imagery">

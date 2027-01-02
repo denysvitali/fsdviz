@@ -46,6 +46,7 @@ pub mod guard_rail;
 pub mod parking;
 pub mod parking_objects;
 pub mod celestial;
+pub mod weather;
 pub mod clearance;
 pub mod annotations;
 pub mod town;

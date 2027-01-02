@@ -145,7 +145,7 @@ async function capture(o) {
     await page.setInputFiles("input", recording);
     const { duration, startNs } = await page.evaluate((opts) => window.openCapture(opts), {
       crossings: scenery && process.env.FSDVIZ_CROSSINGS ? readFileSync(process.env.FSDVIZ_CROSSINGS, "utf8") : undefined,
-      width, height, roadcam: !!o.roadcam, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, maps: !!o.maps, links: !!(o.links || o.streetview),
+      width, height, roadcam: !!o.roadcam, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, weather: o.weather, offline: !scenery, maps: !!o.maps, links: !!(o.links || o.streetview),
     });
     const photos = o.roadcam && roadcam(o.roadcam, out, startNs, duration);
     const schedule = plan(o, duration, photos?.keys());

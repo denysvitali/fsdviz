@@ -64,6 +64,11 @@ pub struct FrameUniform {
     /// to a near and a far square, then their texels in metres and by how much
     /// the map brightens the picture. All zero without a map.
     pub world: [[f32; 4]; 9],
+    /// Cloud cover, wet streets, snow on the ground (0..1), haze per metre
+    /// (analysis/weather.rs).
+    pub weather: [f32; 4],
+    /// Rain, snow (0..1), metres a second we drive into it, seconds.
+    pub fall: [f32; 4],
 }
 
 /// The recording car as a light source.
@@ -123,6 +128,8 @@ impl FrameUniform {
             hollow: [[0.0; 4]; 2],
             grade: [[0.0; 4]; 3],
             world: [[0.0; 4]; 9],
+            weather: [0.0; 4],
+            fall: [0.0; 4],
         }
     }
 
@@ -159,6 +166,7 @@ impl FrameUniform {
         toward(&mut self.zenith, [0.20, 0.19, 0.17]);
         self.sky[3] *= 1. - 0.8 * share;
         self.clouds[3] *= 1. - share;
+        for v in self.weather[1..].iter_mut().chain(&mut self.fall[..2]) { *v *= 1. - share; }
         self.city[3] = share;
     }
 
@@ -187,6 +195,8 @@ impl FrameUniform {
         self.hollow = [[0.; 4]; 2];
         self.grade = grade;
         self.world = [[0.; 4]; 9];
+        self.weather = [0.; 4];
+        self.fall = [0.; 4];
         self
     }
 }
@@ -322,7 +332,7 @@ mod tests {
 
     #[test]
     fn layouts_match_the_shader_inputs() {
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 35 * 16);
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 37 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, scenery), 3 * 64 + 9 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, tint), 3 * 64 + 15 * 16);
         assert_eq!(Instance::SIZE, 96);

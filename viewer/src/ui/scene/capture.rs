@@ -8,7 +8,7 @@ use crate::{
     log::{block::{Block, HEADER, MAGIC}, frame::parse_in_block, Log, LogBuilder},
     render::{camera::Shot, quality::{LiveBudget, LiveLighting}},
     scenery::{web::WebSource, Limits, Scenery},
-    ui::{car, layers::{DisplayMode, Layer}, live::Window},
+    ui::{car, layers::{DisplayMode, Layer, Outside}, live::Window},
 };
 use wasm_bindgen::prelude::*;
 use glam::Vec3;
@@ -170,6 +170,12 @@ impl Capture {
     /// The hills and the slope of the road. Asks for terrain.
     pub fn hills(&mut self) {
         self.layers = self.layers.with(Layer::Hills, true);
+    }
+
+    pub fn weather(&mut self, kind: &str) -> Result<(), JsValue> {
+        let outside = Outside::CHOICES.into_iter().find(|o| o.label().eq_ignore_ascii_case(kind)).ok_or("Unknown weather")?;
+        self.layers = self.layers.with_outside(outside);
+        Ok(())
     }
 
     pub fn overview(&mut self, driven: bool) {

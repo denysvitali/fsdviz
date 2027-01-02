@@ -21,6 +21,7 @@ use super::map;
 use super::model::*;
 use super::table::{FieldSet, Table};
 use crate::analysis::route::{add_fix, add_pose};
+use crate::analysis::weather::Reading;
 
 /// Loading-only indices. Tile placements and packet addresses stay separate
 /// even when two observations carry the same image.
@@ -384,6 +385,9 @@ impl LogBuilder {
         if let Some((time, &lights)) = old.lights.last() {
             self.log.lights.push(time, lights);
         }
+        if let Some((time, &weather)) = old.weather.last() {
+            self.log.weather.push(time, weather);
+        }
         if let Some((time, &state)) = old.engaged.last() {
             self.log.engaged.push(time, state);
         }
@@ -471,6 +475,9 @@ fn record(
     if let Some(lights) = tags.lights {
         log.lights.push(time, lights & LIGHTS_MASK);
     }
+    if let Some(weather) = tags.weather {
+        log.weather.push(time, weather);
+    }
     log.records += 1;
     log.duration = time;
     Ok(())
@@ -482,13 +489,14 @@ const PARK: u16 = 1 << 7;
 const LIGHTS_MASK: u8 = crate::ui::lights::MASK;
 
 /// Recorder tags after the sender in a record source:
-/// `sender[;brake=0|1][;state=<u16>][;lights=<u8>][;charger=<kind>][;omit=<n>]`. Unknown keys and malformed values are
+/// `sender[;brake=0|1][;state=<u16>][;lights=<u8>][;charger=<kind>][;weather=<reading>][;omit=<n>]`. Unknown keys and malformed values are
 /// ignored, so older and newer recorders both stay readable.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Tags {
     pub brake: Option<bool>,
     pub state: Option<u16>,
     pub lights: Option<u8>,
+    pub weather: Option<Reading>,
     pub charger: Option<Charger>,
     /// Packets the recorder left out on purpose since the last such tag.
     pub omit: u64,
@@ -529,6 +537,7 @@ impl Tags {
                         tags.lights = Some(v);
                     }
                 }
+                "weather" => tags.weather = Reading::parse(value).or(tags.weather),
                 "omit" if value.bytes().all(|b| b.is_ascii_digit()) => tags.omit = value.parse().unwrap_or(0),
                 _ => {}
             }

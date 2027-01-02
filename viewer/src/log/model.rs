@@ -156,6 +156,8 @@ pub struct Log {
     pub openings: Held<u16>,
     /// Source `;lights=` tag: exterior lights bitmask (ui/lights.rs, bits 0–5).
     pub lights: Held<u8>,
+    /// Source `;weather=` tag.
+    pub weather: Held<crate::analysis::weather::Reading>,
     pub charger: Held<Charger>,
     /// Type 1 field 11 poses chained across frame resets.
     pub poses: Vec<LocalPose>,
@@ -338,7 +340,7 @@ impl Log {
             ("furniture", self.furniture.heap()),
             ("notices", self.notices.heap() + self.notices.iter().map(|(_, s)| s.capacity()).sum::<usize>()),
             ("motion", self.motion.heap()),
-            ("brakes", self.brakes.heap() + self.openings.heap() + self.lights.heap() + self.charger.heap()),
+            ("brakes", self.brakes.heap() + self.openings.heap() + self.lights.heap() + self.weather.heap() + self.charger.heap()),
             ("poses", cap(&self.poses)),
             ("autopilot", self.engaged.heap() + self.interventions.heap() + self.available.heap() + self.gears.heap()),
             ("tracks", self.tracks.heap()),

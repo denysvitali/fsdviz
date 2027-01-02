@@ -78,7 +78,8 @@ fn cumulus(d: vec3f, azimuth: f32, row: f32, sun: vec3f, behind: vec3f, pixel: f
     let seed = vec2f(cell + 3.7, row * 19. + 11.3);
     let a = cloud_hash(seed);
     let b = cloud_hash(seed + 31.7);
-    if (a > 0.72) {
+    // None in a clear sky, as many as fit from a third on.
+    if (a > 0.72 * smoothstep(0., 0.35, frame.weather.x)) {
         return vec4f(0.);
     }
     let size = fract(a * 13.7 + b * 3.1);
@@ -117,6 +118,18 @@ fn cumulus(d: vec3f, azimuth: f32, row: f32, sun: vec3f, behind: vec3f, pixel: f
     c += frame.sun.rgb * (0.085 * f4 * f4 * (1. - thick));
     // Kilometres of air: keep mid-altitude cumulus bright and sculptural.
     return vec4f(mix(behind, c, smoothstep(0.012, 0.15, base) * 0.78 + 0.22), cover);
+}
+
+// A closed sheet, darker where it hangs low. It hides sun, moon and stars.
+fn stratus(dir: vec3f) -> vec3f {
+    let grey = heavens(dir);
+    if (dir.y <= 0.) {
+        return grey;
+    }
+    let d = to_compass(dir);
+    let p = d.xz / (d.y + 0.14) + frame.compass.z * vec2f(0.0011, 0.0004);
+    let sheet = dot(noise_octaves(p * 0.45), vec2f(0.7, 0.3)) + 0.4 * (cloud_noise(p * 4.1) - 0.5);
+    return grey * (1. + 0.42 * (sheet - 0.5) * smoothstep(0.02, 0.3, dir.y));
 }
 
 struct Clouds {
@@ -215,6 +228,7 @@ fn fs_heavens(in: SkyOut) -> @location(0) vec4f {
         c += light * clear * (7. * disk + aureole);
     }
     c = c * (1. - heap.cover) + heap.light;
+    c = mix(c, stratus(dir), overcast());
     // A long gradient needs less than one 8-bit step of noise.
     let noise = cloud_hash(in.clip.xy) - 0.5;
     return vec4f(finish(c) + noise / 255., 1.);

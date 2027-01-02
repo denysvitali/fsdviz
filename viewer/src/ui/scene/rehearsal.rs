@@ -122,6 +122,20 @@ fn rests(layers: Layers) {
     stage.rest(40.75);
 }
 
+#[test]
+fn rain_and_snow_hang_still_over_a_paused_replay() {
+    use crate::ui::layers::Outside;
+    for outside in [Outside::Rain, Outside::Snow] {
+        let mut stage = Stage::new(demo(), looks()[0].with_outside(outside));
+        stage.rest(31.);
+        let falls = |s: &Stage| s.scene.renderer().weather().falling();
+        assert!(falls(&stage));
+        stage.layers = stage.layers.with_outside(Outside::Sun);
+        stage.rest(31.);
+        assert!(!falls(&stage));
+    }
+}
+
 /// Fails with the lines whose uploads differ.
 #[track_caller]
 fn same(a: &Stage, b: &Stage) {

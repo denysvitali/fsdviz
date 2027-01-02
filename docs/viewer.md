@@ -132,6 +132,7 @@ frames=$(mktemp -d) && mise exec -- node scripts/replay-frames.mjs http://localh
 - Set the Hybrid slider with `--hybrid --imagery=50` (0–100).
 - `--layers="Road relief,-Aerial imagery"` ticks or (with `-`) unticks Layers checkboxes.
 - `--light=Day` (or `Dusk`, `Night`) replaces the light recorded with the drive.
+- `--weather=Rain` (or `Sun`, `Snow`) replaces the weather of the drive. `pnpm run capture` takes `--weather rain`.
 - `--view` — camera (default `Car`). `--zoom=4` resets the preset and zooms out four steps after each seek. `--phone` — portrait, at 2× unless `--scale=1` asks for a quick draft. `--full` — full detail. `--auto` — automatic graphics API. `--idle` — play until Car mode's overlays fade (`ui/chrome.rs`).
 - Before taking a screenshot or starting a video, the scripts wait for 30 frames with no rendering or outstanding page requests. A warning after 90 seconds means the scene may still be loading.
 - Compare the same timestamps in **3D map** (default), `--hybrid` and `--satellite` with separate output directories.

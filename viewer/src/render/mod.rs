@@ -2,7 +2,7 @@
 //!
 //! Pure, natively tested: `camera` (views, orbit input, lens), `quality`
 //! (Fast/Full budgets), `light` (sun rig, shadow camera), `daylight`
-//! (light for a time of day), `haze` (real scenery opens the distance
+//! (light for a time of day), `weather` (what clouds and snow do to it), `haze` (real scenery opens the distance
 //! haze), `material` (restyle rules), `glb` (GLB → vertex streams), `uniforms` (GPU structs),
 //! `touch` (pointer gestures, the ease-back after them), `sight` (what hides the car),
 //! `trace` (time per stage),
@@ -22,6 +22,7 @@ pub mod touch;
 pub mod trace;
 pub mod turn;
 pub mod uniforms;
+pub mod weather;
 pub mod wheels;
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

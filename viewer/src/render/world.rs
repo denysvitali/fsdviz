@@ -8,6 +8,7 @@
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{PoseSample, Poses};
 use crate::analysis::route::{geographic, local_position, Fix};
+use crate::analysis::weather::Weather;
 use crate::log::{model::Lanes, Log};
 use crate::render::camera;
 use crate::render::lift::{Grade, FIELD};
@@ -920,6 +921,7 @@ fn light(u: &FrameUniform, toward: Vec3) -> Light {
     let bright = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722)).max(1e-5);
     let recorded = u.solar[3] > 0.5;
     let noon = if recorded { crate::render::daylight::midday() } else { Lighting::live(false) };
+    let clouded = Weather { cloud: u.weather[0], ..Weather::default() }.overcast();
     let night = if recorded { u.scenery[3] } else { u.zenith[3].max(0.) };
     let smooth = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0., 1.); t * t * (3. - 2. * t) };
     // `exposure` in scene.wgsl.
@@ -957,13 +959,15 @@ fn light(u: &FrameUniform, toward: Vec3) -> Light {
         ground: eased(Light::DAY.ground * part(v(u.ground), noon.ground * filled, 0.25 + 0.6 * dusk), v(u.ground) + mirrored * 0.6),
         bounce: eased(Light::DAY.bounce * sky, (v(u.sky) + mirrored) * 0.8),
         haze: v(u.fog) * open,
-        dome: part(v(u.horizon) + v(u.zenith), noon.horizon + noon.zenith, 1.),
+        // Less than that in mist, but never clearer.
+        sight: Light::DAY.sight.min(1. / u.weather[3].max(1e-6)),
+        // A photograph of a blue sky: clouds take the blue out.
+        dome: part(v(u.horizon) + v(u.zenith), noon.horizon + noon.zenith, 1.) * Vec3::ONE.lerp(Vec3::new(1.2, 0.97, 0.74), clouded),
         exposure: 1.,
         adapt: night < 0.5,
         lamps: night,
         // `film` and `neutral` in scene.wgsl.
         dark: if recorded { dusk } else { 0.78 * night },
-        ..Light::DAY
     }
 }
 

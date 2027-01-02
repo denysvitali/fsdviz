@@ -91,6 +91,8 @@ pub mod clearance;
 pub mod obstacles;
 pub mod parking;
 pub mod plates;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod precipitation;
 pub mod riders;
 pub mod signals;
 pub mod signs;
@@ -146,6 +148,7 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         // After every layer that leaves lamps for it.
         #[cfg(target_arch = "wasm32")]
         Box::new(glow::Glow::default()),
+        Box::new(precipitation::Precipitation::default()),
         #[cfg(target_arch = "wasm32")]
         Box::new(annotations::Trails::default()),
         #[cfg(target_arch = "wasm32")]

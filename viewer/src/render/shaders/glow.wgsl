@@ -33,7 +33,8 @@ fn vs_glow(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
         let half_size = vec2f(light.w + 0.014 * flat * low, clamp(0.22 * flat * low, 0.5, 8.));
         let q = eye.xz + ray.xz * low + along * (uv.y * half_size.y) + vec2f(-along.y, along.x) * (uv.x * half_size.x);
         let grazing = flat / distance;
-        strength *= pow(saturate(grazing), 8.) * (1. - smoothstep(60., 90., distance));
+        // A film of water makes it a mirror.
+        strength *= (1. + 3.5 * frame.weather.y) * pow(saturate(grazing), mix(8., 4., frame.weather.y)) * (1. - smoothstep(60., 90., distance));
         p = vec3f(q.x, 0.03, q.y);
     } else if (at.w < 0.5) {
         // Glare spans an angle, not metres. A distant lens still covers a

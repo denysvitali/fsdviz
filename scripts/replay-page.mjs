@@ -6,7 +6,7 @@ import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
 
 /** The view flags both scripts take. */
-export const VIEW_FLAGS = "[--auto] [--google] [--phone] [--scale=N] [--full] [--hybrid|--satellite|--signals-only] [--imagery=N] [--light=Day] [--view=Car] [--zoom=N] [--layers=A,B]";
+export const VIEW_FLAGS = "[--auto] [--google] [--phone] [--scale=N] [--full] [--hybrid|--satellite|--signals-only] [--imagery=N] [--light=Day] [--weather=Rain] [--view=Car] [--zoom=N] [--layers=A,B]";
 
 /** Reads the values of `--name=value` flags. */
 export const flags = (args) => (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -32,6 +32,7 @@ export function options(args) {
     view: flag("view") ?? "Car",
     layers: flag("layers")?.split(",") ?? [],
     light: flag("light"),
+    weather: flag("weather"),
     zoom: Number(flag("zoom") ?? 0),
   };
 }
@@ -216,13 +217,14 @@ export async function setLayers(page, labels) {
 
 async function applyView(page, scene, o) {
   const panel = page.getByRole("button", { name: /Layers/ });
-  if (o.mode || o.light || o.full || o.layers.length) {
+  if (o.mode || o.light || o.weather || o.full || o.layers.length) {
     await panel.click();
     await setLayers(page, [...(o.full ? ["-Fast rendering"] : []), ...o.layers]);
-    if (o.light) {
-      const button = page.getByRole("group", { name: "Light", exact: true }).getByRole("button", { name: o.light, exact: true });
+    for (const [name, choice] of [["Light", o.light], ["Weather", o.weather]]) {
+      if (!choice) continue;
+      const button = page.getByRole("group", { name, exact: true }).getByRole("button", { name: choice, exact: true });
       await button.click();
-      if (await button.getAttribute("aria-pressed") !== "true") throw Error(`Failed to select ${o.light} light`);
+      if (await button.getAttribute("aria-pressed") !== "true") throw Error(`Failed to select ${choice} for ${name}`);
     }
     if (o.mode) {
       const selector = page.getByRole("group", { name: "Display mode" });

@@ -74,6 +74,7 @@ layers! {
     Hindsight = "hindsight", "Smooth with later data", false;
 }
 
+use crate::analysis::weather::Weather;
 use crate::ui::icons;
 use Layer::*;
 
@@ -122,6 +123,7 @@ pub struct Layers {
     scene: DisplayMode,
     satellite_percent: u8,
     light: Light,
+    outside: Outside,
 }
 
 impl Default for Layers {
@@ -129,7 +131,7 @@ impl Default for Layers {
         Layer::ALL
             .iter()
             .filter(|l| l.on_by_default())
-            .fold(Layers { toggles: 0, scene: DisplayMode::Satellite, satellite_percent: 80, light: Light::Display }, |s, &l| s.with(l, true))
+            .fold(Layers { toggles: 0, scene: DisplayMode::Satellite, satellite_percent: 80, light: Light::Display, outside: Outside::Real }, |s, &l| s.with(l, true))
     }
 }
 
@@ -206,6 +208,41 @@ impl Light {
     }
 }
 
+/// The weather over a replay. Live views show what their host reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Outside {
+    /// As it was where and when the drive was recorded.
+    #[default]
+    Real,
+    Sun,
+    Rain,
+    Snow,
+}
+
+impl Outside {
+    pub const CHOICES: [Self; 4] = [Self::Real, Self::Sun, Self::Rain, Self::Snow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Real => "Real",
+            Self::Sun => "Sun",
+            Self::Rain => "Rain",
+            Self::Snow => "Snow",
+        }
+    }
+
+    /// What a fixed choice stands for.
+    pub fn posed(self) -> Option<Weather> {
+        let reading = match self {
+            Self::Real => return None,
+            Self::Sun => Weather::SUN,
+            Self::Rain => Weather::RAIN,
+            Self::Snow => Weather::SNOW,
+        };
+        Some(reading.weather(0.))
+    }
+}
+
 impl Layers {
     pub fn replay() -> Self {
         Self { light: Light::Recorded, ..Self::default().show(DisplayMode::Map).with(Fps, true) }
@@ -217,6 +254,20 @@ impl Layers {
 
     pub fn with_light(self, light: Light) -> Self {
         Self { light, ..self }
+    }
+
+    pub fn outside(self) -> Outside {
+        self.outside
+    }
+
+    pub fn with_outside(self, outside: Outside) -> Self {
+        Self { outside, ..self }
+    }
+
+    /// Asking for the weather tells where the drive was, as tiles do. Without
+    /// both of their layers nothing is requested.
+    pub fn asks_weather(self) -> bool {
+        self.outside == Outside::Real && self.render_light() != Light::Display && (self.has(RealBuildings) || self.has(Aerial))
     }
 
     /// The T shortcut.
@@ -363,6 +414,17 @@ mod tests {
             assert_eq!(turn.light(), light);
         }
         assert_eq!(turn, replay);
+    }
+
+    #[test]
+    fn the_weather_is_only_asked_for_where_it_shows_and_tiles_are_allowed() {
+        let replay = Layers::replay();
+        assert!(replay.asks_weather() && replay.toggle(Aerial).asks_weather());
+        for quiet in [Layers::default(), replay.toggle(Aerial).toggle(RealBuildings), replay.toggle(SignalsOnly), replay.with_outside(Outside::Rain)] {
+            assert!(!quiet.asks_weather());
+        }
+        let looks = Outside::CHOICES.map(|o| o.posed().map(|w| (w.rain > 0., w.snow > 0., w.overcast() > 0.9)));
+        assert_eq!(looks, [None, Some((false, false, false)), Some((true, false, true)), Some((false, true, true))]);
     }
 
     #[test]

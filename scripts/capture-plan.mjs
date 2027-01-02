@@ -15,6 +15,7 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --path style       forecast (default) or driven for the actual path in overview
   --background mode  satellite (default), map (default with --maps), hybrid or osm (open vector tiles only)
   --detail level     full (default), compact, unshadowed or fast
+  --weather kind     sun, rain or snow (default: what the recording's host told)
   --hills            Raise the ground beside the road (terrain tiles from Mapterhorn)
   --day, --night     Force a theme (default: estimate from GPS and clock)
   --offline          Disable all map requests
@@ -67,7 +68,7 @@ export function parse(args) {
     background: { type: "string" }, out: { type: "string" },
     detail: { type: "string", default: "full" },
     offline: { type: "boolean" }, night: { type: "boolean" }, day: { type: "boolean" }, links: { type: "boolean" },
-    roadcam: { type: "string" }, streetview: { type: "boolean" }, hills: { type: "boolean" }, maps: { type: "string" },
+    roadcam: { type: "string" }, streetview: { type: "boolean" }, hills: { type: "boolean" }, weather: { type: "string" }, maps: { type: "string" },
   } });
   if (positionals.length !== 1) throw Error(help);
   const at = [...new Set(values.at?.flatMap((s) => s.split(",").map(seconds)))].sort((a, b) => a - b);
@@ -88,6 +89,7 @@ export function parse(args) {
   values.view ??= values.path === "driven" ? "overview" : "car";
   if (values.view === "car" && values.path === "driven") throw Error("The driven path is for replay. Use --view overview or omit --view.");
   if (!["car", "overview"].includes(values.view)) throw Error("Choose --view car or overview");
+  if (values.weather && !["sun", "rain", "snow"].includes(values.weather)) throw Error("Choose --weather sun, rain or snow");
   if (!["full", "compact", "unshadowed", "fast"].includes(values.detail)) throw Error("Choose --detail full, compact, unshadowed or fast");
   if (values.night && values.day) throw Error("Choose one of --day and --night");
   if (values.roadcam != null) {

@@ -29,6 +29,8 @@ struct Frame {
     hollow: array<vec4f, 2>, // scene x,z,1 -> sunken ground u, v; strength, turned
     grade: array<vec4f, 3>, // scene x,z,1 -> height of our road u, v; strength, eased; at the car, lowest, highest
     world: array<vec4f, 9>, // the map's shadows: two matrices from the scene as it is drawn; their texels in metres, 1 with the map's lamps, exposure
+    weather: vec4f,  // cloud cover, wet streets, snow on the ground, haze per metre
+    fall: vec4f,     // rain, snow, metres a second into it, seconds
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -59,9 +61,21 @@ fn live_view() -> bool {
     return abs(frame.zenith.w) == 1.;
 }
 
+// How much of the sun is gone (`Weather::overcast`).
+fn overcast() -> f32 {
+    return smoothstep(0.45, 1.0, frame.weather.x);
+}
+
 // Scattered light only, no geometry beyond the observations. Keep the
 // lower hemisphere at exactly the fog colour where the road mesh ends.
 fn atmosphere(dir: vec3f) -> vec3f {
+    let o = overcast();
+    let clear = clear_atmosphere(dir);
+    if (o <= 0.0) { return clear; }
+    return mix(clear, mix(frame.fog.rgb, frame.zenith.rgb, smoothstep(0.0, 0.5, dir.y)), o);
+}
+
+fn clear_atmosphere(dir: vec3f) -> vec3f {
     let night = frame.zenith.w > 0.;
     if (frame.scenery.y > 0.5 && !night) {
         return mix(frame.fog.rgb, vec3f(0.185, 0.468, 0.82), smoothstep(0.0, 0.38, dir.y));
@@ -463,6 +477,41 @@ fn solid_noise(p: vec3f) -> f32 {
     return mix(t.x, t.y, f * f * (3.0 - 2.0 * f));
 }
 
+// How much snow lies on a surface that faces `n`, 0 to 1. A thin cover has
+// holes.
+fn snow_on(world: vec3f, n: vec3f) -> f32 {
+    let cover = frame.weather.z;
+    if (cover <= 0.0 || n.y < 0.3) {
+        return 0.0;
+    }
+    let lumps = dot(noise_octaves(ground_enu(world.xz) * 0.7), vec2f(0.65, 0.35));
+    return smoothstep(0.3, 0.7, n.y) * smoothstep(0.75 - cover, 1.1 - cover, lumps);
+}
+
+const SNOW: vec3f = vec3f(0.74, 0.77, 0.81);
+
+// A surface in the weather. Snow `stays` less where it is cleared.
+fn weathered(albedo: vec3f, n: vec3f, world: vec3f, stays: f32) -> vec3f {
+    let damp = albedo * (1.0 - 0.38 * frame.weather.y * saturate(n.y));
+    return mix(damp, SNOW, stays * snow_on(world, n));
+}
+
+// What a wet street mirrors, to add to its own light: a film all over and
+// puddles in its hollows, seen at a flat angle.
+fn wet_sheen(world: vec3f, n: vec3f) -> vec3f {
+    let wet = frame.weather.y;
+    if (wet <= 0.0) {
+        return vec3f(0.0);
+    }
+    let hollows = dot(noise_octaves(ground_enu(world.xz) * vec2f(0.21, 0.27)), vec2f(0.7, 0.3));
+    let puddle = wet * smoothstep(0.60 - 0.06 * wet, 0.70, hollows);
+    let to_eye = normalize(frame.camera.xyz - world);
+    let level = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.7 + 0.3 * puddle));
+    let mirrored = reflect(-to_eye, level);
+    let sky = sky_color(normalize(vec3f(mirrored.x, abs(mirrored.y), mirrored.z)));
+    return sky * ((0.02 + 0.98 * schlick(saturate(dot(level, to_eye)))) * wet * mix(0.5, 1.0, puddle));
+}
+
 // Fixed to the ground, for materials and cloud shadows.
 fn ground_enu(ground: vec2f) -> vec2f {
     let s = sin(frame.clouds.z);
@@ -529,6 +578,10 @@ fn penumbra(uv: vec2f, z: f32) -> f32 {
 // (render/haze.rs): ~2% at 100 m, 39% at 200 m, complete by 320 m
 // (HAZE_END), or 82% with the valley. Never thicker than stock.
 fn scenery_haze(stock: f32, r: f32) -> f32 {
+    return 1.0 - (1.0 - dry_haze(stock, r)) * exp(-r * frame.weather.w);
+}
+
+fn dry_haze(stock: f32, r: f32) -> f32 {
     if (recorded_light() || frame.scenery.y > 0.5) {
         // Clear air: 1% at 100 m, 13% at 150 m, 45% at 200 m, complete by
         // 290 m on the ground. Night air is thicker.

@@ -48,6 +48,7 @@ modules! {
         Meadow: "meadow";
         Paint: "paint";
         Park: "park";
+        Precipitation: "precipitation";
         Road: "road";
         StreetPaint: "street_paint";
         Town: "town";

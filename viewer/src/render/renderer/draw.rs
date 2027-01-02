@@ -266,7 +266,8 @@ impl Renderer {
     /// The camera, light and scenery every shader reads.
     fn frame_uniform(&self, budget: &Budget, compact: bool) -> FrameUniform {
         let parked = self.parked.is_some();
-        let light = self.probe.map_or(self.lighting, |probe| probe.studio());
+        let mut light = self.probe.map_or(self.lighting, |probe| probe.studio());
+        if !self.garage && !self.sheltered() { self.weather.shade(&mut light); }
         let recorded = self.recorded.filter(|_| !parked);
         let mut uniform = if let Some(Recorded { mut day, lamps, time }) = recorded {
             if self.live.is_some() && budget.shadow_map == 0 {
@@ -290,8 +291,13 @@ impl Renderer {
             uniform.compass[3] = f32::from(self.draped);
             uniform.clouds[..3].copy_from_slice(&self.anchor);
             if self.display_mode.uses_map() && !self.night && recorded.is_none() {
-                uniform.fog[..3].copy_from_slice(&[0.64, 0.773, 0.875]);
+                let clear = glam::Vec3::new(0.64, 0.773, 0.875);
+                let clouded = crate::render::weather::grey(clear) * 0.8;
+                uniform.fog[..3].copy_from_slice(&clear.lerp(clouded, self.weather.overcast()).to_array());
             }
+            let w = self.weather;
+            uniform.weather = [w.cloud, w.wet, w.cover, w.mist];
+            uniform.fall = [w.rain, w.snow, self.falling[0], self.falling[1]];
         }
         if recorded.is_some() {
             (uniform.street, uniform.city) = (self.street_light.placement, self.street_light.city);

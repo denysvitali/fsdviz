@@ -142,7 +142,8 @@ fn turned(world: vec3f) -> vec2f {
 }
 
 // Full's lit asphalt: diffuse only, with the models' sky and fill.
-fn road_lit(base: vec3f, n: vec3f, world: vec3f) -> vec3f {
+fn road_lit(dry: vec3f, n: vec3f, world: vec3f) -> vec3f {
+    let base = weathered(dry, n, world, 0.1);
     let direct = base / PI * frame.sun.rgb * max(dot(n, frame.to_sun.xyz), 0.0) * sun_visibility(world, n);
     let fill = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
     let sky_light = sky_reflection(n, 1.0) * frame.sky.w / PI;
@@ -331,7 +332,9 @@ fn lamp_spill(world: vec2f) -> vec3f {
 // Flat mode. The same colours, spill, shoulder evidence and distance
 // haze are evaluated at vertices for live software views, or per
 // pixel in the shadowed passes.
-fn paving(world: vec3f, grain: f32, shade: f32, s: Sample) -> vec3f {
+fn paving(world: vec3f, grain: f32, shadow: f32, s: Sample) -> vec3f {
+    // No sun, no shadows.
+    let shade = mix(shadow, 1., 0.9 * overcast());
     let p = world.xz;
     let distance = length(p);
     let flank = abs(p.x);
@@ -377,10 +380,15 @@ fn paving(world: vec3f, grain: f32, shade: f32, s: Sample) -> vec3f {
             reflection += select(vec3f(0.45, 0.31, 0.16), vec3f(0.053, 0.079, 0.111), night) * key;
             shoulder = select(vec3f(0.172, 0.202, 0.208), vec3f(0.004, 0.008, 0.014), night) + reflection * (0.16 * sheen);
         }
+        // Snow beside the road, wet asphalt on it.
+        let snowy = snow_on(world, vec3f(0., 1., 0.));
+        shoulder = mix(shoulder, select(vec3f(0.66, 0.70, 0.76), vec3f(0.045, 0.055, 0.075), night), snowy);
+        paving *= 1. - 0.35 * frame.weather.y;
+        reflection = mix(reflection, frame.horizon.rgb * 0.8, 0.7 * frame.weather.y * overcast());
         var pavement = mix(paving, reflection, sheen) * (1.0 + grain * 0.76);
         if (recorded_light()) {
             // Matte from every angle.
-            pavement = vec3f(0.128, 0.129, 0.132) * (1. + grain);
+            pavement = vec3f(0.128, 0.129, 0.132) * (1. + grain) * (1. - 0.35 * frame.weather.y);
         }
         // Lamp falloff crosses surface boundaries. The verge scatters
         // less than the asphalt, even where a scan cuts through a bay.
@@ -431,6 +439,7 @@ fn paving(world: vec3f, grain: f32, shade: f32, s: Sample) -> vec3f {
         base *= mix(vec3f(0.57, 0.63, 0.73), vec3f(1.), shade);
     }
     base = base * frame.tint.rgb + vec3f(0.115, 0.118, 0.124) * headlights(world, vec3f(0., 1., 0.));
+    base += wet_sheen(world, vec3f(0., 1., 0.)) * (1. - snow_on(world, vec3f(0., 1., 0.)));
     return mix(base, select(air(world), frame.fog.rgb, covered), mist);
 }
 
