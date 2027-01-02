@@ -193,16 +193,30 @@ impl Map<'_> {
     }
 
     fn outside(&self, of: &Roadside) -> [Vec<Vec<Lip>>; 2] {
+        let road = |p: Vec2| verge::cell(p).is_some_and(|i| of.outline.known[i] < 0);
         let mut far = of.outline.far.clone();
+        let mut onward = vec![];
         for line in &mut far {
             let bare: Vec<_> = (0..line.len()).map(|i| {
                 self.mapped.is_none() || self.built.meets(heading(line, i, &of.origin).0, YARD, |_, _| true)
             }).collect();
             if let Some(mapped) = self.mapped { mapped.tell(line, &of.origin); }
+            let bare: Vec<_> = line.iter().zip(bare).map(|(p, bare)| (bare, p.face == Face::Planting)).collect();
             self.built.carry(line, &of.origin);
-            let none: Vec<_> = line.iter().zip(bare).zip(self.built.taken(line, &of.origin)).map(|((p, bare), taken)| bare && p.height < SPANS || taken).collect();
+            let retained = self.built.retain(line, &of.origin);
+            let none: Vec<_> = line.iter().zip(bare).zip(self.built.taken(line, &of.origin)).map(|((p, (bare, planted)), taken)| {
+                // No longer taken for planting: it goes on from a bridge.
+                let retains = planted && p.face == Face::Solid;
+                bare && p.height < SPANS && !retains || taken
+            }).collect();
             open(line, &none);
+            if let Some(mut rest) = retained.then(|| Built::onward(line, of.axle, of.facing, road)).flatten() {
+                let crossed = self.mapped.map_or_else(Vec::new, |mapped| mapped.crossed(&rest, &of.origin));
+                open(&mut rest, &crossed);
+                onward.push(rest);
+            }
         }
+        far.extend(onward);
         let mut told = [&of.outline.lines, &of.outline.faces].map(|lines| {
             let mut lines = lines.clone();
             for line in &mut lines {
@@ -217,7 +231,6 @@ impl Map<'_> {
             lines
         });
         told[1].extend(far.into_iter().filter(|line| line.iter().any(|p| p.height > 0.)));
-        let road = |p: Vec2| verge::cell(p).is_some_and(|i| of.outline.known[i] < 0);
         let rest = self.built.span(&told.concat(), &of.origin, road);
         told[1].extend(rest);
         told
@@ -328,7 +341,7 @@ impl Barriers {
         r.kerbs = [None, None];
         // Never infer a Live roadside from lane layout.
         let known = shown && (live || mapped) && self.remembered(r, f, f.live_edge || !mapped);
-        if !known { r.built.carrying.clear(); }
+        if !known { r.built.forget(); }
         if shown && !live && !known { self.packet(r, f, section, mapped); }
         // Native warms empty instance pools before the first frame.
         if cfg!(feature = "native") || !self.instances.is_empty() || self.model.is_some() {
@@ -478,7 +491,7 @@ impl Barriers {
             // A seek or a paused map refresh has no advancing playhead.
             if resume.is_none() || !f.playing { tick = None; }
             let side = self.sides[slot(&self.sides, &new).unwrap()].as_ref().unwrap();
-            r.built.carrying = side.lines.iter().flatten().flat_map(|line| (0..line.len()).filter(|&i| carries(&line[i])).map(|i| heading(line, i, &new.origin).0)).collect();
+            r.built.learn(side.lines.iter().flatten(), &new.origin);
             self.shown = Some((new.clone(), key));
         }
         self.faces.advance(tick, u, f.seekable);

@@ -94,6 +94,9 @@ pub struct Built {
     pub(super) version: u32,
     /// Where measured walls carry a bridge, for its columns.
     pub carrying: Vec<[f64; 2]>,
+    /// The walls of the cutting that a road passes below a bridge in: places
+    /// along them and metres from the bridge.
+    cutting: Vec<([f64; 2], f64)>,
 }
 
 /// A house's face lies within this of its mapped front and along it, metres,
@@ -109,6 +112,15 @@ const FRONT_TALL: f32 = 0.7;
 const YARD: f64 = 3.;
 /// An abutment is this high. A guard rail under a bridge stays one.
 const TALL: f32 = 1.3;
+/// From a clearance of 4.5 m a street is back up after this far, metres: at
+/// 3 %, flat for a cutting.
+const CUTTING: f64 = 150.;
+/// The walls of one go on in line after a gap this long and this far aside:
+/// a recess, or where returns are few. No street gets through.
+const RECESS: [f64; 2] = [10., 1.2];
+/// The car gets 16 m on between two scans at 50 km/h, and some more stay in
+/// view ahead of it, metres.
+const ONWARD: f32 = 24.;
 /// No bridge above a road is lower, and no other wall as high.
 pub const SPANS: f32 = 3.;
 
@@ -158,8 +170,88 @@ impl Built {
             }
         }
         for wall in line.chunk_by_mut(|a, b| (a.height > 0.25) == (b.height > 0.25)).filter(|w| w.iter().any(carries)) {
-            wall.iter_mut().filter(|p| p.face == Face::Wall).for_each(|p| p.face = Face::Solid);
+            wall.iter_mut().filter(|p| p.face == Face::Wall || p.face == Face::Planting && p.height > RAIL).for_each(|p| p.face = Face::Solid);
         }
+    }
+
+    /// What stands tall behind a pavement is mostly planted ([`Face`]), but
+    /// not if it goes on from an abutment: the road dips there, and a wall
+    /// holds the land. So do those after it, as far as the road may climb.
+    /// Returns whether `line` has any.
+    fn retain(&self, line: &mut [Lip], origin: &PoseSample) -> bool {
+        let places: Vec<_> = (0..line.len()).map(|i| heading(line, i, origin)).collect();
+        let (mut from, mut any) = (0, false);
+        for run in line.chunk_by_mut(|a, b| (a.height > RAIL) == (b.height > RAIL)) {
+            let at = &places[from..from + run.len()];
+            from += run.len();
+            if run[0].height <= RAIL { continue; }
+            any |= run.iter().any(carries);
+            if !run.iter().any(|p| p.face == Face::Planting) { continue; }
+            let goes_on = at.iter().any(|(p, along)| self.cutting.iter().any(|(q, far)| {
+                let (by, long) = ([q[0] - p[0], q[1] - p[1]], along[0].hypot(along[1]).max(1e-6));
+                *far < CUTTING && (by[0] * along[0] + by[1] * along[1]).abs() < RECESS[0] * long && (by[0] * along[1] - by[1] * along[0]).abs() < RECESS[1] * long
+            }));
+            if goes_on { run.iter_mut().filter(|p| p.face == Face::Planting).for_each(|p| p.face = Face::Solid); }
+            any |= goes_on;
+        }
+        any
+    }
+
+    /// What `retain` found in `line`, on ahead to where the next scan will
+    /// know: high returns only come from beside the car, which would have
+    /// passed each piece of the wall before it shows. Up to a `road`.
+    fn onward(line: &[Lip], axle: Vec2, facing: Vec2, road: impl Fn(Vec2) -> bool) -> Option<Vec<Lip>> {
+        let ahead = |p: &Lip| (p.at - axle).dot(facing);
+        let run = line.chunk_by(|a, b| (a.face == Face::Solid && a.height > RAIL) == (b.face == Face::Solid && b.height > RAIL))
+            .filter(|r| r[0].face == Face::Solid && r[0].height > RAIL && r.len() > 1)
+            .max_by(|a, b| ahead(&a[a.len() / 2]).total_cmp(&ahead(&b[b.len() / 2])))?;
+        let (first, last) = (run[0], run[run.len() - 1]);
+        let back = ahead(&first) > ahead(&last);
+        let (end, other) = if back { (first, last) } else { (last, first) };
+        let near = run.iter().filter(|p| p.at.distance(end.at) < FACE).max_by(|a, b| a.at.distance(end.at).total_cmp(&b.at.distance(end.at))).unwrap_or(&other);
+        let along = (end.at - near.at).normalize_or_zero();
+        // Parallel to the road, not long past, and no end of a bridge.
+        if carries(&end) || along.dot(facing) < 0.8 || ahead(&end) < -ONWARD { return None; }
+        // Not measured, so nothing may go on from it.
+        let mut rest: Vec<_> = (0..=(ONWARD * 2.) as usize).map(|i| Lip { at: end.at + along * (0.5 * i as f32), height: end.height.min(CEILING), tall: 0., ..end }).take_while(|p| !road(p.at)).collect();
+        if back { rest.reverse(); }
+        (rest.len() > 1).then_some(rest)
+    }
+
+    pub fn forget(&mut self) {
+        self.carrying.clear();
+        self.cutting.clear();
+    }
+
+    /// Takes note of the walls shown, for [`Self::retain`] to go on from and
+    /// for the columns of the bridge.
+    fn learn<'a>(&mut self, lines: impl Iterator<Item = &'a Vec<Lip>>, origin: &PoseSample) {
+        /// Metres between places, and how far from the car they still count.
+        const PACE: usize = 4;
+        const KEPT: f64 = 60.;
+        let far = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        self.carrying.clear();
+        let mut cutting = vec![];
+        for line in lines {
+            let at = |i: usize| heading(line, i, origin).0;
+            if line.iter().all(|p| p.tall == 0.) { continue; }
+            let mut from = 0;
+            for run in line.chunk_by(|a, b| (a.face == Face::Solid && a.height > RAIL) == (b.face == Face::Solid && b.height > RAIL)) {
+                let all = from..from + run.len();
+                from = all.end;
+                if run[0].face != Face::Solid || run[0].height <= RAIL { continue; }
+                let bridge: Vec<_> = all.clone().filter(|&i| carries(&line[i])).map(at).collect();
+                for p in all.step_by(PACE).map(at) {
+                    let known = bridge.iter().map(|q| far(p, *q)).chain(self.cutting.iter().filter(|(q, _)| far(p, *q) < RECESS[0]).map(|(q, d)| d + far(p, *q)));
+                    if let Some(d) = known.min_by(f64::total_cmp) { cutting.push((p, d)); }
+                }
+                self.carrying.extend(bridge);
+            }
+        }
+        // A wall is found anew with every scan, and may be lost for one.
+        let here = [origin.east, origin.north];
+        self.cutting.retain(|(p, _)| far(*p, here) < KEPT && !cutting.iter().any(|(q, _)| far(*p, *q) < 1.));
+        self.cutting.extend(cutting);
     }
 
     /// The rest of the walls `lines` have under bridges. An abutment is as
@@ -322,6 +414,14 @@ const SAME: f64 = 2.5;
 const MOUTH: f64 = 0.8;
 
 impl Mapped {
+    /// Where a way crosses `line`.
+    fn crossed(&self, line: &[Lip], origin: &PoseSample) -> Vec<bool> {
+        (0..line.len()).map(|i| {
+            let (at, along) = heading(line, i, origin);
+            self.ways.iter().any(|(half, s)| across(s, at, along).is_some_and(|d| d < *half))
+        }).collect()
+    }
+
     /// Decides what the faces of `line` are. Beside an expressway nearly all
     /// low ones are guard rails. Elsewhere they are walls or planted, and the
     /// road's own edge is none, and neither is what looks like a hedge behind

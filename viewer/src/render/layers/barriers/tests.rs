@@ -82,6 +82,51 @@ fn a_tall_face_under_a_bridge_reaches_up_to_it() {
 }
 
 #[test]
+fn a_wall_that_goes_on_from_an_abutment_lines_the_cutting() {
+    // Northwards below a bridge, 10 m to 20 m on. Tall faces behind the
+    // pavement, as each scan finds them in a frame of its own.
+    let bridge = || Soffit { corners: vec![[-20., 10.], [20., 10.], [20., 20.], [-20., 20.]], height: 6. };
+    let mut built = Built::default();
+    let mut scan = |bridges: bool, x: f32, [from, to]: [i32; 2]| {
+        built.set(vec![], if bridges { vec![bridge()] } else { vec![] });
+        let middle = f64::from(from + to) * 0.5;
+        let origin = test_pose(0., 0., middle, std::f64::consts::FRAC_PI_2, false);
+        let mut line: Vec<_> = (2 * from..2 * to).map(|i| Lip { at: Vec2::new(x, middle as f32 - 0.5 * i as f32), height: 2.2, tall: 0.9, face: Face::Planting, ..Default::default() }).collect();
+        built.carry(&mut line, &origin);
+        built.retain(&mut line, &origin);
+        let solid = line.iter().filter(|p| p.face == Face::Solid).count();
+        assert!(solid == 0 || solid == line.len());
+        built.learn(std::iter::once(&line), &origin);
+        solid > 0
+    };
+    // A hedge before it, until one knows better.
+    assert!(!scan(true, 4.5, [-20, 0]));
+    assert!(scan(true, 4.5, [0, 30]));
+    // On the way up the bridge is out of sight.
+    for at in [30, 50, 70, 90, 110] { assert!(scan(false, 4.5, [at + 5, at + 20]), "{at}"); }
+    // A hedge in another line, beyond a side street, or once the road is up.
+    assert!(!scan(false, 7., [115, 130]) && !scan(false, 4.5, [145, 160]));
+    for at in [130, 150, 170] { scan(false, 4.5, [at, at + 20]); }
+    assert!(!scan(false, 4.5, [190, 210]));
+    // Each piece goes on to where the next scan will know, up to a road.
+    let wall: Vec<_> = (0..40).map(|i| Lip { at: Vec2::new(4.5, 10. - 0.5 * i as f32), height: 2.2, tall: 0.9, face: Face::Solid, ..Default::default() }).collect();
+    let ends = |line: &[Lip], facing: Vec2, road: fn(Vec2) -> bool| Built::onward(line, Vec2::ZERO, facing, road).map(|l| (l[0].at.y, l[l.len() - 1].at.y));
+    let back: Vec<_> = wall.iter().rev().copied().collect();
+    assert_eq!(ends(&wall, Vec2::NEG_Y, |_| false), Some((-9.5, -33.5)));
+    assert_eq!(ends(&back, Vec2::NEG_Y, |_| false), Some((-33.5, -9.5)));
+    assert_eq!(ends(&wall, Vec2::NEG_Y, |p| p.y < -13.), Some((-9.5, -13.)));
+    assert_eq!(ends(&wall, Vec2::X, |_| false), None);
+    // And is no evidence of its own.
+    let guess = Built::onward(&wall, Vec2::ZERO, Vec2::NEG_Y, |_| false).unwrap();
+    built.cutting = vec![([4.5, 9.5], 20.)];
+    built.learn(std::iter::once(&guess), &test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false));
+    assert_eq!(built.cutting.len(), 1);
+    assert!(guess.iter().all(|p| p.tall == 0.));
+    built.forget();
+    assert!(built.cutting.is_empty());
+}
+
+#[test]
 fn a_low_face_is_a_guard_rail_along_an_expressway() {
     let origin = test_pose(0., 1000., -500., 0., false);
     let roads = Mapped { expressways: vec![[[900., -492.], [1100., -492.]]], ..Default::default() };
