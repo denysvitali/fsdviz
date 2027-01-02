@@ -3,7 +3,7 @@
 use super::pose::{poses_at, with_poses};
 use super::route::{route_index, Pose};
 use super::terrain::smoothstep;
-use crate::log::model::{Lists, Log, ObsPoint};
+use crate::log::model::{Landmark, Lists, Log, ObsPoint};
 
 const SECTORS: usize = 36;
 const REACH: f64 = 20.0;
@@ -19,6 +19,9 @@ const MIN_TRAVEL: f64 = 40.0;
 const FADE: f64 = 3.0;
 const RAMP_WINDOW: f64 = 12.0;
 const CLIMB_TIME: f64 = 5.5;
+/// Metres ahead of the car. A garage's own lights, at its barriers, are
+/// within `REACH`. One twice as far off stands on a street in full view.
+const OUTLOOK: f32 = 2.0 * REACH as f32;
 
 /// One edge packet's enclosure.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,6 +33,8 @@ pub struct Sample {
     pub points: u32,
     pub walls: bool,
     pub dense: bool,
+    /// The car sees out, see [`outlook`].
+    pub outlook: bool,
 }
 
 pub fn enclosure(points: &[ObsPoint]) -> Sample {
@@ -62,7 +67,22 @@ pub fn enclosure(points: &[ObsPoint]) -> Sample {
         points: points.len() as u32,
         walls: high >= 80.max(mid).max(low),
         dense: mid + high >= 300,
+        outlook: false,
     }
+}
+
+/// Whether the car has a traffic light in view far ahead, now and half a
+/// second ago. The walls of an open ramp return as much as those of a covered
+/// aisle. Going up, the lights lie below the car's own plane, so `signals`
+/// leaves them out.
+fn outlook(log: &Log, time: f64) -> bool {
+    let far = |l: &Landmark| l.direction().is_some() && l.x > OUTLOOK;
+    [time, time - 0.5].iter().all(|&t| log.landmarks.sample(t).is_some_and(|i| log.landmarks.items(i).iter().any(far)))
+}
+
+/// The enclosure at edge packet `i`.
+fn sample(log: &Log, i: usize) -> Sample {
+    Sample { outlook: outlook(log, log.edges.time(i)), ..enclosure(log.edges.items(i)) }
 }
 
 /// A covered stretch with its entry and exit fades in seconds.
@@ -121,6 +141,11 @@ pub fn covered_spans<P: Pose>(samples: impl Iterator<Item = (f64, Sample)>, rout
         }
         previous = time;
         let fast = travelled(route, time - 1.0, time) >= 10.0;
+        // A road tunnel can have lights, and its end in view from afar.
+        if s.outlook && !fast {
+            close(&mut run);
+            continue;
+        }
         let enclosed = if fast { s.walls && s.enclosed >= 13 } else { s.enclosed >= ENCLOSED_SECTORS };
         if enclosed {
             if run.tunnel != fast {
@@ -182,7 +207,7 @@ impl Indoor {
             return &self.spans;
         }
         for i in self.samples.len()..count {
-            self.samples.push(enclosure(edges.items(i)));
+            self.samples.push(sample(log, i));
         }
         self.route = route;
         self.through = time;
@@ -205,11 +230,14 @@ impl Indoor {
 /// A covered parking aisle can run directly under a street. Suppress the
 /// surface map only on sustained, almost all-round, dense returns at low
 /// speed. An open bay or a pair of tunnel walls is not enough evidence.
+/// A far [`outlook`] overrules them: an open ramp has walls all round too.
 /// Unlike covered_spans this decision is causal, including at the exit.
 #[derive(Clone, Copy, Default)]
 struct Aisle {
     since: Option<f64>,
     last: Option<f64>,
+    /// When it last had an [`outlook`].
+    out: Option<f64>,
     inside: bool,
 }
 
@@ -221,8 +249,11 @@ impl Aisle {
             *self = Self::default();
         }
         self.last = Some(time);
+        if sample.outlook { self.out = Some(time); }
+        // A lorry can hide the light for a moment.
+        let open = self.out.is_some_and(|out| time - out <= BRIDGE);
         let speed = kmh.map(f32::abs);
-        if speed.is_none_or(|v| !v.is_finite() || v >= 30.) || sample.enclosed < ENCLOSED_SECTORS {
+        if open || speed.is_none_or(|v| !v.is_finite() || v >= 30.) || sample.enclosed < ENCLOSED_SECTORS {
             self.inside = false;
             self.since = None;
         } else if !self.inside {
@@ -252,7 +283,7 @@ impl Garage {
         let Some(end) = edges.index_at(time) else { return false };
         for i in self.decisions.len()..=end {
             let t = edges.time(i);
-            self.state.observe(t, enclosure(edges.items(i)), log.speed.sample(t).copied());
+            self.state.observe(t, sample(log, i), log.speed.sample(t).copied());
             self.decisions.push(self.state.inside);
         }
         self.decisions[end] && time - edges.time(end) <= BREAK_GAP
@@ -365,6 +396,35 @@ mod tests {
         let mut last = Garage::default();
         last.inherit(&mut next, &overlap);
         assert_eq!(last.left(&later, 7.3), Some(3.6));
+    }
+
+    #[test]
+    fn a_street_light_far_ahead_opens_a_walled_ramp_but_one_at_a_barrier_does_not() {
+        let light = |x| Landmark { dimensions: [1., 0.4, 1.], x, y: 5., height: -2., yaw: 0., value: 0, id: 0, kind: 25 };
+        // Inside for good, and from 15 s on with a light `x` metres ahead.
+        // It is out of sight from `hidden` on.
+        let drive_in = |x, hidden: f64| {
+            let mut log = Log::default();
+            for p in drive(40, 3.) { crate::analysis::route::add_pose(&mut log.poses, p.time, 1, p.east as f32, 0., 0.); }
+            for k in 0..=80 {
+                let t = f64::from(k) * 0.5;
+                if t >= 15. && t < hidden { log.landmarks.stage(light(x)).unwrap(); }
+                log.landmarks.commit(t, ());
+                if k % 2 == 0 { aisle_scan(&mut log, t, 0, 11.); }
+            }
+            log
+        };
+        let inside = |log: &Log, times: [f64; 4]| { let mut g = Garage::default(); times.map(|t| g.at(log, t)) };
+        let street = drive_in(80., 99.);
+        // One report alone doesn't count.
+        assert_eq!(inside(&street, [14.5, 15.5, 16., 40.]), [true, true, false, false]);
+        let mut indoor = Indoor::default();
+        let spans = indoor.update(&street);
+        assert!(spans.len() == 1 && spans[0].end < 16.);
+        assert_eq!(indoor_at(indoor.update_at(&street, 30.), 30.), 0.);
+        assert_eq!(inside(&drive_in(10., 99.), [14.5, 15.5, 16., 40.]), [true; 4]);
+        // A lorry in front of it, then another storey.
+        assert_eq!(inside(&drive_in(80., 20.), [19., 21., 23.5, 40.]), [false, false, false, true]);
     }
 
     #[test]
