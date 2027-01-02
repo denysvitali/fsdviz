@@ -123,6 +123,11 @@ impl GeoFrame {
         GeoFrame { fix: Fix2 { sin, cos, right, forward }, ..self }
     }
 
+    /// Shows only this share of the map.
+    pub fn faded(self, share: f32) -> GeoFrame {
+        GeoFrame { presence: self.presence * share, ..self }
+    }
+
     /// The map moved by so many metres east and north.
     pub fn moved(self, e: f64, n: f64) -> GeoFrame {
         GeoFrame { tx: self.tx + self.cos * e - self.sin * n, ty: self.ty + self.sin * e + self.cos * n, ..self }

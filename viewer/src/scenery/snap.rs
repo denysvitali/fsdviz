@@ -88,6 +88,8 @@ const HOLD: f64 = 30.0;
 const ARRIVED: f64 = 1e-6;
 /// Nothing measures along the road: that part of the correction expires.
 const DRIFT: f64 = 60.0;
+/// Sooner while GPS recovers, since its error has changed by then.
+const SETTLING: f64 = 10.;
 /// A street this far off may be another lane, metres. Once it is not, twice
 /// the pace brings the map back.
 const LANE: f64 = 1.5;
@@ -116,6 +118,8 @@ pub struct Snap {
     /// A whole-drive solution lies underneath, so nothing here has to
     /// outlast the street that measured it.
     pub solved: bool,
+    /// The receiver got lost in a garage and its error still shrinks.
+    pub settling: bool,
     /// Replay time and wall clock (ms) of the last step.
     at: Option<(f64, f64)>,
     /// The car's heading that `right` and `forward` refer to.
@@ -274,6 +278,15 @@ impl Snap {
         self.turn(heading);
     }
 
+    /// Takes a correction whole, while nothing shows.
+    pub(super) fn place(&mut self, time: f64, e: Estimate) {
+        *self = Snap {
+            right: e.right, yaw: e.yaw, confidence: e.confidence, seen: 1.,
+            at: Some((time, self.at.map_or(0., |(_, now)| now))), heading: self.heading, metres: self.metres, applied: self.metres,
+            tracking: Tracking::Locked(e, None), motion: Motion::Following, ..Snap::default()
+        };
+    }
+
     /// GPS is off by about the same metres on the ground through a turn.
     /// Keep the correction there instead of swinging the map with the car.
     pub fn turn(&mut self, heading: f64) {
@@ -362,7 +375,7 @@ impl Snap {
                 if self.solved {
                     self.forward += approach(-self.forward, 0.7);
                 } else {
-                    self.forward *= (-travel / DRIFT).exp();
+                    self.forward *= (-travel / if self.settling { SETTLING } else { DRIFT }).exp();
                 }
                 self.yaw = (self.yaw + approach(e.yaw - self.yaw, 0.009)).clamp(-MAX_YAW, MAX_YAW);
                 let arrived = (e.right - self.right).abs() < 0.03 && (e.yaw - self.yaw).abs() < 5e-4;

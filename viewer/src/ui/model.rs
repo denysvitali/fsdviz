@@ -370,6 +370,10 @@ impl Drive {
         self.roadside.borrow_mut().in_garage(&self.log(), time)
     }
 
+    pub(super) fn left_garage(&self, time: f64) -> Option<f64> {
+        self.roadside.borrow_mut().left_garage(&self.log(), time)
+    }
+
     /// What the live window before this one knew and can't be read again.
     #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
     pub(super) fn inherit(&self, old: &Drive) {

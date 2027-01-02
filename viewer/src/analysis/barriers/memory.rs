@@ -191,6 +191,10 @@ impl Memory {
         self.garage.at(log, time)
     }
 
+    pub fn left_garage(&mut self, log: &Log, time: f64) -> Option<f64> {
+        self.garage.left(log, time)
+    }
+
     /// Keep the roadside and enclosure through a live log rollover. Edge
     /// indices restart in the next window, even where the packets overlap.
     pub fn finish_window(&mut self, log: &Log) {

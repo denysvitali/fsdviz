@@ -242,6 +242,8 @@ impl Aisle {
 pub struct Garage {
     state: Aisle,
     decisions: Vec<bool>,
+    /// The last scan inside before these.
+    before: Option<f64>,
 }
 
 impl Garage {
@@ -256,9 +258,17 @@ impl Garage {
         self.decisions[end] && time - edges.time(end) <= BREAK_GAP
     }
 
+    /// When we left the last garage. None inside one.
+    pub fn left(&mut self, log: &Log, time: f64) -> Option<f64> {
+        if self.at(log, time) { return None; }
+        let end = log.edges.index_at(time).map_or(0, |i| i + 1);
+        self.decisions[..end].iter().rposition(|inside| *inside).map(|i| log.edges.time(i)).or(self.before)
+    }
+
     pub fn inherit(&mut self, old: &mut Self, log: &Log) {
         old.at(log, log.duration);
         self.state = old.state;
+        self.before = old.decisions.iter().rposition(|inside| *inside).map(|i| log.edges.time(i)).or(old.before);
         self.decisions.clear();
     }
 }
@@ -336,6 +346,25 @@ mod tests {
         roadside.finish_window(&log);
         assert!(!roadside.in_garage(&overlap, 4.8));
         assert!(roadside.in_garage(&overlap, 3.7));
+    }
+
+    #[test]
+    fn the_exit_is_remembered_across_rollovers() {
+        let (mut log, mut garage) = (Log::default(), Garage::default());
+        for t in [0., 1.2, 2.4, 3.6] { aisle_scan(&mut log, t, 1, 8.); }
+        assert_eq!(garage.left(&log, 1.5), None, "not in one yet");
+        assert_eq!(garage.left(&log, 3.7), None, "still inside");
+        let mut overlap = Log::default();
+        aisle_scan(&mut overlap, 3.6, 1, 8.);
+        for t in [4.8, 6.] { aisle_scan(&mut overlap, t, 20, 10.); }
+        let mut next = Garage::default();
+        next.inherit(&mut garage, &log);
+        assert_eq!(next.left(&overlap, 6.), Some(3.6));
+        let mut later = Log::default();
+        aisle_scan(&mut later, 7.2, 20, 10.);
+        let mut last = Garage::default();
+        last.inherit(&mut next, &overlap);
+        assert_eq!(last.left(&later, 7.3), Some(3.6));
     }
 
     #[test]

@@ -50,8 +50,8 @@ pub mod web;
 
 use crate::analysis::geo::drive::{Drive, Lanes, Source as DriveSource};
 use crate::analysis::geo::{GeoFrame, Registration};
-use crate::analysis::pose::{PoseSample, Poses};
-use crate::analysis::route::Fix;
+use crate::analysis::pose::{interpolate, PoseSample, Poses};
+use crate::analysis::route::{local_position, Fix};
 use crate::log::Log;
 pub use cache::{Bytes, CacheStats, Fetched, Limits, TileCache, TileKey, TileSource, TileState};
 pub use tile::{Google, Source, TileId, TileKind};
@@ -78,6 +78,17 @@ pub fn course(route: &[Fix], time: f64) -> Vec<(f64, f64)> {
 const SETTLED: u32 = 30;
 /// Metres a second that the map moves to where we are on it.
 const FOLLOWS: f32 = 8.;
+/// In a garage the receiver guesses on. Where it got lost its fixes agree with
+/// each other, however far off. One fix outside that lies this far from them
+/// gives it away, metres: well beyond what GPS jumps by at other exits.
+const LOST: f64 = 5.;
+/// Metres to drive outside before the fixes there can tell.
+const PROVEN: f64 = 10.;
+/// It takes some streets to recover. This far on, GPS alone places the map,
+/// metres.
+const ASTRAY: f64 = 100.;
+/// Seconds over which the map shows once it has its place.
+const APPEARS: f64 = 0.5;
 
 /// Credit lines, shown wherever the layer is on.
 pub const BUILDINGS_CREDIT: &str = "Buildings · © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles · © Overture Maps Foundation";
@@ -108,6 +119,15 @@ pub struct Scenery {
     /// and how much of that is in [`Self::geo`].
     astray: [glam::Vec2; 2],
     snap: snap::Snap,
+    /// When we left a garage, whether GPS got lost in it, and whether the map
+    /// has its place again.
+    left: Option<f64>,
+    lost: bool,
+    placed: bool,
+    /// How much of the map shows since.
+    shown: f32,
+    /// Playback stands still, so nothing can ease in.
+    still: bool,
     /// The building layer matches the street before the aerial pass.
     pub street: Option<street::Street>,
     /// Its correction, also on roads whose kerbs we don't know.
@@ -164,6 +184,11 @@ impl Scenery {
             catching_up: false,
             astray: Default::default(),
             snap: snap::Snap::default(),
+            left: None,
+            lost: false,
+            placed: false,
+            shown: 1.,
+            still: false,
             street: None,
             road: None,
             path: None,
@@ -264,10 +289,17 @@ impl Scenery {
                 let drive = self.drive.as_ref().filter(|_| matches!(poses, Poses::Local(_)));
                 let raw = match (drive, pose) {
                     (Some(d), Some(p)) => d.at(route, p, time),
-                    _ => self.geo.at(route, poses, pose, time),
+                    _ => self.live(route, poses, pose, time),
                 };
-                let frame = raw.map(|current| self.steady(poses, pose, time, current));
                 let passed = self.last.map_or(f64::INFINITY, |((then, ..), _)| time - then);
+                let found = self.found(poses, pose);
+                self.shown = match (found, (0. ..0.5).contains(&passed)) {
+                    (false, _) => 0.,
+                    (true, true) => (self.shown + (passed / APPEARS) as f32).min(1.),
+                    (true, false) => 1.,
+                };
+                let frame = raw.map(|current| self.steady(poses, pose, time, current).faded(self.shown));
+                let raw = raw.map(|current| current.faded(self.shown));
                 self.astray[1] = if (0. ..0.5).contains(&passed) { self.astray[1] + (self.astray[0] - self.astray[1]).clamp_length_max(FOLLOWS * passed as f32) } else { self.astray[0] };
                 self.catching_up = frame != raw;
                 self.last = Some((key, frame));
@@ -280,6 +312,43 @@ impl Scenery {
         let n = NUDGE.with(std::cell::Cell::get);
         let by = self.astray[1].as_dvec2();
         frame.map(|f| f.moved(by.x, by.y).corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
+    }
+
+    /// When we left the last garage, None inside it or without one.
+    pub fn emerge(&mut self, left: Option<f64>) {
+        if self.left != left {
+            (self.left, self.lost, self.placed) = (left, false, false);
+        }
+    }
+
+    /// Metres driven since the last garage, while that matters.
+    fn emerging(&self, poses: Poses<'_>, pose: Option<&PoseSample>) -> Option<f64> {
+        let (Some(left), false, Poses::Local(local), Some(p)) = (self.left, self.solved(), poses, pose) else { return None };
+        Some(p.meters - interpolate(local, left)?.meters).filter(|d| *d < ASTRAY)
+    }
+
+    /// Whether the map has its place, also since the last garage.
+    fn found(&self, poses: Poses<'_>, pose: Option<&PoseSample>) -> bool {
+        self.emerging(poses, pose).is_none_or(|d| d >= PROVEN && (self.placed || !self.lost))
+    }
+
+    /// The registration by what is known so far. Once GPS contradicts what it
+    /// said in a garage, none of that counts.
+    fn live(&mut self, route: &[Fix], poses: Poses<'_>, pose: Option<&PoseSample>, time: f64) -> Option<GeoFrame> {
+        let outside = self.left.map_or(0, |left| route.partition_point(|f| f.time <= left));
+        if !self.lost {
+            let all = self.geo.at(route, poses, pose, time);
+            let fix = route[outside..].iter().take_while(|f| f.time <= time).last();
+            if let (Some(geo), Some(f), Poses::Local(local), Some(_)) = (all, fix, poses, self.emerging(poses, pose)) {
+                self.lost = interpolate(local, f.time).is_some_and(|p| {
+                    let (e, n) = local_position(geo.ground(p.east, p.north), (f.lat, f.lon));
+                    e.hypot(n) > LOST
+                });
+                self.placed &= !self.lost;
+            }
+            if !self.lost { return all; }
+        }
+        self.geo.at(&route[outside..], poses, pose, time)
     }
 
     /// Use local odometry to bound GPS drift while stopped or creeping.
@@ -365,6 +434,13 @@ impl Scenery {
     /// still move: for a recording not at all, live by `street`.
     pub fn settle(&mut self, route: &[Fix], pose: &PoseSample, time: f64, street: Option<snap::Estimate>) {
         let Some(mut drive) = self.drive.take() else {
+            // Lost in a garage, the street we are on places the map at once,
+            // while nothing shows.
+            if let Some(e) = street.filter(|e| self.lost && self.shown == 0. && e.confidence >= street::SURE) {
+                self.snap.place(time, e);
+                self.placed = true;
+                if self.still { self.last = None; }
+            }
             self.road = street;
             return;
         };
@@ -395,6 +471,7 @@ impl Scenery {
     }
 
     pub fn begin_replay(&mut self, time: f64, now: f64, align: bool) {
+        self.still = align;
         self.snap.begin_replay(time, now, align && self.online());
     }
 
@@ -405,8 +482,12 @@ impl Scenery {
     /// Feeds the road snap from the original GPS frame.
     /// True when the correction moved visibly (redraw).
     pub fn step_snap(&mut self, time: f64, now: f64, quality: f32, observation: snap::Observation, clock: snap::Clock) -> bool {
+        // Hidden on purpose, the map isn't lost. It waits for its place.
+        if self.shown == 0. && self.lost && !self.placed { return false; }
+        let quality = if self.shown < 1. { 1. } else { quality };
         let before = self.snap;
         self.snap.solved = self.drive.is_some();
+        self.snap.settling = !self.snap.solved && self.lost && self.left.is_some_and(|left| time - left < crate::analysis::geo::WINDOW);
         self.snap.step(time, now, quality, observation, clock);
         AUTO.with(|c| c.set(self.snap));
         (self.snap.right - before.right).abs() > 0.0001 || (self.snap.yaw - before.yaw).abs() > 1e-6
@@ -520,6 +601,54 @@ mod tests {
             replay.begin_replay(t, t * 1e3, false);
             assert_eq!(replay.geo(&fixes, local, p.as_ref(), t), reference.at(&fixes, local, p.as_ref(), t));
         }
+    }
+
+    /// Out of a garage with fixes 12 m and ten degrees off. Half of that goes
+    /// at once, the rest over the next 15 s.
+    #[test]
+    fn a_garage_exit_waits_for_the_street_instead_of_showing_the_wrong_one() {
+        use crate::analysis::pose::{pose_at, poses_at};
+        use crate::analysis::route::{add_fix, add_pose, geographic, local_position};
+        let origin = (47.377_f64.to_radians(), 8.54_f64.to_radians());
+        const LEFT: f64 = 40.;
+        let run = |error: f64, street_from: f64| {
+            let (mut fixes, mut poses) = (vec![], vec![]);
+            let mut s = Scenery::offline();
+            let (mut first, mut worst) = (None, 0_f64);
+            for i in 0..=700 {
+                let t = f64::from(i) / 10.;
+                let x = t.min(LEFT) * 2. + (t - LEFT).max(0.) * 8.;
+                add_pose(&mut poses, t, 1, x as f32, 0., 0.);
+                let lost = error * if t <= LEFT { 1. } else { 0.5 * (1. - (t - LEFT) / 15.).max(0.) };
+                let (sin, cos) = (0.17_f64 * lost).sin_cos();
+                let (lat, lon) = geographic(origin, 80. + (x - 80.) * cos, (x - 80.) * sin - 12. * lost);
+                add_fix(&mut fixes, t, lat, lon, (0.17 * lost) as f32);
+                s.begin_replay(t, t * 1e3, false);
+                s.emerge((t > LEFT).then_some(LEFT));
+                let (local, p) = (poses_at(&poses, &fixes, t), pose_at(&poses, t).unwrap());
+                let Some(geo) = s.geo(&fixes, local, Some(&p), t) else { continue };
+                let side = |g: &GeoFrame| local_position(origin, g.car()).1;
+                // The street lies where we drive: our offset is GPS's own.
+                let raw = geo.corrected(0., 0., 0.);
+                let street = (t >= street_from).then(|| snap::Estimate { right: -side(&raw), yaw: 0., confidence: street::SURE });
+                s.settle(&fixes, &p, t, street);
+                s.step_snap(t, t * 1e3, geo.presence, snap::Observation::measured(None, street), snap::Clock::Replay);
+                if t > LEFT && geo.presence > 0. {
+                    first.get_or_insert(t);
+                    let (lat, lon) = geo.ground(p.east, p.north);
+                    worst = worst.max(local_position(origin, (lat, lon)).1.abs());
+                }
+            }
+            (first.unwrap() - LEFT, worst)
+        };
+        let (hidden, off) = run(1., LEFT + 6.);
+        assert!((6. ..7.).contains(&hidden) && off < 1.5, "{hidden} {off}");
+        // Most garages leave GPS alone. The map is back after ten metres.
+        let (hidden, off) = run(0., f64::INFINITY);
+        assert!(hidden < 2. && off < 0.1, "{hidden} {off}");
+        // No street to go by: GPS after a hundred metres.
+        let (hidden, off) = run(1., f64::INFINITY);
+        assert!((12. ..14.).contains(&hidden) && off < 6., "{hidden} {off}");
     }
 
     #[test]
