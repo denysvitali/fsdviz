@@ -276,10 +276,11 @@ impl Grove {
             let laid = look.laid.and_then(|laid| laid.beyond(p.to_array()));
             laid.into_iter().chain(rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array()))).min_by(f32::total_cmp)
         };
-        let covered = |p: Vec2, gap: f32| {
-            past(p).is_some_and(|d| d < gap) || look.laid.is_some_and(|laid| laid.beside(p.to_array(), gap))
+        let covers = |past: Option<f32>, p: Vec2, gap: f32| {
+            past.is_some_and(|d| d < gap) || look.laid.is_some_and(|laid| laid.beside(p.to_array(), gap))
                 || p.x.abs() < SWEPT && (LENGTH[0]..LENGTH[1]).contains(&p.y)
         };
+        let covered = |p: Vec2, gap: f32| covers(past(p), p, gap);
         let inside = |p: Vec2, reach: f32| look.built.enclosed(to_world(look.pose, p.x.into(), p.y.into()).into(), reach.into());
         let gap = |p: &Plant| if p.placed { TRUNK } else { (p.radius * 0.6 + 0.5).min(1.6) };
         if look.laid.is_none() {
@@ -326,8 +327,9 @@ impl Grove {
                 let model = models.at(c.id);
                 for p in c.plants.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, p.at);
-                    if covered(at, gap(p)) || (look.spanned)(at, 0.6 * p.radius) || inside(at, p.radius) { p.root.fate = Fate::Cleared; }
-                    else if let Some(d) = past(at).filter(|_| p.placed) { p.prune(d); }
+                    let past = past(at);
+                    if covers(past, at, gap(p)) || (look.spanned)(at, 0.6 * p.radius) || inside(at, p.radius) { p.root.fate = Fate::Cleared; }
+                    else if let Some(d) = past.filter(|_| p.placed) { p.prune(d); }
                 }
                 for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, (p.a + p.b) * 0.5);

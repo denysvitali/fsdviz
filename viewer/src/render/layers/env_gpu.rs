@@ -86,26 +86,34 @@ impl Kit {
 
     /// A scene-pass pipeline: group 0 the frame, group 1 `layout`.
     pub fn pipeline(&self, d: &Pipe) -> wgpu::RenderPipeline {
-        self.scene_pipeline(d, None, wgpu::PrimitiveTopology::TriangleList)
+        self.scene_pipeline(d, None, wgpu::PrimitiveTopology::TriangleList, false)
+    }
+
+    /// [`Self::pipeline`] for what is opaque but has soft edges: the alpha says
+    /// how many samples of a pixel it covers. Single-sampled, it says nothing.
+    pub fn soft_pipeline(&self, d: &Pipe) -> wgpu::RenderPipeline {
+        self.scene_pipeline(d, None, wgpu::PrimitiveTopology::TriangleList, self.target.samples > 1)
     }
 
     /// [`Self::pipeline`] with a group 2, for what changes between draws.
     pub fn pipeline_with(&self, d: &Pipe, extra: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
-        self.scene_pipeline(d, Some(extra), wgpu::PrimitiveTopology::TriangleList)
+        self.scene_pipeline(d, Some(extra), wgpu::PrimitiveTopology::TriangleList, false)
     }
 
     pub fn pipeline_with_topology(&self, d: &Pipe, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
-        self.scene_pipeline(d, None, topology)
+        self.scene_pipeline(d, None, topology, false)
     }
 
-    fn scene_pipeline(&self, d: &Pipe, extra: Option<&wgpu::BindGroupLayout>, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
+    fn scene_pipeline(&self, d: &Pipe, extra: Option<&wgpu::BindGroupLayout>, topology: wgpu::PrimitiveTopology, soft: bool) -> wgpu::RenderPipeline {
         let groups = [Some(&self.res.frame_layout), Some(d.layout), extra];
         let layout = pipeline_layout(&self.device, d.label, &groups[..if extra.is_some() { 3 } else { 2 }]);
-        let targets = [Some(wgpu::ColorTargetState { format: self.target.format, blend: d.blend, write_mask: wgpu::ColorWrites::ALL })];
+        // The canvas stays opaque.
+        let write_mask = if soft { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL };
+        let targets = [Some(wgpu::ColorTargetState { format: self.target.format, blend: d.blend, write_mask })];
         render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
             primitive: wgpu::PrimitiveState { topology, cull_mode: d.cull, ..Default::default() },
             depth_stencil: Some(depth_test(DEPTH, d.depth_write)),
-            multisample: wgpu::MultisampleState { count: self.target.samples, ..Default::default() },
+            multisample: wgpu::MultisampleState { count: self.target.samples, alpha_to_coverage_enabled: soft, ..Default::default() },
             ..triangles(d.label, Some(&layout), d.module.module(self.target), [d.vs, d.fs], d.buffers, &targets)
         })
     }

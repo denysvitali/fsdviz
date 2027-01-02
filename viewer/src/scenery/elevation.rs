@@ -25,19 +25,25 @@ impl Heights {
 
     /// Between the four nearest pixels, `u` and `v` in tile coordinates of
     /// [`ZOOM`]. The rim repeats: half a pixel is less than a metre.
+    #[cfg(test)]
     fn at(&self, u: f64, v: f64) -> f32 {
-        let axis = |t: f64| {
-            let t = (t * SIDE as f64 - 0.5).clamp(0., (SIDE - 1) as f64);
-            let i = (t as usize).min(SIDE - 2);
-            (i, (t - i as f64) as f32)
-        };
-        let ((x, fx), (y, fy)) = (axis(u), axis(v));
+        self.between(pixel(u), pixel(v))
+    }
+
+    fn between(&self, (x, fx): (usize, f32), (y, fy): (usize, f32)) -> f32 {
         let row = |y: usize| {
             let i = y * SIDE + x;
             self.metres[i] + (self.metres[i + 1] - self.metres[i]) * fx
         };
         row(y) + (row(y + 1) - row(y)) * fy
     }
+}
+
+/// The pixel before a tile coordinate and how far on to the next.
+fn pixel(t: f64) -> (usize, f32) {
+    let t = (t * SIDE as f64 - 0.5).clamp(0., (SIDE - 1) as f64);
+    let i = (t as usize).min(SIDE - 2);
+    (i, (t - i as f64) as f32)
 }
 
 fn metres(webp: &[u8]) -> Option<Vec<f32>> {
@@ -113,13 +119,19 @@ pub fn grid(tiles: &[&Heights], anchor: (f64, f64), side: usize, step: f64) -> V
         mercator(lat, lon, ZOOM)
     };
     let ((x, y), (east, _), (_, north)) = (at(0., 0.), at(far, 0.), at(0., far));
+    let columns: Vec<_> = (0..side).map(|i| {
+        let u = x + (east - x) * ((i as f64 + 0.5) * step / far - 1.);
+        (u as u32, pixel(u.fract()))
+    }).collect();
     let mut out = Vec::with_capacity(side * side);
     for j in 0..side {
         let v = y + (north - y) * ((j as f64 + 0.5) * step / far - 1.);
-        for i in 0..side {
-            let u = x + (east - x) * ((i as f64 + 0.5) * step / far - 1.);
-            let tile = tiles.iter().find(|t| (u as u32, v as u32) == (t.tile.x, t.tile.y));
-            out.push(tile.map_or(f32::NAN, |t| t.at(u.fract(), v.fract())));
+        let row = pixel(v.fract());
+        for run in columns.chunk_by(|a, b| a.0 == b.0) {
+            match tiles.iter().find(|t| (run[0].0, v as u32) == (t.tile.x, t.tile.y)) {
+                Some(t) => out.extend(run.iter().map(|&(_, column)| t.between(column, row))),
+                None => out.resize(out.len() + run.len(), f32::NAN),
+            }
         }
     }
     out

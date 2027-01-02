@@ -246,6 +246,23 @@ fn visit<const N: usize>(pieces: &[Piece], nearest: &mut [(f32, u32)], i: usize,
     nearest[i] = cell;
 }
 
+/// Spreads the confidence over the 1.25 m around each cell. From a kerb that is
+/// sure to one that isn't it would fall from one cell to the next, and the edge
+/// of the road between them would follow their corners like teeth.
+fn soften(cells: &mut [[u8; 4]]) {
+    const R: isize = 2;
+    const SIDE: u16 = 2 * R as u16 + 1;
+    // What lies past the grid is as its border.
+    let sums = |from: &[u16], step: usize| -> Vec<u16> {
+        (0..from.len()).map(|i| {
+            let at = (i / step % SIZE) as isize;
+            (-R..=R).map(|k| from[i - at as usize * step + (at + k).clamp(0, SIZE as isize - 1) as usize * step]).sum()
+        }).collect()
+    };
+    let sure: Vec<u16> = cells.iter().map(|c| c[1].into()).collect();
+    for (cell, sum) in cells.iter_mut().zip(sums(&sums(&sure, 1), SIZE)) { cell[1] = (sum / (SIDE * SIDE)) as u8; }
+}
+
 /// A mask in the making. Both sweeps and the finish are much the same work.
 pub struct Raster {
     pieces: Vec<Piece>,
@@ -324,7 +341,7 @@ impl Raster {
         while self.sweep() {}
         let bare = |known: i8| [if known < 0 { 1 } else { 255 }, known.unsigned_abs(), 0, 0];
         if self.pieces.is_empty() { return known.iter().copied().map(bare).collect(); }
-        known.iter().zip(&self.nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
+        let mut cells: Vec<_> = known.iter().zip(&self.nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
             let seen = f32::from(known.unsigned_abs()) / 127.;
             if k == NONE { return bare(known); }
             let p = &self.pieces[k as usize];
@@ -355,7 +372,9 @@ impl Raster {
                 rounded_byte(mix(p.a.height, p.b.height).max(0.12 * mix(p.a.kerb, p.b.kerb)) * 127.),
                 (mix(p.foot[0], p.foot[1]) * 255.) as u8,
             ]
-        }).collect()
+        }).collect();
+        soften(&mut cells);
+        cells
     }
 }
 
@@ -387,6 +406,22 @@ mod tests {
 
     fn lip(x: f32, z: f32, height: f32) -> Lip {
         Lip { at: Vec2::new(x, z), height, kerb: 0., sure: 1., ..Default::default() }
+    }
+
+    #[test]
+    fn a_sure_kerb_hands_over_to_an_unsure_one_without_teeth() {
+        // The border between them steps to the side every fourth row.
+        let border = |y: usize| 100 + y / 4;
+        let mut cells: Vec<[u8; 4]> = (0..SIZE * SIZE).map(|i| [9, if i % SIZE < border(i / SIZE) { 255 } else { 127 }, 8, 7]).collect();
+        soften(&mut cells);
+        let at = |x: usize, y: usize| f32::from(cells[y * SIZE + x][1]);
+        // Where it is half way, between cells.
+        let half = |y: usize| {
+            let x = (0..SIZE - 1).find(|&x| at(x + 1, y) < 191.).unwrap();
+            x as f32 + (at(x, y) - 191.) / (at(x, y) - at(x + 1, y))
+        };
+        for y in 100..140 { assert!((0.05..0.45).contains(&(half(y + 1) - half(y))), "{y}: {}", half(y + 1) - half(y)); }
+        assert!(at(0, 0) == 255. && at(SIZE - 1, 0) == 127. && cells.iter().all(|c| (c[0], c[2], c[3]) == (9, 8, 7)));
     }
 
     #[test]

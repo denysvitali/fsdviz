@@ -10,6 +10,9 @@ const SIGMA: f64 = 1.49;
 /// Texels (about 90 m²) below which a patch away from the car is noise.
 const SPECK: usize = 800;
 const SOLID: u8 = 120;
+/// Full coverage. The sum of a whole box still fits 16 bits, which blurs eight
+/// texels at a time.
+const FULL: u16 = u16::MAX / SIDE;
 
 #[derive(Default)]
 pub struct Outline {
@@ -36,28 +39,31 @@ impl Outline {
     /// street_map.rs does: 255 is 4 m inside, 0 is 4 m outside.
     pub fn trace(&mut self, coverage: impl Iterator<Item = u8>, path: &[[f32; 2]], out: &mut [u8], to: usize) {
         self.level.clear();
-        self.level.extend(coverage.map(|c| if c > SOLID { 65535 } else { 0 }));
+        self.level.extend(coverage.map(|c| if c > SOLID { FULL } else { 0 }));
         taper(&mut self.level, path);
-        let columns = self.drop_specks();
+        let [columns, rows] = self.drop_specks();
         self.spare.resize(COUNT, 0);
+        // All else is empty and stays so.
+        let rows = rows.start * WIDTH..rows.end * WIDTH;
+        let (level, spare) = (&mut self.level[rows.clone()], &mut self.spare[rows]);
         for _ in 0..3 {
-            blur_rows(&self.level, &mut self.spare, &columns);
-            blur_columns(&self.spare, &mut self.level, &columns);
+            blur_rows(level, spare, &columns);
+            blur_columns(spare, level, &columns);
         }
         if self.distance.is_empty() {
-            self.distance = (0..=1024).map(|i| {
-                let inside = SIGMA * quantile(f64::from(i) / 1024.);
+            self.distance = (0..=FULL).map(|i| {
+                let inside = SIGMA * quantile(f64::from(i) / f64::from(FULL));
                 (127.5 + inside * (127.5 / 4.)).clamp(0., 255.).round() as u8
             }).collect();
         }
         for (pixel, &v) in out.chunks_exact_mut(4).zip(&self.level) {
-            pixel[to] = self.distance[usize::from(v) / 64];
+            pixel[to] = self.distance[usize::from(v)];
         }
     }
 
-    /// Clears small patches the car is not on. Returns the columns the
-    /// blur can reach from what is left.
-    fn drop_specks(&mut self) -> Range<usize> {
+    /// Clears small patches the car is not on. Returns the columns and the
+    /// rows the blur can reach from what is left.
+    fn drop_specks(&mut self) -> [Range<usize>; 2] {
         let runs = &mut self.runs;
         runs.clear();
         fn patch(runs: &mut [Run], mut i: usize) -> usize {
@@ -94,18 +100,20 @@ impl Outline {
             }
             above = first..runs.len();
         }
-        let (mut lo, mut hi) = (WIDTH, 0);
+        let (mut lo, mut hi) = ([WIDTH, HEIGHT], [0; 2]);
         for i in 0..runs.len() {
             let root = patch(runs, i);
             let Run { from, to, .. } = runs[i];
             if runs[root].size < SPECK {
                 self.level[from..to].fill(0);
             } else {
-                lo = lo.min(from % WIDTH);
-                hi = hi.max((to - 1) % WIDTH + 1);
+                let row = from / WIDTH;
+                lo = [lo[0].min(from % WIDTH), lo[1].min(row)];
+                hi = [hi[0].max((to - 1) % WIDTH + 1), hi[1].max(row + 1)];
             }
         }
-        if lo < hi { lo.saturating_sub(3 * REACH)..(hi + 3 * REACH).min(WIDTH) } else { 0..0 }
+        if lo[0] >= hi[0] { return [0..0, 0..0]; }
+        [(0, WIDTH), (1, HEIGHT)].map(|(k, end)| lo[k].saturating_sub(3 * REACH)..(hi[k] + 3 * REACH).min(end))
     }
 }
 
@@ -158,7 +166,7 @@ fn taper(level: &mut [u16], path: &[[f32; 2]]) {
                 let shift = step as f32 / 6.;
                 let p = [s.0[0] + s.1[1] * shift, s.0[1] - s.1[0] * shift];
                 for k in 0..=(width[i] * 4.) as usize {
-                    if let Some(t) = at(&(p, s.1), k as f32 * 0.25) { level[t] = 65535; }
+                    if let Some(t) = at(&(p, s.1), k as f32 * 0.25) { level[t] = FULL; }
                 }
             }
         }
@@ -202,40 +210,44 @@ pub fn handover(distances: &[u8], placement: [f32; 4], path: &[[f32; 2]]) -> Opt
     (left + right > 3.).then_some([left, right, end[1].abs()])
 }
 
-const SIDE: u32 = (2 * REACH + 1) as u32;
+const SIDE: u16 = (2 * REACH + 1) as u16;
 
-/// Running mean along every row, zero past its ends. Only `columns` hold
-/// or receive anything.
+fn mean(sum: u16) -> u16 {
+    (sum + SIDE / 2) / SIDE
+}
+
+/// Mean of the box about each texel of every row, zero past its ends. Only
+/// `columns` hold or receive anything.
 fn blur_rows(from: &[u16], to: &mut [u16], columns: &Range<usize>) {
+    let width = columns.len();
+    let mut padded = [0u16; WIDTH + 2 * REACH];
     for (from, to) in from.chunks_exact(WIDTH).zip(to.chunks_exact_mut(WIDTH)) {
-        let (from, to) = (&from[columns.clone()], &mut to[columns.clone()]);
-        let mut sum: u32 = from.iter().take(REACH).map(|&v| u32::from(v)).sum();
-        let ahead = from.iter().skip(REACH).chain(std::iter::repeat(&0));
-        let behind = std::iter::repeat_n(&0, REACH + 1).chain(from);
-        for ((to, &new), &old) in to.iter_mut().zip(ahead).zip(behind) {
-            sum = sum + u32::from(new) - u32::from(old);
-            *to = (sum / SIDE) as u16;
+        padded[REACH..][..width].copy_from_slice(&from[columns.clone()]);
+        // No running sum: that would depend on the texel before.
+        for (to, near) in to[columns.clone()].iter_mut().zip(padded.windows(2 * REACH + 1)) {
+            *to = mean(near.iter().sum());
         }
     }
 }
 
 /// The same along every column, a whole row at a time.
 fn blur_columns(from: &[u16], to: &mut [u16], columns: &Range<usize>) {
+    let rows = from.len() / WIDTH;
     let row = |j: usize| &from[j * WIDTH..][columns.clone()];
-    let mut sums = [0u32; WIDTH];
+    let mut sums = [0u16; WIDTH];
     let sums = &mut sums[..columns.len()];
-    for j in 0..REACH {
-        sums.iter_mut().zip(row(j)).for_each(|(s, &v)| *s += u32::from(v));
+    for j in 0..REACH.min(rows) {
+        sums.iter_mut().zip(row(j)).for_each(|(s, &v)| *s += v);
     }
     for (j, to) in to.chunks_exact_mut(WIDTH).enumerate() {
-        if j + REACH < HEIGHT {
-            sums.iter_mut().zip(row(j + REACH)).for_each(|(s, &v)| *s += u32::from(v));
-        }
         if j > REACH {
-            sums.iter_mut().zip(row(j - REACH - 1)).for_each(|(s, &v)| *s -= u32::from(v));
+            sums.iter_mut().zip(row(j - REACH - 1)).for_each(|(s, &v)| *s -= v);
+        }
+        if j + REACH < rows {
+            sums.iter_mut().zip(row(j + REACH)).for_each(|(s, &v)| *s += v);
         }
         for (to, &sum) in to[columns.clone()].iter_mut().zip(&*sums) {
-            *to = (sum / SIDE) as u16;
+            *to = mean(sum);
         }
     }
 }
@@ -283,7 +295,7 @@ mod tests {
         let on = |x: f64, z: f64| x.abs() < 2.5 || (0. ..9.5).contains(&x) && z > -40. || (-30. ..0.).contains(&x) && (z + 60.).abs() < 3.;
         let mut level: Vec<u16> = (0..COUNT).map(|i| {
             let (x, z) = (((i % WIDTH) as f64 - COL) / SCALE, ((i / WIDTH) as f64 - ROW) / SCALE);
-            if on(x, z) { 65535 } else { 0 }
+            if on(x, z) { FULL } else { 0 }
         }).collect();
         taper(&mut level, &[[0., 15.], [0., -100.]]);
         let paved = |x: f64, z: f64| level[(ROW + z * SCALE).round() as usize * WIDTH + (COL + x * SCALE).round() as usize] != 0;
@@ -345,8 +357,7 @@ mod tests {
             (0..COUNT).map(|i| {
                 let at = i / step % n;
                 let line = i - at * step;
-                let sum: u32 = (at.saturating_sub(REACH)..(at + REACH + 1).min(n)).map(|k| u32::from(from[line + k * step])).sum();
-                (sum / SIDE) as u16
+                mean((at.saturating_sub(REACH)..(at + REACH + 1).min(n)).map(|k| from[line + k * step]).sum())
             }).collect()
         };
         for _ in 0..3 {
@@ -372,7 +383,7 @@ mod tests {
             }
             let mut outline = Outline::default();
             outline.trace(coverage.iter().copied(), &[], &mut vec![0; 4 * COUNT], 0);
-            let mut plain: Vec<u16> = coverage.iter().map(|&c| if c > SOLID { 65535 } else { 0 }).collect();
+            let mut plain: Vec<u16> = coverage.iter().map(|&c| if c > SOLID { FULL } else { 0 }).collect();
             reference(&mut plain);
             assert!(outline.level == plain, "case {case}");
         }

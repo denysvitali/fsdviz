@@ -172,7 +172,8 @@ fn protect(pixels: &mut [u8], path: &[[f32; 2]], fit: &Fitted, to_fit: &Relative
             smoothstep(i as f32, 0., 6.) * smoothstep((run.len() - 1 - i) as f32, 0., taper)
         } else { 0. };
         for (i, w) in run.windows(2).enumerate() {
-            strip(pixels, w[0], w[1], confidence(i), confidence(i + 1));
+            let beside = [i.checked_sub(1).map(|i| run[i]), run.get(i + 2).copied()];
+            strip(pixels, [w[0], w[1]], beside, [confidence(i), confidence(i + 1)]);
         }
     }
 }
@@ -194,9 +195,21 @@ pub(super) fn stripe_at(pixels: &[u8], [c, s, dx, dz]: [f32; 4], pose: &PoseSamp
     pixels[k + 3] >= 230 && (inside - SHOULDER).abs() <= 1. / SCALE as f32
 }
 
+/// The x at height `y` with (x, y) · `along` of at least `least`, from and to.
+fn beyond(along: Vec2, least: f32, y: f32) -> [f32; 2] {
+    let x = (least - y * along.y) / along.x;
+    if along.x > 1e-6 { [x, f32::INFINITY] }
+    else if along.x < -1e-6 { [f32::NEG_INFINITY, x] }
+    else if y * along.y >= least { [f32::NEG_INFINITY, f32::INFINITY] }
+    else { [f32::INFINITY, f32::NEG_INFINITY] }
+}
+
 /// Blue stores signed distance, compressed beyond 2 m. Alpha tells
-/// the shader where both edges can replace the mapped ones.
-fn strip(pixels: &mut [u8], a: Pair, b: Pair, start: f32, end: f32) {
+/// the shader where both edges can replace the mapped ones. The pairs before
+/// and after go on with the same road: what lies past this end is nearer to
+/// theirs, and the wedge outside a bend goes to the later strip. A strip is a
+/// metre long and reaches 11 m to either side.
+fn strip(pixels: &mut [u8], [a, b]: [Pair; 2], [before, after]: [Option<Pair>; 2], [start, end]: [f32; 2]) {
     let scale = SCALE as f32;
     let origin = Vec2::new(COL as f32, ROW as f32);
     let p = origin + a.centre * scale;
@@ -209,8 +222,19 @@ fn strip(pixels: &mut [u8], a: Pair, b: Pair, start: f32, end: f32) {
     let reach = Vec2::splat((a.half.max(b.half) + margin + outer) * scale);
     let lo = p.min(q) - reach;
     let hi = p.max(q) + reach;
+    let came = before.map(|c| a.centre - c.centre);
     for j in lo.y as usize..(hi.y.ceil() as usize).min(HEIGHT) {
-        for i in lo.x as usize..(hi.x.ceil() as usize).min(WIDTH) {
+        let y = j as f32 - p.y;
+        let [mut from, mut to] = [lo.x, hi.x.ceil()];
+        if let Some(came) = came {
+            let ([l, r], [m, s]) = (beyond(along, 0., y), beyond(came, 0., y));
+            (from, to) = (from.max(p.x + l.min(m) - 1.), to.min(p.x + r.max(s) + 2.));
+        }
+        if after.is_some() {
+            let [l, r] = beyond(-along, -along.length_squared(), y);
+            (from, to) = (from.max(p.x + l - 1.), to.min(p.x + r + 2.));
+        }
+        for i in from as usize..(to as usize).min(WIDTH) {
             let offset = Vec2::new(i as f32, j as f32) - p;
             let t = (offset.dot(along) * inv).clamp(0., 1.);
             let past = (offset - t * along).length() / scale - (a.half + t * (b.half - a.half) + margin);

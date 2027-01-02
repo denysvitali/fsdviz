@@ -111,7 +111,7 @@ impl Canopy {
             label: "canopy", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write: blend.is_none(), blend, cull: None,
         };
         Self {
-            pipeline: kit.pipeline(&pipe("vs_canopy", "fs_canopy", None)),
+            pipeline: kit.soft_pipeline(&pipe("vs_canopy", if kit.target.samples > 1 { "fs_canopy" } else { "fs_canopy_dots" }, None)),
             shadow: kit.shadow_pipeline(&pipe("vs_canopy_shadow", "fs_canopy_shadow", None)),
             contact: kit.pipeline(&pipe("vs_contact", "fs_contact", Some(wgpu::BlendState::ALPHA_BLENDING))),
             group,

@@ -5,6 +5,7 @@
 //! and after the last change, from layers/hillside_gpu.rs. The third is the
 //! depth of the land below our own bridges (bridges/hollow.rs).
 use crate::analysis::geo::GeoFrame;
+use crate::render::camera::Frustum;
 use crate::render::layers::bridges::{hollow::{self, Hollow}, Overpasses};
 use crate::render::layers::hillside::{roads::{FINE, SPACING}, Hillside, SIZE};
 use crate::render::gpu::{layout_entry, linear, texture_2d, SAMPLER, TEXTURE};
@@ -116,8 +117,13 @@ impl Grade {
 
     fn above(&self, p: Vec2) -> f32 {
         let [u, v] = [0, 1].map(|i| ((self.rows[i][0] * p.x + self.rows[i][1] * p.y + self.rows[i][2]) * FINE as f32 - 0.5).clamp(0., (FINE - 1) as f32 - 1e-3));
-        let [before, after] = [0, 1].map(|k| Self::sample(&self.fields[k], Vec2::new(u, v)));
-        before + (after - before) * self.rows[1][3]
+        let at = |k: usize| Self::sample(&self.fields[k], Vec2::new(u, v));
+        // Most of the time only one of them shows.
+        match self.rows[1][3] {
+            0. => at(0),
+            1. => at(1),
+            turned => { let before = at(0); before + (at(1) - before) * turned }
+        }
     }
 
     /// Between the values of a field, by column and row.
@@ -138,6 +144,14 @@ impl Grade {
     /// Where a place in the scene is drawn.
     pub fn bend(&self, p: Vec3) -> Vec3 {
         p + Vec3::Y * self.at(Vec2::new(p.x, p.z))
+    }
+
+    /// Whether a ball in the scene can show once it is bent. Most that don't
+    /// are off the screen at any height the road has.
+    pub fn sees(&self, screen: &Frustum, centre: Vec3, radius: f32) -> bool {
+        let [low, high] = self.reach();
+        let any = centre + Vec3::Y * ((low + high) / 2.);
+        screen.visible(any, radius + (high - low) / 2.) && (!self.shows() || screen.visible(self.bend(centre), radius))
     }
 
     /// The lowest and the highest anything is drawn above its place.

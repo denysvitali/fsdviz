@@ -329,10 +329,10 @@ fn street_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner 
     return out;
 }
 
-// It hides neither the car nor the lens. Measured with the crown squeezed to a
-// ball: a tall one beside the road is not in the way.
-fn settle_veil(out: ptr<function, Corner>, centre: vec3f, size: vec3f, foot: vec3f, toward_sun: bool) {
-    if (toward_sun) { return; }
+// How much of a crown gives way: it hides neither the car nor the lens.
+// Measured with the crown squeezed to a ball: a tall one beside the road is not
+// in the way.
+fn veiled(centre: vec3f, size: vec3f) -> vec2f {
     let squeeze = vec3f(1.0, size.x / size.y, 1.0);
     let eye = frame.camera.xyz * squeeze;
     let near = distance(eye, centre * squeeze) - size.x;
@@ -345,8 +345,16 @@ fn settle_veil(out: ptr<function, Corner>, centre: vec3f, size: vec3f, foot: vec
         veil = max(veil, road * smoothstep(1.0, 5.0, behind) * (1.0 - smoothstep(24.0, 32.0, near)));
     }
     // Finish fading before individual leaves turn into isolated pixels.
-    (*out).veil = smoothstep(0.0, 0.93, veil);
-    if (near < 0.8) { (*out).world = foot; }
+    return vec2f(smoothstep(0.0, 0.93, veil), near);
+}
+
+fn settle_veil(out: ptr<function, Corner>, centre: vec3f, size: vec3f, foot: vec3f, toward_sun: bool) {
+    if (toward_sun) { return; }
+    let veil = veiled(centre, size);
+    (*out).veil = veil.x;
+    // Less than half a sample is left: its pixels would only run to be
+    // discarded.
+    if (veil.y < 0.8 || veil.x > 0.875) { (*out).world = foot; }
 }
 
 // Half the width of a trunk above its flare, metres.
@@ -482,8 +490,20 @@ fn trunk(in: Leaf, pixel: f32) -> vec3f {
     return env_lit(bark * mix(1.0, 0.42, smoothstep(0.75, 1.35, y / max(fork, 0.1))), n, in.world);
 }
 
+// Every sample of a pixel can be a leaf or not. A crown that gives way to the
+// car thins out evenly, and the outline of each leaf is smooth.
 @fragment
 fn fs_canopy(in: Leaf) -> @location(0) vec4f {
+    return canopy(in, false);
+}
+
+// One sample a pixel: it dissolves in a pattern.
+@fragment
+fn fs_canopy_dots(in: Leaf) -> @location(0) vec4f {
+    return canopy(in, true);
+}
+
+fn canopy(in: Leaf, dots: bool) -> vec4f {
     let pixel = fwidth(in.uv.x);
     var leaf: vec4f;
     var cover = 0.0;
@@ -494,25 +514,30 @@ fn fs_canopy(in: Leaf) -> @location(0) vec4f {
         leaf = leaves_at(in.uv);
         cover = leaf.a;
     }
-    if (in.part.x > 0.5 && cover < 0.5) {
-        discard;
-    }
-    let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
-    if (grid < in.part.y) {
-        discard;
+    let outline = max(fwidth(cover), 0.02);
+    var share = 1.0;
+    if (dots) {
+        let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
+        if (grid < in.part.y || in.part.x > 0.5 && cover < 0.5) { discard; }
+    } else {
+        // Over one pixel, from wherever the outline lies.
+        let edge = saturate((cover - 0.5) / outline + 0.5);
+        share = select(edge, 1.0, in.part.x < 0.5) * (1.0 - in.part.y);
+        // Less than half a sample.
+        if (share < 0.125) { discard; }
     }
     if (in.part.x < 0.5) {
-        return leaf_out(trunk(in, pixel), in);
+        return leaf_out(trunk(in, pixel), in, share);
     }
     if (!recorded_light()) {
-        return leaf_out(leaf.rgb * (in.tint + in.normal), in);
+        return leaf_out(leaf.rgb * (in.tint + in.normal), in, share);
     }
     // Upper leaves of a spray catch the sun, those below sit in deeper shade.
-    return leaf_out(in.tint * (0.36 + 0.92 * leaf.a) + in.normal * (0.14 + 1.85 * leaf.a * leaf.a), in);
+    return leaf_out(in.tint * (0.36 + 0.92 * leaf.a) + in.normal * (0.14 + 1.85 * leaf.a * leaf.a), in, share);
 }
 
-fn leaf_out(color: vec3f, in: Leaf) -> vec4f {
-    return vec4f(finish(mix(color, in.air.rgb, in.air.w)), 1.0);
+fn leaf_out(color: vec3f, in: Leaf, share: f32) -> vec4f {
+    return vec4f(finish(mix(color, in.air.rgb, in.air.w)), share);
 }
 
 struct Contact {
@@ -531,7 +556,12 @@ fn vs_contact(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @locatio
     let reach = place.w * 1.12 + 0.25;
     let ground = place.xy + uv * reach;
     out.world = vec3f(ground.x, 0.03 + clear_of(lift_at(ground)), ground.y);
-    out.blob = vec2f(0.46 * look.w * smoothstep(5.0, 9.0, look.z), reach);
+    // No shade below a tree that isn't drawn.
+    let kind = habit(u32(look.x), look.y);
+    let half_height = 0.5 * (1.0 - kind.base) * place.z * look.w;
+    let centre = vec3f(place.x, lift_at(place.xy) + place.z * look.w - half_height, place.y);
+    let veil = veiled(centre, vec3f(place.w * kind.wide, half_height, place.w * kind.wide)).x;
+    out.blob = vec2f(0.46 * look.w * smoothstep(5.0, 9.0, look.z) * (1.0 - veil), reach);
     out.clip = project(out.world);
     return out;
 }

@@ -9,9 +9,11 @@ FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib --features
   --config 'profile.test.package.ruzstd.opt-level=3' \
   --config 'profile.test.package.crc32fast.opt-level=3' \
   --config 'profile.test.package.fsd-viewer.opt-level=3' \
+  --config 'profile.test.package.fsd-viewer.overflow-checks=false' \
   benchmark_live_cpu -- --ignored --nocapture
 ```
 
+- Tests check every sum for overflow unless told not to. That keeps loops out of vectors which are in them in the car.
 - Compare three runs per clip. The test feeds 4 ms batches into the rolling live window and samples up to 1,800 frames at 60 Hz.
 - Decode includes record checksums and window rollover. File reads and archive decompression are excluded.
 - Layer timings cover poses, traffic, parking reconstruction and held landmarks. Counts total bodies, signs and obstacles across frames. Heap samples cover the current log every 30 frames.
@@ -32,6 +34,7 @@ From `viewer/`, use a local recording outside the repo.
 FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib \
   --config 'profile.test.package."*".opt-level=3' \
   --config 'profile.test.package.fsd-viewer.opt-level=3' \
+  --config 'profile.test.package.fsd-viewer.overflow-checks=false' \
   benchmark_streaming_timeline -- --ignored --nocapture
 ```
 
@@ -163,6 +166,8 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - What never rests in Park, such as the current in a charging cable, goes over the finished picture (`fs_current`) in a scissor around it. Drawn with the scene it would cost the whole scene in every frame. Reset the scissor before the pass ends: in GL it also cuts the copy to the screen.
 - In a big shader look up what few pixels need only where they need it, and once (`route_at`, `map_ground`). SwiftShader runs both sides of every branch: its timings follow the length of a shader and don't show what a branch saves. Count texture reads instead.
 - The road shader searches a span of path segments per 4 m cell. [Build the spans](../viewer/src/render/layers/aerial_gpu/segments.rs) four cells at a time. Keep every segment that can tie the nearest anywhere in the cell, in path order. A tie can decide which side of the road the pixel lies on.
+- Sum in 16 bits where the whole box fits, and a box of its own for each texel: a running sum depends on the one before and stays out of vectors (`blur_rows` in [seen.rs](../viewer/src/render/layers/street_map/seen.rs)).
+- Let leaves end and fade in samples (`Kit::soft_pipeline`, alpha to coverage). A pattern of discarded pixels costs as much and shows as dots. A crown with less than half a sample left goes in the vertex shader.
 - Draw the nearest trees first (`Trees::sort`). Light leaf cards per vertex. Trim each batch to its fullest crown and skip zero-area cards before sampling shadows. Keep the last partially grown card in both the camera and sun passes.
 - Take noise from the baked texture ([noise.rs](../viewer/src/render/noise.rs)): `cloud_noise`, `solid_noise` and `noise_octaves` cost one read each. Two octaves share one read.
 - A shadow's edge needs no search for where it is: four taps on a rotated grid do nearly as well as nine (`penumbra` in scene.wgsl).
