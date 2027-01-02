@@ -839,6 +839,12 @@ impl Renderer {
         self.models.iter().map(|m| if m.visible { m.instances() } else { &[] })
     }
 
+    /// Whether the cached body was captured and drawn since it last changed.
+    #[cfg(all(test, feature = "native"))]
+    pub fn body_drawn(&self) -> bool {
+        self.body.as_ref().is_some_and(|b| b.captured())
+    }
+
     /// Models with a material that no draw in `ledger` covered.
     #[cfg(all(test, feature = "native"))]
     pub fn never_drawn(&self, ledger: &super::ledger::Ledger) -> Vec<String> {

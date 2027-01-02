@@ -114,6 +114,37 @@ pub fn take() -> Report {
     })
 }
 
+/// The open spans of the drawing thread, for another one to read.
+#[cfg(feature = "native")]
+static OPEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(vec![]);
+#[cfg(feature = "native")]
+thread_local! {
+    static FOLLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Lets other threads see where this one is, while anyone reads its trace.
+#[cfg(feature = "native")]
+pub fn follow() {
+    FOLLOWED.set(true);
+}
+
+/// The spans the followed thread is in, outermost first.
+#[cfg(feature = "native")]
+pub fn stuck_in() -> String {
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if open.is_empty() { "the main loop".into() } else { open.join(" > ") }
+}
+
+#[cfg(feature = "native")]
+pub fn now_ms() -> f64 {
+    clock::now()
+}
+
+#[cfg(feature = "native")]
+fn note(change: impl FnOnce(&mut Vec<&'static str>)) {
+    if FOLLOWED.get() { change(&mut OPEN.lock().unwrap_or_else(|e| e.into_inner())); }
+}
+
 /// Measures until dropped.
 #[must_use]
 pub struct Span(Option<(&'static str, f64)>);
@@ -127,6 +158,8 @@ pub fn on() -> bool {
 pub fn span(name: &'static str) -> Span {
     if ON.get() == 0 { return Span(None); }
     TRACE.with_borrow_mut(|t| t.open.push(0.));
+    #[cfg(feature = "native")]
+    note(|open| open.push(name));
     Span(Some((name, clock::now())))
 }
 
@@ -134,6 +167,8 @@ impl Drop for Span {
     fn drop(&mut self) {
         let Some((name, start)) = self.0.filter(|_| ON.get() != 0) else { return };
         let end = clock::now();
+        #[cfg(feature = "native")]
+        note(|open| { open.pop(); });
         TRACE.with_borrow_mut(|t| t.close(name, end - start));
         #[cfg(target_arch = "wasm32")]
         if ON.get() & Reader::Page as u8 != 0 { clock::show(name, start, end); }

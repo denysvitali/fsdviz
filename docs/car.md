@@ -64,6 +64,10 @@ Every five seconds `fsd-apviz` sends a record of counters ([`health.rs`](../view
 - `stages`: the mean and the longest frame in ms of the eight [stages](performance.md#trace-a-frame) with the longest. `present` waits for the GPU and the display.
 - `lighting` (3 full, 2 compact, 1 none, 0 fast), `scale` and `celsius`, the hottest sensor.
 
+- `decode_max`, `rolls` and `input` for the work outside of a draw.
+
+A turn of the loop that takes over 250 ms says so on stderr while it lasts, as in `Stalled for 500 ms in scene > buildings > street map` ([`stall.rs`](../viewer/src/ui/native/stall.rs)). The controller kills the pane after a second without a frame, which would take the counters with it. `submit` there is the driver: compiling a shader that nothing drew before the pane showed.
+
 They also include `map_frames` (visible submissions in
 Map or Hybrid outside the studio) and `map_shown` (those using many-town).
 Both are cumulative. `map_state` describes the last such frame, including after

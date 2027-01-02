@@ -23,6 +23,7 @@ mod health;
 mod heat;
 mod input;
 pub(super) mod recording;
+mod stall;
 pub use benchmark::benchmark;
 
 /// Follows QtCar's pane animation (about half a second) instead of
@@ -155,11 +156,13 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
     let mut startup = true;
     let mut health = health::Health::new();
     let mut heat = heat::Heat::watch();
+    let pulse = stall::Pulse::watch();
     loop {
         let wait = if clock.pending() { Duration::from_secs_f64(clock.wait_ms(now_ms()) / 1000.) } else { Duration::from_secs(1) };
         // Consume input even when the GPU takes longer than a display
         // interval. Otherwise every slow frame delays reads and
         // eventually shows stale data.
+        pulse.beat(false);
         let mut bytes = 0;
         let mut decode = Duration::ZERO;
         for i in 0..2 * QUEUE {
@@ -168,6 +171,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
                 Err(RecvTimeoutError::Disconnected) => return Err("Live input closed".into()),
                 Err(RecvTimeoutError::Timeout) => break,
             };
+            if i == 0 { pulse.beat(true); }
             scene.resize(batch.width.into(), batch.height.into());
             scene.set_night(batch.night);
             collapsed = batch.collapsed;
@@ -202,8 +206,11 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
                 break;
             }
         }
+        // Waiting can end without input as well, and then it draws.
+        if bytes == 0 { pulse.beat(true); }
         let rolled = live.take_rollover();
         if rolled {
+            let _span = trace::span("rollover");
             scene.reset_history();
         }
         health.tick(bytes, decode.as_secs_f64() * 1000., rolled);
@@ -284,6 +291,7 @@ mod tests {
         let ready = ledger::take();
         assert!(ready.compiled.len() > 40, "{:?}", ready.compiled);
         assert_eq!(scene.renderer().never_drawn(&ready), [""; 0]);
+        assert!(scene.renderer().body_drawn(), "the cached body compiles mid-drive");
         scene.set_scenery(Box::new(Town::default()));
 
         // The charger joins the car in the studio, where only the current

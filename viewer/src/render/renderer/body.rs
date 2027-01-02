@@ -62,6 +62,11 @@ impl Body {
         self.images = [None, None];
     }
 
+    #[cfg(all(test, feature = "native"))]
+    pub fn captured(&self) -> bool {
+        self.images.iter().any(Option::is_some)
+    }
+
     pub fn caches_glass(&self, p: &MaterialParams) -> bool {
         self.glass.is_some() && p.role == Role::Glass && p.alpha == Alpha::Blend && !p.double_sided
     }
