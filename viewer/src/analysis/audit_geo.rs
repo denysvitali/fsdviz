@@ -106,7 +106,8 @@ impl AuditGeo {
         let lines: Vec<_> = fit.curves.curves.iter()
             .flat_map(|c| lines(c).zip(c).filter(|(_, n)| n.alpha > 0.5).map(|(l, _)| l))
             .collect();
-        let bars = self.crossings.live(log, tl, &key, &lines, &mut self.mask);
+        let mut bars = self.crossings.live(log, tl, &key, &lines, &mut self.mask);
+        self.crossings.add_beside(fit.origin, &mut bars);
         self.coverage = witness(tl, &key).is_some_and(|other| {
             [tl.scan(&key), other].iter().all(|s| {
                 unpack_channel(log, s.raster as usize, ScanChannel::Feature, &mut self.mask) == Ok(true)

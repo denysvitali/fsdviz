@@ -616,6 +616,10 @@ impl PaintSlot {
         if let Some(p) = fitted.filter(|_| confirm && key.is_some()) {
             crossings.fill_mapped(p.zebras, p.car, &p.fit.origin, area, &mut bars);
         }
+        // Lines stop at our own crossings only. Those over a side street end
+        // where our lane's edge runs on.
+        let ahead = bars.len();
+        if let Some(pose) = key_scan.and_then(|s| s.pose).filter(|_| confirm) { crossings.add_beside(pose, &mut bars); }
         // Ease over from what this slot drew before, in the frame of the new fit.
         let before = self.previous.take().filter(|_| fitted.is_some_and(|p| p.easing))
             .map(|last| last.placed(fitted.map(|p| p.fit.origin).as_ref()));
@@ -642,7 +646,7 @@ impl PaintSlot {
             } else {
                 strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live)
             };
-            if own { strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b))); }
+            if own { strokes.retain(|s| !bars[..ahead].iter().any(|b| b.absorbs(s.a, s.b))); }
             if let Some(row) = fitted.and_then(|p| p.fit.key).or(key.copied())
                 .and_then(|k| GiveWay::observed(&log.points, &tl.scans[..=k.first as usize])) {
                 strokes.retain(|s| !row.overlaps(s));

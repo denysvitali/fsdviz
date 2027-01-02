@@ -211,6 +211,24 @@ fn supported(row: &[Stripe], mask: &[u8], to: Relative, fragmented: bool) -> usi
     }).count()
 }
 
+/// Rows over the side streets ahead: along our way and past our lane.
+/// Their edges go unreported, and the mask also marks plain pavements that
+/// continue over a driveway, mostly fainter. So it has to be all but certain.
+fn beside(stripes: &[Stripe], mask: &[u8]) -> Vec<Stripe> {
+    let sure = |row: &[Stripe]| {
+        let sum: f64 = row.iter().flat_map(|p| [-0.3, 0., 0.3].map(|v| [p.x - p.s * v * p.span, p.z + p.c * v * p.span])).map(|[x, z]| {
+            let (u, v) = (js_round(COL + x * SCALE), js_round(ROW + z * SCALE));
+            if !(0. ..WIDTH as f64).contains(&u) || !(0. ..HEIGHT as f64).contains(&v) { return 0.; }
+            mask.get(v as usize * WIDTH + u as usize).map_or(0., |&n| f64::from(n))
+        }).sum();
+        sum >= CERTAIN * 3. * row.len() as f64
+    };
+    stripes.chunk_by(same_row).filter(|row| {
+        row.len() >= 5 && row[0].s.abs() >= 0.8 && row.iter().all(|p| p.x.abs() >= 1.8)
+            && (0. ..=45.).contains(&-mid(row)[1]) && sure(row)
+    }).flatten().copied().collect()
+}
+
 /// In the live pane, only show a crossing ahead that also occupies the
 /// same part of a second scan. Keep or reject a row of bars together.
 fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, fragmented: bool, edges: impl Fn(&[Stripe]) -> bool) -> Vec<Stripe> {
@@ -378,6 +396,8 @@ impl Moments {
 const JOINED: u8 = 2;
 const ACROSS: u8 = 3;
 const STRONG: u8 = 160;
+/// Mean of a stretch of the mask that needs no other evidence.
+const CERTAIN: f64 = 210.;
 
 enum MaskPass {
     Averaged,
@@ -393,6 +413,8 @@ pub struct Crossings {
     seen: Vec<u8>,
     queue: Vec<u32>,
     rows: Vec<Row>,
+    /// Those over side streets, which never vote on a row over our road.
+    beside: Vec<Row>,
     mapped: Vec<(PoseSample, Zebra)>,
     /// Last fit in its own scan frame, including its own stop-line clipping.
     candidate: Option<(PoseSample, Vec<Stripe>)>,
@@ -400,7 +422,7 @@ pub struct Crossings {
 
 impl Default for Crossings {
     fn default() -> Self {
-        Self { seen: vec![0; COUNT], queue: vec![0; COUNT], rows: vec![], mapped: vec![], candidate: None }
+        Self { seen: vec![0; COUNT], queue: vec![0; COUNT], rows: vec![], beside: vec![], mapped: vec![], candidate: None }
     }
 }
 
@@ -422,17 +444,20 @@ impl Crossings {
         let previous = self.candidate.take();
         let Some(pose) = scan.pose else {
             self.rows.clear();
+            self.beside.clear();
             return vec![];
         };
         if scan.gap && key.first > 0 {
             self.rows.clear();
+            self.beside.clear();
         }
         let feature = |i, mask: &mut [u8]| unpack_channel(log, i as usize, ScanChannel::Feature, mask) == Ok(true);
         if !feature(scan.raster, mask) {
             return self.hold(pose, &[]);
         }
-        self.rows.retain_mut(|row| row.refresh(pose, mask));
+        for rows in [&mut self.rows, &mut self.beside] { rows.retain_mut(|row| row.refresh(pose, mask)); }
         let bars = self.observed(log, scan.points, mask, lines);
+        let side = beside(&bars, mask);
         let mut fresh = vec![];
         if let Some(prev) = witness(tl, key) {
             if bars.is_empty() {
@@ -445,7 +470,11 @@ impl Crossings {
                     for bar in &mut fresh { *bar = bar.placed(to); }
                 }
             } else if feature(prev.raster, mask) {
-                fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time, false, |row| edged(log, scan.points, row));
+                let to = relative(Some(&pose), prev.pose.as_ref());
+                fresh = confirmed(&bars, mask, to, scan.time - prev.time, false, |row| edged(log, scan.points, row));
+                for row in side.chunk_by(same_row).filter(|row| supported(row, mask, to, false) * 5 >= row.len() * 4) {
+                    Self::held(&mut self.beside, pose, row);
+                }
             }
         }
         if !bars.is_empty() { self.candidate = Some((pose, bars)); }
@@ -453,9 +482,24 @@ impl Crossings {
     }
 
     fn hold(&mut self, pose: PoseSample, fresh: &[Stripe]) -> Vec<Stripe> {
+        Self::held(&mut self.rows, pose, fresh)
+    }
+
+    /// Adds the crossings over side streets to `out`, both in the frame of
+    /// the scan last given to `live`. A turn makes one a crossing on our own
+    /// road, which then takes over.
+    pub fn add_beside(&mut self, scan: PoseSample, out: &mut Vec<Stripe>) {
+        self.beside.retain(|r| {
+            let to = relative(Some(&r.pose), Some(&scan));
+            !r.bars.iter().map(|b| b.placed(to)).any(|b| out.iter().any(|o| (o.c * b.c + o.s * b.s).abs() > 0.8 && o.covers(&b)))
+        });
+        out.extend(Self::held(&mut self.beside, scan, &[]));
+    }
+
+    fn held(rows: &mut Vec<Row>, pose: PoseSample, fresh: &[Stripe]) -> Vec<Stripe> {
         let centre = |bars: &[Stripe]| bars[bars.len() / 2];
         let transform = |r: &Row| relative(Some(&r.pose), Some(&pose));
-        self.rows.retain(|r| {
+        rows.retain(|r| {
             let p = centre(&r.bars).placed(transform(r));
             // Nothing ahead can confirm a crossing once the car is on it. The
             // surface scans take over, or it drops out of view behind.
@@ -469,7 +513,7 @@ impl Crossings {
             // several bars. Match by depth but require overlapping rows
             // facing the same way. A turn can put a different crossing at
             // that depth on the exit road.
-            if let Some(row) = self.rows.iter_mut().find(|r| {
+            if let Some(row) = rows.iter_mut().find(|r| {
                 let b = centre(&r.bars).placed(transform(r));
                 let (dx, dz) = (a.x - b.x, a.z - b.z);
                 (a.c * b.c + a.s * b.s).abs() > 0.8 && (dx * a.c + dz * a.s).abs() < 0.5 * (bars.len() + r.bars.len()) as f64
@@ -481,10 +525,10 @@ impl Crossings {
             } else {
                 let mut row = Row { pose, seen: pose.time, bars: bars.to_vec(), votes: vec![], blank: 0, whole: None, fits: false };
                 row.vote(bars.to_vec(), distance);
-                self.rows.push(row);
+                rows.push(row);
             }
         }
-        self.rows.iter().flat_map(|r| {
+        rows.iter().flat_map(|r| {
             let to = transform(r);
             r.bars.iter().map(move |p| p.placed(to))
         }).collect()
@@ -601,8 +645,6 @@ impl Crossings {
         // At three cells per metre, at least eight of nine cells per
         // square metre must be present to infer a nearly square crossing.
         const DENSE: f64 = 8.;
-        /// Mean of a stretch that needs no other evidence.
-        const CERTAIN: f64 = 210.;
         let across = matches!(pass, MaskPass::Across);
         let split = across || matches!(pass, MaskPass::Split);
         let (eligible, threshold, support) = if split {
@@ -888,6 +930,43 @@ mod tests {
         let mut skipped = Crossings::default();
         skipped.live(&log, &tl, &tl.keys[0], &[], &mut scratch);
         assert!(skipped.live(&log, &tl, &tl.keys[2], &[], &mut scratch).is_empty());
+    }
+
+    #[test]
+    fn a_certain_row_over_a_side_street_shows_after_a_second_scan() {
+        use crate::analysis::terrain::tests::{push_raster, raster};
+        let shown = |strength: u8| {
+            let mut log = Log::default();
+            for i in 0..2 {
+                let t = 0.2 * i as f64;
+                let mut mask = raster(0, None);
+                let start = mask.len() - COUNT;
+                let row = (ROW - 26. * SCALE) as usize + 9 * i;
+                blob(&mut mask[start..], 148..157, row..row + 36);
+                for v in &mut mask[start..] { if *v > 0 { *v = strength; } }
+                crate::analysis::route::add_pose(&mut log.poses, t, 0, 3. * i as f32, 0., 0.);
+                push_raster(&mut log, t + 0.16, &raster(0, None), None);
+                log.raster.last_mut().unwrap().1.feature = Some(log.blobs.add(&mask));
+            }
+            let tl = Timeline::new(&log);
+            let (mut scratch, mut live) = (vec![0; COUNT], Crossings::default());
+            [0, 1].map(|k| {
+                let mut bars = live.live(&log, &tl, &tl.keys[k], &[], &mut scratch);
+                assert!(bars.is_empty(), "never one of our own road's");
+                let pose = tl.scan(&tl.keys[k]).pose.unwrap();
+                live.add_beside(pose, &mut bars);
+                if k == 0 || bars.is_empty() { return bars; }
+                // Once we turn into the street, the fit on our road replaces it.
+                let mut own = vec![Stripe { x: bars[2].x + 0.3, ..bars[2] }];
+                live.add_beside(pose, &mut own);
+                assert_eq!(own.len(), 1);
+                bars
+            })
+        };
+        let [first, second] = shown(240);
+        assert!(first.is_empty());
+        assert!(second.len() >= 5 && second.iter().all(|b| b.x > 6. && b.s.abs() > 0.8));
+        assert!(shown(200)[1].is_empty(), "a pavement over a driveway");
     }
 
     #[test]
