@@ -3,7 +3,8 @@
 //! cross itself, and it closes around an island by construction. The edge
 //! returns then move it onto the lip and give its height.
 use super::evidence::{Evidence, Kind, Parked, Return, CELL, SIZE};
-use crate::analysis::geometry::{length, smoothstep};
+use crate::analysis::geometry::{foot, length, smoothstep};
+use crate::analysis::surface::CERTAIN;
 use filter::{along, blend, neighbourhoods, normals, straighten, sustained, Spread};
 use glam::Vec2;
 mod filter;
@@ -32,6 +33,14 @@ const FRONT: [f32; 2] = [-1.2, 0.4];
 const WALL: f32 = 6.;
 /// A kerbed island is at least this large, square metres, and this wide.
 const ISLAND: [f32; 2] = [2.5, 0.9];
+/// The channel blurs the lone kerb of a path into a strip of land up to this
+/// wide that it is nowhere certain of. Verges and islands reach [`CERTAIN`].
+const SMEAR: f32 = 2.25;
+const LONE: [f32; 2] = [0.75, CERTAIN as f32 / 240.];
+/// How wide a path behind it is. A carriageway behind a median is wider.
+const PATH: [f32; 2] = [1.25, 5.5];
+/// So wide it is drawn: two kerbstones back to back.
+const STONE: f32 = 0.4;
 /// Up to this size it is a refuge: paved, with a kerb all around.
 const REFUGE: f32 = 30.;
 /// One set back from the edge must be this high, and is at most this far.
@@ -709,6 +718,8 @@ fn trust(weight: f32) -> f32 {
 /// An outline in the making.
 pub struct Fitting {
     garage: bool,
+    /// The way the car goes.
+    facing: Vec2,
     /// Of each cell, how much is no road.
     share: Vec<f32>,
     returns: Hash,
@@ -721,13 +732,13 @@ pub struct Fitting {
 
 impl Fitting {
     pub fn new(evidence: &Evidence) -> Self {
-        Self::for_scan(evidence, false)
+        Self::for_scan(evidence, false, Vec2::NEG_Y)
     }
 
-    pub(super) fn for_scan(evidence: &Evidence, garage: bool) -> Self {
+    pub(super) fn for_scan(evidence: &Evidence, garage: bool, facing: Vec2) -> Self {
         let share: Vec<f32> = evidence.cells.iter().map(|[w, v]| if *w < KNOWN { f32::NAN } else { v / w }).collect();
         let left = trace(&share).iter().rev().map(|l| even(l)).filter(|l| l.len() > 2).collect();
-        Self { garage, share, returns: Hash::new(&evidence.returns), left, lines: vec![], back: [vec![], vec![]] }
+        Self { garage, facing, share, returns: Hash::new(&evidence.returns), left, lines: vec![], back: [vec![], vec![]] }
     }
 
     /// The share around `p` and the first of its cells.
@@ -778,8 +789,74 @@ impl Fitting {
         self.back[1].push(behind);
     }
 
-    pub fn finish(self, evidence: &Evidence) -> Outline {
-        let Self { share, lines, back: [back, far], .. } = self;
+    /// How sure it is that only the kerb of a path lies behind an edge at `p`,
+    /// and no land, 0..1.
+    fn lone(&self, p: Vec2, out: Vec2) -> f32 {
+        let (mut most, mut behind): (f32, Option<f32>) = (0., None);
+        for d in (1..=((SMEAR + PATH[1]) / CELL) as usize).map(|k| k as f32 * CELL) {
+            let share = self.at(p + out * d).1;
+            if share.is_nan() { return 0.; }
+            match behind {
+                // The fitted line can lie a little before the boundary.
+                None if share > LEVEL || most <= LEVEL => if d > SMEAR { return 0. } else { most = most.max(share) },
+                None => behind = Some(d),
+                Some(from) if share > LEVEL => return if d - from < PATH[0] || d - from > PATH[1] { 0. } else { 1. - smoothstep(most, LONE[0], LONE[1]) },
+                Some(_) => {}
+            }
+        }
+        0.
+    }
+
+    /// The lines, with the far side of each lone kerb right behind the side
+    /// towards the car, where its returns are. Left alone the strip between
+    /// the two would be a lawn.
+    fn lone_kerbs(&mut self, evidence: &Evidence) -> Vec<Vec<Lip>> {
+        let mut lines = std::mem::take(&mut self.lines);
+        if self.garage { return lines; }
+        let centre = SIZE as f32 * CELL * 0.5;
+        let normal: Vec<_> = lines.iter().map(|line| {
+            let points: Vec<_> = line.iter().map(|p| p.at).collect();
+            normals(&points, closed(&points))
+        }).collect();
+        // Pieces of their near sides: both ends, the way to the land and how
+        // much it is one.
+        let mut near: Vec<([Vec2; 2], Vec2, f32)> = vec![];
+        for (line, normal) in lines.iter_mut().zip(&normal) {
+            let looped = line[0].at == line[line.len() - 1].at;
+            // An island can be too short for a kerb, also where its outline is open.
+            let (from, to) = line.iter().map(|p| p.at.dot(self.facing)).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            if to - from < KERB { continue; }
+            let mut lone: Vec<_> = line.iter().zip(normal).map(|(p, &out)| {
+                // The car is in the middle of the grid. What rises is a rail.
+                let beside = p.at.dot(out) > 0. && out.dot(self.facing).abs() < 0.35 && p.height <= LOW;
+                if !beside { return 0.; }
+                let mut held = 0.;
+                self.returns.near(p.at + centre, 1., |r| {
+                    let d = r.at - p.at - centre;
+                    if d.perp_dot(out).abs() < 0.6 && d.dot(out).abs() < ASIDE { held += r.weight; }
+                });
+                self.lone(p.at + centre, out) * smoothstep(held, 0.15, 0.5) * trust(evidence.cells[self.at(p.at + centre).0][0])
+            }).collect();
+            if lone.iter().all(|l| *l == 0.) { continue; }
+            sustained(&mut lone, looped, FACE, f32::max, f32::min);
+            sustained(&mut lone, looped, KERB, f32::min, f32::max);
+            let lone: Vec<_> = lone.into_iter().map(|l| ([l], 1.)).collect();
+            let lone = along(&lone, looped, 6, 0.);
+            for (p, ([l], _)) in line.iter_mut().zip(&lone) { (p.sure, p.kerb) = (p.sure.max(*l), p.kerb.max(*l)); }
+            near.extend((1..line.len()).map(|i| ([line[i - 1].at, line[i].at], normal[i], lone[i - 1].0[0].min(lone[i].0[0]))).filter(|n| n.2 > 0.));
+        }
+        for (p, &out) in lines.iter_mut().flatten().zip(normal.iter().flatten()) {
+            let side = near.iter().filter(|n| n.1.dot(out) < -0.8).map(|&([a, b], out, lone)| (foot(p.at, a, b) + out * STONE, lone))
+                .min_by(|a, b| a.0.distance_squared(p.at).total_cmp(&b.0.distance_squared(p.at)));
+            let Some((at, lone)) = side.filter(|s| s.0.distance(p.at) < SMEAR) else { continue };
+            (p.at, p.sure, p.kerb) = (p.at.lerp(at, lone), p.sure.max(lone), p.kerb.max(lone));
+        }
+        lines
+    }
+
+    pub fn finish(mut self, evidence: &Evidence) -> Outline {
+        let lines = self.lone_kerbs(evidence);
+        let Self { share, back: [back, far], .. } = self;
         settle(evidence, &share, lines, back, far)
     }
 }

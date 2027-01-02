@@ -338,7 +338,8 @@ impl Memory {
         sum.reset(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
         sum.unpark(&mut self.covered);
-        self.fitting = Some((Fitting::for_scan(sum, self.garage.at(log, s.time)), s.pose, s.time));
+        let facing = Vec2::new(s.pose.heading.cos() as f32, -s.pose.heading.sin() as f32);
+        self.fitting = Some((Fitting::for_scan(sum, self.garage.at(log, s.time), facing), s.pose, s.time));
     }
 
     /// Goes on with the state of the last scan, by lines of so many `points`.

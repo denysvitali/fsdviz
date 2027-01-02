@@ -507,6 +507,39 @@ fn a_refuge_is_kerbed_and_a_speck_is_not_drawn() {
 }
 
 #[test]
+fn the_kerb_of_a_path_is_no_lawn_but_a_verge_and_a_median_are_land() {
+    // The edge of our road lies at 2, a strip of land behind it with a share
+    // of `peak` in the middle, then `behind` metres of paving.
+    let strip = |wide: f32, peak: f32, behind: f32, heading: Vec2| {
+        let mut evidence = Evidence::default();
+        for (i, c) in evidence.cells.iter_mut().enumerate() {
+            let q = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - 32.;
+            let x = q.dot(heading.perp()) - 2.;
+            let soft = |inside: f32| 0.29 + inside * (peak - 0.29) / (0.5 * wide).min(1.);
+            *c = [1., soft(x.min(wide - x)).clamp(0., peak).max((0.29 + (x - wide - behind) * 0.8).clamp(0., 1.))];
+        }
+        for k in 0..160 {
+            let at = 32. + heading * (k as f32 * 0.25 - 20.) + heading.perp() * 2.;
+            evidence.returns.push(Return { at, height: 0.02, weight: 0.9, kind: Kind::Edge });
+        }
+        // How wide the land is drawn beside the car, and its kerbs.
+        let lines = outline(&evidence).lines;
+        let across = |p: &&Lip| p.at.dot(heading).abs() < 6. && p.sure > 0.5 && p.at.dot(heading.perp()) < 2.3 + wide;
+        let found: Vec<_> = lines.iter().flatten().filter(across).map(|p| (p.at.dot(heading.perp()), p.kerb)).collect();
+        let (lo, hi) = found.iter().fold((9f32, -9f32), |(l, h), p| (l.min(p.0), h.max(p.0)));
+        (lo, hi - lo, found.iter().map(|p| p.1).fold(1., f32::min))
+    };
+    for (wide, peak) in [(1., 0.55), (1.5, 0.7), (2., 0.7)] {
+        let (at, wide, kerb) = strip(wide, peak, 4., Vec2::NEG_Y);
+        assert!((at - 2.).abs() < 0.2 && (0.3..0.6).contains(&wide) && kerb > 0.9, "{at} {wide} {kerb}");
+    }
+    // A verge, a median before another carriageway and a bed across our way.
+    for (_, _, kerb) in [strip(2., 1., 4., Vec2::NEG_Y), strip(2., 0.7, 7., Vec2::NEG_Y), strip(2., 0.7, 4., Vec2::X)] {
+        assert!(kerb < 0.1, "{kerb}");
+    }
+}
+
+#[test]
 fn a_wall_is_solid_and_people_in_front_of_a_kerb_are_not() {
     let near = |p: &&Lip| p.at.y.abs() < 1.5;
     let crowd = |y: f32| (28.5..35.5).contains(&y);
@@ -565,7 +598,7 @@ fn a_dense_kerb_can_hide_a_garage_wall_but_a_bay_stays_open() {
         }
     }
     assert!(outline(&evidence).far.is_empty());
-    let mut fitting = Fitting::for_scan(&evidence, true);
+    let mut fitting = Fitting::for_scan(&evidence, true, Vec2::NEG_Y);
     fitting.step(&evidence, usize::MAX);
     let inside = fitting.finish(&evidence);
     for y in [-12., 12.] {
