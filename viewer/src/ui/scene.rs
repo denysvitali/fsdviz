@@ -593,8 +593,10 @@ impl Scene {
         #[cfg(feature = "native")]
         let recorded = None;
         r.set_recorded(recorded);
+        let span = trace::span("garage");
         let garage = !raw && !f.layers.has(frame::Toggle::SignalsOnly) && drive.in_garage(f.time);
         r.scenery.emerge(drive.left_garage(f.time));
+        drop(span);
         r.light_park(&log, f.time, garage);
 
         let parked = pose.as_ref().filter(|_| live && !studio)

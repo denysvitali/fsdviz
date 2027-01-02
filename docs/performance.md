@@ -17,6 +17,11 @@ FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib --features
 - Layer timings cover poses, traffic, parking reconstruction and held landmarks. Counts total bodies, signs and obstacles across frames. Heap samples cover the current log every 30 frames.
 - Use `live_window_parity` in place of `benchmark_live_cpu` to compare each rollover with the recording decoded up to the same record, including map registration and parking camera position. This matters for cones and posts, whose class in replay can depend on later reports. The test keeps the decoded history in memory.
 
+`benchmark_live_frames` in place of `benchmark_live_cpu` plays the recording through every layer of the pane on a device that draws nothing. It lists each [stage](#trace-a-frame) with its mean, its longest frame and its part in the slowest hundredth of the frames, and the stages behind each frame over 16 ms. The car's processor takes several times as long.
+
+- `FSDVIZ_START=300 FSDVIZ_SECONDS=60` picks the part, `FSDVIZ_LOOK=map` the map. Its tiles are synthetic: nothing asks for the area of the drive.
+- It leaves out the driver and the GPU. `present` in the [car's counters](car.md#counters) shows those.
+
 ## Profile replay on a workstation
 
 From `viewer/`, use a local recording outside the repo.
@@ -135,6 +140,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames. Split a job into parts and loop while `turn.more()`: a paused replay then catches up within one time budget for all layers, a smaller one while someone drags the timeline. Don't test `Frame::moving` for this, Car mode always sets it.
 - [Read ahead](../viewer/src/analysis/read_ahead.rs) up to three scans of an area or paint channel per idle frame. A seek completes any unfinished average before showing it. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
 - At the live edge, [lane fitting](../viewer/src/render/layers/live_lanes.rs) gets 2,600 samples per frame at 60 Hz. Slower frames get a proportionate share of work, up to 7,800 samples at 20 Hz. A gap cannot accumulate extra work. The first fit and paused replay still finish immediately.
+- A live scan closes 0.1 s after it came in, and every layer that reads it would work in that one frame. Spread them: the [road](../viewer/src/render/layers/road.rs) averages the scan in two parts, the [roadside](../viewer/src/analysis/barriers/memory.rs) fits its lines over the frames of its `LEAD`, and a [thread](../viewer/src/render/layers/barriers/worker.rs) paints its mask.
 - Without a current scan, replay can [fit the next road section](../viewer/src/analysis/world.rs) over several frames. Only publish it at the usual tenth of a second, with the same pose prefix as an immediate seek. The street ahead gets its sections (`World::approach`) and the [roadside](../viewer/src/analysis/barriers/memory.rs) of the next scan its layout in the same way.
 - The [street map](../viewer/src/render/layers/street_map/redraw.rs) builds a replacement while the old one stays visible. Each new tile gets a frame to be indexed for the sidewalks (`Town::learn`) and one to stitch its streets before they are projected. Draw road distances in bands, reusing the scratch space and sharing the work limit across bands. Filter the whole map at the end so kerbs cross band boundaries smoothly.
 - In the browser, a [parking worker](../viewer/src/analysis/parking/worker.rs) decodes the JPEGs, accumulates the paint and returns the last result of each batch. A viewer gets its own worker on the first scan. After 15 seconds idle the next request rebuilds from retained scans. Hosts without the worker and browsers without OffscreenCanvas use the local tracer.

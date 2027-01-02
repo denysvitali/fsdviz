@@ -36,6 +36,8 @@ pub const SCALE: f64 = 3.0;
 /// Only compensate when a local pose is available. Never delay traffic.
 pub const LAG: f64 = 0.16;
 pub(crate) const SCAN_CLOSE: f64 = 0.1;
+/// A live scan starts to show this much later: a frame to average half of it.
+const SCAN_LEAD: f64 = 0.02;
 /// Without another scan for this long, the road no longer shows the last one.
 const FRESH: f64 = 0.5;
 
@@ -383,9 +385,9 @@ impl Timeline {
             return Some(current);
         }
         let received = log.raster.time(scan.raster as usize);
-        let age = time - (received + SCAN_CLOSE);
+        let age = time - (received + SCAN_CLOSE + SCAN_LEAD);
         let interval = received - log.raster.time(a.last as usize);
-        let mix = smoothstep(age, 0., interval.clamp(0.04, 0.18));
+        let mix = smoothstep(age, 0., interval.clamp(0.04, 0.16));
         Some(Brackets { a: *a, b: *b, mix })
     }
 

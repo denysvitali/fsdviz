@@ -4,6 +4,7 @@
 //! u16 length and the JSON body.
 use super::super::live::Window;
 use super::super::scene::Scene;
+use crate::render::{quality::{LiveBudget, LiveDetail}, trace};
 use std::time::{Duration, Instant};
 
 pub(super) const TAG: u8 = 0;
@@ -20,11 +21,23 @@ pub(super) struct Health {
     map_frames: u64,
     map_shown: u64,
     map_state: &'static str,
+    drawn: u32,
+    /// Draws that missed their 60 Hz slot.
+    late: u32,
+    draw_ms: f64,
+    detail: Option<LiveDetail>,
 }
+
+/// Stages listed in a record, those with the longest single frame first.
+const STAGES: usize = 8;
 
 impl Health {
     pub fn new() -> Self {
-        Self { since: Instant::now(), ticks: 0, rolls: 0, input: 0, decode_max: 0., map_frames: 0, map_shown: 0, map_state: "" }
+        trace::enable(trace::Reader::Page, true);
+        Self {
+            since: Instant::now(), ticks: 0, rolls: 0, input: 0, decode_max: 0., map_frames: 0, map_shown: 0, map_state: "",
+            drawn: 0, late: 0, draw_ms: 0., detail: None,
+        }
     }
 
     pub fn tick(&mut self, input: usize, decode_ms: f64, rolled: bool) {
@@ -34,7 +47,12 @@ impl Health {
         self.rolls += u32::from(rolled);
     }
 
-    pub fn submitted(&mut self, scene: &Scene) {
+    /// Every visible draw, with the detail it used.
+    pub fn submitted(&mut self, scene: &Scene, draw_ms: f64, detail: LiveDetail) {
+        self.drawn += 1;
+        self.draw_ms += draw_ms;
+        self.late += u32::from(draw_ms > 1000. / f64::from(LiveBudget::TARGET_HZ));
+        self.detail = Some(detail);
         let r = scene.renderer();
         if !r.display_mode.uses_map() || r.parked.is_some() { return; }
         self.map_frames += 1;
@@ -49,7 +67,7 @@ impl Health {
     }
 
     /// The tagged record once per interval, then a fresh interval.
-    pub fn take(&mut self, scene: &Scene, live: &Window) -> Option<Vec<u8>> {
+    pub fn take(&mut self, scene: &Scene, live: &Window, celsius: Option<f32>) -> Option<Vec<u8>> {
         if self.since.elapsed() < EVERY {
             return None;
         }
@@ -62,7 +80,12 @@ impl Health {
         let tiles = scene.renderer().scenery.stats();
         let renderer = scene.renderer();
         let map = renderer.world.as_ref().map(|w| w.map_stats());
+        let slowest = trace::slowest();
         let body = serde_json::json!({
+            "drawn": self.drawn, "late": self.late, "draw_mean": round(self.draw_ms / f64::from(self.drawn.max(1))),
+            "slow_ms": slowest.map_or(0., |s| round(s.ms)), "slow_stage": slowest.map_or("", |s| s.stage),
+            "stages": stages(trace::take()),
+            "lighting": self.detail.map(|d| d.lighting as u8), "scale": self.detail.map(|d| d.scale), "celsius": celsius,
             "map_frames": self.map_frames, "map_shown": self.map_shown, "map_state": self.map_state,
             "map_failed": map.map_or(0, |s| s.failed), "map_corrupt": map.map_or(0, |s| s.corrupt),
             "map_bytes": map.map_or(0, |s| s.downloaded_bytes),
@@ -83,6 +106,16 @@ impl Health {
         out.extend(body);
         Some(out)
     }
+}
+
+/// The mean and the longest frame of the stages behind the worst hitches, in
+/// ms. Names of layers only: nothing here tells where the car is.
+fn stages(report: trace::Report) -> serde_json::Map<String, serde_json::Value> {
+    let frames = f64::from(report.frames.max(1));
+    let mut stages = report.stages;
+    stages.sort_by(|a, b| b.worst.total_cmp(&a.worst));
+    stages.iter().take(STAGES).filter(|s| s.worst >= 0.1)
+        .map(|s| (s.name.into(), serde_json::json!([round(s.ms / frames), round(s.worst)]))).collect()
 }
 
 fn round(ms: f64) -> f64 {

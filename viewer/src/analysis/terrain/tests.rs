@@ -61,7 +61,7 @@ fn close(a: f64, b: f64, digits: i32) -> bool {
 fn live_blends_registered_scans_after_publication_and_expires() {
     let log = recording(&[0., 2.6, 5.2, 7.8, 10.4]);
     let mut tl = Timeline::default();
-    for (t, expected) in [(0.47, 0.009), (0.55, 0.5), (0.65, 1.)] {
+    for (t, expected) in [(0.47, 0.), (0.49, 0.011), (0.56, 0.5), (0.65, 1.)] {
         tl.update_at(&log, t);
         let pose = tl.pose_at(&log, t);
         let pair = tl.live_brackets(&log, t, pose.as_ref()).unwrap();

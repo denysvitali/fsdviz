@@ -177,6 +177,8 @@ enum Pace {
 pub struct LiveBudget {
     pace: Pace,
     top: usize,
+    /// Nothing above this level while the computer is hot.
+    held: usize,
     pixels: f64,
     level: usize,
     // Costs of the most recent downward sweep. A slow GPU and an
@@ -255,6 +257,7 @@ impl LiveBudget {
         Self {
             pace,
             top,
+            held: 0,
             pixels: 0.,
             level: top,
             cost: [f64::INFINITY; Self::SCALES.len()],
@@ -267,6 +270,15 @@ impl LiveBudget {
             missed: false,
             probe: false,
             retry: [Retry::default(); Self::SCALES.len()],
+        }
+    }
+
+    /// Go without the first `steps` of detail for now.
+    #[cfg(any(test, feature = "native"))]
+    pub fn hold(&mut self, steps: usize) {
+        self.held = steps;
+        if self.level < steps {
+            (self.level, self.samples, self.settled, self.probe) = (steps, 0, None, false);
         }
     }
 
@@ -427,7 +439,7 @@ impl LiveBudget {
             // Stay at the measured compromise until load changes. Allow
             // small timing fluctuations without reallocating attachments.
             if mean >= quick && (0.8 * stable.cost..=1.15 * stable.cost).contains(&mean) {
-                if stable.recheck && self.level > self.top && mean < stable.ceiling {
+                if stable.recheck && self.level > self.top.max(self.held) && mean < stable.ceiling {
                     self.healthy += 1;
                     if self.healthy >= 8 {
                         self.healthy = 0;
@@ -439,7 +451,7 @@ impl LiveBudget {
             }
             self.settled = None;
             self.healthy = 0;
-            if mean >= quick && mean < stable.cost && self.level > self.top {
+            if mean >= quick && mean < stable.cost && self.level > self.top.max(self.held) {
                 self.level -= 1;
                 self.retry[self.level].before_probe = mean;
                 self.probe = true;
@@ -477,7 +489,7 @@ impl LiveBudget {
                 self.settled = Some(Settled { cost: self.cost[self.level], ceiling, recheck: true });
                 self.cost.fill(f64::INFINITY);
             }
-        } else if self.level > self.top {
+        } else if self.level > self.top.max(self.held) {
             self.cost.fill(f64::INFINITY);
             self.healthy += 1;
             self.quick = if mean < quick { self.quick + 1 } else { 0 };

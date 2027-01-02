@@ -151,15 +151,17 @@ struct ViewKey {
 
 /// The average in a slot: the scan it is registered to and its version
 /// ([`Key`]). A new scan also changes the averages of the ones before it.
+/// Live, the log is replaced every few seconds and its scans count from zero
+/// again, but the time a scan was taken stays.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Held {
-    scan: u32,
+    taken: f64,
     id: u32,
 }
 
 impl From<Key> for Held {
     fn from(k: Key) -> Self {
-        Self { scan: k.first, id: k.id }
+        Self { taken: k.time, id: k.id }
     }
 }
 
@@ -284,7 +286,7 @@ fn live_coverage(layer: &mut crate::analysis::surface::Layer, area: &[u8], work:
 
 /// Which slot of a pair shows `a`: the one that already holds its scan.
 fn swap(p: Option<&Brackets>, slots: &[Option<Held>; 4], base: usize) -> usize {
-    let holds = |slot: usize, k: &Key| slots[slot].is_some_and(|h| h.scan == k.first);
+    let holds = |slot: usize, k: &Key| slots[slot].is_some_and(|h| h.taken == k.time);
     match p {
         Some(p) if holds(base, &p.a) => 0,
         Some(p) if holds(base + 1, &p.a) || (holds(base, &p.b) && p.b.first != p.a.first) => 1,
@@ -421,6 +423,13 @@ impl Road {
         a.refining = false;
         a.encoded = false;
         if unseen { return pair; }
+        // A new scan closes just when the roadside learns from it. Average
+        // it in two parts, before it starts to show.
+        let coming = pair.filter(|p| a.live && f.playing && contours && p.mix <= 0. && p.b.id != p.a.id)
+            .filter(|p| log.raster.value(tl.scan(&p.b).raster as usize).area.is_some() && !a.averages.has(ScanChannel::Area, &p.b));
+        if let Some(p) = coming {
+            a.averages.prepare(ScanChannel::Area, log, tl, &p.b, &mut a.area, 2);
+        }
         let mut outdated = vec![];
         for slot in 0..4 {
             let history = slot >= 2;
@@ -434,16 +443,21 @@ impl Road {
             }
             match a.slots[slot] {
                 Some(held) if held == key.into() => {}
-                Some(held) if f.playing && held.scan == key.first => outdated.push((slot, key)),
+                Some(held) if f.playing && held.taken == key.time => outdated.push((slot, key)),
                 _ => Self::encode(a, tl, log, slot, &key),
             }
             a.surface.align(slot, pose, tl.scan(&key).pose.as_ref());
         }
-        if let Some((slot, key)) = outdated.first().filter(|_| !a.encoded) {
-            Self::encode(a, tl, log, *slot, key);
-            outdated.remove(0);
+        if let Some((slot, key)) = outdated.first().filter(|_| !a.encoded && coming.is_none()) {
+            // After a rollover the whole window is averaged again.
+            let coverage = a.live && log.raster.value(tl.scan(key).raster as usize).area.is_some();
+            if coverage { a.averages.prepare(ScanChannel::Area, log, tl, key, &mut a.area, 2); }
+            if !coverage || a.averages.direct() || a.averages.has(ScanChannel::Area, key) {
+                Self::encode(a, tl, log, *slot, key);
+                outdated.remove(0);
+            }
         }
-        a.refining = !outdated.is_empty();
+        a.refining = !outdated.is_empty() || coming.is_some();
         pair
     }
 
@@ -653,7 +667,7 @@ impl SceneLayer for Road {
         if let Some(a) = self.analysis.as_mut() {
             // Key IDs start at one again in the successor window.
             a.averages = ScanAverages::new(a.surface.fast);
-            a.slots = [None; 4];
+            // The surfaces stay until their scans are averaged again, one by one.
             (a.estimate, a.drawn) = (None, None);
             a.bank = None;
             // Confirmed crossings hold poses, not packet indices, across windows.
@@ -681,6 +695,7 @@ impl SceneLayer for Road {
                 r.request_redraw();
             }
         }
+        let span = crate::render::trace::span("road kit");
         let fast = f.quality == Quality::Fast;
         // Replay switches between its look and car mode's live look.
         if let Some(p) = self.painter.take_if(|p| p.borrow().kit.live != r.live.is_some()) {
@@ -751,11 +766,13 @@ impl SceneLayer for Road {
         if let Some(skyline) = &mut p.skyline {
             skyline.update(&kit, &f.log.route, f.time);
         }
+        drop(span);
         let env = self.env();
         let analysis = self.analysis.get_or_insert_with(|| Analysis::new(fast, r.live.is_some()));
         let signals_only = f.layers.has(Toggle::SignalsOnly);
         let mapped = !signals_only && r.recorded.is_some();
         if !signals_only {
+            let _span = crate::render::trace::span("road timeline");
             self.timeline.update_at(f.log, f.time);
         }
         self.rules = if signals_only {
@@ -781,16 +798,20 @@ impl SceneLayer for Road {
             // The map draws the laid road, and nothing shows the scan itself.
             self.unseen = r.mapped() || covered && self.seen.is_some_and(|(_, laid)| laid);
             let show = !signals_only && image && !raw;
+            let span = crate::render::trace::span("road scan");
             let pair = Self::surfaces(analysis, &self.timeline, f, pose.as_ref(), show, self.unseen);
+            drop(span);
             // Recorded scans take priority. A missing lane packet at a
             // junction must not erase the driven path or crossing traffic.
             let infer = pose.filter(|_| !signals_only && !raw && pair.is_none() && f.log.lanes.packets.index_at(f.time).is_some());
+            let span = crate::render::trace::span("road section");
             let renewed = infer.is_some() && self.world.section(f.log, f.time, &mut self.section);
             // Fast playback renews the section every frame: wait only once.
+            drop(span);
             self.waited = renewed && f.playing && !self.waited;
             let busy = analysis.encoded || self.waited;
             let section = infer.and(self.section.as_ref());
-            if analysis.encoded || renewed {
+            if analysis.encoded || analysis.refining || renewed {
                 r.turn.take();
             } else if f.playing && !f.live_edge {
                 if let Some(shown) = section {
@@ -848,6 +869,7 @@ impl SceneLayer for Road {
             changed |= p.wear.visible && p.wear.update(&kit, f.log, f.time, section, pose.as_ref());
             let drawn = laid.is_some_and(|pose| Self::lay(&self.laid, &kit, &mut p, f, &pose, self.rules, &mut changed));
             if !drawn {
+                let _span = crate::render::trace::span("road paint");
                 changed |= self.paint(r, &mut p, f, pose.as_ref(), pair);
             }
             let Some(analysis) = self.analysis.as_ref() else { return };
@@ -856,6 +878,7 @@ impl SceneLayer for Road {
             // outline, so the pixel buffer can be reused in place.
             r.pavement = None;
             if shares {
+                let _span = crate::render::trace::span("pavement");
                 let route = || pose.map(|p| super::aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
                 let paint = self.lanes.shown().zip(pose.as_ref())
                     .filter(|_| f.live_edge && !guessed && p.paint[0].visible && p.paint[0].fitted)
@@ -885,6 +908,7 @@ impl SceneLayer for Road {
                     let crossings = !drawn && has(Toggle::Crossings);
                     if let Some(request) = next_request(f.log, &self.timeline, &a.averages, f.time, a.live, crossings) {
                         r.turn.take();
+                        let _span = crate::render::trace::span("road ahead");
                         scan_worker::run(f.log, &self.timeline, &mut a.averages, &request, &mut a.scratch);
                     }
                 }
@@ -917,6 +941,7 @@ impl SceneLayer for Road {
             r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, course, placement });
         }
         let car = f.body_size.unwrap_or_default();
+        let _span = crate::render::trace::span("road upload");
         self.parking.borrow_mut().apply(r, f, self.shown || scenery, &p.paint[0]);
         let yielding = {
             let mut parking = self.parking.borrow_mut();
@@ -1102,7 +1127,7 @@ mod tests {
 
     #[test]
     fn a_scan_keeps_its_slot_when_a_new_one_changes_its_average() {
-        let key = |first, id| Key { time: 0., end: 0., first, last: first, id };
+        let key = |first, id| Key { time: f64::from(first), end: f64::from(first), first, last: first, id };
         let pair = |a, b| Brackets { a, b, mix: 0.5 };
         let held = |a: Key, b: Key| [Some(a.into()), Some(b.into()), None, None];
         // Scan 2 arrives: scan 1 was `b`, is now `a`, and has a new average.

@@ -315,7 +315,12 @@ impl Raster {
     }
 
     /// With what the car `known` of each cell.
-    pub fn finish(mut self, known: &[i8]) -> Mask {
+    pub fn finish(self, known: &[i8]) -> Mask {
+        self.cells(known).into()
+    }
+
+    /// The mask's cells, to send from another thread.
+    pub fn cells(mut self, known: &[i8]) -> Vec<[u8; 4]> {
         while self.sweep() {}
         let bare = |known: i8| [if known < 0 { 1 } else { 255 }, known.unsigned_abs(), 0, 0];
         if self.pieces.is_empty() { return known.iter().copied().map(bare).collect(); }

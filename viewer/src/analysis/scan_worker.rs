@@ -8,7 +8,7 @@ use crate::log::Log;
 /// left to the normal on-demand error handling.
 pub fn run(log: &Log, tl: &Timeline, caches: &mut ScanAverages, request: &Request, scratch: &mut Vec<u8>) {
     scratch.resize(COUNT, 0);
-    caches.prepare(request.channel, log, tl, &request.key, scratch);
+    caches.prepare(request.channel, log, tl, &request.key, scratch, 3);
 }
 
 #[cfg(test)]

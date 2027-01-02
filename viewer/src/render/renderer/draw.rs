@@ -218,7 +218,7 @@ impl Renderer {
             self.draw_meter(&mut encoder, &view, rate);
         }
         drop(encoding);
-        let _span = trace::span("submit");
+        let span = trace::span("submit");
         #[cfg(target_arch = "wasm32")]
         match &self.timer {
             Some(timer) => timer.submit(&self.gpu.queue, encoder),
@@ -226,7 +226,10 @@ impl Renderer {
         }
         #[cfg(feature = "native")]
         self.gpu.queue.submit([encoder.finish()]);
+        drop(span);
         if present {
+            // On EGL this waits for the display and for a GPU that is behind.
+            let _span = trace::span("present");
             self.gpu.present(frame);
         }
     }

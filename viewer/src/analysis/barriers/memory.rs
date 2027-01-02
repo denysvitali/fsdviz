@@ -34,12 +34,12 @@ const KEPT: i64 = 7;
 const STEP: f64 = 1.;
 const TURN: f64 = 0.1;
 /// Seconds over which new knowledge replaces old: one scan interval. It
-/// starts `LEAD` late, so that fitting the lines and laying them out for the
-/// GPU fall on different frames.
+/// starts `LEAD` late, so that learning from the scan, fitting the lines and
+/// laying them out for the GPU fall on different frames, some five at 60 Hz.
 pub const EASE: f64 = 0.2;
 /// Longest transition on a slow replay. Live keeps the scan interval.
 pub const REPLAY_EASE: f64 = 0.56;
-const LEAD: f64 = 0.03;
+const LEAD: f64 = 0.08;
 /// A recording's next scan is learned up to this much early, seconds, and
 /// lines of so many points at a time: one to two milliseconds on a desktop core.
 const SOON: f64 = 0.3;
@@ -206,15 +206,32 @@ impl Memory {
     /// Adds what has arrived by `time`, or starts over from the packets that
     /// still count. Stops short at a raster that has yet to load.
     pub fn follow(&mut self, log: &Log, time: f64) {
+        self.catch_up(log, time, usize::MAX);
+    }
+
+    /// The same at the live edge, a part per frame until the [`LEAD`] is up.
+    /// Whether this frame did any of it.
+    pub fn follow_live(&mut self, log: &Log, time: f64) -> bool {
+        self.catch_up(log, time, POINTS)
+    }
+
+    fn catch_up(&mut self, log: &Log, time: f64, points: usize) -> bool {
         let now = time - SCAN_CLOSE;
+        let scan = |m: &Self| m.fitting.as_ref().map(|f| f.2);
+        let before = scan(self);
         // What it learned early doesn't count yet.
         if self.until.is_some_and(|t| now < t) && self.more && self.count(time) < 2 { self.forget(); }
         if self.until.is_none_or(|t| now >= t) { self.advance(log, time, now); }
-        if self.fitting.as_ref().is_some_and(|f| f.2 <= now) { self.fit(log, usize::MAX); }
+        let learned = scan(self) != before;
+        let fits = scan(self).filter(|t| *t <= now);
+        if let Some(t) = fits {
+            if points == usize::MAX || t <= now - LEAD { self.fit(log, usize::MAX); } else if !learned { self.fit(log, points); }
+        }
         while self.count(time) > 2 {
             self.states.pop_front();
             self.more = true;
         }
+        learned || fits.is_some()
     }
 
     /// The scan of a recording to [`Self::prepare`] for, and when it came in.

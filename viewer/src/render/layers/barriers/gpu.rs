@@ -38,8 +38,7 @@ struct Side {
     mask: verge::Mask,
     /// The mask in the making.
     raster: Option<verge::Raster>,
-    #[cfg(target_arch = "wasm32")]
-    pending: Option<super::worker::Pending>,
+        pending: Option<super::worker::Pending>,
     banks: Rc<[verge::Bank]>,
     /// By which its kerbs move the mapped ones, and what that started from.
     carry: onward::Carry,
@@ -58,13 +57,22 @@ enum Before {
     Known(onward::Carry),
 }
 
+impl Before {
+    fn of(carried: Option<(onward::Carry, [f64; 2], bool)>, of: &Roadside, live: bool, bare: bool) -> Self {
+        let near = |[e, n]: [f64; 2]| (e - of.origin.east).hypot(n - of.origin.north) < 20.;
+        match carried.filter(|c| near(c.1) && c.2 == bare) {
+            _ if !live => Self::Laid,
+            Some((carry, ..)) => Self::Known(carry),
+            None => Self::Fresh,
+        }
+    }
+}
+
 impl Side {
-    /// Only an upcoming state has time for a round trip to a worker.
+    /// Only an upcoming state has time for a round trip to a worker or thread.
     fn begin(of: &Rc<Roadside>, map: Map, streets: Streets, ahead: bool, before: Before, bare: bool) -> Self {
         let mut side = Self {
-            of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(), carry: Default::default(), before, bare,
-            #[cfg(target_arch = "wasm32")]
-            pending: None,
+            of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(), carry: Default::default(), before, bare, pending: None,
         };
         if map.mapped.is_some() { side.ground(streets, ahead); }
         side
@@ -74,13 +82,18 @@ impl Side {
         if let Some(raster) = self.raster.take_if(|r| !r.sweep()) { self.mask = raster.finish(&self.of.outline.known); }
     }
 
+    /// Takes over a mask that was painted meanwhile.
+    #[cfg(feature = "native")]
+    fn poll(&mut self) {
+        if let Some(mask) = self.pending.as_ref().and_then(super::worker::Pending::poll) { (self.mask, self.pending) = (mask, None); }
+    }
+
     fn finish(&mut self) {
-        #[cfg(target_arch = "wasm32")]
         if let Some(job) = self.pending.take() { self.mask = job.finish(&self.of.outline.known); }
         while self.raster.is_some() { self.step(); }
     }
 
-    fn ground(&mut self, streets: Streets, _ahead: bool) {
+    fn ground(&mut self, streets: Streets, ahead: bool) {
         // Only a wall ends the ground and has a hedge behind it.
         let mut walls = self.lines.clone();
         for p in walls.iter_mut().flatten().flatten() {
@@ -101,8 +114,8 @@ impl Side {
             Before::Known(old) => old.towards(measured()),
         };
         let onward = onward::onward(&mut edges, known, beyond, self.carry, facing);
-        #[cfg(target_arch = "wasm32")]
-        if _ahead {
+        self.pending = None;
+        if ahead {
             if let Some(ready) = super::worker::submit(&edges, &onward, known) {
                 self.pending = Some(super::worker::Pending { edges, onward, ready });
                 return;
@@ -113,8 +126,9 @@ impl Side {
         self.raster = Some(raster);
     }
 
-    /// Follows the map as it loads. Mostly nothing changes.
-    fn retell(&mut self, map: Map, streets: Streets, redrawn: bool, bare: bool) {
+    /// Follows the map as it loads. Mostly nothing changes. `later`: the old
+    /// mask can stay until the new one is painted.
+    fn retell(&mut self, map: Map, streets: Streets, redrawn: bool, bare: bool, later: bool) {
         // Offsets from the map say nothing about those from the lanes.
         let other = std::mem::replace(&mut self.bare, bare) != bare;
         if other && self.before != Before::Laid { self.before = Before::Fresh; }
@@ -123,9 +137,11 @@ impl Side {
         if !redrawn && lines == self.lines && self.mask.is_empty() == map.mapped.is_none() { return; }
         self.lines = lines;
         if map.mapped.is_some() {
-            self.ground(streets, false);
-            self.finish();
+            let later = later && !self.mask.is_empty();
+            self.ground(streets, later);
+            if !later { self.finish(); }
         } else {
+            self.pending = None;
             self.mask = Rc::default();
             self.banks = Rc::default();
             self.carry = Default::default();
@@ -320,13 +336,10 @@ pub struct Barriers {
 }
 
 impl Barriers {
+    /// Only packets are numbered anew. The states go on in the next window
+    /// (`Memory::finish_window`), and with them what was drawn of them.
     pub fn reset_history(&mut self) {
         self.rails = None;
-        self.next = None;
-        self.sides = Default::default();
-        self.carried = None;
-        self.shown = None;
-        self.faces = Default::default();
     }
 
     pub fn update(&mut self, r: &mut Renderer, f: &Frame, section: Option<&Section>) {
@@ -373,7 +386,11 @@ impl Barriers {
             && (f.layers.photos() || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
             && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
         let mut memory = f.roadside.borrow_mut();
-        memory.follow(f.log, time);
+        let learning = {
+            let _span = crate::render::trace::span("roadside fit");
+            if live { memory.follow_live(f.log, time) } else { memory.follow(f.log, time); false }
+        };
+        if learning { r.turn.take(); }
         let passed = if live && f.seekable { memory.replay_ease(f.log, time) } else { time - known(f.time - EASE) };
         let (old, new, u) = match memory.at(time, passed) {
             // Not yet on its way in: there is time to lay it out next frame.
@@ -381,6 +398,7 @@ impl Barriers {
             [old, Some((new, u))] => (old, new, u),
             _ => { (self.shown, self.next) = (None, None); return false }
         };
+        let span = crate::render::trace::span("roadside map");
         let place = |origin: &PoseSample| packet_frame(&relative(Some(origin), Some(&pose)));
         let route = &f.log.route;
         let eased = if ground { r.scenery.geo(route, f.poses, Some(&pose), f.time) } else { None };
@@ -434,25 +452,24 @@ impl Barriers {
             for side in &mut self.sides {
                 if let Some(s) = side {
                     if Rc::ptr_eq(&s.of, &new) || old.as_ref().is_some_and(|(o, _)| Rc::ptr_eq(&s.of, o)) {
-                        s.retell(map, streets, k.streets != key.streets, key.bare);
+                        s.retell(map, streets, k.streets != key.streets, key.bare, cfg!(feature = "native") && live);
                     } else {
                         *side = None;
                     }
                 }
             }
         }
+        #[cfg(feature = "native")]
+        for side in self.sides.iter_mut().flatten() { side.poll(); }
         // A state keeps its slot, and with it its texture on the GPU.
         let slot = |sides: &[Option<Side>; 2], of: &Rc<Roadside>| sides.iter().position(|s| s.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of)));
         let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
+        drop(span);
+        let span = crate::render::trace::span("roadside ground");
         for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
             let i = slot(&self.sides, of).unwrap_or_else(|| {
-                let near = |[e, n]: [f64; 2]| (e - of.origin.east).hypot(n - of.origin.north) < 20.;
-                let before = match self.carried.filter(|c| near(c.1) && c.2 == key.bare) {
-                    _ if !live => Before::Laid,
-                    Some((carry, ..)) => Before::Known(carry),
-                    None => Before::Fresh,
-                };
-                let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets, false, before, key.bare));
+                let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of))
+                    .unwrap_or_else(|| Side::begin(of, map, streets, false, Before::of(self.carried, of, live, key.bare), key.bare));
                 side.finish();
                 self.carried = ground.then_some((side.carry, [of.origin.east, of.origin.north], side.bare));
                 self.sides[free] = Some(side);
@@ -464,6 +481,7 @@ impl Barriers {
                 r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(&of.origin), opacity, carry: side.carry });
             }
         }
+        drop(span);
         // A recording's next state gets ready before its time, a step a
         // frame. Where the map isn't at rest it tells more by then.
         if !live && f.playing {
@@ -477,6 +495,13 @@ impl Barriers {
             } else {
                 self.next = begun;
                 if let Some(scan) = memory.due(f.log, time).filter(|_| r.turn.may(Job::Roadside)) { memory.prepare(f.log, scan); }
+            }
+        }
+        let _span = crate::render::trace::span("roadside faces");
+        // The live one as soon as it is fitted, on a thread.
+        if cfg!(feature = "native") && live && !learning {
+            if let Some(of) = memory.next(time).filter(|of| !self.next.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of))) {
+                self.next = Some(Side::begin(of, map, streets, true, Before::of(self.carried, of, live, key.bare), key.bare));
             }
         }
         let mut tick = self.faces.step(pose, f.time, f.seekable);
@@ -653,7 +678,7 @@ mod tests {
             let map = Map { garage: false, built: &built, mapped: Some(&Mapped::default()) };
             let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
             match &mut side {
-                Some(side) => side.retell(map, streets, laid.moves != before, false),
+                Some(side) => side.retell(map, streets, laid.moves != before, false, false),
                 None => side.insert(Side::begin(&of, map, streets, false, Before::Laid, false)).finish(),
             }
         }

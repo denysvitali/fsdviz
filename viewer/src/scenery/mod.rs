@@ -211,6 +211,7 @@ impl Scenery {
     /// last call. True when a tile settled.
     pub fn pump(&mut self, now_ms: f64) -> bool {
         let Some(source) = self.source.as_mut() else { return false };
+        let _span = crate::render::trace::span("tiles");
         let settled = self.cache.pump(source.as_mut(), now_ms);
         self.google = source.google();
         settled
@@ -281,6 +282,7 @@ impl Scenery {
         let frame = match self.last {
             Some((k, frame)) if k == key => frame,
             _ => {
+                let _span = crate::render::trace::span("place");
                 if let Some(next) = self.reloaded.take() {
                     self.glide(self.drive.as_ref().zip(pose).and_then(|(d, p)| Some((d.at(route, p, time)?, next.at(route, p, time)?))));
                     self.drive = Some(next);

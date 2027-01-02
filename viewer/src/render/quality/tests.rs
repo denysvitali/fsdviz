@@ -659,3 +659,17 @@ fn both_ladders_reach_their_smallest_scale_together() {
     assert!(steps.clone().all(|(&live, scale)| (live <= 0.5) == (scale <= 0.5)));
     assert!(LiveBudget::REPLAY.windows(2).all(|w| w[1] < w[0]));
 }
+
+#[test]
+fn a_hot_computer_gets_no_trials_of_more_detail() {
+    let mut b = LiveBudget::driving(Quality::Full);
+    b.hold(1);
+    for _ in 0..40 { window(&mut b, 8.); }
+    assert_eq!(b.detail().lighting, LiveLighting::Compact);
+    // It still gives way to a heavy scene, then climbs back on its own.
+    for _ in 0..2 { window(&mut b, 24.); }
+    assert!(b.detail().lighting != LiveLighting::Compact);
+    b.hold(0);
+    for _ in 0..80 { window(&mut b, 8.); }
+    assert_eq!(b.detail().lighting, LiveLighting::Full);
+}

@@ -186,7 +186,7 @@ fn a_noisy_hairpin_holds_still_and_true() {
     while t < log.duration {
         memory.follow(&log, t);
         t += 0.02;
-        if memory.states.is_empty() { continue; }
+        if memory.at(t, EASE)[1].is_none() { continue; }
         let (shift, side) = known(&memory, t);
         if last.as_ref().is_some_and(|l| Rc::ptr_eq(&l.1, &side)) { continue; }
         let car = pose_at(&log.poses, t).map(|p| Vec2::new(p.east as f32, -p.north as f32)).unwrap();
@@ -801,13 +801,34 @@ fn a_break_in_the_poses_forgets_and_a_stop_does_not() {
     let (last, end) = (*log.poses.last().unwrap(), log.duration);
     for i in 1..=600 { log.poses.push(LocalPose { time: end + i as f64 * 0.1, ..last }); }
     let mut memory = Memory::default();
-    memory.follow(&log, end + 0.1);
-    let before = known(&memory, end + 0.1).1;
+    memory.follow(&log, end + 0.2);
+    let before = known(&memory, end + 0.2).1;
     memory.follow(&log, end + 60.);
     assert!(Rc::ptr_eq(&before, &known(&memory, end + 60.).1));
     log.poses.push(LocalPose { time: end + 60.1, gap: true, ..last });
     memory.follow(&log, end + 60.1);
     assert!(memory.at(end + 60.1, EASE)[1].is_none());
+}
+
+#[test]
+fn a_part_per_live_frame_shows_the_same_states_at_the_same_time() {
+    let log = Hairpin { seed: 7 }.drive();
+    for hz in [60., 24., 7.] {
+        let [mut whole, mut parts] = [(); 2].map(|_| Memory::default());
+        let (mut most, mut frames) = (0, 0);
+        while f64::from(frames) / hz < log.duration {
+            let t = f64::from(frames) / hz;
+            whole.follow(&log, t);
+            let before = parts.states.len();
+            parts.follow_live(&log, t);
+            most = most.max(parts.states.len().saturating_sub(before));
+            for (a, b) in whole.at(t, EASE).into_iter().zip(parts.at(t, EASE)) {
+                assert!(a.map(|(s, u)| (s.received, s.outline.lines.clone(), u)) == b.map(|(s, u)| (s.received, s.outline.lines.clone(), u)), "{hz} Hz at {t}");
+            }
+            frames += 1;
+        }
+        assert!(hz < 60. || most == 1);
+    }
 }
 
 /// `FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_RANGE=60..90`: how far the outline

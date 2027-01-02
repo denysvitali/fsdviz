@@ -9,7 +9,7 @@ use super::layers::{DisplayMode, Layer, Layers};
 use super::scene::{Frame, Scene};
 use crate::analysis::ride::driving;
 use crate::log::model::Log;
-use crate::render::{camera::View, quality::{LiveBudget, LiveLighting}, touch::Settle, x11};
+use crate::render::{camera::View, quality::{LiveBudget, LiveLighting}, touch::Settle, trace, x11};
 use crate::scenery::{wire, Google};
 use input::{batches, QUEUE};
 use std::{
@@ -20,6 +20,7 @@ use std::{
 
 mod benchmark;
 mod health;
+mod heat;
 mod input;
 pub(super) mod recording;
 pub use benchmark::benchmark;
@@ -153,6 +154,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
     let mut preflight_since = None;
     let mut startup = true;
     let mut health = health::Health::new();
+    let mut heat = heat::Heat::watch();
     loop {
         let wait = if clock.pending() { Duration::from_secs_f64(clock.wait_ms(now_ms()) / 1000.) } else { Duration::from_secs(1) };
         // Consume input even when the GPU takes longer than a display
@@ -185,7 +187,9 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             scene.live_camera(parked, batch.drag, batch.zoom, batch.reset || (batch.preflight && !preflight));
             bytes += batch.records.len();
             let decoding = Instant::now();
+            let span = trace::span("decode");
             let pushed = live.push(&batch.records)?;
+            drop(span);
             decode += decoding.elapsed();
             if pushed {
                 if preflight != batch.preflight {
@@ -203,7 +207,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             scene.reset_history();
         }
         health.tick(bytes, decode.as_secs_f64() * 1000., rolled);
-        if let Some(record) = health.take(&scene, &live) {
+        if let Some(record) = health.take(&scene, &live, heat.celsius()) {
             out.write_all(&record).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         }
         // Whole 11-byte requests from the previous draw.
@@ -232,6 +236,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
         }
         startup = false;
         let still = scene.rests(ms);
+        if !clock.parked { clock.budget.hold(heat.steps(ms)); }
         let detail = clock.detail(still);
         scene.set_live_detail(detail);
         scene.set_collapse(collapse.step(collapsed, ms));
@@ -242,7 +247,8 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             // deliberate frame pacing, and time blocked on the controller.
             let (w, h) = scene.draw_size();
             let draw_ms = now_ms() - ms;
-            if !preflight { health.submitted(&scene); }
+            if !preflight { health.submitted(&scene, draw_ms, detail); }
+            trace::end_frame();
             let mut reply = [0; 16];
             reply[0] = LiveBudget::TARGET_HZ;
             reply[1..3].copy_from_slice(&(w as u16).to_le_bytes());

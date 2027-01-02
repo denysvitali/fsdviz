@@ -1,12 +1,20 @@
-//! Only the next recorded roadside can go to a spare decoder. The result
-//! belongs to that exact state, so a seek or map change discards it too.
-use super::verge::{Mask, Raster, SIZE};
+//! Paints a roadside off the drawing thread: in the browser only the next
+//! recorded one, on a spare decoder, natively on a thread of its own. The
+//! result belongs to that exact state, so a seek or map change discards it too.
+#[cfg(any(test, target_arch = "wasm32"))]
+use super::verge::SIZE;
+use super::verge::{Mask, Raster};
 use crate::analysis::barriers::outline::Lip;
-use std::cell::Cell;
-use std::rc::Rc;
+#[cfg(target_arch = "wasm32")]
+use std::{cell::Cell, rc::Rc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{mpsc, OnceLock};
 
 type Lines = Vec<Vec<Lip>>;
+#[cfg(target_arch = "wasm32")]
 type Reply = Rc<Cell<Option<Mask>>>;
+#[cfg(not(target_arch = "wasm32"))]
+type Reply = mpsc::Receiver<Vec<[u8; 4]>>;
 
 pub(super) struct Pending {
     pub edges: Lines,
@@ -15,12 +23,24 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    /// Playback never waits for a slow or failed worker.
+    /// The mask once it is painted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll(&self) -> Option<Mask> {
+        self.ready.try_recv().ok().map(Into::into)
+    }
+
+    /// In the browser playback never waits for a slow or failed worker. The
+    /// native thread has a head start on painting it here.
     pub fn finish(self, known: &[i8]) -> Mask {
-        self.ready.take().unwrap_or_else(|| Raster::new(&self.edges, &self.onward).finish(known))
+        #[cfg(target_arch = "wasm32")]
+        let ready = self.ready.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        let ready = self.ready.recv().ok().map(Mask::from);
+        ready.unwrap_or_else(|| Raster::new(&self.edges, &self.onward).finish(known))
     }
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 fn encode(edges: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Option<Vec<u8>> {
     if known.len() != SIZE * SIZE { return None; }
     let mut bytes = bincode::serde::encode_to_vec((edges, onward), bincode::config::standard()).ok()?;
@@ -28,6 +48,7 @@ fn encode(edges: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Option<Vec<u
     Some(bytes)
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
 fn paint(bytes: &[u8]) -> Option<Mask> {
     let (lines, cells) = bytes.split_at(bytes.len().checked_sub(SIZE * SIZE)?);
     let config = bincode::config::standard().with_limit::<{ 4 << 20 }>();
@@ -64,6 +85,24 @@ pub(super) fn submit(edges: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> O
     Some(reply)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn submit(edges: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Option<Reply> {
+    type Job = (Lines, Lines, Vec<i8>, mpsc::SyncSender<Vec<[u8; 4]>>);
+    static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (jobs, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new().name("roadside".into()).spawn(move || {
+            for (edges, onward, known, reply) in rx {
+                // Nobody waits for one that was discarded.
+                let _ = reply.send(Raster::new(&edges, &onward).cells(&known));
+            }
+        }).ok().map(|_| jobs)
+    });
+    let (reply, ready) = mpsc::sync_channel(1);
+    jobs.as_ref()?.send((edges.to_vec(), onward.to_vec(), known.to_vec(), reply)).ok()?;
+    Some(ready)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,10 +119,12 @@ mod tests {
         let reference = Raster::new(&edges, &onward).finish(&known);
         let answer = paint(&request).unwrap();
         assert!(answer == reference);
-        let job = |answer| Pending { edges: edges.clone(), onward: onward.clone(), ready: Rc::new(Cell::new(answer)) };
-        let done = job(Some(answer.clone())).finish(&known);
-        assert!(Rc::ptr_eq(&done, &answer));
-        assert!(job(None).finish(&known) == reference);
+        let job = |ready| Pending { edges: edges.clone(), onward: onward.clone(), ready };
+        assert!(job(submit(&edges, &onward, &known).unwrap()).finish(&known) == reference);
+        // The thread died.
+        let (reply, dead) = mpsc::channel();
+        drop(reply);
+        assert!(job(dead).finish(&known) == reference);
         assert!(encode(&edges, &onward, &known[1..]).is_none());
         assert!(paint(&request[..request.len() - 1]).is_none());
         assert!(paint(&[]).is_none());

@@ -52,7 +52,19 @@ On the 3D map the pane [draws it](map.md), channel
 set the URL to the full `rolling.fsdmap` address and allow HTTPS to GitHub and
 its release asset CDN. The pane uses [lighter map settings](map.md) when frames run long.
 
-The optional five-second counters include `map_frames` (visible submissions in
+### Heat
+
+At about 92 °C the car's chip cuts its clocks and frames drop from 55 to 30 a second until it has cooled. From 88 °C in Drive [`heat.rs`](../viewer/src/ui/native/heat.rs) gives up full shadows, and after another 30 s the rest of them. Each step comes back after a minute under 80 °C. The resolution stays.
+
+### Counters
+
+Every five seconds `fsd-apviz` sends a record of counters ([`health.rs`](../viewer/src/ui/native/health.rs)). To find what makes a frame late:
+
+- `drawn`, `late` (over 16.7 ms), `draw_mean`, and `slow_ms` with `slow_stage`, the stage that took most of the slowest frame.
+- `stages`: the mean and the longest frame in ms of the eight [stages](performance.md#trace-a-frame) with the longest. `present` waits for the GPU and the display.
+- `lighting` (3 full, 2 compact, 1 none, 0 fast), `scale` and `celsius`, the hottest sensor.
+
+They also include `map_frames` (visible submissions in
 Map or Hybrid outside the studio) and `map_shown` (those using many-town).
 Both are cumulative. `map_state` describes the last such frame, including after
 returning to Park. The store reports bytes received (`map_bytes`), failed

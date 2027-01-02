@@ -8,7 +8,7 @@ pub mod onward;
 mod transitions;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 pub(crate) mod verge;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 mod worker;
 
 use crate::analysis::barriers::{BoxPart, EdgePoint};

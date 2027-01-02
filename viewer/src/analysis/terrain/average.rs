@@ -272,11 +272,11 @@ impl ScanAverages {
 
     /// Spend only part of a frame on speculative work. Keep the sums in
     /// the same bounded cache used by ordinary reads, including after seeks.
-    pub(in crate::analysis) fn prepare(&mut self, channel: ScanChannel, log: &Log, tl: &Timeline, key: &Key, out: &mut [u8]) {
+    pub fn prepare(&mut self, channel: ScanChannel, log: &Log, tl: &Timeline, key: &Key, out: &mut [u8], scans: usize) {
         if self.direct || self.has(channel, key) { return; }
         let window = tl.scan_window(key);
         // Crossing masks already have a cheap whole-window emptiness test.
-        let limit = if channel == ScanChannel::Feature { window.len() } else { 3 };
+        let limit = if channel == ScanChannel::Feature { window.len() } else { scans };
         if let Ok(true) = self.filter(tl).advance(log, &window, channel, out, limit) {
             self.recent[channel as usize].store(key.id, out);
         }
