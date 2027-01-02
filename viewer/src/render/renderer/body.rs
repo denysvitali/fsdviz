@@ -31,8 +31,8 @@ impl Lamps {
     // buffer still holds the reported lamps for the capture pass.
     fn split(key: &mut Instance) -> Self {
         let [left, right, running, rear] = key.lamps;
-        // Reverse stays in the key: it changes rarely, so recapture.
-        key.lamps = [0, 0, running, rear & Instance::REVERSE];
+        // Non-brake circuits stay in the key: they change rarely, so recapture.
+        key.lamps = [0, 0, running, rear & !Instance::BRAKE];
         Self {
             turns: u32::from(left != 0) | (u32::from(right != 0) << 1),
             brake: usize::from(rear & Instance::BRAKE != 0),
@@ -179,12 +179,18 @@ impl Renderer {
 fn cached_body_keeps_running_lights_and_selects_all_brake_and_turn_phases() {
     for running in [true, false] {
         for turns in 0..4 {
-            for (brake, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (brake, reverse, lights) in [
+                (false, false, 0), (true, false, crate::ui::lights::DEFAULT),
+                (false, true, crate::ui::lights::FRONT_FOG | crate::ui::lights::REAR_FOG),
+                (true, true, crate::ui::lights::MASK),
+            ] {
                 let base = Instance::new(Mat4::IDENTITY);
-                let mut key = base.with_lamps([turns & 1 != 0, turns & 2 != 0], running, brake).with_reverse(reverse);
+                let mut key = base.with_lamps([turns & 1 != 0, turns & 2 != 0], running, brake)
+                    .with_lights(lights)
+                    .with_reverse(reverse);
                 let lamps = Lamps::split(&mut key);
                 assert_eq!((lamps.turns, lamps.brake), (turns, usize::from(brake)));
-                assert_eq!(key, base.with_lamps([false; 2], running, false).with_reverse(reverse));
+                assert_eq!(key, base.with_lamps([false; 2], running, false).with_lights(lights).with_reverse(reverse));
             }
         }
     }

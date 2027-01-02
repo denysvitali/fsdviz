@@ -125,10 +125,22 @@ impl Ego {
         let motion = log.motion.sample(f.time);
         let placement = Mat4::from_translation(Vec3::Z * body_z);
         let base = placement * Mat4::from_translation(Vec3::Y * 0.012);
+        let lit = indicators::sides(f.ego_lamps);
+        let lights = crate::ui::lights::effective(
+            f.lights_override,
+            log.lights.sample(f.time).copied(),
+            f.layers.has(Toggle::VehicleLights),
+        );
+        let braking = log.brakes.sample(f.time) == Some(&true);
+        let reversing = log.gear_at(f.time) == REVERSE;
+        let ego_lamps = Instance::new(Mat4::IDENTITY)
+            .with_lamps(lit, false, braking)
+            .with_lights(lights)
+            .with_reverse(reversing)
+            .lamps;
+        placed.lamps = ego_lamps;
         if visible {
             placed.size = Some(r.model(id).max - r.model(id).min);
-            let lit = indicators::sides(f.ego_lamps);
-            let lights = f.layers.has(Toggle::VehicleLights);
             let meters = travel.meters(rig, log, f.time, m.pose.as_ref());
             let steering = motion.map_or(0.0, |m| m.steering);
             let mut joints = rig.transforms(meters, steering);
@@ -148,10 +160,11 @@ impl Ego {
                 None => patches.into_iter().flatten().map(|p| Instance::new(placement * p)).collect(),
             };
             traffic_mesh::set_instances(r, contacts, &patches);
-            let braking = log.brakes.sample(f.time) == Some(&true);
-            let reversing = log.gear_at(f.time) == REVERSE;
-            let body = joints.map(|m| Instance::new(base * m).of_joints(JOINTS).with_lamps(lit, lights, braking).with_reverse(reversing));
-            placed.lamps = body[0].lamps;
+            let body = joints.map(|m| {
+                let mut i = Instance::new(base * m).of_joints(JOINTS);
+                i.lamps = ego_lamps;
+                i
+            });
             traffic_mesh::set_instances(r, id, &body);
         }
         placed

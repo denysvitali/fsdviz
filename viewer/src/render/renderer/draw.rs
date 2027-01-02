@@ -314,6 +314,7 @@ impl Renderer {
             if let Some(car) = self.models[body].instances().first() {
                 uniform.clouds[1] = f32::from(car.lamps[2]) / 255.;
                 uniform.clouds[2] = f32::from(u8::from(car.lamps[3] & Instance::BRAKE != 0));
+                uniform.clouds[3] = f32::from(car.lamps[3]);
             }
             uniform.to_sun[3] = 1.; // roll off softbox highlights on Fast too
             uniform.zenith[3] = 2.; // studio backdrop

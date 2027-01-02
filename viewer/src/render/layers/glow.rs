@@ -180,14 +180,54 @@ mod gpu {
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
             if !crate::render::quality::BROWSER_DETAIL { return; }
             let dark = if f.layers.has(Toggle::SignalsOnly) { 0. } else { r.after_dark() };
-            // The tail lamps the chase camera looks at.
+            // The recording car's active lenses after dark (seen from behind or ahead).
             let [_, _, running, rear] = f.body_lamps;
-            if let Some(size) = f.body_size.filter(|_| running != 0 && dark > 0.) {
-                let brake = if rear & crate::render::uniforms::Instance::BRAKE != 0 { 2.2 } else { 0.9 };
-                r.emitters.extend([-0.63, 0.63].map(|x| Emitter {
-                    position: Vec3::new(x, 0.93, f.body_z + size.z * 0.5 - 0.16),
-                    facing: Vec3::Z, color: TAIL * brake, size: 0.30, kind: Kind::Own,
-                }));
+            if let Some(size) = f.body_size.filter(|_| dark > 0.) {
+                use crate::render::uniforms::Instance;
+                use crate::ui::lights;
+                let explicit = (rear & lights::MASK) != 0 || running == 0;
+                let tail = if explicit { rear & lights::TAIL != 0 } else { running != 0 };
+                let low = if explicit { rear & lights::LOW_BEAM != 0 } else { running != 0 };
+                let high = rear & lights::HIGH_BEAM != 0;
+                let front_fog = rear & lights::FRONT_FOG != 0;
+                let rear_fog = rear & lights::REAR_FOG != 0;
+                let reversing = rear & Instance::REVERSE != 0;
+                let braking = rear & Instance::BRAKE != 0;
+                let back_z = f.body_z + size.z * 0.5 - 0.16;
+                let front_z = f.body_z - size.z * 0.5 + 0.16;
+                if tail || braking {
+                    let brake = if braking { 2.2 } else { 0.9 };
+                    r.emitters.extend([-0.63, 0.63].map(|x| Emitter {
+                        position: Vec3::new(x, 0.93, back_z),
+                        facing: Vec3::Z, color: TAIL * brake, size: 0.30, kind: Kind::Own,
+                    }));
+                }
+                if rear_fog {
+                    r.emitters.extend([-0.46, 0.46].map(|x| Emitter {
+                        position: Vec3::new(x, 0.50, back_z + 0.04),
+                        facing: Vec3::Z, color: TAIL * 3.0, size: 0.40, kind: Kind::Own,
+                    }));
+                }
+                if reversing {
+                    r.emitters.extend([-0.55, 0.55].map(|x| Emitter {
+                        position: Vec3::new(x, 0.50, back_z + 0.04),
+                        facing: Vec3::Z, color: HEAD * 1.1, size: 0.28, kind: Kind::Own,
+                    }));
+                }
+                if low || high {
+                    let strength = if high { 2.4 } else { 1.15 };
+                    let radius = if high { 0.64 } else { 0.46 };
+                    r.emitters.extend([-0.65, 0.65].map(|x| Emitter {
+                        position: Vec3::new(x, 0.68, front_z),
+                        facing: Vec3::NEG_Z, color: HEAD * strength, size: radius, kind: Kind::Own,
+                    }));
+                }
+                if front_fog {
+                    r.emitters.extend([-0.64, 0.64].map(|x| Emitter {
+                        position: Vec3::new(x, 0.40, front_z),
+                        facing: Vec3::NEG_Z, color: Vec3::new(1.0, 0.95, 0.85) * 1.25, size: 0.38, kind: Kind::Own,
+                    }));
+                }
             }
             if let Some(world) = r.world.as_ref().filter(|_| dark > 0. && r.mapped()) {
                 // An LED head shines down and to the street, a lantern all around.

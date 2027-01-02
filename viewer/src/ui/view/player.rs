@@ -104,6 +104,7 @@ pub fn Player(
         cursor: RwSignal::new(None),
         map_large: RwSignal::new(false),
         openings_override: RwSignal::new(None),
+        lights_override: RwSignal::new(None),
     };
     let model = RwSignal::new(if assets::firmware() { Asset::Model3 } else { Asset::Generic });
     // The visitor's own model comes back on the next visit.
@@ -381,6 +382,7 @@ pub fn Player(
             time: next,
             records: file_updates.revision(t, d.records(), ahead),
             ego_lamps: crate::render::layers::indicators::active_lamps(d.turn_signal(next), playing),
+            lights_override: s.lights_override.get_untracked(),
             layers,
             selection: selection.filter(|_| !s.clean.get_untracked()),
             follow: selection.filter(|_| s.lock.get_untracked()),

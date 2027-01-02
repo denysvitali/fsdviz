@@ -154,6 +154,8 @@ pub struct Log {
     pub brakes: Stream<bool>,
     /// Source `;state=` tag: `Scene.state` openings bits (park bit 7 clear).
     pub openings: Held<u16>,
+    /// Source `;lights=` tag: exterior lights bitmask (ui/lights.rs, bits 0–5).
+    pub lights: Held<u8>,
     pub charger: Held<Charger>,
     /// Type 1 field 11 poses chained across frame resets.
     pub poses: Vec<LocalPose>,
@@ -336,7 +338,7 @@ impl Log {
             ("furniture", self.furniture.heap()),
             ("notices", self.notices.heap() + self.notices.iter().map(|(_, s)| s.capacity()).sum::<usize>()),
             ("motion", self.motion.heap()),
-            ("brakes", self.brakes.heap() + self.openings.heap() + self.charger.heap()),
+            ("brakes", self.brakes.heap() + self.openings.heap() + self.lights.heap() + self.charger.heap()),
             ("poses", cap(&self.poses)),
             ("autopilot", self.engaged.heap() + self.interventions.heap() + self.available.heap() + self.gears.heap()),
             ("tracks", self.tracks.heap()),
@@ -369,6 +371,7 @@ impl Log {
         self.motion.shrink();
         self.brakes.shrink();
         self.openings.shrink();
+        self.lights.shrink();
         self.charger.shrink();
         self.poses.shrink_to_fit();
         self.engaged.shrink();

@@ -43,6 +43,7 @@ fn a_resting_replay_checks_for_assets_and_wakes_on_input() {
         Frame { selection: Some(4), ..frame },
         Frame { follow: Some(4), ..frame },
         Frame { cursor: Some(1), ..frame },
+        Frame { lights_override: Some(crate::ui::lights::FRONT_FOG), ..frame },
         Frame { layers: frame.layers.next_light(), ..frame },
     ] {
         rest.wait(0., frame, 0, nudge);

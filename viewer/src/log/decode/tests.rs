@@ -850,26 +850,63 @@ fn brake_taps_survive_seeks_and_live_rollover_but_expire() {
 
 #[test]
 fn source_tags_parse_in_any_order_and_ignore_garbage() {
-    let t = |brake, state| Tags { brake, state, ..Tags::default() };
+    let t = |brake, state, lights| Tags { brake, state, lights, ..Tags::default() };
     for (source, want) in [
-        ("sender", t(None, None)),
-        ("1.2.3.4:5", t(None, None)),
-        ("sender;brake=1", t(Some(true), None)),
-        ("sender;state=513", t(None, Some(513))),
-        ("sender;brake=0;state=65535", t(Some(false), Some(65535))),
-        ("sender;state=3;brake=1", t(Some(true), Some(3))),
-        ("sender;future=x;brake=1;state=4;more", t(Some(true), Some(4))),
-        ("sender;brake=2;state=65536", t(None, None)),
-        ("sender;brake=;state=", t(None, None)),
-        ("sender;state=+4;brake=true", t(None, None)),
-        ("sender;state=-1;state=x1", t(None, None)),
-        ("sender;brakes=1;statex=1", t(None, None)),
+        ("sender", t(None, None, None)),
+        ("1.2.3.4:5", t(None, None, None)),
+        ("sender;brake=1", t(Some(true), None, None)),
+        ("sender;state=513", t(None, Some(513), None)),
+        ("sender;lights=0", t(None, None, Some(0))),
+        ("sender;lights=55", t(None, None, Some(55))),
+        ("sender;brake=0;state=65535;lights=255", t(Some(false), Some(65535), Some(255))),
+        ("sender;lights=48;state=3;brake=1", t(Some(true), Some(3), Some(48))),
+        ("sender;future=x;brake=1;state=4;lights=16;more", t(Some(true), Some(4), Some(16))),
+        ("sender;brake=2;state=65536;lights=256", t(None, None, None)),
+        ("sender;brake=;state=;lights=", t(None, None, None)),
+        ("sender;state=+4;brake=true;lights=+1", t(None, None, None)),
+        ("sender;state=-1;state=x1;lights=-1;lights=x1", t(None, None, None)),
+        ("sender;brakes=1;statex=1;light=1", t(None, None, None)),
     ] {
         assert_eq!(Tags::parse(source), want, "{source}");
     }
     let omit = |source| Tags::parse(source).omit;
     assert_eq!((omit("sender;brake=1;omit=24"), omit("sender;omit=-1"), omit("sender;omit=")), (24, 0, 0));
     assert_eq!(omit("sender;omit=99999999999999999999"), 0);
+}
+
+#[test]
+fn lights_hold_between_refreshes_expire_when_stale_and_survive_live_rollover() {
+    let packet = vehicle(1, 0);
+    let mut builder = LogBuilder::new();
+    for (ms, source) in [
+        (0, "sender"),
+        (20, "sender;lights=0"),
+        (500, "sender;lights=255"),
+        (1500, "sender;lights=48"),
+        (1600, "sender;lights=bad"),
+        (5000, "sender"),
+    ] {
+        builder.live_record(frame::Record {
+            offset: 0,
+            time_ns: ms * 1_000_000,
+            source: source.as_bytes(),
+            payload: &packet,
+        }).unwrap();
+    }
+    let log = builder.log();
+    assert_eq!(log.lights.len(), 3);
+    assert_eq!(log.lights.sample(0.), None);
+    assert_eq!(log.lights.sample(0.1), Some(&0), "explicit off stays distinct from missing");
+    // Bits 6-7 are masked off on ingest.
+    assert_eq!(log.lights.sample(0.8), Some(&crate::ui::lights::MASK));
+    assert_eq!(log.lights.sample(3.5), Some(&48), "held between refreshes");
+    assert_eq!(log.lights.sample(4.1), None, "expired when recorder stops reporting");
+    let mut next = LogBuilder::new();
+    next.continue_live(&builder);
+    assert_eq!(next.log().lights.sample(3.5), Some(&48));
+    assert_eq!(next.log().lights.sample(4.1), None);
+    let old = read(&file(&[(0., vehicle(1, 0)), (1., vehicle(1, 0))]));
+    assert!(old.lights.is_empty());
 }
 
 #[test]

@@ -203,11 +203,29 @@ fn studio_floor(ndc: vec2f, dir: vec3f) -> vec4f {
     let fill = mix(vec3f(0.093, 0.124, 0.165), vec3f(0.014, 0.025, 0.049), night);
     let floor_rgb = (fill + frame.sun.rgb * 0.078 * sunlit * (1. - 0.75 * night))
         * (0.60 + 0.67 * exp(-dot(pool, pool))) * (1. - 0.43 * studio_blocked(dir));
+    let bits = u32(round(frame.clouds.w));
+    let explicit = (bits & 0x3fu) != 0u || frame.clouds.y == 0.;
+    let drl = select(frame.clouds.y, select(0., 1., (bits & 0x01u) != 0u), explicit);
+    let tail = select(frame.clouds.y, select(0., 1., (bits & 0x02u) != 0u), explicit);
+    let low = select(frame.clouds.y, select(0., 1., (bits & 0x04u) != 0u), explicit);
+    let high = select(0., 1., (bits & 0x08u) != 0u);
+    let ffog = select(0., 1., (bits & 0x10u) != 0u);
+    let rfog = select(0., 1., (bits & 0x20u) != 0u);
+    let rev = select(0., 1., (bits & 0x40u) != 0u);
     let q = vec2f(abs(p.x) - 0.72, p.y);
     let front = vec2f(q.x * 1.1, (q.y + 3.6) * 0.65);
+    let high_cone = vec2f(q.x * 0.75, (q.y + 5.0) * 0.36);
+    let fog_cone = vec2f((abs(p.x) - 1.15) * 0.55, (q.y + 2.9) * 0.85);
+    let near_front = vec2f(q.x * 1.6, (q.y + 2.55) * 1.5);
     let rear = vec2f(q.x * 1.6, (q.y - 2.65) * 1.35);
-    let cool = vec3f(0.088, 0.128, 0.18) * frame.clouds.y * exp(-dot(front, front));
-    let red = vec3f(1., 0.035, 0.013) * (0.018 * frame.clouds.y + 0.14 * frame.clouds.z) * exp(-dot(rear, rear));
+    let rear_far = vec2f(q.x * 1.1, (q.y - 3.25) * 0.85);
+    let cool = vec3f(0.088, 0.128, 0.18) * low * exp(-dot(front, front))
+        + vec3f(0.155, 0.215, 0.28) * high * exp(-dot(high_cone, high_cone))
+        + vec3f(0.095, 0.105, 0.100) * ffog * exp(-dot(fog_cone, fog_cone))
+        + vec3f(0.024, 0.036, 0.052) * max(drl, tail * 0.6) * (1. - max(low, high)) * exp(-dot(near_front, near_front));
+    let red = vec3f(1., 0.035, 0.013) * (0.018 * tail + 0.14 * frame.clouds.z) * exp(-dot(rear, rear))
+        + vec3f(1.25, 0.024, 0.008) * (0.16 * rfog) * exp(-dot(rear_far, rear_far))
+        + vec3f(0.18, 0.19, 0.20) * rev * exp(-dot(rear_far, rear_far));
     let floor_weight = (1. - smoothstep(13., 24., length(p))) * smoothstep(0., 0.04, -dir.y);
     let falloff = 1. - 0.55 * smoothstep(0.32, 1.38, length(ndc * vec2f(0.76, 1.)));
     let ground = (floor_rgb + cool + red) * contact;
@@ -366,22 +384,61 @@ fn amber_guide(d: f32, pixel: f32, glass: bool) -> vec4f {
 
 // Projector centres in model space, separate from the switchback guide.
 // The refreshed Y has its low beams in a second lens below the light bar.
-fn headlight(p: vec2f, pixel: f32, glass: bool) -> vec4f {
+fn headlight(p: vec2f, pixel: f32, glass: bool, low_beam: bool, high_beam: bool) -> vec4f {
     let lamp = material.lamp;
     let inner = lamp.projectors.xy;
     let outer = lamp.projectors.zw;
     let shape = vec2f(0.73, 1.);
-    let d = min(length((p - inner) * shape), length((p - outer) * shape));
-    let hot = 1. - smoothstep(0.004, 0.016 + pixel, d);
-    let glow = exp(-d * 48.);
-    let intensity = hot * 4.5 + glow * 1.36;
-    let light = vec3f(0.74, 0.87, 1.) * intensity;
+    let d_in = length((p - inner) * shape);
+    let d_out = length((p - outer) * shape);
+    let d = min(d_in, d_out);
+    var light = vec3f(0.);
+    var alpha = 0.;
+    var scatter = 0.;
+    if (low_beam) {
+        let hot = 1. - smoothstep(0.004, 0.016 + pixel, d);
+        let glow = exp(-d * 48.);
+        light += vec3f(0.74, 0.87, 1.) * (hot * 4.5 + glow * 1.36);
+        alpha += hot * 0.85 + glow * 0.13;
+        scatter += glow;
+    }
+    if (high_beam) {
+        // High beams blaze brightest in the inner optic and spill across the lens.
+        let hi_hot = 1. - smoothstep(0.005, 0.024 + pixel, d_in);
+        let hi_out = 1. - smoothstep(0.004, 0.018 + pixel, d_out);
+        let hi_glow = exp(-d_in * 30.) + 0.45 * exp(-d_out * 38.);
+        light += vec3f(0.84, 0.93, 1.) * (hi_hot * 6.2 + hi_out * 2.4 + hi_glow * 2.0);
+        alpha += hi_hot * 0.92 + hi_out * 0.55 + hi_glow * 0.18;
+        scatter += hi_glow * 1.4;
+    }
     // The classic lamps have a reflector under the cover. Give the
     // glass only a faint scatter, leaving reflections over the emitters.
     if (glass && lamp.design != 3u) {
-        return vec4f(vec3f(0.16, 0.22, 0.29) * glow, 0.19 * glow);
+        return vec4f(vec3f(0.16, 0.22, 0.29) * scatter, min(0.55, 0.19 * scatter));
     }
-    return vec4f(light, hot * 0.85 + glow * 0.13);
+    return vec4f(light, min(1., alpha));
+}
+
+// Lower-bumper front fog bars on pre-refresh Model 3 and Model Y.
+fn front_fog_light(p: vec3f, pixel: f32, glass: bool) -> vec4f {
+    let lamp = material.lamp;
+    let x = abs(p.x);
+    if (lamp.design >= 2u || p.z > -1.8 || x < 0.42) {
+        return vec4f(0.);
+    }
+    let y0 = select(0.385, 0.475, lamp.design == 1u);
+    let max_y = select(0.52, 0.58, lamp.design == 1u);
+    if (p.y < 0.20 || p.y > max_y) {
+        return vec4f(0.);
+    }
+    let ends = select(vec2f(0.54, 0.74), vec2f(0.57, 0.77), lamp.design == 1u);
+    let d = guide_distance(x, (p.y - y0) * 1.25, ends);
+    let hot = 1. - smoothstep(0.006, 0.020 + pixel, d);
+    let glow = exp(-d * 38.);
+    if (glass) {
+        return vec4f(vec3f(0.24, 0.23, 0.20) * glow, min(0.45, 0.24 * glow));
+    }
+    return vec4f(vec3f(1.0, 0.96, 0.88) * (hot * 4.2 + glow * 1.45), min(1., hot * 0.88 + glow * 0.16));
 }
 
 // Signed distance to the upper and lower returns around the outside
@@ -430,15 +487,18 @@ fn tail_light(p: vec3f, lens: vec3f, pixel: f32) -> vec4f {
 
 // Reverse lamps. 3/Y: the clear cells of the boot-lid lens, inboard of
 // the seam. Highland/Juniper: the fog/reverse unit in each bumper strip.
-fn reverse_light(p: vec3f, lens: vec3f, pixel: f32) -> vec4f {
+fn reverse_light(p: vec3f, lens: vec3f, pixel: f32, rear_fog: bool) -> vec4f {
     let lamp = material.lamp;
     let x = abs(p.x);
     if (p.z < 2.) {
         return vec4f(0.);
     }
     if (lamp.design >= 2u) {
-        // |x| from, y from, |x| to, y to.
-        let strip = select(vec4f(0.29, 0.36, 0.59, 0.42), vec4f(0.42, 0.515, 0.65, 0.565), lamp.design == 3u);
+        // |x| from, y from, |x| to, y to. Yield the inboard half when rear fog is also lit.
+        var strip = select(vec4f(0.29, 0.36, 0.59, 0.42), vec4f(0.42, 0.515, 0.65, 0.565), lamp.design == 3u);
+        if (rear_fog) {
+            strip.x = select(0.46, 0.555, lamp.design == 3u);
+        }
         if (x < strip.x || x > strip.z || p.y < strip.y || p.y > strip.w) {
             return vec4f(0.);
         }
@@ -465,35 +525,78 @@ fn reverse_light(p: vec3f, lens: vec3f, pixel: f32) -> vec4f {
     return vec4f(light, 0.15 + 0.7 * hot) * inside * span * clear;
 }
 
+// High-intensity rear fog lamps. Highland/Juniper: inboard half of the bumper
+// reflector strip. Pre-refresh 3/Y: red inner chamber on the boot-lid lens.
+fn rear_fog_light(p: vec3f, pixel: f32) -> vec4f {
+    let lamp = material.lamp;
+    let x = abs(p.x);
+    if (p.z < 2.) {
+        return vec4f(0.);
+    }
+    if (lamp.design >= 2u) {
+        let strip = select(vec4f(0.29, 0.36, 0.46, 0.42), vec4f(0.42, 0.515, 0.555, 0.565), lamp.design == 3u);
+        if (x < strip.x || x > strip.z || p.y < strip.y || p.y > strip.w) {
+            return vec4f(0.);
+        }
+        let c = 0.5 * (strip.xy + strip.zw);
+        let span = max(0.5 * (strip.zw - strip.xy), vec2f(0.01));
+        let q = (vec2f(x, p.y) - c) / span;
+        let hot = exp(-0.8 * dot(q, q));
+        return vec4f(vec3f(6.2, 0.055, 0.018) * (0.45 + 0.75 * hot), 0.95);
+    }
+    let y_off = select(0., 0.126, lamp.design == 1u);
+    if (p.y < 0.8 + y_off || p.y > 1.06 + y_off) {
+        return vec4f(0.);
+    }
+    let seam = lamp.rear_x.x - 0.009;
+    let inside = 1. - smoothstep(-0.012 - pixel, -0.012 + pixel, tail_distance(vec2f(x, p.y)));
+    let span = smoothstep(0.41, 0.425, x) * (1. - smoothstep(seam - 0.012, seam - 0.006, x));
+    let q = vec2f((x - 0.5 * (0.42 + seam)) / 0.065, (p.y - (0.912 + y_off)) / 0.026);
+    let hot = exp(-dot(q, q));
+    if (lamp.surface == 2u) {
+        return vec4f(1.25, 0.02, 0.008, 0.42) * hot * inside * span;
+    }
+    return vec4f(vec3f(6.2, 0.06, 0.018) * (0.25 + hot), 0.35 + 0.65 * hot) * inside * span;
+}
+
 fn lamp_light(p: vec3f, lens: vec3f, state: vec4f, pixel: f32) -> vec4f {
     let lamp = material.lamp;
     let x = abs(p.x);
     let turn = select(state.x, state.y, p.x > 0.);
+    let bits = u32(round(state.w * 255.));
+    let braking_bit = (bits & 0x80u) != 0u;
     // High-mounted stop lamp, on the parcel shelf or under the Y spoiler.
-    if (state.w > 0.5 && lamp.surface == 1u && x < 0.23 && p.y > 1.11 && p.z > 1.4) {
+    if (braking_bit && lamp.surface == 1u && x < 0.23 && p.y > 1.11 && p.z > 1.4) {
         return vec4f(6., 0.12, 0.03, 1.);
     }
     // From above, the 3's lamp is a sliver behind the glass. Light the
     // glass in front of it, as the real one does.
     if (lamp.surface == 10u) {
-        if (state.w < 0.5 || p.z < 1.7) {
+        if (!braking_bit || p.z < 1.7) {
             return vec4f(0.);
         }
         let q = vec2f(max(x - 0.19, 0.) / 0.035, (p.y - 1.148) / 0.010);
         let glow = exp(-dot(q, q));
         return vec4f(vec3f(4.5, 0.09, 0.025) * glow, 0.8 * glow);
     }
-    let braking = state.w > 0.5 && p.z > 1.6;
-    // REVERSE (0x40) in the brake byte; traffic styles stay below it.
-    let reversing = (u32(round(state.w * 255.)) & 0x40u) != 0u && p.z > 1.6;
-    if (turn == 0. && state.z == 0. && !braking && !reversing) {
+    let explicit = (bits & 0x3fu) != 0u || state.z == 0.;
+    let drl = select(state.z > 0., (bits & 0x01u) != 0u, explicit);
+    let tail = select(state.z > 0., (bits & 0x02u) != 0u, explicit);
+    let low_beam = select(state.z > 0., (bits & 0x04u) != 0u, explicit);
+    let high_beam = (bits & 0x08u) != 0u;
+    let front_fog = (bits & 0x10u) != 0u;
+    let rear_fog = (bits & 0x20u) != 0u;
+    let braking = braking_bit && p.z > 1.6;
+    // REVERSE (0x40) in the rear byte; traffic styles stay below it.
+    let reversing = (bits & 0x40u) != 0u && p.z > 1.6;
+    if (turn == 0. && !drl && !tail && !low_beam && !high_beam && !front_fog && !rear_fog && !braking && !reversing) {
         return vec4f(0.);
     }
     let glass = lamp.surface == 2u;
     let bar = lamp.design == 3u;
 
     if (lamp.surface == 5u) {
-        if ((!braking && state.z == 0.) || p.z < 2.05 || x > 0.72 || p.y < 0.95 || p.y > 1.052) {
+        if ((!braking && !tail) || p.z < 2.05 || x > 0.72 || p.y < 0.95 || p.y > 1.052) {
             return vec4f(0.);
         }
         let y = p.y + 0.011 * smoothstep(0.42, 0.71, x);
@@ -523,16 +626,20 @@ fn lamp_light(p: vec3f, lens: vec3f, state: vec4f, pixel: f32) -> vec4f {
         let height = lamp.rear_y + select(0.02 * dx, -0.012 * dx - 0.008 * smoothstep(0.62, 0.71, x), lamp.design >= 2u);
         d = guide_distance(x, p.y - height, ends);
         flash *= smoothstep(ends.x - 0.005, ends.x + 0.003, x);
-        if (state.z > 0. || braking) {
+        if (tail || braking) {
             running = tail_light(p, lens, pixel);
             if (braking) {
                 // Boost the red lens and its cover, keeping amber cells clear.
                 running += vec4f(4.2, 0.105, 0.028, 0.7) * running.a;
             }
         }
+        if (rear_fog) {
+            let fog_lamp = rear_fog_light(p, pixel);
+            running = vec4f(running.rgb * (1. - fog_lamp.a * 0.5) + fog_lamp.rgb, min(1., running.a + fog_lamp.a));
+        }
         if (reversing) {
             // The red guide crosses the reverse chamber and stays on top.
-            let white = reverse_light(p, lens, pixel);
+            let white = reverse_light(p, lens, pixel, rear_fog);
             running += white * (1. - min(running.a, 1.));
         }
     } else {
@@ -551,13 +658,18 @@ fn lamp_light(p: vec3f, lens: vec3f, state: vec4f, pixel: f32) -> vec4f {
             ends = vec2f(0.535, 0.85);
         }
         d = guide_distance(x, p.y - height, ends);
-        if (state.z > 0.) {
-            running = headlight(vec2f(x, p.y), pixel, glass);
-            if (!glass || bar) {
-                // Only the white guide on the signalling side yields to amber.
-                let white = 1. - smoothstep(0.004, 0.014 + pixel, select(d, abs(p.y - height), bar));
-                running += vec4f(0.91, 1.07, 1.42, 0.78) * white * (1. - flash);
-            }
+        if (low_beam || high_beam) {
+            running = headlight(vec2f(x, p.y), pixel, glass, low_beam, high_beam);
+        }
+        if (front_fog) {
+            let ff = front_fog_light(p, pixel, glass);
+            running = vec4f(running.rgb + ff.rgb, min(1., running.a + ff.a));
+        }
+        let guide_level = select(select(0., 0.55, tail), 1., drl || low_beam || high_beam);
+        if (guide_level > 0. && (!glass || bar)) {
+            // Only the white guide on the signalling side yields to amber.
+            let white = 1. - smoothstep(0.004, 0.014 + pixel, select(d, abs(p.y - height), bar));
+            running += vec4f(0.91, 1.07, 1.42, 0.78) * (white * guide_level * (1. - flash));
         }
     }
     var result = vec4f(0.);
@@ -580,27 +692,67 @@ fn shell_color(texel: vec3f, mask: vec3f, tint: vec4f) -> vec3f {
 }
 
 // The colour of a lens says what it does: amber flashes, red marks the tail
-// and brakes, clear is a headlight in front and a reverse light behind.
+// and brakes, clear is a headlight in front and a reverse/fog light behind.
 fn shell_light(p: vec3f, lens: vec3f, mask: f32, state: vec4f) -> vec4f {
+    let bits = u32(round(state.w * 255.));
+    let ego = material.lamp.rear_y < 10.;
+    let front_fog = ego && (bits & 0x10u) != 0u;
+    if (front_fog && p.z < -1.9 && p.y > 0.35 && p.y < 0.46 && abs(p.x) > 0.44 && abs(p.x) < 0.78) {
+        let d = guide_distance(abs(p.x), (p.y - 0.405) * 1.6, vec2f(0.51, 0.70));
+        let bar = 1. - smoothstep(0.010, 0.022, d);
+        let glow = exp(-d * 34.);
+        if (bar > 0.001 || glow > 0.02) {
+            return vec4f(vec3f(3.6, 3.45, 3.15) * (bar + 0.30 * glow), min(1., bar * 0.92 + 0.14 * glow));
+        }
+    }
     if (mask <= 0.35) {
         return vec4f(0.);
     }
-    let bits = u32(round(state.w * 255.));
     let brake = select(0., 1., (bits & 0x80u) != 0u);
-    let reverse = select(0., 1., (bits & 0x40u) != 0u);
+    let reverse = (bits & 0x40u) != 0u;
     let turn = select(state.x, state.y, p.x > 0.);
     let clear = smoothstep(0.35, 0.75, lens.b / max(lens.r, 0.01));
     let amber = (1. - clear) * smoothstep(0.10, 0.22, lens.g / max(lens.r, 0.01));
     let red = 1. - clear - amber;
     let flash = vec3f(3.4, 1.05, 0.015);
     var light = amber * turn * flash;
-    if (p.z < 0.) {
+    if (ego) {
+        let explicit = (bits & 0x3fu) != 0u || state.z == 0.;
+        let drl = select(state.z > 0., (bits & 0x01u) != 0u, explicit);
+        let tail = select(state.z > 0., (bits & 0x02u) != 0u, explicit);
+        let low_beam = select(state.z > 0., (bits & 0x04u) != 0u, explicit);
+        let high_beam = (bits & 0x08u) != 0u;
+        let rear_fog = (bits & 0x20u) != 0u;
+        if (p.z < 0.) {
+            let ax = abs(p.x);
+            let eyebrow = ax < 0.48 || p.y > 0.671 + 0.065 * max(ax - 0.47, 0.);
+            let guide = select(select(0., 0.55, tail), 1., drl || low_beam || high_beam);
+            let proj = select(0., 1., low_beam) + select(0., 1.85, high_beam);
+            let front_tint = select(vec3f(2.1, 2.5, 3.), vec3f(2.6, 2.9, 3.3), high_beam && !eyebrow);
+            let side = turn * smoothstep(0.42, 0.48, ax);
+            light += clear * mix(front_tint * select(proj, guide, eyebrow), flash, side);
+        } else if (p.y < 0.60) {
+            let ax = abs(p.x);
+            let fog_zone = select(1., 1. - smoothstep(0.53, 0.545, ax), reverse);
+            let rev_zone = select(1., smoothstep(0.53, 0.545, ax), rear_fog);
+            if (rear_fog) {
+                light += clear * fog_zone * vec3f(5.6, 0.045, 0.015);
+            }
+            if (reverse) {
+                light += clear * rev_zone * vec3f(3.2, 3.2, 3.);
+            }
+        } else {
+            // The high stop lamp only brakes.
+            let running = select(select(0., 1., tail), 0., p.y > material.lamp.rear_y);
+            light += red * (vec3f(1.15, 0.045, 0.030) * running + vec3f(4.2, 0.10, 0.03) * brake);
+        }
+    } else if (p.z < 0.) {
         let side = turn * smoothstep(0.42, 0.48, abs(p.x));
         light += clear * mix(vec3f(2.1, 2.5, 3.) * state.z, flash, side);
     } else {
         // The high stop lamp only brakes.
         let running = select(state.z, 0., p.y > material.lamp.rear_y);
-        light += clear * reverse * vec3f(3.2, 3.2, 3.);
+        light += clear * select(0., 1., reverse) * vec3f(3.2, 3.2, 3.);
         light += red * (vec3f(1.15, 0.045, 0.030) * running + vec3f(4.2, 0.10, 0.03) * brake);
     }
     let power = max(light.r, max(light.g, light.b));

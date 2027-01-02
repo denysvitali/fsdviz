@@ -122,32 +122,89 @@ fn low_beam(x: f32, ahead: f32) -> f32 {
         * (0.60 * exp2(-1.4 * core * core) * pow(saturate(1. - far), 2.2) * (1. + 1.6 * far) + 0.30 * exp2(-2. * wide * wide) * (1. - near) * (1. - near));
 }
 
-// The recording car's low beams and tail lights. The beam cuts off just
-// above the bumper, higher along the kerb.
+// One lamp's high beam: wider, taller, and reaching far past the low-beam cutoff.
+fn high_beam(x: f32, ahead: f32) -> f32 {
+    let core = x / (0.65 + 0.24 * ahead);
+    let wide = x / (1.10 + 0.58 * ahead);
+    let far = saturate(ahead / 175.);
+    let mid = saturate(ahead / 85.);
+    return smoothstep(-0.15, 3.0, ahead)
+        * (0.95 * exp2(-1.2 * core * core) * pow(saturate(1. - far), 1.8) * (1. + 1.4 * far)
+         + 0.35 * exp2(-1.8 * wide * wide) * (1. - mid) * (1. - mid));
+}
+
+// One front fog lamp: low, short, and extra wide across both shoulders.
+fn front_fog_beam(x: f32, ahead: f32) -> f32 {
+    let wide = x / (1.25 + 0.85 * ahead);
+    let reach = smoothstep(-0.15, 1.4, ahead) * pow(saturate(1. - ahead / 26.), 1.9);
+    return 0.55 * exp2(-1.6 * wide * wide) * reach;
+}
+
+// The recording car's headlights, fog lamps, brake and reverse lights.
 fn own_lamps(world: vec3f, n: vec3f) -> vec3f {
     let power = frame.glow.w;
-    if (power <= 0. || abs(world.x) > 34.) {
+    if (power <= 0. || abs(world.x) > 48.) {
         return vec3f(0.);
     }
+    let bits = u32(round(frame.beam.z));
+    let drl = (bits & 0x01u) != 0u;
+    let tail = (bits & 0x02u) != 0u;
+    let low = (bits & 0x04u) != 0u;
+    let high = (bits & 0x08u) != 0u;
+    let front_fog = (bits & 0x10u) != 0u;
+    let rear_fog = (bits & 0x20u) != 0u;
+    let rev = (bits & 0x40u) != 0u;
+    let braking = frame.beam.w > 0.5;
     let ahead = frame.beam.x - world.z;
-    if (ahead > -0.15 && ahead < 92.) {
-        let beam = low_beam(world.x - 0.66, ahead) + low_beam(world.x + 0.66, ahead);
-        let cut = 0.72 + 0.022 * ahead * smoothstep(-0.05, 0.12, world.x / (ahead + 3.));
-        let below = 1. - 0.93 * smoothstep(cut - 0.15, cut + 0.75, world.y);
+    if (ahead > -0.15 && ahead < 175.) {
         let ray = normalize(vec3f(-world.x, 0.66 - world.y, ahead + 0.5));
         let facing = 0.70 * max(n.y, 0.) + 0.80 * max(dot(n, ray), 0.);
+        var front = vec3f(0.);
+        if (low && ahead < 92.) {
+            let beam = low_beam(world.x - 0.66, ahead) + low_beam(world.x + 0.66, ahead);
+            let cut = 0.72 + 0.022 * ahead * smoothstep(-0.05, 0.12, world.x / (ahead + 3.));
+            let below = 1. - 0.93 * smoothstep(cut - 0.15, cut + 0.75, world.y);
+            front += vec3f(2.45, 2.42, 2.36) * (beam * below * facing);
+        }
+        if (high) {
+            let beam = high_beam(world.x - 0.60, ahead) + high_beam(world.x + 0.60, ahead);
+            let below = 1. - 0.35 * smoothstep(3.5, 9.0, world.y);
+            front += vec3f(2.75, 2.78, 2.82) * (beam * below * facing);
+        }
+        if (front_fog && ahead < 26.) {
+            let beam = front_fog_beam(world.x - 0.68, ahead) + front_fog_beam(world.x + 0.68, ahead);
+            let below = 1. - 0.94 * smoothstep(0.45, 0.90, world.y);
+            front += vec3f(2.25, 2.16, 1.98) * (beam * below * facing);
+        }
+        if (!low && !high && !front_fog && (drl || tail) && ahead < 10.) {
+            let x = world.x / (1.2 + 0.45 * max(ahead, 0.));
+            let near = smoothstep(-0.15, 0.8, ahead) * pow(saturate(1. - ahead / 10.), 2.);
+            front += vec3f(0.28, 0.32, 0.38) * (exp2(-x * x) * near * facing);
+        }
         // Pale paving and façades roll off instead of clipping.
-        let light = beam * below * facing;
-        return vec3f(2.45, 2.42, 2.36) * (power * light / (1. + 0.30 * light));
+        return front * power / (vec3f(1.) + 0.28 * front);
     }
-    // Brake lamps redden the road by the bumper. Running lights alone
-    // would only tint the blue night purple.
+    // Brake, rear fog and reverse lights behind the bumper.
     let behind = world.z - frame.beam.y;
-    if (frame.beam.w > 0. && behind > -0.4 && behind < 5. && abs(world.x) < 3.4) {
-        let x = max(abs(world.x) - 0.6, 0.) / (0.5 + 0.28 * max(behind, 0.));
-        let reach = smoothstep(-0.4, 0.5, behind) * (1. - smoothstep(0.3, 5., behind));
+    if (behind > -0.4 && behind < 10. && abs(world.x) < 5.5) {
         let facing = 0.5 * max(n.y, 0.) + 0.7 * max(-n.z, 0.);
-        return vec3f(1.15, 0.03, 0.012) * (0.62 * power * frame.beam.w * reach * facing * exp2(-x * x * 1.6));
+        var back = vec3f(0.);
+        if (braking && behind < 5. && abs(world.x) < 3.4) {
+            let x = max(abs(world.x) - 0.6, 0.) / (0.5 + 0.28 * max(behind, 0.));
+            let reach = smoothstep(-0.4, 0.5, behind) * (1. - smoothstep(0.3, 5., behind));
+            back += vec3f(1.15, 0.03, 0.012) * (0.62 * reach * facing * exp2(-x * x * 1.6));
+        }
+        if (rear_fog && behind < 9.5) {
+            let x = max(abs(world.x) - 0.5, 0.) / (0.65 + 0.32 * max(behind, 0.));
+            let reach = smoothstep(-0.4, 0.5, behind) * (1. - smoothstep(0.6, 9.5, behind));
+            back += vec3f(1.65, 0.024, 0.010) * (0.85 * reach * facing * exp2(-x * x * 1.4));
+        }
+        if (rev && behind < 8.5) {
+            let x = max(abs(world.x) - 0.55, 0.) / (0.7 + 0.35 * max(behind, 0.));
+            let reach = smoothstep(-0.4, 0.5, behind) * (1. - smoothstep(0.5, 8.5, behind));
+            back += vec3f(1.35, 1.38, 1.42) * (0.70 * reach * facing * exp2(-x * x * 1.3));
+        }
+        return back * power;
     }
     return vec3f(0.);
 }

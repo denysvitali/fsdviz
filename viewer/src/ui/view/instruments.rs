@@ -73,6 +73,10 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
         let t = s.hud.get();
         s.drive.with(|d| d.log().map_edge(t).map(crate::log::MapEdge::describe))
     });
+    let lights = Memo::new(move |_| {
+        let t = s.hud.get();
+        s.drive.with(|d| d.log().lights.sample(t).copied().map(crate::ui::lights::describe))
+    });
     view! {
         <Show when=move || motion.with(Option::is_some) || nav.with(Option::is_some)>
             <div class="rp-inst">
@@ -132,6 +136,10 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
                         </Show>
                         <dt>"Turn signal"</dt>
                         <dd>{move || m().indicator.map_or("off", Indicator::as_str)}</dd>
+                        <Show when=move || lights.with(Option::is_some)>
+                            <dt>"Lights"</dt>
+                            <dd>{move || lights.get()}</dd>
+                        </Show>
                     </dl>
                     <SignalJumps s traffic=false />
                     <SignalJumps s traffic=true />

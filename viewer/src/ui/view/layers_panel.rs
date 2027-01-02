@@ -41,7 +41,7 @@ pub fn LayersPanel(
             }
         };
         view! {
-            <label hidden=hidden title=(k == Layer::VehicleLights).then_some("Illustrative lighting. Turn signals come from the recording.")>
+            <label hidden=hidden title=(k == Layer::VehicleLights).then_some("Exterior vehicle lights (recorded when available). Turn signals come from the recording.")>
                 {k.label()}
                 <input
                     type="checkbox"

@@ -2,7 +2,7 @@
 //!
 //! Pure and natively tested: `model` (the [`model::Drive`] view-model over
 //! the streaming log and drive-level analysis), `layers`, `timeline`, `pacing` (frame rate and graphics),
-//! `car` (camera picker, car mode state), `chrome` (car mode's auto-hiding overlays), `openings`, `routemap`, `forecast`, `alignment`, `format` and `icons`. Browser only: `view`.
+//! `car` (camera picker, car mode state), `chrome` (car mode's auto-hiding overlays), `openings`, `lights`, `routemap`, `forecast`, `alignment`, `format` and `icons`. Browser only: `view`.
 pub mod alignment;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod car;
@@ -13,6 +13,7 @@ pub mod forecast;
 pub mod format;
 pub mod icons;
 pub mod layers;
+pub mod lights;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 mod live;
 pub mod model;

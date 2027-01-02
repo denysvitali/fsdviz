@@ -45,6 +45,9 @@ pub struct State {
     /// Openings mask chosen in the Car group (ui/openings.rs); None follows
     /// the recording.
     pub openings_override: RwSignal<Option<u16>>,
+    /// Exterior lights mask chosen in the Car group (ui/lights.rs); None
+    /// follows `;lights=` or the illustrative default.
+    pub lights_override: RwSignal<Option<u8>>,
 }
 
 impl State {

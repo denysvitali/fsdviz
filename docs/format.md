@@ -38,6 +38,8 @@ For offline sanitization and review see [Private replay review](privacy.md).
 - Bits 0–3 — LF, RF, LR, RR doors.
 - Bits 4–6 — hood, liftgate, charge port. Bit 7 stays clear. APE supplies gear.
 - High byte — liftgate travel (1–255). Zero means binary pose.
+- `;lights=N` — exterior vehicle lights as decimal u8 without leading zeros. Emit changes, refresh every second, expire after 2.5 s. Omit when unknown (falls back to illustrative DRL, tail and low beams).
+- Bit 0 (`1`) — daytime running lights. Bit 1 (`2`) — parking / tail lights. Bit 2 (`4`) — low beams. Bit 3 (`8`) — high beams. Bit 4 (`16`) — front fog lights. Bit 5 (`32`) — rear fog lights. Bits 6–7 stay clear (APE supplies gear/reverse and turn signals; `;brake=` supplies brake lamps).
 - `;charger=generic|supercharger|wall|off` — physical cable connection. Send on changes and refresh every second. Expires after 2.5 s. Opening the flap alone does not imply a connection.
 - Optional `;stalls=2/7` on the same record as `;charger=supercharger` places the connected car in the second of seven bays, counted left to right from the driver’s seat. Repeat on refresh. The viewer illustrates a straight row with standard spacing. Omit when unknown: Park then shows a few stalls for the look, the full scene just one bay. Invalid positions and counts above 64 count as unknown.
 - `;omit=N` — the recorder left out N parking slices since the last such tag. The viewer does not count them as missing sequence IDs.

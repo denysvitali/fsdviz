@@ -940,8 +940,8 @@ impl SceneLayer for Road {
             lamps: if !self.shown { [0; 4] } else if analysis.live {
                 f.body_lamps
             } else {
-                // Reverse alone: brake still shows only on the lenses.
-                [0, 0, if has(Toggle::VehicleLights) { 255 } else { 0 }, f.body_lamps[3] & crate::render::uniforms::Instance::REVERSE]
+                // Exterior circuits and reverse: brake still shows only on the lenses and night world.
+                [0, 0, f.body_lamps[2], f.body_lamps[3] & !crate::render::uniforms::Instance::BRAKE]
             },
             projected,
             vertex_paving: self.shown && !self.unseen && !scenery && r.live.is_some_and(|d| d.unshadowed()),

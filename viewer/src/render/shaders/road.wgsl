@@ -196,11 +196,25 @@ fn road_air(world: vec3f, coords: vec2f) -> vec3f {
 // Short, soft pools in the ego frame. Keep them on the pavement and
 // below markings and the path, even in the driver's seat.
 fn lamp_spill(world: vec2f) -> vec3f {
+    let bits = u32(round(road.lamps.w * 255.));
+    let explicit = (bits & 0x3fu) != 0u || road.lamps.z == 0.;
+    let drl = select(road.lamps.z, select(0., 1., (bits & 0x01u) != 0u), explicit);
+    let tail = select(road.lamps.z, select(0., 1., (bits & 0x02u) != 0u), explicit);
+    let low = select(road.lamps.z, select(0., 1., (bits & 0x04u) != 0u), explicit);
+    let high = select(0., 1., (bits & 0x08u) != 0u);
+    let ffog = select(0., 1., (bits & 0x10u) != 0u);
+    let rfog = select(0., 1., (bits & 0x20u) != 0u);
+    let rev = select(0., 1., (bits & 0x40u) != 0u);
+    let brake = select(0., 1., (bits & 0x80u) != 0u);
     // `headlights` takes over as recorded daylight fades.
-    let beam = vec3f(0.043, 0.052, 0.065) * (road.lamps.z * (1. - frame.glow.w));
+    let fade = 1. - frame.glow.w;
+    let beam = vec3f(0.043, 0.052, 0.065) * fade;
     let p = world - vec2f(0., road.mounts.w);
     if (live_view()) {
-        if (frame.zenith.w < 0. || road.mounts.z <= 0. || abs(p.x) > 12. || p.y < -37. || p.y > 8.) {
+        let max_fwd = select(37., 72., high > 0.);
+        let max_lat = select(12., 18., high > 0. || ffog > 0.);
+        let max_back = select(8., 11., rfog > 0. || rev > 0.);
+        if (frame.zenith.w < 0. || road.mounts.z <= 0. || abs(p.x) > max_lat || p.y < -max_fwd || p.y > max_back) {
             return vec3f(0.);
         }
         let x = abs(p.x);
@@ -213,44 +227,105 @@ fn lamp_spill(world: vec2f) -> vec3f {
         let amber = vec3f(0.135, 0.044, 0.001) * (turn * spread * spread)
                     / (1. + 7. * lateral * lateral + offset_z * offset_z * 0.64);
         if (p.y < 0.) {
-            // A pair of overlapping low beams. The central lobe reaches
-            // further than the feathered near field at either shoulder.
             let z = max(offset_z, 0.);
-            let cone = lateral / (0.55 + 0.32 * z);
-            let centre = 1. / (1. + cone * cone * 1.8);
-            let wash = 1. - smoothstep(0., 2.2, abs(cone));
-            let reach = smoothstep(0., 3.8, z) * (1. - smoothstep(9., 34., z));
-            return beam * (1.12 * centre + 0.35 * wash) * reach + amber;
+            var fwd = vec3f(0.);
+            if (low > 0.) {
+                // A pair of overlapping low beams. The central lobe reaches
+                // further than the feathered near field at either shoulder.
+                let cone = lateral / (0.55 + 0.32 * z);
+                let centre = 1. / (1. + cone * cone * 1.8);
+                let wash = 1. - smoothstep(0., 2.2, abs(cone));
+                let reach = smoothstep(0., 3.8, z) * (1. - smoothstep(9., 34., z));
+                fwd += beam * low * (1.12 * centre + 0.35 * wash) * reach;
+            }
+            if (high > 0.) {
+                let cone = lateral / (0.85 + 0.36 * z);
+                let centre = 1. / (1. + cone * cone * 1.2);
+                let wash = 1. - smoothstep(0., 2.5, abs(cone));
+                let reach = smoothstep(0., 4.2, z) * (1. - smoothstep(26., 68., z));
+                fwd += vec3f(0.068, 0.080, 0.096) * fade * (1.45 * centre + 0.45 * wash) * reach;
+            }
+            if (ffog > 0. && z < 19.) {
+                // Wide, short foreground wash reaching out across both shoulders.
+                let wide = lateral / (1.35 + 0.72 * z);
+                let fan = 1. / (1. + wide * wide * 1.3);
+                let reach = smoothstep(0., 1.8, z) * (1. - smoothstep(6., 18., z));
+                fwd += vec3f(0.056, 0.060, 0.056) * fade * (1.05 * fan) * reach;
+            }
+            if (low == 0. && high == 0. && ffog == 0. && max(drl, tail) > 0. && z < 7.) {
+                let cone = lateral / (0.55 + 0.35 * z);
+                let reach = smoothstep(0., 1.2, z) * (1. - smoothstep(2., 6.5, z));
+                fwd += beam * (0.30 * max(drl, tail * 0.6)) * reach / (1. + cone * cone * 2.5);
+            }
+            return fwd + amber;
         }
         let width = 0.36 + max(offset_z, 0.) * 0.22;
         let d = lateral / width;
         let bounce = smoothstep(-0.76, 0.3, offset_z) * (1. - smoothstep(0., 4.8, offset_z));
-        let tail = vec3f(0.061, 0.0021, 0.0026) * road.lamps.z + vec3f(0.168, 0.005, 0.001) * step(0.5, road.lamps.w);
-        return tail * bounce * bounce / (1. + d * d + offset_z * offset_z * 0.57) + amber;
+        var rear = (vec3f(0.061, 0.0021, 0.0026) * tail + vec3f(0.168, 0.005, 0.001) * brake)
+                   * bounce * bounce / (1. + d * d + offset_z * offset_z * 0.57);
+        if (rfog > 0.) {
+            let rw = 0.55 + max(offset_z, 0.) * 0.32;
+            let rd = lateral / rw;
+            let rb = smoothstep(-0.6, 0.4, offset_z) * (1. - smoothstep(1.2, 8.8, offset_z));
+            rear += vec3f(0.26, 0.005, 0.0015) * rb * rb / (1. + rd * rd + offset_z * offset_z * 0.22);
+        }
+        if (rev > 0.) {
+            let z = max(offset_z, 0.);
+            let reach = smoothstep(0., 0.8, z) * (1. - smoothstep(2.5, 7.8, z));
+            let lat = 1. - smoothstep(0.6 + 0.22 * z, 1.4 + 0.32 * z, x);
+            rear += vec3f(0.18, 0.19, 0.20) * reach * lat;
+        }
+        return rear + amber;
     }
     let x = abs(p.x);
-    // Reverse lamps (0x40 in the brake byte): a short white pool behind
-    // the car, with or without the running lights.
     var back = vec3f(0.);
-    if ((u32(round(road.lamps.w * 255.)) & 0x40u) != 0u && x < 4.5 && p.y > 2. && p.y < 10.) {
+    // Reverse lamps: a short white pool behind the car, with or without other lights.
+    if (rev > 0. && x < 4.5 && p.y > 2. && p.y < 10.) {
         let z = p.y - 2.2;
         let reach = smoothstep(0., 0.8, z) * (1. - smoothstep(2.5, 7.5, z));
         let lateral = 1. - smoothstep(0.6 + 0.22 * z, 1.4 + 0.32 * z, x);
-        back = vec3f(0.34, 0.35, 0.37) * reach * lateral;
+        back += vec3f(0.34, 0.35, 0.37) * reach * lateral;
     }
-    if (road.lamps.z == 0. || abs(p.x) > 5. || p.y < -13. || p.y > 4.) {
-        return back;
+    // Rear fog: concentrated crimson spill behind the bumper.
+    if (rfog > 0. && x < 4.2 && p.y > 1.8 && p.y < 9.) {
+        let z = p.y - 2.15;
+        let reach = smoothstep(0., 0.7, z) * (1. - smoothstep(1.5, 6.8, z));
+        let lateral = 1. - smoothstep(0.45 + 0.22 * z, 1.35 + 0.32 * z, x);
+        back += vec3f(0.16, 0.004, 0.002) * fade * reach * lateral;
     }
     if (p.y < 0.) {
+        if (abs(p.x) > 10. || p.y < -26.) {
+            return vec3f(0.);
+        }
         let z = -p.y - 2.15;
-        let forward = smoothstep(0., 1.5, z) * (1. - smoothstep(1.5, 10., z));
-        let width = 0.45 + 0.28 * max(z, 0.);
-        let lateral = 1. - smoothstep(0., width, abs(x - 0.66));
-        return beam * forward * lateral;
+        var fwd = vec3f(0.);
+        if (low > 0. && z < 10.) {
+            let forward = smoothstep(0., 1.5, z) * (1. - smoothstep(1.5, 10., z));
+            let width = 0.45 + 0.28 * max(z, 0.);
+            let lateral = 1. - smoothstep(0., width, abs(x - 0.66));
+            fwd += beam * low * forward * lateral;
+        }
+        if (high > 0. && z < 23.) {
+            let forward = smoothstep(0., 1.8, z) * (1. - smoothstep(7., 23., z));
+            let width = 0.75 + 0.36 * max(z, 0.);
+            let lateral = 1. - smoothstep(0., width, abs(x - 0.60));
+            fwd += vec3f(0.068, 0.080, 0.096) * fade * forward * lateral;
+        }
+        if (ffog > 0. && z < 10.) {
+            let forward = smoothstep(0., 1.0, z) * (1. - smoothstep(2.5, 10., z));
+            let width = 1.25 + 0.65 * max(z, 0.);
+            let lateral = 1. - smoothstep(0., width, abs(x - 0.75));
+            fwd += vec3f(0.056, 0.060, 0.056) * fade * forward * lateral;
+        }
+        return fwd;
+    }
+    if (tail == 0. || abs(p.x) > 5. || p.y > 4.) {
+        return back;
     }
     let d = vec2f((x - 0.65) * 1.9, (p.y - 2.18) * 0.63);
-    let tail = max(0., 1. - dot(d, d));
-    return vec3f(0.016, 0., 0.) * tail * tail + back;
+    let rear_tail = max(0., 1. - dot(d, d));
+    return vec3f(0.016, 0., 0.) * tail * rear_tail * rear_tail + back;
 }
 
 // Flat mode. The same colours, spill, shoulder evidence and distance

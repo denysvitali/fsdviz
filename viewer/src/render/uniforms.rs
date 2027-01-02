@@ -71,8 +71,8 @@ pub struct FrameUniform {
 pub struct Headlamps {
     pub front: f32,
     pub rear: f32,
-    pub running: bool,
-    pub braking: bool,
+    /// `ui::lights` bits 0–5 plus `Instance::REVERSE` (0x40) and `Instance::BRAKE` (0x80).
+    pub mask: u8,
 }
 
 fn v4(v: Vec3, w: f32) -> [f32; 4] {
@@ -136,8 +136,10 @@ impl FrameUniform {
         frame.scenery[3] = day.night;
         frame.solar = v4(day.sun, 1.);
         frame.moon = v4(day.moon, day.phase);
-        frame.glow = v4(day.glow, day.lamps * on(lamps.running));
-        frame.beam = [lamps.front, lamps.rear, on(lamps.running), on(lamps.braking)];
+        let any = lamps.mask != 0;
+        let braking = lamps.mask & Instance::BRAKE != 0;
+        frame.glow = v4(day.glow, day.lamps * on(any));
+        frame.beam = [lamps.front, lamps.rear, f32::from(lamps.mask & !Instance::BRAKE), on(braking)];
         // An f32 clock would step visibly after a few hours.
         frame.compass = [cos, sin, (time % 4096.) as f32, 0.];
         frame.tint = v4(day.tint, 1.);
@@ -263,6 +265,14 @@ impl Instance {
         self
     }
 
+    /// Sets the ego car's exterior light circuit bits (`ui::lights`, bits 0–5)
+    /// in `lamps[3]`, leaving `BRAKE` and `REVERSE` untouched.
+    pub fn with_lights(mut self, lights: u8) -> Self {
+        let mask = crate::ui::lights::MASK;
+        self.lamps[3] = (self.lamps[3] & !mask) | (lights & mask);
+        self
+    }
+
     /// A tracked object (x forward, y left, yaw clockwise as in UISV) drawn
     /// with a model whose bounds are `min..max`, scaled to the box like
     /// scene.ts: centred on X/Z, standing on the ground.
@@ -322,6 +332,8 @@ mod tests {
         assert_eq!(car.with_lamps([false, true], false, true).lamps, [0, 255, 0, 0x80]);
         assert_eq!(car.with_lamps([false; 2], false, true).with_reverse(true).lamps, [0, 0, 0, 0xc0]);
         assert_eq!(car.with_lamps([false; 2], false, true).with_reverse(true).with_reverse(false).lamps[3], 0x80);
+        assert_eq!(car.with_lamps([false; 2], false, true).with_lights(0x3f).with_reverse(true).lamps[3], 0xff);
+        assert_eq!(car.with_lamps([false; 2], false, false).with_lights(0x30).lamps[3], 0x30);
     }
 
     #[test]
@@ -359,11 +371,12 @@ mod tests {
         assert_eq!((display.solar, display.glow, display.tint), ([0.; 4], [0.; 4], [1.; 4]));
         let sky = crate::analysis::celestial::sky(1_797_811_200_000., 0.82, 0.15);
         let day = Daylight::new(&sky, 1.);
-        let lamps = Headlamps { front: -2.4, rear: 2.3, running: true, braking: true };
+        let mask = crate::ui::lights::DEFAULT | Instance::BRAKE;
+        let lamps = Headlamps { front: -2.4, rear: 2.3, mask };
         let night = FrameUniform::recorded(&camera, &day, lamps, 5000., true, &budget, true);
         assert_eq!((night.view_proj, night.fog[3], night.zenith[3]), (display.view_proj, 1., -1.));
         assert_eq!((night.scenery[3], night.solar[3], night.glow[3]), (1., 1., 1.));
-        assert_eq!(night.beam, [-2.4, 2.3, 1., 1.]);
+        assert_eq!(night.beam, [-2.4, 2.3, f32::from(crate::ui::lights::DEFAULT), 1.]);
         assert_eq!(night.compass[2], 904.);
         // The drive's clock and compass never invalidate the body cache.
         let next = Daylight { heading: 1.01, sun: Vec3::X, ..day };
@@ -372,7 +385,7 @@ mod tests {
         assert_ne!(night, next);
         let level = [[0.; 4]; 3];
         assert_eq!(night.for_body(level), next.for_body(level));
-        let dark = Headlamps { running: false, ..lamps };
+        let dark = Headlamps { mask: 0, ..lamps };
         assert_eq!(FrameUniform::recorded(&camera, &day, dark, 0., true, &budget, true).glow[3], 0.);
     }
 

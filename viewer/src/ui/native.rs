@@ -287,6 +287,9 @@ mod tests {
         log.charger.push(0.5, crate::log::Charger::Supercharger);
         log.charger.push(1., crate::log::Charger::Wall);
         log.charger.push(2., crate::log::Charger::Disconnected);
+        log.lights.push(0., crate::ui::lights::DEFAULT | crate::ui::lights::FRONT_FOG | crate::ui::lights::REAR_FOG);
+        log.lights.push(1., crate::ui::lights::HIGH_BEAM);
+        log.lights.push(2., 0);
         let drive = super::super::model::Drive::from_log(log);
         let draw = |scene: &mut Scene, time, now| {
             scene.draw(&Frame::live(&drive, time), &drive, now);

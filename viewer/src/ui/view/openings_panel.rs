@@ -1,5 +1,5 @@
 //! The Layers panel's Car group: open or close doors, frunk, hatch and
-//! charge port in the replay (ui/openings.rs holds the mask logic), and
+//! charge port (ui/openings.rs), toggle exterior lights (ui/lights.rs), and
 //! bring your own 3D model (render/garage.rs).
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -8,6 +8,8 @@ use super::state::State;
 use super::Icon;
 use crate::render::{assets::{self, Asset}, garage};
 use crate::ui::icons;
+use crate::ui::layers::Layer;
+use crate::ui::lights::{self, LIGHTS};
 use crate::ui::openings::{self, OPENINGS};
 
 #[component]
@@ -18,6 +20,16 @@ pub fn CarOpenings(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<Str
     });
     let has_data = Memo::new(move |_| s.drive.with(|d| !d.log().openings.is_empty()));
     let shown = Memo::new(move |_| openings::effective(s.openings_override.get(), recorded.get()));
+
+    let recorded_lights = Memo::new(move |_| {
+        let t = s.time.get();
+        s.drive.with(|d| d.log().lights.sample(t).copied())
+    });
+    let has_light_data = Memo::new(move |_| s.drive.with(|d| !d.log().lights.is_empty()));
+    let shown_lights = Memo::new(move |_| {
+        lights::effective(s.lights_override.get(), recorded_lights.get(), s.layers.get().has(Layer::VehicleLights))
+    });
+
     let open = move || {
         let n = (0..OPENINGS.len()).filter(|&i| openings::is_open(shown.get(), i)).count();
         (n > 0).then(|| view! { <span class="rp-overlay-count">{n}</span> })
@@ -30,6 +42,23 @@ pub fn CarOpenings(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<Str
                     type="checkbox"
                     prop:checked=move || openings::is_open(shown.get(), i)
                     on:change=move |_| s.openings_override.set(Some(openings::toggle(shown.get_untracked(), i)))
+                />
+            </label>
+        }
+    };
+    let light_row = move |i: usize| {
+        view! {
+            <label>
+                {LIGHTS[i]}
+                <input
+                    type="checkbox"
+                    prop:checked=move || lights::is_on(shown_lights.get(), i)
+                    on:change=move |_| {
+                        if !s.layers.get_untracked().has(Layer::VehicleLights) {
+                            s.layers.update(|l| *l = l.with(Layer::VehicleLights, true));
+                        }
+                        s.lights_override.set(Some(lights::toggle(shown_lights.get_untracked(), i)));
+                    }
                 />
             </label>
         }
@@ -55,6 +84,20 @@ pub fn CarOpenings(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<Str
                 on:click=move |_| s.openings_override.set(None)
             >
                 {move || if has_data.get() { "Follow recording" } else { "Close all" }}
+            </button>
+            {(0..LIGHTS.len()).map(light_row).collect_view()}
+            <small>
+                {move || if has_light_data.get() {
+                    "Lights follow the recording until you change one."
+                } else {
+                    "This recording has no light data. Toggle lights to preview."
+                }}
+            </small>
+            <button
+                disabled=move || s.lights_override.get().is_none()
+                on:click=move |_| s.lights_override.set(None)
+            >
+                {move || if has_light_data.get() { "Follow recording" } else { "Reset lights" }}
             </button>
             {(!assets::firmware()).then(|| view! { <OwnModel model custom /> })}
         </details>

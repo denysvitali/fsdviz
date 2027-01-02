@@ -381,6 +381,9 @@ impl LogBuilder {
         if let Some((time, &state)) = old.openings.last() {
             self.log.openings.push(time, state);
         }
+        if let Some((time, &lights)) = old.lights.last() {
+            self.log.lights.push(time, lights);
+        }
         if let Some((time, &state)) = old.engaged.last() {
             self.log.engaged.push(time, state);
         }
@@ -465,6 +468,9 @@ fn record(
     if let Some(state) = tags.state {
         log.openings.push(time, state & !PARK);
     }
+    if let Some(lights) = tags.lights {
+        log.lights.push(time, lights & LIGHTS_MASK);
+    }
     log.records += 1;
     log.duration = time;
     Ok(())
@@ -472,14 +478,17 @@ fn record(
 
 /// `Scene.state` park bit: the viewer derives it from the gear.
 const PARK: u16 = 1 << 7;
+/// Valid `;lights=` bits (DRL, tail, low beam, high beam, front fog, rear fog).
+const LIGHTS_MASK: u8 = crate::ui::lights::MASK;
 
 /// Recorder tags after the sender in a record source:
-/// `sender[;brake=0|1][;state=<u16>][;charger=<kind>][;omit=<n>]`. Unknown keys and malformed values are
+/// `sender[;brake=0|1][;state=<u16>][;lights=<u8>][;charger=<kind>][;omit=<n>]`. Unknown keys and malformed values are
 /// ignored, so older and newer recorders both stay readable.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Tags {
     pub brake: Option<bool>,
     pub state: Option<u16>,
+    pub lights: Option<u8>,
     pub charger: Option<Charger>,
     /// Packets the recorder left out on purpose since the last such tag.
     pub omit: u64,
@@ -513,6 +522,11 @@ impl Tags {
                 "state" if value.bytes().all(|b| b.is_ascii_digit()) => {
                     if let Ok(v) = value.parse() {
                         tags.state = Some(v);
+                    }
+                }
+                "lights" if value.bytes().all(|b| b.is_ascii_digit()) => {
+                    if let Ok(v) = value.parse() {
+                        tags.lights = Some(v);
                     }
                 }
                 "omit" if value.bytes().all(|b| b.is_ascii_digit()) => tags.omit = value.parse().unwrap_or(0),

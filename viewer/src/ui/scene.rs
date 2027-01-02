@@ -60,6 +60,9 @@ pub struct Frame {
     /// Record count for the layer caches at this playhead.
     pub records: u64,
     pub ego_lamps: Option<Indicator>,
+    /// Exterior lights mask chosen in the replay Car panel (`ui/lights.rs`);
+    /// None follows `;lights=` or the illustrative default.
+    pub lights_override: Option<u8>,
     pub layers: Layers,
     /// Highlighted track (none while controls are hidden).
     pub selection: Option<u32>,
@@ -83,6 +86,7 @@ impl Frame {
             time,
             records: drive.records(),
             ego_lamps: indicators::active_lamps(drive.turn_signal(time), true),
+            lights_override: None,
             layers: Default::default(),
             selection: None,
             follow: None,
@@ -568,12 +572,20 @@ impl Scene {
             // An unfinished ease draws the next frame by changing the sky.
             self.dial.turn(f.layers.render_light(), own, now).map(|sky| crate::render::renderer::Recorded {
                 day: Daylight::new(&sky, celestial::heading(&log.route, f.time).unwrap_or(0.)),
-                lamps: crate::render::uniforms::Headlamps {
-                    front: placed.footprint.map_or(0., |p| p.front as f32),
-                    rear: placed.footprint.map_or(0., |p| p.rear as f32),
-                    // Also from the driver's seat, where the body is hidden.
-                    running: f.layers.has(frame::Toggle::VehicleLights),
-                    braking: log.brakes.sample(f.time) == Some(&true),
+                lamps: {
+                    let lights = crate::ui::lights::effective(
+                        f.lights_override,
+                        log.lights.sample(f.time).copied(),
+                        f.layers.has(frame::Toggle::VehicleLights),
+                    );
+                    let brake = if log.brakes.sample(f.time) == Some(&true) { crate::render::uniforms::Instance::BRAKE } else { 0 };
+                    let reverse = if log.gear_at(f.time) == crate::log::ape::REVERSE { crate::render::uniforms::Instance::REVERSE } else { 0 };
+                    crate::render::uniforms::Headlamps {
+                        front: placed.footprint.map_or(0., |p| p.front as f32),
+                        rear: placed.footprint.map_or(0., |p| p.rear as f32),
+                        // Also from the driver's seat, where the body is hidden.
+                        mask: lights | brake | reverse,
+                    }
                 },
                 time: f.time,
             })
