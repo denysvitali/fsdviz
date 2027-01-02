@@ -1,5 +1,5 @@
 //! From a tile's loose bridge ways to continuous decks.
-use super::{apart, bounds, foot, length, Deck, Flow, Kind, Sample, Source, Station, ALONGSIDE, LEVEL, REACH};
+use super::{apart, bounds, foot, foot_near, length, Deck, Flow, Kind, Sample, Source, Station, ALONGSIDE, LEVEL, REACH};
 use crate::render::layers::street_map::network::half as half_width;
 use glam::Vec2;
 
@@ -415,8 +415,9 @@ pub fn meet(decks: &mut [Deck]) {
             let near = deck.half + half + GAP;
             if i == j || *rank != deck.rank || apart(lines[i].0, *area, near) { continue; }
             for s in &mut deck.stations {
-                let Some((d, q, dir, _)) = foot(s.at, line) else { continue };
-                if d >= near || dir.dot(s.side).abs() > ALONGSIDE { continue; }
+                if apart([s.at; 2], *area, near) { continue; }
+                let Some((d, q, dir)) = foot_near(s.at, line, near) else { continue };
+                if dir.dot(s.side).abs() > ALONGSIDE { continue; }
                 let k = usize::from((q - s.at).dot(s.side) > 0. || d < 0.05 && i < j);
                 // Past the neighbour's end only the overlap counts.
                 let across = (q - s.at).dot(s.side).abs().max(d.min(0.05));

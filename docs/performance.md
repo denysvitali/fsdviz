@@ -19,8 +19,10 @@ FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib --features
 
 `benchmark_live_frames` in place of `benchmark_live_cpu` plays the recording through every layer of the pane on a device that draws nothing. It lists each [stage](#trace-a-frame) with its mean, its longest frame and its part in the slowest hundredth of the frames, and the stages behind each frame over 16 ms. The car's processor takes several times as long.
 
-- `FSDVIZ_START=300 FSDVIZ_SECONDS=60` picks the part, `FSDVIZ_LOOK=map` the map. Its tiles are synthetic: nothing asks for the area of the drive.
+- `FSDVIZ_START=300 FSDVIZ_SECONDS=60` picks the part, `FSDVIZ_LOOK=map` the map. Its tiles are synthetic: nothing asks for the area of the drive. `FSDVIZ_TILES=DIR` lays a city under any drive instead: a square of downloaded OpenFreeMap tiles named `14-X-Y.pbf`, e.g. 7 by 7 around central Zurich.
 - It leaves out the driver and the GPU. `present` in the [car's counters](car.md#counters) shows those.
+
+`benchmark_plans` in its place times planning the overpasses over each road bridge of `FSDVIZ_TILES`. The car does that every 90 metres, within a frame. Its digest covers every deck and the land below, so it must stay the same after an optimization.
 
 ## Profile replay on a workstation
 
@@ -123,7 +125,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 
 ## Trace a frame
 
-[`trace.rs`](../viewer/src/render/trace.rs) times every scene layer and the renderer's own steps: `instances`, `acquire`, `cull`, `encode` and `submit`. `street map` is the part of `buildings` that draws the next map. `scene` and `player` hold what is left around the layers. Wrap other work in `trace::span("name")`. Stages count their own time without the spans inside them, so they add up to the frame.
+[`trace.rs`](../viewer/src/render/trace.rs) times every scene layer and the renderer's own steps: `instances`, `acquire`, `cull`, `encode` and `submit`. `street map` is the part of `buildings` that draws the next map, `overpasses` plans bridges, tunnels and the land below them, `house tiles` takes in map tiles, `house meshes` builds them, `house scans` holds them against the road scans, and `walls` and `facades` fit them to the road. `scene` and `player` hold what is left around the layers. Wrap other work in `trace::span("name")`. Stages count their own time without the spans inside them, so they add up to the frame.
 
 - **In the viewer** — the [playback overlay](replay.md#check-playback-performance) names the stage behind a frame that missed 60 Hz.
 - **In the console** — `traceFrames(true)`, then `JSON.parse(takeTrace())` for the milliseconds since the last call.
@@ -147,6 +149,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - While a file opens far ahead of a paused scene, [refresh the layers](../viewer/src/ui/timeline.rs) on substantial growth. A stall or the end of the load brings them up to date. Playback, the recording edge and following a recorder use every update.
 - A paused [scene](../viewer/src/ui/scene.rs) checks for input and tile arrivals every refresh. After 250 ms without a draw it checks the other layers every 100 ms. Parking scans, traffic loading and map alignment keep updating at full cadence. Request a draw when the result changes. Unnecessary queue writes build up until the next submission.
 - During replay a free [decoder](../src/pool.ts) can paint the [next roadside mask](../viewer/src/render/layers/barriers/worker.rs). A seek or map correction drops the pending result with its scan. If all decoders are busy, spread the work across frames locally. If a reply misses its frame, draw from the saved edges immediately.
+- Planning the [overpasses](../viewer/src/render/layers/bridges.rs) costs the most on an elevated road among slip roads. Ask for the nearest point of a line with `foot_near`, which skips most of its pieces, and `Works::draft` tells where we drive without the land below.
 - Don't prepare what the map hides (`unseen` in [road.rs](../viewer/src/render/layers/road.rs)).
 - In WebAssembly `f32::min`, `max` and `round` are function calls ([ours](../viewer/src/wasm_math.rs)), and a cast from `f32` to `u8` stays out of vectors. In per-pixel loops compare, add a half, and cast through `u32`.
 - Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive. The exception is what only a setting brings, such as the ground and walls of a display mode: `OnceCell`, and `Painter::warm` for the AP pane. The materials of vehicles are [`OnDemand`](../viewer/src/render/gpu.rs): a model prepares its own as it arrives, and the page never compiles the Park studio for a replay. Natively they are all built at once.

@@ -10,10 +10,10 @@
 mod tests;
 
 use super::lines::{beside, Street};
-use super::{foot, nearest, Deck, Sample, LEVEL};
+use super::{foot, foot_near, nearest, Deck, Sample, LEVEL, SPARE};
 use glam::Vec2;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Cells of the field, its rows from the south, and metres across one.
 pub const SIZE: usize = 256;
@@ -40,12 +40,16 @@ const LEAD: f32 = 3.5;
 const PLINTH: f32 = 1.2;
 /// Metres between the places a way is looked at.
 const PACE: f32 = 6.;
+/// Two ways this near meet, metres.
+const TOUCH: f32 = 0.75 * PACE;
 /// Of the depth, where a neighbouring bridge crosses the same low ground.
 const SHARED: f32 = 0.6;
 
 /// A deck on our level, about whose span the land is low.
 struct Span {
     ends: [Vec2; 2],
+    long: f32,
+    dir: Vec2,
     depth: f32,
     /// Metres beside it as low as below it, and back up to our level.
     beside: [f32; 2],
@@ -63,15 +67,18 @@ impl Span {
         let line = deck.line();
         let long = super::length(&line);
         // A short one is an underpass more likely than a valley.
-        Self { ends: [line[0], line[line.len() - 1]], depth: LEVEL * f32::from(deck.rank), beside: [(0.9 * long).clamp(20., 90.), 150.], past: long.clamp(30., 90.) }
+        let [a, b] = [line[0], line[line.len() - 1]];
+        let apart = a.distance(b).max(0.1);
+        Self { ends: [a, b], long: apart, dir: (b - a) / apart, depth: LEVEL * f32::from(deck.rank), beside: [(0.9 * long).clamp(20., 90.), 150.], past: long.clamp(30., 90.) }
     }
 
     fn depth(&self, p: Vec2) -> f32 {
-        let [a, b] = self.ends;
-        let long = a.distance(b).max(0.1);
-        let dir = (b - a) / long;
-        let (along, across) = ((p - a).dot(dir), (p - a).perp_dot(dir).abs());
-        let past = (-along).max(along - long).max(0.);
+        let from = p - self.ends[0];
+        let across = from.perp_dot(self.dir).abs();
+        if across >= self.beside[0] + self.beside[1] { return 0.; }
+        let along = from.dot(self.dir);
+        let past = (-along).max(along - self.long).max(0.);
+        if past >= self.past { return 0.; }
         self.depth * (1. - smooth(past / self.past)) * (1. - smooth((across - self.beside[0]) / self.beside[1]))
     }
 }
@@ -158,14 +165,18 @@ pub fn open(decks: &mut [Deck], streets: &[Street], route: &[Sample], hollow: &H
     const GRADE: f32 = 0.5;
     /// The least that stands between two gaps, metres.
     const LEAST: f32 = 3.;
-    let level: Vec<(usize, u8, Vec<Vec2>, [f32; 2])> = decks.iter().enumerate().filter(|(_, d)| d.on_our_level()).map(|(k, d)| (k, d.rank, d.line(), d.stations[d.mapped.start].half)).collect();
-    let inside = |k: usize, rank: u8, p: Vec2| level.iter().any(|(j, r, line, half)| *j != k && *r == rank && foot(p, line).is_some_and(|(d, q, dir, _)| {
-        (p - q).dot(dir).abs() < 0.1 && d < half[usize::from((p - q).dot(dir.perp()) < 0.)] - 0.3
+    struct Level { deck: usize, rank: u8, line: Vec<Vec2>, half: [f32; 2], area: [Vec2; 2] }
+    let level: Vec<Level> = decks.iter().enumerate().filter(|(_, d)| d.on_our_level()).map(|(k, d)| {
+        let line = d.line();
+        Level { deck: k, rank: d.rank, area: super::bounds(&line), line, half: d.stations[d.mapped.start].half }
+    }).collect();
+    let inside = |k: usize, rank: u8, p: Vec2| level.iter().any(|l| l.deck != k && l.rank == rank && !super::apart([p; 2], l.area, l.half[0].max(l.half[1]) + SPARE) && foot_near(p, &l.line, l.half[0].max(l.half[1])).is_some_and(|(d, q, dir)| {
+        (p - q).dot(dir).abs() < 0.1 && d < l.half[usize::from((p - q).dot(dir.perp()) < 0.)] - 0.3
     }));
-    let near: Vec<&Street> = streets.iter().filter(|s| level.iter().any(|l| !super::apart(s.bounds, super::bounds(&l.2), 20.))).collect();
+    let near: Vec<&Street> = streets.iter().filter(|s| level.iter().any(|l| !super::apart(s.bounds, l.area, 20.))).collect();
     let crossed = |p: Vec2| hollow.at(p, 1.) < GRADE
-        && (near.iter().any(|s| foot(p, &s.points).is_some_and(|f| f.0 < s.half)) || route.iter().any(|s| s.at.distance(p) < 3.5));
-    let gaps: Vec<(usize, [Vec<[f32; 2]>; 2])> = level.iter().map(|&(k, rank, ..)| (k, [0, 1].map(|side| {
+        && (near.iter().any(|s| !super::apart([p; 2], s.bounds, s.half + SPARE) && foot_near(p, &s.points, s.half).is_some()) || route.iter().any(|s| s.at.distance(p) < 3.5));
+    let gaps: Vec<(usize, [Vec<[f32; 2]>; 2])> = level.iter().map(|&Level { deck: k, rank, .. }| (k, [0, 1].map(|side| {
         let mut gaps: Vec<[f32; 2]> = vec![];
         let (first, last) = (decks[k].stations[0].along, decks[k].stations[decks[k].stations.len() - 1].along);
         for w in decks[k].stations.windows(2) {
@@ -217,8 +228,8 @@ impl Hollow {
         let held = |shown: &dyn Fn(f32) -> bool| -> Vec<(Vec2, f32)> {
             route.iter().zip(owned).filter(|(s, o)| shown(turn.at(s.meters)) && !o.is_some_and(|k| decks[k].on_our_level())).map(|(s, _)| {
                 let road = ways[0].iter().filter(|w| !super::apart([s.at; 2], w.bounds, 8.)).filter_map(|w| {
-                    let (d, _, dir, _) = foot(s.at, &w.points)?;
-                    (d < 8. && dir.perp_dot(s.heading).abs() < super::ALONGSIDE).then_some((d, w.half + d.min(3.)))
+                    let (d, _, dir) = foot_near(s.at, &w.points, 8.)?;
+                    (dir.perp_dot(s.heading).abs() < super::ALONGSIDE).then_some((d, w.half + d.min(3.)))
                 }).min_by(|a, b| a.0.total_cmp(&b.0));
                 (s.at, road.map_or(4., |r| r.1))
             }).collect()
@@ -295,6 +306,7 @@ impl Field {
             let [lo, hi] = super::bounds(&s.ends);
             let reach = s.past.max(s.beside[0] + s.beside[1]);
             for i in cells(middle, lo - reach, hi + reach) {
+                if field.depth[i] >= s.depth { continue; }
                 let low = s.depth(field.centre(i));
                 if low > field.depth[i] { field.depth[i] = low; }
             }
@@ -309,13 +321,13 @@ impl Field {
         // The banks, then the roads and tracks that have to get through.
         for n in &nodes {
             let low = depth(n.at).min(n.most).max(n.least);
-            if low < depth(n.at) - 0.05 { field.stamp(n.at, n.half + 1.5, |d, past| d.min(low + past / BANK)); }
+            if low < depth(n.at) - 0.05 { field.bank(n.at, n.half + 1.5, |past| low + past / BANK); }
         }
-        for &(at, half) in &held { field.stamp(at, half + VERGE, |d, past| d.min(past / BANK)); }
+        for &(at, half) in &held { field.bank(at, half + VERGE, |past| past / BANK); }
         for n in nodes.iter().filter(|n| n.least > 0.05) {
             field.stamp(n.at, n.half + 1.5, |d, past| d.max(n.least - past / BANK * 2.));
         }
-        for &(at, half) in &held { field.stamp(at, half + VERGE, |d, past| d.min(4. * past)); }
+        for &(at, half) in &held { field.bank(at, half + VERGE, |past| 4. * past); }
         // Nothing reaches through a deck: its ends stand on the bank.
         for deck in up {
             let (line, half, long) = (deck.line(), deck.widest() + 1.5, super::length(&deck.line()));
@@ -352,13 +364,34 @@ impl Field {
         }
     }
 
+    /// The same with a limit to the depth, which changes nothing on level land.
+    fn bank(&mut self, at: Vec2, radius: f32, most: impl Fn(f32) -> f32) {
+        let reach = Vec2::splat(radius + MOST * BANK);
+        for i in cells(self.middle, at - reach, at + reach) {
+            if self.depth[i] == 0. { continue; }
+            self.depth[i] = self.depth[i].min(most((self.centre(i).distance(at) - radius).max(0.)));
+        }
+    }
+
     /// Reshapes the ground below a deck, by the metres along it.
     fn along(&mut self, line: &[Vec2], half: f32, to: impl Fn(f32, f32) -> f32) {
-        let [lo, hi] = super::bounds(line);
-        for i in cells(self.middle, lo - half, hi + half) {
-            let p = self.centre(i);
-            let Some((d, q, dir, s)) = foot(p, line) else { continue };
-            if d < half && (p - q).dot(dir).abs() < 0.1 { self.depth[i] = to(self.depth[i], s); }
+        // Only what runs past a cell can be nearest to it: the same as
+        // `foot` of the whole line, for a fraction of its pieces.
+        let (mut slot, mut found) = (vec![u32::MAX; self.depth.len()], vec![]);
+        let mut before = 0.;
+        for w in line.windows(2) {
+            let (reach, long) = (half + SPARE, w[0].distance(w[1]));
+            for i in cells(self.middle, w[0].min(w[1]) - reach, w[0].max(w[1]) + reach) {
+                let (d, q) = nearest(self.centre(i), w[0], w[1]);
+                if d >= half { continue; }
+                if slot[i] == u32::MAX { slot[i] = found.len() as u32; found.push((i, f32::MAX, Vec2::ZERO, Vec2::ZERO, 0.)); }
+                let best = &mut found[slot[i] as usize];
+                if d < best.1 { *best = (i, d, q, (w[1] - w[0]).normalize_or_zero(), before + w[0].distance(q)); }
+            }
+            before += long;
+        }
+        for (i, _, q, dir, s) in found {
+            if (self.centre(i) - q).dot(dir).abs() < 0.1 { self.depth[i] = to(self.depth[i], s); }
         }
     }
 }
@@ -367,19 +400,24 @@ impl Field {
 /// may lie by the way to it from our road, and has to lie below a deck.
 fn nodes(ways: [&[Street]; 2], up: &[&Deck], held: &[(Vec2, f32)], depth: impl Fn(Vec2) -> f32) -> Vec<Node> {
     let (mut nodes, mut links): (Vec<Node>, Vec<Vec<(usize, f32)>>) = (vec![], vec![]);
-    let decks: Vec<(Vec<Vec2>, f32, f32)> = up.iter().map(|d| (d.line(), d.widest(), LEVEL * f32::from(d.rank))).collect();
+    let decks: Vec<([Vec2; 2], Vec<Vec2>, f32, f32)> = up.iter().map(|d| {
+        let line = d.line();
+        (super::bounds(&line), line, d.widest(), LEVEL * f32::from(d.rank))
+    }).collect();
     // Per way its places, and whether it is a railway.
     let mut runs: Vec<(&Street, std::ops::Range<usize>, usize)> = vec![];
     for (kind, way) in ways.iter().enumerate().flat_map(|(kind, w)| w.iter().map(move |w| (kind, w))) {
         let first = nodes.len();
+        let mut places: Vec<Vec2> = vec![];
         for w in way.points.windows(2) {
             let steps = (w[0].distance(w[1]) / PACE).ceil().max(1.) as usize;
-            let from = usize::from(nodes.len() > first);
-            for k in from..=steps {
-                let at = w[0].lerp(w[1], k as f32 / steps as f32);
-                let free = decks.iter().filter_map(|(line, half, deep)| {
-                    let (d, q, dir, _) = foot(at, line)?;
-                    (d < half + way.half && (at - q).dot(dir).abs() < 0.1).then_some(*deep)
+            places.extend((usize::from(!places.is_empty())..=steps).map(|k| w[0].lerp(w[1], k as f32 / steps as f32)));
+        }
+        if places.iter().any(|&at| depth(at) > 0.05) {
+            for at in places {
+                let free = decks.iter().filter(|d| !super::apart([at; 2], d.0, d.2 + way.half + SPARE)).filter_map(|(_, line, half, deep)| {
+                    let (_, q, dir) = foot_near(at, line, half + way.half)?;
+                    ((at - q).dot(dir).abs() < 0.1).then_some(*deep)
                 }).fold(0., f32::max);
                 let ours = held.iter().any(|(p, half)| p.distance(at) < half + 1.);
                 nodes.push(Node { at, half: way.half, most: if ours && free == 0. { 0. } else { f32::MAX }, least: free });
@@ -392,24 +430,30 @@ fn nodes(ways: [&[Street]; 2], up: &[&Deck], held: &[(Vec2, f32)], depth: impl F
                 }
             }
         }
-        if nodes[first..].iter().any(|n| depth(n.at) > 0.05) { runs.push((way, first..nodes.len(), kind)); } else {
-            nodes.truncate(first);
-            links.truncate(first);
-        }
+        if nodes.len() > first { runs.push((way, first..nodes.len(), kind)); }
     }
     // Ways that cross or touch do so at grade: bridges aren't among them.
+    let cell = |p: Vec2| (p / TOUCH).floor().to_array().map(|v| v as i32);
+    let mut grid: HashMap<[i32; 2], Vec<(usize, usize)>> = HashMap::new();
+    for (j, (_, to, _)) in runs.iter().enumerate() {
+        for n in to.clone() { grid.entry(cell(nodes[n].at)).or_default().push((j, n)); }
+    }
     for (i, (a, from, _)) in runs.iter().enumerate() {
-        for (b, to, _) in &runs[i + 1..] {
-            if super::apart(a.bounds, b.bounds, 1.) { continue; }
-            for m in from.clone() {
-                let p = nodes[m].at;
-                if super::apart([p; 2], b.bounds, PACE) { continue; }
-                let near = to.clone().min_by(|&x, &y| nodes[x].at.distance_squared(p).total_cmp(&nodes[y].at.distance_squared(p)));
-                if let Some(n) = near.filter(|&n| nodes[n].at.distance(p) < 0.75 * PACE) {
-                    links[m].push((n, 0.));
-                    links[n].push((m, 0.));
-                }
-            }
+        // The nearest place of each later way to each of this one's.
+        let mut touching: Vec<(usize, usize, f32, usize)> = vec![];
+        for m in from.clone() {
+            let p = nodes[m].at;
+            let [cx, cy] = cell(p);
+            let about = (-1..=1).flat_map(|y| (-1..=1).map(move |x| [cx + x, cy + y]));
+            touching.extend(about.filter_map(|at| grid.get(&at)).flatten()
+                .filter(|(j, n)| *j > i && nodes[*n].at.distance(p) < TOUCH && !super::apart(a.bounds, runs[*j].0.bounds, 1.))
+                .map(|&(j, n)| (j, m, nodes[n].at.distance_squared(p), n)));
+        }
+        touching.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)));
+        touching.dedup_by_key(|t| (t.0, t.1));
+        for (_, m, _, n) in touching {
+            links[m].push((n, 0.));
+            links[n].push((m, 0.));
         }
     }
     // Down from our road as far as the grade allows.

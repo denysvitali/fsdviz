@@ -426,6 +426,7 @@ impl SceneLayer for RealBuildings {
             }
             kept
         });
+        let arriving = crate::render::trace::span("house tiles");
         let (mut decoded, mut ready) = (Vec::new(), Vec::new());
         self.decoder.poll(&keep, &mut decoded, &mut ready);
         for &id in &wanted {
@@ -514,6 +515,7 @@ impl SceneLayer for RealBuildings {
                 _ => Data::Empty,
             };
         }
+        drop(arriving);
         self.busy |= self.tiles.iter().any(|t| t.base == Base::Decoding);
 
         let mapped = r.display_mode.uses_map();
@@ -538,11 +540,13 @@ impl SceneLayer for RealBuildings {
         // A tunnel tile may arrive while paused. There is no playback time
         // to ease the correction over, even if the seek was several draws ago.
         let ease = dt.filter(|_| f.playing || !f.seekable);
+        let bridges = crate::render::trace::span("overpasses");
         self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt: ease, sink: r.display_mode == DisplayMode::Map, astray: r.scenery.astray() }, self.tiles.iter().filter_map(|t| match &t.data {
             Data::Planned(plan) => Some(&**plan),
             _ => None,
         }), &r.scenery.details);
         self.overpasses.carried(&r.built.carrying);
+        drop(bridges);
         // This draw still uses the old geo frame. Place the meshes again
         // even if the other inputs to the paused scene stay unchanged.
         // The map knows its own roads (world.rs).
@@ -648,6 +652,7 @@ impl SceneLayer for RealBuildings {
         let drawn = fade >= MIN_FADE;
         let tubes = if drawn { self.overpasses.tubes() } else { vec![] };
         let mut cover = Vec::new();
+        let walls = crate::render::trace::span("walls");
         for t in &mut self.tiles {
             let model = geo.enu_to_scene(t.id.center());
             let to_local = onto(&geo, t.id);
@@ -671,6 +676,8 @@ impl SceneLayer for RealBuildings {
                 _ => {}
             }
         }
+        drop(walls);
+        let under = crate::render::trace::span("house scans");
         let at_once = dt.is_none() || self.tiles.iter().any(|t| matches!(t.data, Data::Planned(_)) && t.fit.fresh());
         let mut look = |place: [f64; 2], seen: bool, certain: bool, open: &dyn Fn([f64; 2]) -> Option<bool>| for t in self.tiles.iter_mut().filter(|t| !seen || t.fit.fresh()) {
             let to_local = rest.map_or(t.to_local, |rest| onto(&rest, t.id));
@@ -702,6 +709,7 @@ impl SceneLayer for RealBuildings {
             }
             None => self.open.each(f.log, f.time, |scan| look(car, false, false, &|p| scan.at(p))),
         }
+        drop(under);
         for t in self.tiles.iter_mut().filter(|t| t.fit.settled()) {
             t.fit.ease(ease);
             let Data::Planned(plan) = &t.data else { continue };
@@ -710,6 +718,7 @@ impl SceneLayer for RealBuildings {
         self.busy |= self.tiles.iter_mut().any(|t| matches!(&t.data, Data::Planned(plan) if t.raised.prepare(&r.hillside, plan)));
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });
         // For the walls the car measures (barriers.rs).
+        let measured = crate::render::trace::span("facades");
         let mut facades = vec![];
         for t in self.tiles.iter().filter(|_| drawn) {
             let (Data::Planned(plan), Some(to_local)) = (&t.data, &t.to_local) else { continue };
@@ -718,6 +727,7 @@ impl SceneLayer for RealBuildings {
             plan.near(to_local.apply(car).map(|v| v as f32), 40., |id| if !near.contains(&id) { near.push(id); });
             facades.extend(near.into_iter().filter_map(|id| t.fit.outline(plan, id)).map(|ring| ring.map(|p| to_plane.apply(p.map(f64::from))).collect::<Vec<_>>()));
         }
+        drop(measured);
         r.built.set(facades, if drawn { self.overpasses.soffits(&pose) } else { vec![] });
         r.built.enclose(tubes);
 
@@ -728,7 +738,10 @@ impl SceneLayer for RealBuildings {
             p.visible = false;
             return;
         }
-        self.mesh_nearby(&mut p, &signature, car);
+        {
+            let _span = crate::render::trace::span("house meshes");
+            self.mesh_nearby(&mut p, &signature, car);
+        }
         p.visible = drawn;
         let lanes = aerial::half_widths(f.log, f.time).unwrap_or([crate::analysis::world::DRIVEN_HALF_WIDTH; 2]);
         r.enclosed = self.overpasses.enclosed * fade;

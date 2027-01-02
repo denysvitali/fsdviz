@@ -202,7 +202,7 @@ fn benchmark_live_frames() {
     let window = x11::Window { xid: 0, width: 740, height: 1100 };
     let scene = Scene::on(Renderer::with_gpu(window, Gpu::dummy(window.width, window.height), None));
     let (mut scene, _) = super::prepare(scene, "Model3", r#"{"color":0,"metallic":0,"roughness":0.5,"trim":"black"}"#).unwrap();
-    scene.set_scenery(Box::new(Town::default()));
+    scene.set_scenery(Box::new(Town::of(var("FSDVIZ_TILES").map(Into::into))));
     scene.set_live_detail(LiveDetail { lighting: LiveLighting::Full, scale: 1., replay: false });
     scene.live_camera(false, (0., 0.), 1., true);
     let layers = Layers::default().with(Layer::Hills, true).show(mode);

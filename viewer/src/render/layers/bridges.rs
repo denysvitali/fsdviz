@@ -230,6 +230,14 @@ impl Works {
     /// `route`: the driven path as far as it is known. `sink`: the land may
     /// lie lower below our own bridges.
     pub fn plan(sources: &[Source], route: &[Sample], sink: bool) -> Self {
+        let (works, rails) = Self::draft(sources, route, sink);
+        works.finish(sources, rails, route)
+    }
+
+    /// The decks' centrelines, streets and tunnels, and the railways: enough
+    /// to tell where we drive, for a fraction of the time. [`Self::finish`]
+    /// makes the rest.
+    fn draft(sources: &[Source], route: &[Sample], sink: bool) -> (Self, Vec<Street>) {
         let lines::Gathered { lines, mut streets, mut rails, banks, mut waters } = lines::gather(sources);
         if !sink {
             rails.clear();
@@ -250,9 +258,13 @@ impl Works {
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
         let ours = tunnel::ours(&tubes, &streets, route);
-        let mut works = Self { decks, streets, under, level, tubes, ours, lined: sink, ..Self::default() };
+        (Self { decks, streets, under, level, tubes, ours, lined: sink, ..Self::default() }, rails)
+    }
+
+    fn finish(self, sources: &[Source], rails: Vec<Street>, route: &[Sample]) -> Self {
+        let mut works = self;
         let owned = works.owned(route);
-        let turn = if sink { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
+        let turn = if works.lined { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
         lines::widen(&mut works.decks, route, &owned);
         lines::meet(&mut works.decks);
@@ -307,6 +319,23 @@ fn foot(p: Vec2, line: &[Vec2]) -> Option<(f32, Vec2, Vec2, f32)> {
     }
     best
 }
+
+/// [`foot`] of a place less than `reach` from a line, without the metres
+/// along it. Skips most pieces of the line by their bounds.
+fn foot_near(p: Vec2, line: &[Vec2], reach: f32) -> Option<(f32, Vec2, Vec2)> {
+    let by = reach + SPARE;
+    let mut best: Option<(f32, Vec2, [Vec2; 2])> = None;
+    for w in line.windows(2) {
+        if apart([p; 2], [w[0].min(w[1]), w[0].max(w[1])], by) { continue; }
+        let (d, q) = nearest(p, w[0], w[1]);
+        if best.is_none_or(|b| d < b.0) { best = Some((d, q, [w[0], w[1]])); }
+    }
+    best.filter(|b| b.0 < reach).map(|(d, q, [a, b])| (d, q, (b - a).normalize_or_zero()))
+}
+
+/// For skipping what is farther than some distance by its bounds alone,
+/// without cutting it fine: metres to spare.
+const SPARE: f32 = 0.01;
 
 fn bounds(line: &[Vec2]) -> [Vec2; 2] {
     line.iter().fold([Vec2::MAX, Vec2::MIN], |[lo, hi], &p| [lo.min(p), hi.max(p)])
@@ -472,7 +501,8 @@ impl Overpasses {
                 let (lo, hi) = tile_bounds(plan.tile);
                 Source { offset: Vec2::new(e as f32, n as f32), bounds: [lo.into(), hi.into()], ways: &plan.bridges, roads: &plan.roads, land: &plan.land }
             }).collect();
-            self.works = Works::plan(&sources, &self.route, sink);
+            let (works, rails) = Works::draft(&sources, &self.route, sink);
+            self.works = works;
             // Now that the roads are known, so is where we are, and live
             // where ours goes on.
             let strays = self.steer(pose, look.log);
@@ -481,9 +511,9 @@ impl Overpasses {
                 let line = if strays { self.route.iter().map(|s| s.at).collect() } else { vec![] };
                 self.way = std::rc::Rc::new(super::hillside::Course { anchor, line });
             }
-            if live || strays {
-                self.works = Works::plan(&sources, &self.route, sink);
-            }
+            self.works = if live || strays { Works::plan(&sources, &self.route, sink) } else {
+                std::mem::take(&mut self.works).finish(&sources, rails, &self.route)
+            };
         }
         if plan || self.details != details.revision {
             let covered = details.tiles.iter().any(|(_, d)| d.roads.iter().any(|r| r.covered));

@@ -499,3 +499,64 @@ fn a_tunnel_approach_cannot_continue_against_traffic() {
     let path = works.ahead(Vec2::new(0., -20.), Vec2::Y, 80., None);
     assert_eq!(path.last(), Some(&Vec2::ZERO));
 }
+
+#[test]
+fn a_foot_nearby_is_the_foot_of_the_whole_line() {
+    // Bends back on itself, with a piece of no length.
+    let line = [[0., 0.], [40., 5.], [40., 5.], [60., 40.], [30., 50.], [5., 8.]].map(Vec2::from);
+    let (mut near, mut far) = (0, 0);
+    for i in 0..4000_u32 {
+        let p = Vec2::new((i * 37 % 1000) as f32 * 0.1 - 20., (i * 91 % 977) as f32 * 0.09 - 20.);
+        for reach in [1.5, 8.] {
+            let whole = foot(p, &line).filter(|f| f.0 < reach).map(|(d, q, dir, _)| (d, q, dir));
+            assert_eq!(foot_near(p, &line, reach), whole, "{p} within {reach}");
+            if whole.is_some() { near += 1 } else { far += 1 }
+        }
+    }
+    assert!(near > 500 && far > 500);
+}
+
+/// Times a plan where it costs the most, over and below each bridge of a city.
+#[test]
+#[ignore]
+fn benchmark_plans() {
+    use crate::render::layers::buildings_mesh::Plan;
+    use std::time::Instant;
+    let dir = std::env::var("FSDVIZ_TILES").unwrap();
+    let mut plans: Vec<Plan> = std::fs::read_dir(dir).unwrap().filter_map(|f| {
+        let path = f.unwrap().path();
+        let id: Vec<u32> = path.file_stem()?.to_str()?.split('-').map(|n| n.parse().unwrap()).collect();
+        Plan::decode(TileId { z: id[0] as u8, x: id[1], y: id[2] }, &std::fs::read(&path).unwrap())
+    }).collect();
+    let (mut runs, mut digest) = (vec![], 0_u64);
+    plans.sort_by_key(|p| (p.tile.x, p.tile.y));
+    for home in &plans {
+        for way in home.bridges.iter().filter(|w| w.kind == Kind::Road && length(&w.line) > 40.) {
+            let mid = way.line[way.line.len() / 2];
+            let sources: Vec<Source> = plans.iter().filter(|p| p.tile.x.abs_diff(home.tile.x) < 2 && p.tile.y.abs_diff(home.tile.y) < 2).map(|plan| {
+                let (e, n) = local_position(home.tile.center(), plan.tile.center());
+                let (lo, hi) = tile_bounds(plan.tile);
+                Source { offset: Vec2::new(e as f32, n as f32) - mid, bounds: [lo.into(), hi.into()], ways: &plan.bridges, roads: &plan.roads, land: &plan.land }
+            }).collect();
+            let (a, b) = (way.line[0] - mid, way.line[way.line.len() - 1] - mid);
+            let out = (b - a).normalize_or_zero();
+            let mut path = vec![a - out * 150.];
+            path.extend(way.line.iter().map(|&p| p - mid));
+            path.push(b + out * 150.);
+            let route = along(&path, 0.);
+            let start = Instant::now();
+            let works = Works::plan(&sources, &route, true);
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            format!("{:?}{:?}{:?}{:?}", works.decks, works.ours, works.level, works.hollow.as_ref().map(|h| h.turn.clone())).hash(&mut h);
+            for v in works.hollow.iter().flat_map(|h| h.depths().iter().flatten()) { v.to_bits().hash(&mut h); }
+            digest = digest.wrapping_mul(31).wrapping_add(h.finish());
+            runs.push((ms, home.tile, works.decks.len(), works.hollow.is_some(), works.streets.len(), works.tubes.len(), route.len()));
+        }
+    }
+    runs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    eprintln!("digest {digest:016x}, total {:.0} ms", runs.iter().map(|r| r.0).sum::<f64>());
+    eprintln!("{} plans, median {:.1} ms", runs.len(), runs[runs.len() / 2].0);
+    for r in runs.iter().take(12) { eprintln!("{:.1} ms {} {} decks {} hollow {} streets {} tubes {} samples {}", r.0, r.1.x, r.1.y, r.2, r.3, r.4, r.5, r.6); }
+}

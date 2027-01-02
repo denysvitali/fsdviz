@@ -23,11 +23,27 @@ struct Server {
     answers: Vec<(TileKey, Fetched)>,
     /// Keeps some answers back.
     stuck: Option<fn(&TileKey) -> bool>,
+    /// A folder with a square of real map tiles, in place of the same one everywhere.
+    city: Option<std::path::PathBuf>,
+}
+
+impl Town {
+    pub fn of(city: Option<std::path::PathBuf>) -> Self {
+        Self(Rc::new(RefCell::new(Server { city, ..Server::default() })))
+    }
 }
 
 impl TileSource for Town {
     fn fetch(&mut self, key: TileKey) {
+        let city = self.0.borrow().city.clone();
         let answer = match key.source {
+            Source::OpenFreeMap if city.is_some() => {
+                // Whatever the drive, it goes through this city. Nothing asks for its own.
+                let mut tiles: Vec<_> = std::fs::read_dir(city.unwrap()).unwrap().map(|f| f.unwrap().path()).collect();
+                tiles.sort();
+                let side = (tiles.len() as f64).sqrt() as u32;
+                Fetched::Ok(std::fs::read(&tiles[(key.tile.x % side * side + key.tile.y % side) as usize]).unwrap())
+            }
             Source::OpenFreeMap => Fetched::Ok(include_bytes!("../../scenery/testdata/14-8549-5810.pbf").to_vec()),
             Source::Mapterhorn => Fetched::Ok(elevation::tests::encoded(|x, y| 500. + 0.1 * (x + 512 * (key.tile.x as usize % 8)) as f32 + 6. * (y as f32 / 40.).sin())),
             _ => Fetched::Missing,
