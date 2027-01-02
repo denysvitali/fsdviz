@@ -7,6 +7,8 @@ use std::time::Duration;
 
 /// °C from which each step is taken, and under which one is taken back.
 const HOT: f32 = 88.;
+/// It throttles about here: take every step at once. A drive can start this hot.
+const THROTTLES: f32 = 91.;
 const COOL: f32 = 80.;
 /// Milliseconds for a step to show on the sensors, and to stay cool.
 const SETTLE: f64 = 30_000.;
@@ -23,7 +25,9 @@ struct Governor {
 
 impl Governor {
     fn follow(&mut self, celsius: f32, now: f64) -> usize {
-        if celsius >= HOT {
+        if celsius >= THROTTLES {
+            (self.steps, self.since) = (STEPS, now);
+        } else if celsius >= HOT {
             if self.steps == 0 || self.steps < STEPS && now - self.since >= SETTLE {
                 (self.steps, self.since) = (self.steps + 1, now);
             }
@@ -82,8 +86,10 @@ fn sensors() -> Vec<PathBuf> {
 fn heat_takes_detail_in_steps_and_gives_it_back_once_it_stays_cool() {
     let mut g = Governor::default();
     let mut at = |celsius, seconds: f64| g.follow(celsius, seconds * 1000.);
-    assert_eq!([at(87., 0.), at(88., 1.), at(95., 20.), at(91., 31.), at(97., 300.)], [0, 1, 1, 2, 2]);
+    assert_eq!([at(87., 0.), at(88., 1.), at(90., 20.), at(90., 31.), at(97., 300.)], [0, 1, 1, 2, 2]);
     // Warm is no reason to go back, nor is a short dip.
     assert_eq!([at(81., 400.), at(79., 420.), at(79., 429.)], [2, 2, 2]);
     assert_eq!([at(79., 431.), at(70., 480.), at(70., 492.), at(70., 900.)], [1, 1, 0, 0]);
+    // No waiting where it throttles already.
+    assert_eq!(Governor::default().follow(94., 0.), 2);
 }

@@ -54,7 +54,7 @@ its release asset CDN. The pane uses [lighter map settings](map.md) when frames 
 
 ### Heat
 
-At about 92 °C the car's chip cuts its clocks and frames drop from 55 to 30 a second until it has cooled. From 88 °C in Drive [`heat.rs`](../viewer/src/ui/native/heat.rs) gives up full shadows, and after another 30 s the rest of them. Each step comes back after a minute under 80 °C. The resolution stays.
+At about 92 °C the car's chip cuts its clocks and frames drop from 55 to 30 a second until it has cooled. From 88 °C in Drive [`heat.rs`](../viewer/src/ui/native/heat.rs) gives up full shadows, and after another 30 s the rest of them, or all at once from 91 °C: a drive can start that hot. Each step comes back after a minute under 80 °C. The resolution stays.
 
 ### Counters
 
